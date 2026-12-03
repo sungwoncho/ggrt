@@ -22,10 +22,10 @@ use std::net::Ipv4Addr;
 use ggrt::bgp::grpc::proto::{
     add_route_request, defined_set_config,
     extended_community::{Community, Opaque},
-    ActionsConfig, AddLsRouteRequest, AddRouteRequest, ConditionsConfig, DefinedSetConfig,
-    ExtendedCommunity, ExtendedCommunitySetData, ListRoutesRequest, LsAttribute, LsNlri,
-    LsNlriType, LsNodeAttribute, LsNodeDescriptor, LsProtocolId, MatchSetRef, ResetType, RibType,
-    Route, RpkiValidation, StatementConfig,
+    ActionsConfig, AddLsRouteRequest, AddRouteRequest, AsPathSegment, AsPathSegmentType,
+    AsPathSetData, ConditionsConfig, DefinedSetConfig, ExtendedCommunity, ExtendedCommunitySetData,
+    ListRoutesRequest, LsAttribute, LsNlri, LsNlriType, LsNodeAttribute, LsNodeDescriptor,
+    LsProtocolId, MatchSetRef, ResetType, RibType, Route, RpkiValidation, StatementConfig,
 };
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
 use ggrt::bgp::server::BgpServer;
@@ -1696,4 +1696,96 @@ async fn test_undefined_peer_policy_rejected() {
         assert!(status.message().contains(missing), "{name}: {status:?}");
     }
     assert_eq!(server.client.get_config().await.unwrap(), before);
+}
+
+/// '_' in an as-path-set pattern also matches the start and end of AS_PATH.
+#[tokio::test]
+async fn test_import_policy_as_path_set_boundary() {
+    for pattern in ["_65002$", "_65002_"] {
+        let (hub, [spoke]) = setup_hub_spoke_servers(65001, [65002], PeerConfig::default()).await;
+        let spoke_addr = spoke.addr.to_string();
+        apply_export_accept_all(&spoke, &hub.addr.to_string()).await;
+
+        hub.client
+            .add_defined_set(
+                DefinedSetConfig {
+                    set_type: "as-path-set".to_string(),
+                    name: "origin".to_string(),
+                    config: Some(defined_set_config::Config::AsPathSet(AsPathSetData {
+                        patterns: vec![pattern.to_string()],
+                    })),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        hub.client
+            .add_policy(
+                "reject-origin".to_string(),
+                vec![
+                    StatementConfig {
+                        conditions: Some(ConditionsConfig {
+                            match_as_path_set: Some(MatchSetRef {
+                                set_name: "origin".to_string(),
+                                match_option: "any".to_string(),
+                            }),
+                            ..Default::default()
+                        }),
+                        actions: Some(ActionsConfig {
+                            reject: Some(true),
+                            ..Default::default()
+                        }),
+                    },
+                    StatementConfig {
+                        conditions: None,
+                        actions: Some(ActionsConfig {
+                            accept: Some(true),
+                            ..Default::default()
+                        }),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        apply_policy_to_common_families(&hub, &spoke_addr, "import", "reject-origin").await;
+
+        // AS_PATH is [65002] for the first route. The second is announced
+        // later, so once it arrives the first one has been processed.
+        for (prefix, as_path) in [
+            ("10.1.0.0/24", vec![]),
+            (
+                "10.2.0.0/24",
+                vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence.into(),
+                    asns: vec![65099],
+                }],
+            ),
+        ] {
+            announce_route(
+                &spoke,
+                RouteParams::Ip(Box::new(IpRouteParams {
+                    prefix: prefix.to_string(),
+                    next_hop: "192.168.2.1".to_string(),
+                    as_path,
+                    ..Default::default()
+                })),
+            )
+            .await;
+        }
+
+        // "_65002_" matches both paths, "_65002$" only [65002].
+        if pattern == "_65002$" {
+            poll_until(
+                || async { has_route(&hub, "10.2.0.0/24").await },
+                "route not originated by 65002 should be accepted",
+            )
+            .await;
+        }
+        poll_while(
+            || async { !has_route(&hub, "10.1.0.0/24").await },
+            Duration::from_millis(500),
+            &format!("{pattern}: route with AS_PATH [65002] should be rejected"),
+        )
+        .await;
+    }
 }
