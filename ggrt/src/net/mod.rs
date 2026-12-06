@@ -89,13 +89,17 @@ impl IpNetwork {
             (IpNetwork::V4(net), IpNetwork::V4(p)) => {
                 let net_addr = u32::from_be_bytes(net.addr.octets());
                 let p_addr = u32::from_be_bytes(p.addr.octets());
-                let mask = !0u32 << (32 - net.prefix_length);
+                let mask = u32::MAX
+                    .checked_shl(32 - net.prefix_length as u32)
+                    .unwrap_or(0);
                 (net_addr & mask) == (p_addr & mask)
             }
             (IpNetwork::V6(net), IpNetwork::V6(p)) => {
                 let net_addr = u128::from_be_bytes(net.addr.octets());
                 let p_addr = u128::from_be_bytes(p.addr.octets());
-                let mask = !0u128 << (128 - net.prefix_length);
+                let mask = u128::MAX
+                    .checked_shl(128 - net.prefix_length as u32)
+                    .unwrap_or(0);
                 (net_addr & mask) == (p_addr & mask)
             }
             _ => false, // IPv4 vs IPv6 mismatch
@@ -313,6 +317,29 @@ mod tests {
     use super::*;
     use std::net::Ipv6Addr;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn test_ip_network_contains_default_route() {
+        let v4_default = IpNetwork::V4(Ipv4Net {
+            addr: Ipv4Addr::new(0, 0, 0, 0),
+            prefix_length: 0,
+        });
+        let v4 = IpNetwork::V4(Ipv4Net {
+            addr: Ipv4Addr::new(10, 0, 0, 0),
+            prefix_length: 8,
+        });
+        assert!(v4_default.contains(&v4));
+
+        let v6_default = IpNetwork::V6(Ipv6Net {
+            addr: Ipv6Addr::UNSPECIFIED,
+            prefix_length: 0,
+        });
+        let v6 = IpNetwork::V6(Ipv6Net {
+            addr: "2001:db8::".parse().unwrap(),
+            prefix_length: 32,
+        });
+        assert!(v6_default.contains(&v6));
+    }
 
     #[test]
     fn test_ipv4_from_sockaddr() {
