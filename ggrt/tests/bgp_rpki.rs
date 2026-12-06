@@ -331,7 +331,7 @@ async fn test_rpki_state_community_send_and_strip() {
                     next_hop: validator.addr.to_string(),
                     peer_addr: validator.addr.to_string(),
                     local_pref: Some(100),
-                    extended_communities: vec![rpki_state_ext_community(RpkiState::NotFound)],
+                    extended_communities: vec![rpki_state_ext_community(RpkiState::Valid)],
                     ..Default::default()
                 },
             )],
@@ -1406,4 +1406,106 @@ async fn test_rpki_reevaluation_keeps_route_stale() {
     )
     .await;
     assert!(has_route(&server, "10.0.2.0/24").await);
+}
+
+/// RFC 6811 s2: locally originated routes have an empty AS_PATH, so their
+/// origin is the local AS. Their RPKI state must be stamped when added and
+/// re-evaluated when the VRP set changes.
+#[tokio::test]
+async fn test_rpki_local_routes_validated() {
+    let mut cache = FakeTcpCache::listen().await;
+    let (server1, _server2) = setup_rpki_peer(
+        vec![RpkiCacheConfig {
+            addr: cache.addr(),
+            ..Default::default()
+        }],
+        65002,
+    )
+    .await;
+
+    cache.accept().await;
+    cache.read_reset_query().await;
+    cache.send_vrps(&[]).await;
+
+    async fn originate(server: &TestServer, prefix: &str) {
+        announce_route(
+            server,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+
+    async fn poll_local_states(server: &TestServer, expected: &[(&str, RpkiValidation)]) {
+        poll_until(
+            || async {
+                let Ok(routes) = server
+                    .client
+                    .list_routes(ListRoutesRequest::default())
+                    .await
+                else {
+                    return false;
+                };
+                expected.iter().all(|(prefix, state)| {
+                    routes.iter().any(|r| {
+                        route_has_prefix(r, prefix)
+                            && r.paths.len() == 1
+                            && r.paths[0].rpki_validation == *state as i32
+                    })
+                })
+            },
+            "local routes should reach the expected RPKI state",
+        )
+        .await;
+    }
+
+    originate(&server1, "10.0.0.0/24").await;
+    originate(&server1, "10.1.0.0/24").await;
+    poll_local_states(
+        &server1,
+        &[
+            ("10.0.0.0/24", RpkiValidation::RpkiNotFound),
+            ("10.1.0.0/24", RpkiValidation::RpkiNotFound),
+        ],
+    )
+    .await;
+
+    // 10.0.0.0/24 is authorized for another AS, 10.1.0.0/24 for the local AS,
+    // 10.2.0.0/24 (originated later) for another AS.
+    let vrps = [
+        vrp4(10, 0, 0, 0, 24, 24, 65099),
+        vrp4(10, 1, 0, 0, 24, 24, 65001),
+        vrp4(10, 2, 0, 0, 24, 24, 65099),
+    ];
+    cache.send_notify().await;
+    cache.read_serial_query().await;
+    cache.send_vrps(&vrps).await;
+    poll_local_states(
+        &server1,
+        &[
+            ("10.0.0.0/24", RpkiValidation::RpkiInvalid),
+            ("10.1.0.0/24", RpkiValidation::RpkiValid),
+        ],
+    )
+    .await;
+
+    originate(&server1, "10.2.0.0/24").await;
+    poll_local_states(&server1, &[("10.2.0.0/24", RpkiValidation::RpkiInvalid)]).await;
+
+    // Withdrawing the VRPs returns the routes to NotFound.
+    cache.send_notify().await;
+    cache.read_serial_query().await;
+    cache.send_vrp_withdrawals(&vrps).await;
+    poll_local_states(
+        &server1,
+        &[
+            ("10.0.0.0/24", RpkiValidation::RpkiNotFound),
+            ("10.1.0.0/24", RpkiValidation::RpkiNotFound),
+            ("10.2.0.0/24", RpkiValidation::RpkiNotFound),
+        ],
+    )
+    .await;
 }

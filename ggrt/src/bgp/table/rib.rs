@@ -14,6 +14,7 @@
 
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::peer::PendingRoute;
+use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::path_id::{BitmapPathIdAllocator, PathIdAllocator};
 use crate::bgp::table::rib_in::AdjRibIn;
 use crate::bgp::table::rib_loc::{LocRib, LocRibConfig, LocRibError};
@@ -404,23 +405,25 @@ impl<A: PathIdAllocator> Rib<A> {
         }
     }
 
-    /// Add a locally originated route.
+    /// Add a locally originated route. `validate` stamps its RPKI state.
     /// Returns Err if the route was rejected (e.g. max LS entries reached).
     pub fn add_local_route(
         &mut self,
         key: RouteKey,
         path_attrs: PathAttrs,
+        validate: impl FnOnce(&Path) -> RpkiValidation,
     ) -> Result<RouteDelta, LocRibError> {
         let old_best = self.loc().get_best_path(&key).cloned();
-        let path = Arc::new(Path::new(PathAttrs {
+        let mut path = Path::new(PathAttrs {
             source: RouteSource::Local,
             local_pref: path_attrs.local_pref.or(Some(DEFAULT_LOCAL_PREF)),
             ..path_attrs
-        }));
+        });
+        path.rpki_state = validate(&path);
         if !self.upsert_path(
             &key,
             AcceptedPath {
-                path,
+                path: Arc::new(path),
                 igp_metric: 0,
             },
         ) {
@@ -429,6 +432,37 @@ impl<A: PathIdAllocator> Rib<A> {
             });
         }
         Ok(self.delta_at(&key, old_best.as_ref()))
+    }
+
+    /// Re-validate the local paths of `prefixes` after a VRP change. Only
+    /// prefixes whose RPKI state changed are in the delta.
+    pub fn revalidate_local_paths(
+        &mut self,
+        prefixes: &HashSet<IpNetwork>,
+        validate: impl Fn(&IpNetwork, &Path) -> RpkiValidation,
+    ) -> RouteDelta {
+        let mut delta = RouteDelta::new();
+        for prefix in prefixes {
+            let key = RouteKey::Prefix(*prefix);
+            self.edit(&key, None, false, |dest, _| {
+                let old_best = dest.accepted.first().map(|best| best.path.clone());
+                let mut touched = false;
+                for AcceptedPath { path, .. } in dest.accepted.iter_mut() {
+                    if path.attrs.source != RouteSource::Local {
+                        continue;
+                    }
+                    let state = validate(prefix, path);
+                    if state != path.rpki_state {
+                        Arc::make_mut(path).rpki_state = state;
+                        touched = true;
+                    }
+                }
+                if touched {
+                    delta.record(dest, old_best.as_ref());
+                }
+            });
+        }
+        delta
     }
 
     /// Remove a locally originated route.
