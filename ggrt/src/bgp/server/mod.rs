@@ -96,9 +96,15 @@ pub(crate) fn parse_prefix_and_nexthop(
     let nh_addr: IpAddr = nh_str
         .parse()
         .map_err(|_| format!("invalid nexthop '{}'", nh_str))?;
-    let next_hop = match nh_addr {
-        IpAddr::V4(v4) => NextHopAddr::Ipv4(v4),
-        IpAddr::V6(v6) => NextHopAddr::Ipv6(v6),
+    let next_hop = match (&prefix, nh_addr) {
+        (IpNetwork::V4(_), IpAddr::V4(v4)) => NextHopAddr::Ipv4(v4),
+        (IpNetwork::V6(_), IpAddr::V6(v6)) => NextHopAddr::Ipv6(v6),
+        _ => {
+            return Err(format!(
+                "nexthop '{}' address family does not match prefix '{}'",
+                nh_str, prefix_str
+            ))
+        }
     };
     Ok((prefix, next_hop))
 }
@@ -1572,6 +1578,20 @@ mod tests {
             .add_local_route(RouteKey::Prefix(prefix), PathAttrs::local(next_hop))
             .unwrap();
         server.apply_delta(delta).await;
+    }
+
+    #[test]
+    fn test_parse_prefix_and_nexthop_family() {
+        let cases = [
+            ("10.0.0.0/24", "192.0.2.1", true),
+            ("2001:db8::/32", "2001:db8::1", true),
+            ("10.0.0.0/24", "2001:db8::1", false),
+            ("2001:db8::/32", "192.0.2.1", false),
+        ];
+        for (prefix, nexthop, ok) in cases {
+            let result = parse_prefix_and_nexthop(prefix, nexthop);
+            assert_eq!(result.is_ok(), ok, "{} via {}", prefix, nexthop);
+        }
     }
 
     fn peer_info() -> PeerInfo {
