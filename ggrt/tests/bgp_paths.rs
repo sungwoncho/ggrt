@@ -2112,6 +2112,89 @@ async fn test_four_octet_asn_malformed_as4_path() {
     assert!(update.as4_path().is_none());
 }
 
+/// RFC 6793 Section 4.2.3: AS4_PATH is merged when AGGREGATOR is a real 2-byte ASN but
+/// there is no AS4_AGGREGATOR
+#[tokio::test]
+async fn test_four_octet_asn_as4_path_with_2byte_aggregator() {
+    let mut config = BgpConfig::new(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    for addr in ["127.0.0.1", "127.0.0.2"] {
+        add_passive_peer(&mut config, addr);
+    }
+    let server = start_test_server(config).await;
+
+    for addr in ["127.0.0.1", "127.0.0.2"] {
+        apply_permit_all(&server, addr).await;
+    }
+
+    let mut fake_peer =
+        FakePeer::connect_and_handshake(None, &server, 65002, Ipv4Addr::new(2, 2, 2, 2), None)
+            .await;
+
+    let mut receiver = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        4200000003,
+        Ipv4Addr::new(3, 3, 3, 3),
+        Some(vec![build_capability_4byte_asn(4200000003)]),
+    )
+    .await;
+
+    // AS_PATH: [65002, AS_TRANS, AS_TRANS, 64500], AS4_PATH: [4200000010, 4200000011, 64500]
+    let mut as_path_value = vec![2, 4];
+    as_path_value.extend_from_slice(&65002u16.to_be_bytes());
+    as_path_value.extend_from_slice(&AS_TRANS.to_be_bytes());
+    as_path_value.extend_from_slice(&AS_TRANS.to_be_bytes());
+    as_path_value.extend_from_slice(&64500u16.to_be_bytes());
+
+    let mut as4_path_value = vec![2, 3];
+    as4_path_value.extend_from_slice(&4200000010u32.to_be_bytes());
+    as4_path_value.extend_from_slice(&4200000011u32.to_be_bytes());
+    as4_path_value.extend_from_slice(&64500u32.to_be_bytes());
+
+    // 2-byte AGGREGATOR, no AS4_AGGREGATOR
+    let mut aggregator_value = Vec::new();
+    aggregator_value.extend_from_slice(&64999u16.to_be_bytes());
+    aggregator_value.extend_from_slice(&Ipv4Addr::new(1, 2, 3, 4).octets());
+
+    fake_peer
+        .send_raw(&build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &build_attr_bytes(
+                    attr_flags::TRANSITIVE,
+                    attr_type_code::AS_PATH,
+                    as_path_value.len() as u8,
+                    &as_path_value,
+                ),
+                &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+                &build_attr_bytes(
+                    attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+                    attr_type_code::AGGREGATOR,
+                    aggregator_value.len() as u8,
+                    &aggregator_value,
+                ),
+                &build_attr_bytes(
+                    attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+                    attr_type_code::AS4_PATH,
+                    as4_path_value.len() as u8,
+                    &as4_path_value,
+                ),
+            ],
+            &[24, 10, 0, 0],
+            None,
+        ))
+        .await;
+
+    let update = receiver.read_update().await;
+    let as_path = update.as_path().expect("UPDATE should have AS_PATH");
+    let asns: Vec<u32> = as_path
+        .iter()
+        .flat_map(|segment| segment.asn_list.clone())
+        .collect();
+    assert_eq!(asns, vec![65001, 65002, 4200000010, 4200000011, 64500]);
+}
+
 /// RFC 6793: Test server ignores malformed AS4_AGGREGATOR (invalid length)
 #[tokio::test]
 async fn test_four_octet_asn_malformed_as4_aggregator() {

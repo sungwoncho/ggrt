@@ -283,10 +283,10 @@ impl Path {
         }
 
         // RFC 6793 Section 4.2.3: Check AGGREGATOR to decide whether to merge AS4_PATH
-        // If AGGREGATOR.asn != AS_TRANS, ignore AS4_PATH (OLD speaker aggregated or stale)
-        // If AGGREGATOR.asn == AS_TRANS, merge AS4_PATH (NEW speaker with 4-byte ASN aggregated)
+        // Ignore AS4_PATH only when AGGREGATOR is not AS_TRANS and AS4_AGGREGATOR is present
+        // (OLD speaker aggregated, AS4_* stale). Otherwise merge.
         if let Some(aggregator) = update_msg.aggregator() {
-            if aggregator.asn != AS_TRANS as u32 {
+            if aggregator.asn != AS_TRANS as u32 && update_msg.as4_aggregator().is_some() {
                 return as_path_segments;
             }
         }
