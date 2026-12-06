@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::metrics::MetricsSnapshot;
+use super::ops_mgmt::send_initial_bmp_state;
 use super::{AdminState, BgpServer, BmpPeerStats, ConnectionInfo};
 use crate::bgp::log::info;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp, SessionNum};
@@ -21,7 +22,7 @@ use crate::bgp::table::PendingRoute;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{Asn, StaleTime};
 use crate::telemetry::MetricRecord;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
 
@@ -113,6 +114,11 @@ pub enum ServerOp {
     /// Query BMP statistics for all established peers
     GetBmpStatistics {
         response: oneshot::Sender<Vec<BmpPeerStats>>,
+    },
+    /// A BMP task started a session: send it the established peers and their
+    /// Adj-RIB-In
+    SendBmpInitialState {
+        addr: SocketAddr,
     },
     /// Query server-owned gauges for a Prometheus scrape
     GetMetricsSnapshot {
@@ -217,6 +223,15 @@ impl BgpServer {
             }
             ServerOp::GetBmpStatistics { response } => {
                 self.handle_get_bmp_statistics(response);
+            }
+            ServerOp::SendBmpInitialState { addr } => {
+                if let Some(task_info) = self.bmp_tasks.get(&addr) {
+                    send_initial_bmp_state(
+                        &task_info.task_tx,
+                        self.get_established_peers(),
+                        &self.rib,
+                    );
+                }
             }
             ServerOp::GetMetricsSnapshot { response } => {
                 let _ = response.send(self.collect_metrics_snapshot());
