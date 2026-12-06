@@ -143,6 +143,15 @@ pub(super) fn proto_to_statement_config(
         }
     });
 
+    if let Some(a) = &proto.actions {
+        if !a.add_communities.is_empty() && !a.remove_communities.is_empty() {
+            return Err(
+                "add_communities and remove_communities cannot be set in the same statement"
+                    .to_string(),
+            );
+        }
+    }
+
     let actions = proto.actions.map(|a| ActionsConfig {
         local_pref: a.local_pref,
         med: a.med.map(MedActionConfig::Set),
@@ -363,5 +372,45 @@ pub(super) fn policy_info_to_proto(info: PolicyInfoResponse) -> PolicyInfo {
     PolicyInfo {
         name: info.name,
         statements,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grpc::proto::StatementConfig as ProtoStatementConfig;
+
+    fn statement(add: &[&str], remove: &[&str]) -> ProtoStatementConfig {
+        ProtoStatementConfig {
+            actions: Some(ProtoActionsConfig {
+                accept: Some(true),
+                add_communities: add.iter().map(|c| c.to_string()).collect(),
+                remove_communities: remove.iter().map(|c| c.to_string()).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_statement_add_and_remove_communities_rejected() {
+        assert!(proto_to_statement_config(statement(&["65000:100"], &["65001:666"])).is_err());
+    }
+
+    #[test]
+    fn test_statement_single_community_op() {
+        let add = proto_to_statement_config(statement(&["65000:100"], &[])).unwrap();
+        let c = add.actions.community.unwrap();
+        assert_eq!(
+            (c.operation.as_str(), c.communities),
+            ("add", vec!["65000:100".to_string()])
+        );
+
+        let remove = proto_to_statement_config(statement(&[], &["65001:666"])).unwrap();
+        let c = remove.actions.community.unwrap();
+        assert_eq!(
+            (c.operation.as_str(), c.communities),
+            ("remove", vec!["65001:666".to_string()])
+        );
     }
 }
