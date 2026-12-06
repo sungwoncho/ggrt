@@ -300,7 +300,7 @@ fn bgpd_bin_path() -> PathBuf {
     bin_path("GGBGPD_BIN", "ggbgpd")
 }
 
-fn ggsh_bin_path() -> PathBuf {
+pub fn ggsh_bin_path() -> PathBuf {
     bin_path("GGSH_BIN", "ggsh")
 }
 

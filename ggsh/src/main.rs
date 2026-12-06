@@ -40,6 +40,17 @@ async fn main() {
     }
 }
 
+const USAGE: &str = "Usage: ggsh [OPTIONS] [COMMAND...]
+
+Without COMMAND, ggsh starts an interactive shell. With COMMAND, it runs
+that command once and exits, e.g. `ggsh show bgp summary`.
+
+Options:
+      --bgp-addr <addr>    rogg-bgpd gRPC address (default: the user's
+                           rogg-bgpd socket, then /run/rogg/rogg-bgpd.sock)
+  -h, --help               Print this help
+  -V, --version            Print version";
+
 fn parse_args() -> (HashMap<Service, String>, Option<Vec<String>>) {
     let mut args = std::env::args().skip(1);
     let mut bgp_addr: Option<String> = None;
@@ -52,6 +63,14 @@ fn parse_args() -> (HashMap<Service, String>, Option<Vec<String>>) {
                     eprintln!("{arg} requires a value");
                     process::exit(1);
                 }));
+            }
+            "--help" | "-h" => {
+                println!("{}", USAGE);
+                process::exit(0);
+            }
+            "--version" | "-V" => {
+                println!("ggsh {}", env!("CARGO_PKG_VERSION"));
+                process::exit(0);
             }
             _ => {
                 command.push(arg);
