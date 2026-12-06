@@ -17,7 +17,7 @@ pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
     extended_community::{Community, Opaque},
-    ExtendedCommunity, ListRoutesRequest, Route, RpkiValidation, SessionConfig,
+    BgpState, ExtendedCommunity, ListRoutesRequest, Origin, Route, RpkiValidation, SessionConfig,
 };
 use ggrt::bgp::rpki::rtr::ErrorCode;
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
@@ -351,6 +351,106 @@ async fn test_rpki_state_community_send_and_strip() {
             )],
         ),
     ])
+    .await;
+}
+
+/// RFC 8097 Section 2: without local validation data the state comes from the
+/// community received over iBGP, and values above 2 are discarded.
+///
+/// Topology: Client1 -- RR -- Client2 (all AS 65001, no RPKI cache); the
+/// RR sends the state community to Client2.
+#[tokio::test]
+async fn test_rpki_state_community_derived_without_local_data() {
+    let mk = |last: u8| {
+        bgp_config(
+            65001,
+            &format!("127.0.0.{}:0", last),
+            Ipv4Addr::new(last, last, last, last),
+            90,
+        )
+    };
+    let client1 = start_test_server(mk(1)).await;
+    let rr = start_test_server(mk(2)).await;
+    let client2 = start_test_server(mk(3)).await;
+
+    for (client, cfg) in [
+        (&client1, SessionConfig::default()),
+        (
+            &client2,
+            SessionConfig {
+                send_rpki_community: Some(true),
+                ..Default::default()
+            },
+        ),
+    ] {
+        rr.add_peer_with_config(
+            client,
+            SessionConfig {
+                rr_client: Some(true),
+                ..cfg
+            },
+        )
+        .await;
+        client.add_peer(&rr).await;
+    }
+    poll_until(
+        || async {
+            verify_peers(
+                &rr,
+                vec![
+                    client1.to_peer(BgpState::Established),
+                    client2.to_peer(BgpState::Established),
+                ],
+            )
+            .await
+        },
+        "Timeout waiting for RR peers to reach Established",
+    )
+    .await;
+
+    for (prefix, state) in [
+        ("10.0.0.0/24", RpkiState::Invalid.to_u8()),
+        ("10.1.0.0/24", 7),
+    ] {
+        announce_route(
+            &client1,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: client1.address.to_string(),
+                extended_communities: vec![from_rpki_state_community(state)],
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+
+    let route = |prefix: &str, state: RpkiState| {
+        expected_route(
+            prefix,
+            PathParams {
+                next_hop: client1.address.to_string(),
+                peer_address: rr.address.to_string(),
+                origin: Some(Origin::Igp),
+                local_pref: Some(100),
+                rpki_validation: match state {
+                    RpkiState::Valid => RpkiValidation::RpkiValid,
+                    RpkiState::Invalid => RpkiValidation::RpkiInvalid,
+                    RpkiState::NotFound => RpkiValidation::RpkiNotFound,
+                } as i32,
+                originator_id: Some("1.1.1.1".to_string()),
+                cluster_list: vec!["2.2.2.2".to_string()],
+                extended_communities: vec![rpki_state_ext_community(state)],
+                ..Default::default()
+            },
+        )
+    };
+    poll_rib(&[(
+        &client2,
+        vec![
+            route("10.0.0.0/24", RpkiState::Invalid),
+            route("10.1.0.0/24", RpkiState::NotFound),
+        ],
+    )])
     .await;
 }
 
