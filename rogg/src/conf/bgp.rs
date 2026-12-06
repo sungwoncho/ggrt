@@ -2403,20 +2403,22 @@ fn prefix_set_to_block(set: &PrefixSetConfig) -> Option<PrefixListBlock> {
     }
 }
 
-/// Build the `family` blocks for a peer's `afi_safis` entries that carry
-/// any per-family setting (policies, max-prefix, or add-path-send).
+/// Build the `family` blocks for a peer's `afi_safis` entries. Every entry
+/// gets a block, even an empty one, because the block enables the family. The
+/// language has no peer-level max-prefix or add-path-send, so they are written
+/// on each family that has none of its own.
 fn families_from_peer_config(peer: &PeerConfig) -> Vec<FamilyBlock> {
     let mut blocks = Vec::new();
-    for entry in &peer.afi_safis {
-        let has_anything = !entry.import_policy.is_empty()
-            || !entry.export_policy.is_empty()
-            || entry.max_prefix.is_some()
-            || entry.add_path_send.is_some();
-        if !has_anything {
-            continue;
-        }
+    let mut entries = peer.afi_safis.clone();
+    if entries.is_empty()
+        && (peer.max_prefix.is_some() || peer.add_path_send != AddPathSend::default())
+    {
+        entries.push(AfiSafiConfig::new(Afi::Ipv4, Safi::Unicast));
+    }
+    for entry in &entries {
+        let max_prefix = entry.max_prefix.as_ref().or(peer.max_prefix.as_ref());
         let mut directives = Vec::new();
-        if let Some(mp) = &entry.max_prefix {
+        if let Some(mp) = max_prefix {
             directives.push(FamilyDirective::MaxPrefix {
                 limit: mp.limit,
                 action: match mp.action {
@@ -2425,7 +2427,12 @@ fn families_from_peer_config(peer: &PeerConfig) -> Vec<FamilyBlock> {
                 },
             });
         }
-        if let Some(aps) = entry.add_path_send {
+        let add_path_send = match (entry.add_path_send, peer.add_path_send) {
+            (Some(aps), _) => Some(aps),
+            (None, aps) if aps != AddPathSend::default() => Some(aps),
+            _ => None,
+        };
+        if let Some(aps) = add_path_send {
             let mode = match aps {
                 AddPathSend::All => LangAddPathSendMode::All,
                 AddPathSend::Disabled => LangAddPathSendMode::Disabled,
@@ -2897,6 +2904,91 @@ service bgp {
             Some(MaxPrefixAction::Discard)
         ));
         assert!(v6.add_path_send.is_none());
+    }
+
+    #[test]
+    fn test_empty_family_survives_round_trip() {
+        // A family with no per-family settings still enables the family in
+        // the OPEN, so rendering must not drop it.
+        let mut config = BgpConfig::new(65001, "127.0.0.1:179", Ipv4Addr::new(1, 1, 1, 1), 90);
+        let mut peer = PeerConfig {
+            address: "10.0.0.1".to_string(),
+            asn: Some(65001),
+            ..Default::default()
+        };
+        peer.afi_safis
+            .push(AfiSafiConfig::new(Afi::Ipv6, Safi::Unicast));
+        config.insert_peer(peer).unwrap();
+        let reparsed = BgpConfig::from_conf_str(&config.to_conf_str()).unwrap();
+        let p = reparsed.peers.first().unwrap();
+        assert_eq!(
+            p.afi_safi_list(),
+            vec![AfiSafi::new(Afi::Ipv6, Safi::Unicast)]
+        );
+    }
+
+    #[test]
+    fn test_peer_level_max_prefix_survives_round_trip() {
+        // The language has no peer-level max-prefix; it is written on each
+        // family so the limit still applies after a reload.
+        let mut config = BgpConfig::new(65001, "127.0.0.1:179", Ipv4Addr::new(1, 1, 1, 1), 90);
+        let limit = MaxPrefixSetting {
+            limit: 2,
+            action: MaxPrefixAction::Discard,
+        };
+        let mut with_families = PeerConfig {
+            address: "10.0.0.1".to_string(),
+            asn: Some(65002),
+            max_prefix: Some(limit),
+            ..Default::default()
+        };
+        with_families
+            .afi_safis
+            .push(AfiSafiConfig::new(Afi::Ipv4, Safi::Unicast));
+        with_families
+            .afi_safis
+            .push(AfiSafiConfig::new(Afi::Ipv6, Safi::Unicast));
+        let implicit_v4 = PeerConfig {
+            address: "10.0.0.2".to_string(),
+            asn: Some(65003),
+            max_prefix: Some(limit),
+            ..Default::default()
+        };
+        config.insert_peer(with_families).unwrap();
+        config.insert_peer(implicit_v4).unwrap();
+        let reparsed = BgpConfig::from_conf_str(&config.to_conf_str()).unwrap();
+        for p in &reparsed.peers {
+            assert_eq!(
+                p.effective_max_prefix(&AfiSafi::new(Afi::Ipv4, Safi::Unicast)),
+                Some(limit),
+                "peer {}",
+                p.address
+            );
+        }
+        let p = &reparsed.peers[0];
+        assert_eq!(
+            p.effective_max_prefix(&AfiSafi::new(Afi::Ipv6, Safi::Unicast)),
+            Some(limit)
+        );
+    }
+
+    #[test]
+    fn test_peer_level_add_path_send_survives_round_trip() {
+        let mut config = BgpConfig::new(65001, "127.0.0.1:179", Ipv4Addr::new(1, 1, 1, 1), 90);
+        let mut peer = PeerConfig {
+            address: "10.0.0.1".to_string(),
+            asn: Some(65002),
+            add_path_send: AddPathSend::All,
+            ..Default::default()
+        };
+        peer.afi_safis
+            .push(AfiSafiConfig::new(Afi::Ipv6, Safi::Unicast));
+        config.insert_peer(peer).unwrap();
+        let reparsed = BgpConfig::from_conf_str(&config.to_conf_str()).unwrap();
+        assert_eq!(
+            reparsed.peers[0].afi_safis[0].add_path_send,
+            Some(AddPathSend::All)
+        );
     }
 
     #[test]
