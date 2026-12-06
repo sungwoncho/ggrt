@@ -19,7 +19,7 @@ use super::{AdminState, BgpServer, BmpOp, PeerInfo};
 use crate::bgp::log::{error, info, warn};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::bgp::peer::outgoing_ttl;
-use crate::bgp::peer::{LocalConfig, Peer, PeerCapabilities, PeerDownReason, PeerOp};
+use crate::bgp::peer::{LocalConfig, Peer, PeerDownReason, PeerOp};
 use crate::bgp::wire::msg::Message;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::conf::bgp::{get_peer_llgr, BgpConfig, PeerConfig};
@@ -168,7 +168,7 @@ impl BgpServer {
                 }
             }
             if route_refresh {
-                self.refresh_received_routes(ip);
+                self.refresh_received_routes(ip).await;
             }
             if rerun_routes {
                 refresh_peers.push(ip);
@@ -188,15 +188,16 @@ impl BgpServer {
 
     /// Ask the peer for its routes again. A peer that is down sends them in
     /// its next session.
-    fn refresh_received_routes(&mut self, peer_ip: IpAddr) {
-        let families = self
+    async fn refresh_received_routes(&mut self, peer_ip: IpAddr) {
+        let (families, route_refresh) = self
             .peers
             .get(&peer_ip)
             .and_then(|peer| peer.established_conn())
             .and_then(|conn| conn.capabilities.as_ref())
-            .map(PeerCapabilities::afi_safis)
+            .map(|caps| (caps.afi_safis(), caps.route_refresh))
             .unwrap_or_default();
-        self.handle_reset_soft_in(peer_ip, &families, None);
+        self.handle_reset_soft_in(peer_ip, &families, route_refresh, None)
+            .await;
     }
 
     /// Stop a peer's session and keep it stopped. Returns false if unknown.

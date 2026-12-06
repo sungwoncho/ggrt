@@ -508,6 +508,20 @@ impl BgpServer {
         delta
     }
 
+    /// Re-run import policy on one peer's stored adj-rib-in for the given families.
+    pub(super) async fn reevaluate_adj_rib_in(&mut self, peer_ip: IpAddr, afi_safis: &[AfiSafi]) {
+        let adj_rib_in = self.rib.adj_in(peer_ip);
+        let keys: Vec<RouteKey> = afi_safis
+            .iter()
+            .flat_map(|&afi_safi| adj_rib_in.get_routes(Some(afi_safi)))
+            .map(|route| route.key)
+            .collect();
+        let delta = self.reapply_import_policy(peer_ip, Some(&keys));
+        if delta.has_changes() {
+            self.apply_delta(delta).await;
+        }
+    }
+
     /// UPDATE-time checks for the peer's last established session, None if
     /// it never had one.
     fn ingress_checks(&self, peer_ip: IpAddr) -> Option<IngressChecks> {
