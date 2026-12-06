@@ -2441,14 +2441,21 @@ impl FakePeer {
         self.send_raw(&open).await;
     }
 
-    /// Read and discard an OPEN message
+    /// Read an OPEN message. Panics if the peer closes first; use
+    /// `try_read_open` where the server may legitimately drop the connection.
     pub async fn read_open(&mut self) -> OpenMessage {
-        let msg = read_bgp_message(self.stream.as_mut().unwrap(), PRE_OPEN_FORMAT)
+        self.try_read_open()
             .await
-            .unwrap();
-        match msg {
-            BgpMessage::Open(open) => open,
-            _ => panic!("Expected OPEN message"),
+            .expect("connection closed before OPEN")
+    }
+
+    /// Read an OPEN message, or None if the server closed the connection
+    /// first (e.g. it lost collision resolution before sending its OPEN).
+    pub async fn try_read_open(&mut self) -> Option<OpenMessage> {
+        match read_bgp_message(self.stream.as_mut().unwrap(), PRE_OPEN_FORMAT).await {
+            Ok(BgpMessage::Open(open)) => Some(open),
+            Ok(_) => panic!("Expected OPEN message"),
+            Err(_) => None,
         }
     }
 
@@ -2457,7 +2464,7 @@ impl FakePeer {
         let format = self.message_format();
         let msg = read_bgp_message(self.stream.as_mut().unwrap(), format)
             .await
-            .unwrap();
+            .expect("connection closed before KEEPALIVE");
         assert!(matches!(msg, BgpMessage::Keepalive(_)));
     }
 
