@@ -348,16 +348,15 @@ impl Peer {
                             if let Some(gr_state) = &mut self.gr_state {
                                 gr_state.loc_rib_received.insert(afi_safi, true);
 
-                                // Check if all negotiated AFI/SAFIs have received loc-rib
-                                let all_complete = gr_state
-                                    .afi_safis
+                                // EoR families come from this session's negotiation, not
+                                // from the GR capability of the previous session.
+                                let negotiated = self.capabilities.afi_safis();
+                                let all_complete = negotiated
                                     .iter()
                                     .all(|afi_safi| gr_state.loc_rib_received.get(afi_safi).copied().unwrap_or(false));
 
                                 if all_complete {
-                                    // Send EOR markers for all negotiated AFI/SAFIs
-                                    let afi_safis: Vec<_> = gr_state.afi_safis.iter().copied().collect();
-                                    if let Err(e) = self.queue_eor_markers(&afi_safis) {
+                                    if let Err(e) = self.queue_eor_markers(&negotiated) {
                                         error!(peer_ip = %peer_ip, error = %e, "failed to queue EOR markers");
                                     }
                                 }

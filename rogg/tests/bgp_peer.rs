@@ -25,6 +25,7 @@ use rogg::bgp::wire::community;
 use rogg::bgp::wire::msg_notification::{BgpError, OpenMessageError};
 use rogg::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use rogg::bgp::wire::msg_update_types::AS_TRANS;
+use rogg::bgp::wire::multiprotocol::AfiSafi;
 use rogg::net::IpNetwork;
 use std::fs;
 use std::net::Ipv4Addr;
@@ -1794,6 +1795,97 @@ async fn test_graceful_restart_reconnect() {
         "route should still be in RIB after reconnect",
     )
     .await;
+}
+
+/// RFC 4724 Section 4.1: the End-of-RIB markers cover the families negotiated
+/// in the new session, not the ones from the GR capability of the old session.
+/// A peer that returns with an extra family must get an EoR for it too.
+#[tokio::test]
+async fn test_gr_reconnect_eor_for_added_family() {
+    let mut peer = FakePeer::new("127.0.0.1:0", 65002).await;
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+
+    server
+        .client
+        .add_peer(
+            "127.0.0.1".to_string(),
+            Some(SessionConfig {
+                port: Some(peer.port() as u32),
+                afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+                graceful_restart: Some(GracefulRestartConfig {
+                    enabled: Some(true),
+                    restart_time_secs: Some(30),
+                }),
+                idle_hold_time_secs: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    // First session: IPv4 unicast only.
+    peer.accept().await;
+    peer.read_open().await;
+    peer.send_open_with_gr(65002, Ipv4Addr::new(2, 2, 2, 2), 90, 30, false)
+        .await;
+    peer.asn = 65002;
+    peer.send_keepalive().await;
+    peer.read_keepalive().await;
+    poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+
+    drop(peer.stream.take());
+    poll_until(
+        || async {
+            server.client.get_peers().await.ok().is_some_and(|peers| {
+                peers.len() == 1 && peers[0].state != BgpState::Established as i32
+            })
+        },
+        "peer should disconnect",
+    )
+    .await;
+
+    // Second session: IPv4 and IPv6 unicast, GR restart flag set.
+    peer.accept().await;
+    peer.read_open().await;
+    let open = build_raw_open(
+        65002,
+        90,
+        u32::from(Ipv4Addr::new(2, 2, 2, 2)),
+        RawOpenOptions {
+            capabilities: Some(vec![
+                build_multiprotocol_capability_ipv4_unicast(),
+                build_multiprotocol_capability_ipv6_unicast(),
+                build_gr_capability(30, true),
+            ]),
+            ..Default::default()
+        },
+    );
+    peer.send_raw(&open).await;
+    peer.send_keepalive().await;
+    peer.read_keepalive().await;
+    poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+
+    let mut eors = Vec::new();
+    while eors.len() < 2 {
+        let update = tokio::time::timeout(Duration::from_secs(5), peer.read_update())
+            .await
+            .expect("missing End-of-RIB for a negotiated family");
+        eors.extend(update.eor_afi_safi());
+    }
+    assert!(eors.contains(&AfiSafi::new(
+        rogg::bgp::wire::multiprotocol::Afi::Ipv4,
+        rogg::bgp::wire::multiprotocol::Safi::Unicast
+    )));
+    assert!(eors.contains(&AfiSafi::new(
+        rogg::bgp::wire::multiprotocol::Afi::Ipv6,
+        rogg::bgp::wire::multiprotocol::Safi::Unicast
+    )));
 }
 
 /// RFC 4724 Section 4.2: stale routes are removed from Loc-RIB and Adj-RIB-In

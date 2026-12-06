@@ -948,9 +948,12 @@ impl Peer {
             gr_state.in_restart.insert(afi_safi, false);
 
             // Cancel restart timer if all expected EORs received
+            // Families the new session dropped will never send an EoR.
+            let negotiated = self.capabilities.afi_safis();
             let all_eors_received = gr_state
                 .afi_safis
                 .iter()
+                .filter(|afi_safi| negotiated.contains(afi_safi))
                 .all(|afi_safi| gr_state.eor_received.contains(afi_safi));
 
             if all_eors_received {
@@ -985,11 +988,6 @@ impl Peer {
         for afi_safi in afi_safis {
             // Skip if already sent
             if gr_state.eor_sent.contains(afi_safi) {
-                continue;
-            }
-
-            // Only send for negotiated AFI/SAFIs
-            if !gr_state.afi_safis.contains(afi_safi) {
                 continue;
             }
 
