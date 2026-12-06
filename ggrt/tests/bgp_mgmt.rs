@@ -1836,6 +1836,17 @@ async fn test_commit_validation_failure_changes_nothing() {
     assert!(result.is_err(), "commit with changed asn must fail");
     assert_metric(&server, "ConfigReloadFailureCount", &[], &[]).await;
 
+    // Service-level settings that running peers copy at spawn are rejected
+    // too, instead of being persisted but never applied.
+    let mut hold_change = before.clone();
+    hold_change.hold_time_secs = before.hold_time_secs + 30;
+    let result = server.apply_config(hold_change.to_conf_str().unwrap()).await;
+    assert!(result.is_err(), "commit with changed hold-time must fail");
+    let mut cluster_change = before.clone();
+    cluster_change.cluster_id = Some(Ipv4Addr::new(10, 9, 9, 9));
+    let result = server.apply_config(cluster_change.to_conf_str().unwrap()).await;
+    assert!(result.is_err(), "commit with changed cluster-id must fail");
+
     // ggrt.conf and ggrt.conf.prev unchanged.
     let after = server.read_conf();
     assert_eq!(after.bmp_servers.len(), 1);
@@ -2590,6 +2601,8 @@ async fn test_ggsh_set_then_commit_persists() {
             BodyStmt::Setting(Setting::Asn(asn)),
             BodyStmt::Setting(Setting::RouterId(router_id)),
             BodyStmt::Setting(Setting::ListenAddr(listen_addr.clone())),
+            BodyStmt::Setting(Setting::HoldTime(starting.hold_time_secs)),
+            BodyStmt::Setting(Setting::ConnectRetry(starting.connect_retry_secs)),
             BodyStmt::Setting(Setting::SysName("test-bgpgg-127.0.0.1".to_string())),
             BodyStmt::Setting(Setting::SysDescr("test bgpgg router".to_string())),
             BodyStmt::Peer(peer),
