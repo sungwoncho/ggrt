@@ -854,9 +854,15 @@ impl BgpServer {
 
     async fn handle_remove_route(
         &mut self,
-        key: RouteKey,
+        mut key: RouteKey,
         response: oneshot::Sender<Result<(), Error>>,
     ) {
+        // Match the Instance-ID rewrite done in handle_add_route.
+        let instance_id = self.config.bgp_ls.instance_id;
+        if let RouteKey::LinkState(ref mut nlri) = key {
+            nlri.set_identifier(instance_id);
+        }
+
         info!(?key, "removing route via request");
 
         let delta = self.rib.remove_local_route(&key);

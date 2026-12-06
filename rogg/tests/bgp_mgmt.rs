@@ -1639,6 +1639,47 @@ async fn test_ls_instance_id_config() {
     );
 }
 
+/// RemoveRoute applies the same Instance-ID rewrite as AddRoute, so the NLRI used to add a
+/// route also removes it.
+#[tokio::test]
+async fn test_ls_remove_route_instance_id() {
+    let mut config = test_config(64512, 1);
+    config.bgp_ls.instance_id = 99;
+    let server = start_test_server(config).await;
+
+    let nlri = make_ls_node_nlri(65001, &[10, 0, 0, 1]);
+    server
+        .client
+        .add_route(AddRouteRequest {
+            route: Some(add_route_request::Route::Ls(Box::new(AddLsRouteRequest {
+                nlri: Some(nlri.clone()),
+                attribute: Some(make_ls_attr("router1")),
+                next_hop: None,
+            }))),
+        })
+        .await
+        .unwrap();
+
+    server
+        .client
+        .remove_route(RemoveRouteRequest {
+            key: Some(remove_route_request::Key::LsNlri(Box::new(nlri))),
+        })
+        .await
+        .unwrap();
+
+    let routes = server
+        .client
+        .list_routes(ListRoutesRequest {
+            afi: Some(16388),
+            safi: Some(71),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(routes.is_empty(), "LS route should be removed");
+}
+
 #[tokio::test]
 async fn test_list_routes_family_filter() {
     let server = start_test_server(bgp_config(
