@@ -19,13 +19,13 @@ use super::{AdminState, BgpServer, BmpOp, PeerInfo};
 use crate::bgp::log::{info, warn};
 use crate::bgp::peer::{BgpState, PeerDownReason, PeerOp};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
-use crate::bgp::rpki::vrp::{Vrp, VrpTable};
+use crate::bgp::rpki::vrp::{RpkiValidation, Vrp, VrpTable};
 use crate::bgp::table::{
     filter_and_mark_llgr_stale, ImportDecision, Interned, Path, PathAttrs, PendingRoute,
-    RouteDelta, RouteKey, SessionType, DEFAULT_LOCAL_PREF,
+    RouteDelta, RouteKey, RouteSource, SessionType, DEFAULT_LOCAL_PREF,
 };
 use crate::bgp::wire::comm;
-use crate::bgp::wire::comm_ext::is_rpki_state_comm;
+use crate::bgp::wire::comm_ext::{is_rpki_state_comm, rpki_state_comm_value};
 use crate::bgp::wire::mp::AfiSafi;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_update::NextHopAddr;
@@ -184,6 +184,31 @@ fn has_route_reflector_loop(path: &Path, local_bgp_id: Ipv4Addr, cluster_id: Ipv
     path.cluster_list().contains(&cluster_id)
 }
 
+/// RFC 8097 Section 2: for a path learned over iBGP, drop origin validation
+/// state communities whose value is above 2 and return the greatest remaining
+/// state. Other sources never carry a usable state community.
+fn take_rpki_state_comm(path: &mut Path) -> Option<RpkiValidation> {
+    if !matches!(path.source(), RouteSource::Ibgp { .. }) {
+        return None;
+    }
+    let invalid_value =
+        |ec: &u64| is_rpki_state_comm(*ec) && rpki_state_comm_value(*ec) > RpkiValidation::INVALID;
+    if path.ext_comms().iter().any(invalid_value) {
+        warn!(source = ?path.source(), "discarding RPKI state community with undefined value");
+        path.update_attrs(|attrs| attrs.extended_communities.retain(|ec| !invalid_value(ec)));
+    }
+    path.ext_comms()
+        .iter()
+        .filter(|ec| is_rpki_state_comm(**ec))
+        .map(|ec| rpki_state_comm_value(*ec))
+        .max()
+        .map(|v| match v {
+            RpkiValidation::VALID => RpkiValidation::Valid,
+            RpkiValidation::NOT_FOUND => RpkiValidation::NotFound,
+            _ => RpkiValidation::Invalid,
+        })
+}
+
 /// Shared import policy evaluation: stamp RPKI validation state, run the
 /// import policies for the route's AFI/SAFI, then set default LOCAL_PREF.
 fn apply_import(
@@ -194,8 +219,15 @@ fn apply_import(
     path: &mut Path,
 ) -> bool {
     if let RouteKey::Prefix(prefix) = route_key {
-        let origin = path.origin_as().unwrap_or(local_asn.get());
-        path.rpki_state = vrp_table.validate(*prefix, origin);
+        let from_comm = take_rpki_state_comm(path);
+        path.rpki_state = if vrp_table.is_empty() {
+            // RFC 8097 Section 2: without local validation data, derive the state
+            // from the community received over iBGP.
+            from_comm.unwrap_or_default()
+        } else {
+            let origin = path.origin_as().unwrap_or(local_asn.get());
+            vrp_table.validate(*prefix, origin)
+        };
     }
     let policies = import_policies
         .get(&route_key.afi_safi())
