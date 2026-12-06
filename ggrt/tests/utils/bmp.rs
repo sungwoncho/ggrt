@@ -139,7 +139,7 @@ fn parse_peer_header(body: &[u8]) -> PeerHeader {
 
 /// Fake BMP server for testing
 pub struct FakeBmpServer {
-    listener: TcpListener,
+    listener: Option<TcpListener>,
     stream: Option<TcpStream>,
 }
 
@@ -147,18 +147,33 @@ impl FakeBmpServer {
     pub async fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         Self {
-            listener,
+            listener: Some(listener),
             stream: None,
         }
     }
 
     pub fn addr(&self) -> String {
-        let addr = self.listener.local_addr().unwrap();
+        let addr = self.listener.as_ref().unwrap().local_addr().unwrap();
         format!("{}:{}", addr.ip(), addr.port())
     }
 
+    /// Stop listening, so connects to the address are refused.
+    pub fn close_listener(&mut self) {
+        self.listener = None;
+    }
+
+    /// Listen again on an address returned by `addr()`.
+    pub async fn listen_on(&mut self, addr: &str) {
+        self.listener = Some(TcpListener::bind(addr).await.unwrap());
+    }
+
+    /// Close the current connection, like a collector restart.
+    pub fn disconnect(&mut self) {
+        self.stream = None;
+    }
+
     pub async fn accept(&mut self) {
-        let (stream, _) = self.listener.accept().await.unwrap();
+        let (stream, _) = self.listener.as_ref().unwrap().accept().await.unwrap();
         self.stream = Some(stream);
     }
 

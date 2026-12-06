@@ -723,3 +723,92 @@ async fn test_route_monitoring_large_update_is_split() {
         "withdrawals were never coalesced, test proves nothing"
     );
 }
+
+#[tokio::test]
+async fn test_bmp_session_restart_resends_state() {
+    let (mut server, peer) = setup_two_peered_servers(PeerConfig::default()).await;
+    let route = IpNetwork::V4(Ipv4Net {
+        addr: Ipv4Addr::new(10, 0, 0, 0),
+        prefix_length: 24,
+    });
+    announce_route(
+        &peer,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.0.0.0/24".to_string(),
+            next_hop: "192.168.1.1".to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+    poll_until(
+        || async {
+            let routes = server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .unwrap();
+            routes.len() == 1
+        },
+        "Timeout waiting for route",
+    )
+    .await;
+
+    let mut bmp_server = FakeBmpServer::new().await;
+    setup_bmp_monitoring(&mut server, &mut bmp_server).await;
+    bmp_server
+        .collect_initial_dump(&[peer.addr], &[route])
+        .await;
+
+    // The collector drops the connection and rogg reconnects: the new session
+    // must start with Initiation, then Peer Up and the table again.
+    bmp_server.disconnect();
+    bmp_server.accept().await;
+    bmp_server
+        .assert_bmp_initiation(&server.config.sys_name(), &server.config.sys_descr())
+        .await;
+    let (peer_ups, routes) = bmp_server
+        .collect_initial_dump(&[peer.addr], &[route])
+        .await;
+    assert_eq!(peer_ups.len(), 1);
+    assert!(!routes.is_empty());
+}
+
+#[tokio::test]
+async fn test_bmp_late_collector_gets_state() {
+    let (server, peer) = setup_two_peered_servers(PeerConfig::default()).await;
+    let route = IpNetwork::V4(Ipv4Net {
+        addr: Ipv4Addr::new(10, 0, 0, 0),
+        prefix_length: 24,
+    });
+
+    // The collector address is reserved but nobody is listening yet.
+    let mut bmp_server = FakeBmpServer::new().await;
+    let addr = bmp_server.addr();
+    bmp_server.close_listener();
+    server
+        .client
+        .add_bmp_server(addr.clone(), None)
+        .await
+        .unwrap();
+
+    announce_route(
+        &peer,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.0.0.0/24".to_string(),
+            next_hop: "192.168.1.1".to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+
+    bmp_server.listen_on(&addr).await;
+    bmp_server.accept().await;
+    bmp_server
+        .assert_bmp_initiation(&server.config.sys_name(), &server.config.sys_descr())
+        .await;
+    let (peer_ups, routes) = bmp_server
+        .collect_initial_dump(&[peer.addr], &[route])
+        .await;
+    assert_eq!(peer_ups.len(), 1);
+    assert!(!routes.is_empty());
+}

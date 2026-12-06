@@ -16,7 +16,7 @@ use super::msg::BmpMessage;
 use crate::bgp::log::{error, info};
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// TCP client for sending BMP messages to external collectors
@@ -37,6 +37,38 @@ impl BmpTcpClient {
 
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.conn.is_some()
+    }
+
+    /// Delay before the next connect attempt after a failure.
+    pub fn reconnect_delay(&self) -> Duration {
+        self.reconnect_delay
+    }
+
+    /// Try to connect if not connected. Returns true if connected.
+    pub async fn connect(&mut self) -> bool {
+        self.ensure_connected().await
+    }
+
+    /// Resolves once the collector closes the connection (BMP is one-way, so
+    /// any read result means EOF, an error, or unexpected data). Never resolves
+    /// while not connected.
+    pub async fn closed(&mut self) {
+        let Some(conn) = &mut self.conn else {
+            return std::future::pending().await;
+        };
+        let mut buf = [0u8; 64];
+        loop {
+            match conn.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => continue,
+            }
+        }
+        info!(addr = %self.addr, "BMP: Collector closed the connection");
+        self.conn = None;
     }
 
     async fn ensure_connected(&mut self) -> bool {
@@ -61,11 +93,9 @@ impl BmpTcpClient {
         }
     }
 
+    /// Write to the current connection. Never connects: the BMP task owns
+    /// (re)connecting, so every new session starts with Initiation.
     async fn send_raw(&mut self, data: &[u8]) -> SendOutcome {
-        if !self.ensure_connected().await {
-            return SendOutcome::NotConnected;
-        }
-
         if let Some(conn) = &mut self.conn {
             match conn.write_all(data).await {
                 Ok(_) => SendOutcome::Sent,
@@ -95,6 +125,32 @@ pub enum BmpDestination {
 }
 
 impl BmpDestination {
+    pub fn is_connected(&self) -> bool {
+        match self {
+            Self::TcpClient(client) => client.is_connected(),
+        }
+    }
+
+    pub fn reconnect_delay(&self) -> Duration {
+        match self {
+            Self::TcpClient(client) => client.reconnect_delay(),
+        }
+    }
+
+    /// Try to connect if not connected. Returns true if connected.
+    pub async fn connect(&mut self) -> bool {
+        match self {
+            Self::TcpClient(client) => client.connect().await,
+        }
+    }
+
+    /// Resolves when the collector closes the connection.
+    pub async fn closed(&mut self) {
+        match self {
+            Self::TcpClient(client) => client.closed().await,
+        }
+    }
+
     /// Send a single BMP message to the destination
     pub async fn send(&mut self, msg: &BmpMessage) -> SendOutcome {
         match self {
