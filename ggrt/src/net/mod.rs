@@ -202,6 +202,42 @@ pub fn ipv6_from_sockaddr(addr: SocketAddr) -> Option<Ipv6Addr> {
     }
 }
 
+/// Create the socket for an outgoing BGP connection: bound to `local_ip` if given, with
+/// TCP MD5 and, for GTSM, the outgoing TTL set, all before connect().
+fn prepare_outgoing_socket(
+    local_ip: Option<IpAddr>,
+    remote_addr: SocketAddr,
+    md5_key: Option<&[u8]>,
+    gtsm: bool,
+) -> io::Result<TcpSocket> {
+    let socket = if remote_addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+
+    if let Some(ip) = local_ip {
+        socket.bind(SocketAddr::new(ip, 0))?;
+    }
+
+    // Apply TCP MD5 key before connect
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if let Some(key) = md5_key {
+        apply_tcp_md5(socket.as_raw_fd(), remote_addr.ip(), key)?;
+    }
+
+    // GTSM senders must use TTL/hop limit 255 on every packet of the session,
+    // SYN included (RFC 5082 s3). Peers that filter by ACL drop a SYN with TTL 64.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if gtsm {
+        set_ttl_max(socket.as_raw_fd(), remote_addr.ip())?;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let _ = (md5_key, gtsm);
+
+    Ok(socket)
+}
+
 /// Create and bind a TCP socket for outgoing BGP connections
 ///
 /// This helper creates an appropriate socket (IPv4 or IPv6) based on the remote address,
@@ -233,22 +269,7 @@ pub async fn create_and_bind_tcp_socket(
         _ => remote_addr,
     };
 
-    // Create appropriate socket based on remote address type
-    let socket = if remote_addr.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        TcpSocket::new_v6()?
-    };
-
-    if let Some(ip) = local_ip {
-        socket.bind(SocketAddr::new(ip, 0))?;
-    }
-
-    // Apply TCP MD5 key before connect
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    if let Some(key) = md5_key {
-        apply_tcp_md5(socket.as_raw_fd(), remote_addr.ip(), key)?;
-    }
+    let socket = prepare_outgoing_socket(local_ip, remote_addr, md5_key, ttl_min.is_some())?;
 
     // Before connect, so the SYN has it too.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -257,7 +278,7 @@ pub async fn create_and_bind_tcp_socket(
     // Connect to remote peer
     let stream = socket.connect(remote_addr).await?;
 
-    // Apply GTSM after the TCP handshake completes. Setting IP_MINTTL before
+    // Apply the inbound minimum after the TCP handshake completes. Setting IP_MINTTL before
     // connect() causes the kernel to drop the SYN-ACK from the listener (which
     // uses the OS default TTL). Applying it after connect protects BGP data while
     // leaving the handshake unaffected.
@@ -311,6 +332,45 @@ pub(crate) const fn ipv4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_outgoing_socket_gtsm_ttl_before_connect() {
+        for (local, remote, level, opt) in [
+            ("127.0.0.1", "127.0.0.1:179", libc::IPPROTO_IP, libc::IP_TTL),
+            (
+                "::1",
+                "[::1]:179",
+                libc::IPPROTO_IPV6,
+                libc::IPV6_UNICAST_HOPS,
+            ),
+        ] {
+            let ttl = |gtsm| {
+                let socket = prepare_outgoing_socket(
+                    Some(local.parse().unwrap()),
+                    remote.parse().unwrap(),
+                    None,
+                    gtsm,
+                )
+                .unwrap();
+                let mut val: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let rc = unsafe {
+                    libc::getsockopt(
+                        socket.as_raw_fd(),
+                        level,
+                        opt,
+                        &mut val as *mut _ as *mut libc::c_void,
+                        &mut len,
+                    )
+                };
+                assert_eq!(rc, 0);
+                val
+            };
+            assert_eq!(ttl(true), 255, "{remote}");
+            assert_ne!(ttl(false), 255, "{remote}");
+        }
+    }
     use std::net::Ipv6Addr;
     use tokio::net::TcpListener;
 
