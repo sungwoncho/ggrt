@@ -489,14 +489,33 @@ impl AcceptedPath {
         }
 
         // RFC 4271 Section 9.1.2.2 (f) for eBGP routes. iBGP routes with the same
-        // ORIGINATOR_ID fall back to the peer's BGP Identifier
+        // ORIGINATOR_ID fall back to the peer's BGP Identifier. Then (g): prefer the
+        // lowest peer address, so ties never depend on arrival order.
         match (&self.path.source(), &other.path.source()) {
-            (RouteSource::Ebgp { bgp_id: a, .. }, RouteSource::Ebgp { bgp_id: b, .. }) => {
-                b.cmp(a) // reverse for "prefer lower"
-            }
-            (RouteSource::Ibgp { bgp_id: a, .. }, RouteSource::Ibgp { bgp_id: b, .. }) => {
-                b.cmp(a) // also break ties for iBGP routes
-            }
+            (
+                RouteSource::Ebgp {
+                    bgp_id: a,
+                    peer_ip: a_ip,
+                    ..
+                },
+                RouteSource::Ebgp {
+                    bgp_id: b,
+                    peer_ip: b_ip,
+                    ..
+                },
+            )
+            | (
+                RouteSource::Ibgp {
+                    bgp_id: a,
+                    peer_ip: a_ip,
+                    ..
+                },
+                RouteSource::Ibgp {
+                    bgp_id: b,
+                    peer_ip: b_ip,
+                    ..
+                },
+            ) => b.cmp(a).then_with(|| b_ip.cmp(a_ip)), // reverse for "prefer lower"
             _ => Ordering::Equal,
         }
     }
@@ -869,6 +888,33 @@ mod tests {
         path2.update_attrs(|attrs| attrs.source = ibgp_source(test_ip(2), test_bgp_id(2)));
 
         assert_eq!(path1.best_path_cmp(&path2), Ordering::Greater);
+    }
+
+    #[test]
+    fn test_peer_address_tiebreaker() {
+        // Same BGP ID on both paths; the lowest peer address wins.
+        for ibgp in [false, true] {
+            let src = |last: u8| {
+                if ibgp {
+                    RouteSource::Ibgp {
+                        peer_ip: test_ip(last),
+                        bgp_id: test_bgp_id(1),
+                        rr_client: false,
+                    }
+                } else {
+                    RouteSource::Ebgp {
+                        peer_ip: test_ip(last),
+                        bgp_id: test_bgp_id(1),
+                    }
+                }
+            };
+            let mut low = make_base_path();
+            low.attrs_mut().source = src(1);
+            let mut high = make_base_path();
+            high.attrs_mut().source = src(2);
+            assert_eq!(low.best_path_cmp(&high), Ordering::Greater);
+            assert_eq!(high.best_path_cmp(&low), Ordering::Less);
+        }
     }
 
     #[test]
