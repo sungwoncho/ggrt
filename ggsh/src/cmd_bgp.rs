@@ -571,7 +571,8 @@ fn format_extended_community(ext: &ExtendedCommunity) -> String {
             format!("{}{}:{}", label, ec.asn, ec.local_admin)
         }
         Some(extended_community::Community::LinkBandwidth(ec)) => {
-            format!("lb:{}:{:.0}", ec.asn, ec.bandwidth)
+            let prefix = if ec.is_transitive { "lbt" } else { "lb" };
+            format!("{}:{}:{:.0}", prefix, ec.asn, ec.bandwidth)
         }
         Some(extended_community::Community::Color(ec)) => {
             format!("color:{}", ec.color)

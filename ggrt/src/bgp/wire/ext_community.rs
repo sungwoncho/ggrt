@@ -164,8 +164,14 @@ pub const fn from_router_mac(mac: [u8; 6]) -> u64 {
 /// Type 0x40 (non-transitive): [Type][Subtype][AS (2 bytes)][Bandwidth (4 bytes)]
 /// Bandwidth is in bytes per second as IEEE 754 float32
 pub fn from_link_bandwidth(asn: u16, bandwidth_bps: f32) -> u64 {
+    from_link_bandwidth_transitive(asn, bandwidth_bps)
+        | ((TYPE_NON_TRANSITIVE_BIT as u64) << byte_shift(0))
+}
+
+/// Create a transitive Link Bandwidth extended community (type 0x00, the form FRR sends).
+pub fn from_link_bandwidth_transitive(asn: u16, bandwidth_bps: f32) -> u64 {
     let bandwidth_bits = bandwidth_bps.to_bits();
-    (((TYPE_NON_TRANSITIVE_BIT | TYPE_TWO_OCTET_AS) as u64) << byte_shift(0))
+    ((TYPE_TWO_OCTET_AS as u64) << byte_shift(0))
         | ((SUBTYPE_LINK_BANDWIDTH as u64) << byte_shift(1))
         | ((asn as u64) << byte_shift(3))
         | (bandwidth_bits as u64)
@@ -257,14 +263,18 @@ pub fn parse_extended_community(s: &str) -> Result<u64, ParseExtCommunityError> 
     }
 
     // Handle link-bandwidth:ASN:BPS format (3 parts)
-    if parts.len() == 3 && parts[0] == "lb" {
+    if parts.len() == 3 && (parts[0] == "lb" || parts[0] == "lbt") {
         let asn: u16 = parts[1]
             .parse()
             .map_err(|_| ParseExtCommunityError::InvalidAsn)?;
         let bandwidth: f32 = parts[2]
             .parse()
             .map_err(|_| ParseExtCommunityError::InvalidLocal)?;
-        return Ok(from_link_bandwidth(asn, bandwidth));
+        return Ok(if parts[0] == "lbt" {
+            from_link_bandwidth_transitive(asn, bandwidth)
+        } else {
+            from_link_bandwidth(asn, bandwidth)
+        });
     }
 
     // Parse prefix:value:local format (3 parts)
@@ -383,6 +393,19 @@ pub fn format_extended_community(extcomm: u64) -> String {
                 return format!("0x{:016x}", extcomm);
             }
         }
+    }
+
+    // Transitive Link Bandwidth (type 0x00, subtype 0x04) has its own prefix so it
+    // round-trips through parse_extended_community separately from "lb:".
+    if typ == TYPE_TWO_OCTET_AS && subtype == SUBTYPE_LINK_BANDWIDTH {
+        let asn = u16::from_be_bytes([value_bytes[0], value_bytes[1]]);
+        let bandwidth = f32::from_bits(u32::from_be_bytes([
+            value_bytes[2],
+            value_bytes[3],
+            value_bytes[4],
+            value_bytes[5],
+        ]));
+        return format!("lbt:{}:{}", asn, bandwidth);
     }
 
     // Handle non-transitive two-octet AS communities
@@ -741,6 +764,18 @@ mod tests {
     fn test_format_link_bandwidth() {
         let extcomm = from_link_bandwidth(65000, 1000000.0);
         assert_eq!(format_extended_community(extcomm), "lb:65000:1000000");
+    }
+
+    #[test]
+    fn test_transitive_link_bandwidth_string_form() {
+        // FRR sends type 0x00 subtype 0x04; the displayed string must parse back to it.
+        let extcomm = from_link_bandwidth_transitive(65003, 12500000.0);
+        assert_eq!(extcomm, 0x0004fdeb4b3ebc20);
+        let shown = format_extended_community(extcomm);
+        assert_eq!(shown, "lbt:65003:12500000");
+        assert_eq!(parse_extended_community(&shown), Ok(extcomm));
+        // The non-transitive form stays distinct.
+        assert_ne!(parse_extended_community("lb:65003:12500000"), Ok(extcomm));
     }
 
     #[test]
