@@ -29,5 +29,6 @@ weight: 14
 - **RFC 8326** - Graceful BGP Session Shutdown
 - **RFC 8950** - Advertising IPv4 Network Layer Reachability Information (NLRI) with an IPv6 Next Hop
 - **RFC 9012** - The BGP Tunnel Encapsulation Attribute ([details](tunnel-encapsulation.md))
+- **RFC 9072** - Extended Optional Parameters Length for BGP OPEN Message
 - **RFC 9494** - Long-Lived Graceful Restart for BGP ([details](graceful-restart.md))
 - **RFC 9552** - Distribution of Link-State and Traffic Engineering Information Using BGP ([details](bgp-ls.md))

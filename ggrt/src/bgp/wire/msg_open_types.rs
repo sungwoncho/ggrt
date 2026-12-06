@@ -20,6 +20,10 @@ use std::iter;
 
 pub(crate) const BGP_VERSION: u8 = 4;
 
+/// "Extended Length" parameter type, which marks the extended format
+/// (RFC 9072 Section 2).
+pub(crate) const EXTENDED_LENGTH_PARAM_TYPE: u8 = 255;
+
 /// RFC 7911: ADD-PATH send/receive mode per AFI/SAFI
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 #[repr(u8)]
@@ -574,15 +578,20 @@ impl Capability {
 #[derive(Debug, PartialEq, Clone)]
 pub struct OptionalParam {
     pub(crate) param_type: OptParamType,
-    pub(crate) param_len: u8,
+    pub(crate) param_len: u16,
     pub(crate) param_value: OptParamVal,
 }
 
 impl OptionalParam {
-    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+    /// Encode the parameter. `extended` selects the RFC 9072 two-octet length.
+    pub(crate) fn to_bytes(&self, extended: bool) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.push(self.param_type.as_u8());
-        bytes.push(self.param_len);
+        if extended {
+            bytes.extend_from_slice(&self.param_len.to_be_bytes());
+        } else {
+            bytes.push(self.param_len as u8);
+        }
         bytes.extend_from_slice(&self.param_value.to_bytes());
         bytes
     }
@@ -592,7 +601,7 @@ impl OptionalParam {
         let param_len: usize = capabilities.iter().map(|cap| 2 + cap.len as usize).sum();
         OptionalParam {
             param_type: OptParamType::Capabilities,
-            param_len: param_len as u8,
+            param_len: param_len as u16,
             param_value: OptParamVal::Capabilities(capabilities),
         }
     }
