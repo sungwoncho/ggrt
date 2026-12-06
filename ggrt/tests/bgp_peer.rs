@@ -2713,6 +2713,36 @@ async fn test_split_capabilities_in_open() {
     poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
 }
 
+/// RFC 9072: an OPEN using the extended Optional Parameters format
+/// (255, type 255, two-octet lengths) is accepted and the session establishes.
+#[tokio::test]
+async fn test_extended_optional_params_in_open() {
+    let server = setup_server_with_passive_peer().await;
+    let mut peer = FakePeer::connect(None, &server).await;
+
+    let _server_open = peer.read_open().await;
+
+    let mp_ipv4 = vec![1, 4, 0, 1, 0, 1]; // Multiprotocol IPv4 Unicast
+    let four_byte_asn = build_capability_4byte_asn(65002);
+    let open = build_raw_open(
+        65002,
+        300,
+        u32::from(Ipv4Addr::new(2, 2, 2, 2)),
+        RawOpenOptions {
+            capabilities: Some(vec![mp_ipv4, four_byte_asn]),
+            extended_params: true,
+            ..Default::default()
+        },
+    );
+    peer.send_raw(&open).await;
+    peer.asn = 65002;
+
+    let _keepalive = peer.read_keepalive().await;
+    peer.send_keepalive().await;
+
+    poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+}
+
 /// RFC 5492: after receiving NOTIFICATION "Unsupported Optional Parameter"
 /// (code 2, subcode 4), retry OPEN without capabilities.
 #[tokio::test]

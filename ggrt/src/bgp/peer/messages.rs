@@ -229,7 +229,7 @@ fn create_open_message(
     let optional_params_len = optional_params
         .iter()
         .map(|p| 2 + p.param_len as usize) // type(1) + len(1) + value
-        .sum::<usize>() as u8;
+        .sum::<usize>() as u16;
 
     OpenMessage {
         version: 4,

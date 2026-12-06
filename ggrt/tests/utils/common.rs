@@ -2975,6 +2975,8 @@ pub struct RawOpenOptions {
     pub length_override: Option<u16>,
     pub msg_type_override: Option<u8>,
     pub capabilities: Option<Vec<Vec<u8>>>,
+    /// Use the RFC 9072 extended Optional Parameters format.
+    pub extended_params: bool,
 }
 
 // Build raw OPEN message with optional custom version, marker, length, message type, and capabilities
@@ -3002,10 +3004,19 @@ pub fn build_raw_open(
         for cap in caps {
             // Optional parameter type 2 = Capabilities
             opt_params.push(2u8);
-            opt_params.push(cap.len() as u8);
+            if options.extended_params {
+                opt_params.extend_from_slice(&(cap.len() as u16).to_be_bytes());
+            } else {
+                opt_params.push(cap.len() as u8);
+            }
             opt_params.extend_from_slice(&cap);
         }
-        body.push(opt_params.len() as u8); // Optional parameters length
+        if options.extended_params {
+            body.extend_from_slice(&[255, 255]);
+            body.extend_from_slice(&(opt_params.len() as u16).to_be_bytes());
+        } else {
+            body.push(opt_params.len() as u8); // Optional parameters length
+        }
         body.extend_from_slice(&opt_params);
     } else {
         body.push(0); // Optional parameters length = 0
