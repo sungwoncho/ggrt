@@ -553,6 +553,7 @@ impl BgpServer {
             return;
         };
         let negotiated = caps.afi_safis();
+        let route_refresh = caps.route_refresh;
 
         // Determine which AFI/SAFIs to reset based on parameters
         let afi_safis: Vec<AfiSafi> = match (afi, safi) {
@@ -580,13 +581,15 @@ impl BgpServer {
 
         match reset_type {
             ResetType::SoftIn => {
-                self.handle_reset_soft_in(peer_ip, &afi_safis, Some(response));
+                self.handle_reset_soft_in(peer_ip, &afi_safis, route_refresh, Some(response))
+                    .await;
             }
             ResetType::SoftOut => {
                 self.handle_reset_soft_out(peer_ip, &afi_safis, response);
             }
             ResetType::Soft => {
-                self.handle_reset_soft_in(peer_ip, &afi_safis, None);
+                self.handle_reset_soft_in(peer_ip, &afi_safis, route_refresh, None)
+                    .await;
                 self.handle_reset_soft_out(peer_ip, &afi_safis, response);
             }
             ResetType::Hard => {
@@ -619,24 +622,31 @@ impl BgpServer {
         let _ = response.send(Ok(()));
     }
 
-    pub(super) fn handle_reset_soft_in(
+    /// Without the Route Refresh capability the peer cannot be asked to resend
+    /// (RFC 2918), so re-run import policy on the stored Adj-RIB-In instead.
+    pub(super) async fn handle_reset_soft_in(
         &mut self,
         peer_ip: IpAddr,
         afi_safis: &[AfiSafi],
+        route_refresh: bool,
         response: Option<oneshot::Sender<Result<(), Error>>>,
     ) {
-        if let Some(peer_tx) = self
-            .peers
-            .get(&peer_ip)
-            .and_then(|p| p.established_peer_tx())
-        {
-            for afi_safi in afi_safis {
-                let _ = peer_tx.send(PeerOp::SendRouteRefresh {
-                    afi: afi_safi.afi,
-                    safi: afi_safi.safi,
-                    subtype: RouteRefreshSubtype::Normal,
-                });
+        if route_refresh {
+            if let Some(peer_tx) = self
+                .peers
+                .get(&peer_ip)
+                .and_then(|p| p.established_peer_tx())
+            {
+                for afi_safi in afi_safis {
+                    let _ = peer_tx.send(PeerOp::SendRouteRefresh {
+                        afi: afi_safi.afi,
+                        safi: afi_safi.safi,
+                        subtype: RouteRefreshSubtype::Normal,
+                    });
+                }
             }
+        } else {
+            self.reevaluate_adj_rib_in(peer_ip, afi_safis).await;
         }
         if let Some(resp) = response {
             let _ = resp.send(Ok(()));
