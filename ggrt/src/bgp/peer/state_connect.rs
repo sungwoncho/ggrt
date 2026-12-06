@@ -58,6 +58,12 @@ impl Peer {
             // No queued incoming, attempt outgoing TCP connection
             let peer_addr = SocketAddr::new(self.addr, self.port);
 
+            if self.config.md5_key_unusable() {
+                // Fail closed: never dial without the configured TCP MD5 key.
+                error!(peer_ip = %self.addr, "MD5 key file unusable, not connecting");
+                self.try_process_event(&FsmEvent::TcpConnectionFails).await;
+                return;
+            }
             let md5_key = self.config.read_md5_key();
             let ttl_min = self.config.ttl_min;
             let if_index = match self.config.interface() {

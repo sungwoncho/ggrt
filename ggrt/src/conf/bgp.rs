@@ -632,15 +632,28 @@ impl PeerConfig {
     }
 
     /// Read MD5 key bytes from file, trimming whitespace/newlines.
+    /// Returns None when no key file is configured, or when it is unreadable
+    /// or empty (see `md5_key_unusable`).
     pub fn read_md5_key(&self) -> Option<Vec<u8>> {
         let path = self.md5_key_file.as_ref()?;
         match fs::read_to_string(path) {
+            Ok(s) if s.trim().is_empty() => {
+                error!(peer_ip = %self.address, path = %path, "MD5 key file is empty");
+                None
+            }
             Ok(s) => Some(s.trim().as_bytes().to_vec()),
             Err(e) => {
                 error!(peer = %self.name, path = %path, error = %e, "failed to read MD5 key file");
                 None
             }
         }
+    }
+
+    /// True when an MD5 key file is configured but yields no key. The peer
+    /// must not run without TCP MD5 (RFC 2385), so it neither dials nor
+    /// accepts connections until the key is readable.
+    pub fn md5_key_unusable(&self) -> bool {
+        self.md5_key_file.is_some() && self.read_md5_key().is_none()
     }
 
     /// Deduplicated import-policy names across all families, in declaration order.
@@ -4018,6 +4031,21 @@ service bgp {
             ..Default::default()
         };
         assert!(peer.read_md5_key().is_none());
+        assert!(peer.md5_key_unusable());
+    }
+
+    #[test]
+    fn test_read_md5_key_empty_file() {
+        let temp_path = env::temp_dir().join("test_bgp_md5_empty.key");
+        fs::write(&temp_path, "\n").unwrap();
+        let peer = PeerConfig {
+            md5_key_file: Some(temp_path.to_str().unwrap().to_string()),
+            ..Default::default()
+        };
+        assert!(peer.read_md5_key().is_none());
+        assert!(peer.md5_key_unusable());
+        fs::remove_file(temp_path).unwrap();
+        assert!(!PeerConfig::default().md5_key_unusable());
     }
 
     #[test]

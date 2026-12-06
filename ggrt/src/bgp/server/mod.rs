@@ -1439,6 +1439,17 @@ impl BgpServer {
             return;
         }
 
+        // Fail closed: the listener has no MD5 key for this peer, so the
+        // kernel would not have authenticated the segments.
+        if self
+            .config
+            .find_peer(peer_ip)
+            .is_some_and(|cfg| cfg.md5_key_unusable())
+        {
+            error!(%peer_ip, "MD5 key file unusable, dropping incoming connection");
+            return;
+        }
+
         self.accept_incoming_connection(stream, peer_ip);
     }
 
