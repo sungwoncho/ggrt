@@ -44,13 +44,18 @@ EOF
 Start the daemon:
 
 ```bash
-./rogg-bgpd --config rogg.conf
+./rogg-bgpd --config rogg.conf --runtime-dir .
 ```
 
-In another terminal, use **ggsh** to manage it:
+`--runtime-dir` is where the daemon publishes its discovery file. The default,
+`/run/rogg`, is only writable by root or under systemd, so pass a directory you
+own when running as a regular user.
+
+In another terminal, use **ggsh** to manage it (with the same `--runtime-dir`
+if you set one):
 
 ```
-$ ./ggsh
+$ ./ggsh --runtime-dir .
 ggsh> show bgp summary
 BGP router listening on 0.0.0.0:17900
 RIB entries 1200, 2400 paths
@@ -66,7 +71,7 @@ ggsh> show bgp routes
 ggsh> exit
 ```
 
-For scripting: `./ggsh show bgp summary`
+For scripting: `./ggsh --runtime-dir . show bgp summary`
 
 ### Other Ways
 

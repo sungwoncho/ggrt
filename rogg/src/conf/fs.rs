@@ -284,7 +284,23 @@ pub struct StatusFile {
 /// production; the developer's umask in dev). The file mode is 0644:
 /// the JSON only contains a gRPC listen address, which is already
 /// visible via `ss -tlnp`, so there is nothing to keep private.
+///
+/// Errors name the directory and suggest `--runtime-dir`, since the default
+/// `/run/rogg` is not writable for non-root users outside systemd.
 pub fn write_status(dir: &Path, daemon: DaemonKind, status: &StatusFile) -> io::Result<()> {
+    write_status_inner(dir, daemon, status).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "cannot write status file in {}: {}; pass --runtime-dir <dir> to use a writable directory",
+                dir.display(),
+                e
+            ),
+        )
+    })
+}
+
+fn write_status_inner(dir: &Path, daemon: DaemonKind, status: &StatusFile) -> io::Result<()> {
     fs::create_dir_all(dir)?;
 
     let final_path = dir.join(daemon.filename());
@@ -352,6 +368,23 @@ mod tests {
             read_status(dir.path(), DaemonKind::Bgp).unwrap().grpc_addr,
             written.grpc_addr,
         );
+    }
+
+    #[test]
+    fn write_status_error_names_dir_and_flag() {
+        let dir = TempDir::new().unwrap();
+        // A regular file in place of the directory makes create_dir_all fail.
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, b"").unwrap();
+        let status = StatusFile {
+            grpc_addr: "127.0.0.1:1".into(),
+        };
+
+        let err = write_status(&blocker, DaemonKind::Bgp, &status).unwrap_err();
+
+        let msg = err.to_string();
+        assert!(msg.contains(&blocker.display().to_string()), "{msg}");
+        assert!(msg.contains("--runtime-dir"), "{msg}");
     }
 
     #[test]
