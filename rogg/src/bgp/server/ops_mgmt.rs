@@ -793,6 +793,28 @@ impl BgpServer {
         let _ = response.send(Ok(()));
     }
 
+    /// Re-resolve the policies of established sessions and run them against
+    /// routes already exchanged: ROUTE_REFRESH for import, resend for export.
+    /// Sessions that are not up resolve policies when they establish.
+    pub(super) fn reapply_policies(&mut self) {
+        let sessions: Vec<(IpAddr, Vec<AfiSafi>)> = self
+            .get_established_peers()
+            .into_iter()
+            .filter_map(|(peer_ip, peer)| {
+                let conn = peer.established_conn()?;
+                Some((peer_ip, conn.capabilities.as_ref()?.afi_safis()))
+            })
+            .collect();
+
+        for (peer_ip, afi_safis) in sessions {
+            self.refresh_peer_policies(peer_ip);
+            self.handle_reset_soft_in(peer_ip, &afi_safis, None);
+            for afi_safi in &afi_safis {
+                self.resend_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
+            }
+        }
+    }
+
     fn handle_set_peer_graceful_shutdown(
         &mut self,
         peer_ip: IpAddr,

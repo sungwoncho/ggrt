@@ -21,6 +21,7 @@ use super::Error;
 use super::{parse_prefix_and_nexthop, BgpServer};
 use crate::bgp::log::error;
 use crate::bgp::metrics;
+use crate::bgp::policy::PolicyContext;
 use crate::conf::bgp::{BgpConfig, TelemetrySink};
 use crate::conf::fs::persist_service_config;
 use crate::conf::language::Service;
@@ -118,7 +119,17 @@ async fn reconfigure_all(
     new: &BgpConfig,
     bind_addr: SocketAddr,
 ) -> Result<(), String> {
+    // Compile before touching anything so a bad policy fails the whole commit.
+    // Policies go first so that restarted and added peers resolve the new ones.
+    let policies_changed =
+        old.defined_sets != new.defined_sets || old.policy_definitions != new.policy_definitions;
+    if policies_changed {
+        server.policy_ctx = PolicyContext::from_config(new)?;
+    }
     server.reconfigure_peers(new, bind_addr).await;
+    if policies_changed {
+        server.reapply_policies();
+    }
     server.reconfigure_originate_routes(old, new).await;
     server.reconfigure_bmp_servers(old, new).await?;
     server.reconfigure_rpki_caches(old, new).await?;

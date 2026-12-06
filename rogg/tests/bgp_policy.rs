@@ -30,7 +30,12 @@ use rogg::bgp::grpc::proto::{
 use rogg::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
 use rogg::bgp::wire::community;
 use rogg::bgp::wire::ext_community::from_rpki_state_community;
-use rogg::conf::bgp::{Afi, BgpConfig, RpkiCacheConfig, Safi};
+use rogg::conf::bgp::{
+    ActionsConfig as ConfActions, Afi, AfiSafiConfig, BgpConfig,
+    ConditionsConfig as ConfConditions, DefinedSetsConfig, MatchOptionConfig, MatchSetRefConfig,
+    PeerConfig as ConfPeerConfig, PolicyDefinitionConfig, PrefixMatchConfig, PrefixSetConfig,
+    RpkiCacheConfig, Safi, StatementConfig as ConfStatement,
+};
 use rogg::net::{IpNetwork, Ipv4Net};
 use utils::rtr::FakeTcpCache;
 
@@ -1130,4 +1135,100 @@ async fn test_add_policy_same_name() {
         let result = target.client.remove_policy("filter".to_string()).await;
         assert!(result.is_err(), "{direction}: policy is still assigned");
     }
+}
+
+/// A commit that changes a prefix-list is applied to established sessions.
+#[tokio::test]
+async fn test_commit_reloads_policies() {
+    let remote = start_test_server(test_config(65001, 2)).await;
+    let prefix_set = |name: &str, prefix: &str| PrefixSetConfig {
+        name: name.to_string(),
+        prefixes: vec![PrefixMatchConfig {
+            prefix: prefix.to_string(),
+            masklength_range: None,
+        }],
+    };
+    let reject_set = |name: &str| PolicyDefinitionConfig {
+        name: name.to_string(),
+        statements: vec![ConfStatement {
+            name: None,
+            conditions: ConfConditions {
+                match_prefix_set: Some(MatchSetRefConfig {
+                    set_name: name.to_string(),
+                    match_option: MatchOptionConfig::Any,
+                }),
+                ..Default::default()
+            },
+            actions: ConfActions {
+                reject: Some(true),
+                ..Default::default()
+            },
+        }],
+    };
+
+    let mut config = test_config(65001, 1);
+    config.defined_sets = DefinedSetsConfig {
+        prefix_sets: vec![
+            prefix_set("in", "192.0.2.0/24"),
+            prefix_set("out", "192.0.2.0/24"),
+        ],
+        ..Default::default()
+    };
+    config.policy_definitions = vec![reject_set("in"), reject_set("out")];
+    config.peers = vec![ConfPeerConfig {
+        address: remote.address.to_string(),
+        port: remote.bgp_port,
+        afi_safis: vec![AfiSafiConfig {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            max_prefix: None,
+            add_path_send: None,
+            import_policy: vec!["in".to_string()],
+            export_policy: vec!["out".to_string()],
+        }],
+        ..Default::default()
+    }];
+    let server = start_test_server(config).await;
+    remote.add_peer(&server).await;
+
+    for (origin, prefix) in [(&server, "10.1.0.0/24"), (&remote, "10.2.0.0/24")] {
+        announce_route(
+            origin,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+    poll_until(
+        || async {
+            has_route(&server, "10.2.0.0/24").await && has_route(&remote, "10.1.0.0/24").await
+        },
+        "routes should be exchanged before the commit",
+    )
+    .await;
+
+    // Runtime-added routes are not in the file, and a commit leaves them alone.
+    let mut new_config = server.read_conf();
+    new_config.defined_sets.prefix_sets = vec![
+        prefix_set("in", "10.2.0.0/24"),
+        prefix_set("out", "10.1.0.0/24"),
+    ];
+    server
+        .commit_config(new_config.to_conf_str())
+        .await
+        .expect("commit prefix-list change");
+
+    poll_until(
+        || async { !has_route(&remote, "10.1.0.0/24").await },
+        "export policy change should withdraw the route",
+    )
+    .await;
+    poll_until(
+        || async { !has_route(&server, "10.2.0.0/24").await },
+        "import policy change should remove the route",
+    )
+    .await;
 }
