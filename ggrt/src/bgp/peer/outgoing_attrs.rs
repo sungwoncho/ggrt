@@ -358,6 +358,7 @@ pub(super) fn build_export_attrs(
     path: &Path,
     ctx: &PeerExportContext,
     route_key: &RouteKey,
+    med: Option<u32>,
 ) -> Option<PathAttrs> {
     // RFC 4456: RR attributes (skip for RS clients)
     let (originator_id, cluster_list) = if ctx.rs_client {
@@ -372,7 +373,7 @@ pub(super) fn build_export_attrs(
         next_hop: build_export_nh(path, ctx, route_key)?,
         source: path.attrs.source,
         local_pref: build_export_local_pref(path, ctx),
-        med: build_export_med(path, ctx),
+        med,
         atomic_aggregate: path.attrs.atomic_aggregate,
         aggregator: path.attrs.aggregator.clone(),
         communities: build_export_comms(path, ctx),
@@ -1843,7 +1844,7 @@ mod tests {
                 addr: Ipv4Addr::new(10, 1, 0, 0),
                 prefix_length: 24,
             }));
-            let attrs = build_export_attrs(&path, &ctx, &route_key).unwrap();
+            let attrs = build_export_attrs(&path, &ctx, &route_key, None).unwrap();
             assert_eq!(attrs.tunnel_encap.is_some(), tunnel_encap_send, "{name}");
             let expected = if tunnel_encap_send {
                 vec![route_target, from_encapsulation(7)]

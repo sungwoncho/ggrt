@@ -14,7 +14,7 @@
 
 //! Route propagation logic for BGP UPDATE messages
 
-use super::outgoing_attrs::build_export_attrs;
+use super::outgoing_attrs::{build_export_attrs, build_export_med};
 use crate::bgp::log::{error, info};
 use crate::bgp::peer::{PeerCapabilities, PeerOp, SessionNum, SessionType};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
@@ -280,8 +280,16 @@ fn compute_export_path(
         return None;
     }
 
+    // RFC 4271 5.1.4 forbids propagating a received MED to another AS, not one
+    // set by local export policy, so keep a MED the policy changed.
+    let med = if exported.med() != path.med() {
+        exported.med()
+    } else {
+        build_export_med(&exported, ctx)
+    };
+
     Some(
-        Path::new(build_export_attrs(&exported, ctx, route_key)?)
+        Path::new(build_export_attrs(&exported, ctx, route_key, med)?)
             .with_local_path_id(exported.local_path_id)
             .with_remote_path_id(exported.remote_path_id),
     )
@@ -574,7 +582,7 @@ pub fn propagate_routes_to_peer(
 pub(crate) mod tests {
     use super::super::PendingRoute;
     use super::*;
-    use crate::bgp::policy::stmt::Condition;
+    use crate::bgp::policy::stmt::{Action, Condition};
     use crate::bgp::policy::Policy;
     use crate::bgp::policy::Statement;
     use crate::bgp::table::{ImportDecision, Rib, RouteSource};
@@ -739,6 +747,49 @@ pub(crate) mod tests {
                 batches.into_iter().map(|batch| batch.keys).collect();
             actual.sort_by_key(|keys| format!("{keys:?}"));
             assert_eq!(actual, expected, "{add_path:?}");
+        }
+    }
+
+    #[test]
+    fn test_export_policy_set_med_kept_toward_ebgp() {
+        // RFC 4271 Section 5.1.4: a MED set by local export policy is sent to
+        // eBGP peers, a received one is not.
+        let mut path = make_path(
+            ebgp_source(test_ip(2), test_bgp_id(2)),
+            vec![AsPathSegment {
+                segment_type: AsPathSegmentType::AsSequence,
+                asn_list: vec![Asn::new(65002).unwrap()],
+            }],
+            NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
+        );
+        path.update_attrs(|attrs| attrs.med = Some(10));
+        let route = vec![RoutePath {
+            key: RouteKey::Prefix(IpNetwork::V4(Ipv4Net {
+                addr: Ipv4Addr::new(10, 1, 4, 0),
+                prefix_length: 24,
+            })),
+            path: Arc::new(path),
+        }];
+
+        let set_med = Arc::new(
+            Policy::new("set-med".to_string())
+                .with(Statement::new().then(Action::SetMed(Some(50))).accept()),
+        );
+        let accept = Arc::new(Policy::new("accept".to_string()).with(Statement::new().accept()));
+
+        for (policy, expected) in [(set_med, Some(50)), (accept, None)] {
+            let export_policies = test_export_policies(vec![policy]);
+            let mut ctx = make_peer_export_ctx(
+                Asn::new(65001).unwrap(),
+                Asn::new(65003).unwrap(),
+                false,
+                false,
+                false,
+            );
+            ctx.export_policies = &export_policies;
+            let routes = compute_routes_for_peer(&route, &ctx);
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0].path.med(), expected);
         }
     }
 
