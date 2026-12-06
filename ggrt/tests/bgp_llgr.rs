@@ -1132,3 +1132,63 @@ async fn test_import_policy_change_applies_to_stale_routes() {
         .await;
     }
 }
+
+/// The GR restart timer of a removed peer must not fire against the stale
+/// routes of the same peer re-added and restarted later.
+#[tokio::test]
+async fn test_gr_timer_cancelled_on_peer_removal() {
+    let (server, mut fake) = setup_llgr(2, 0).await;
+    announce_default_route(&server, &mut fake, Ipv4Addr::new(127, 0, 0, 2)).await;
+    drop(fake);
+    let first_drop = tokio::time::Instant::now();
+    poll_peer_not_established(&server, "127.0.0.2").await;
+
+    server
+        .client
+        .remove_peer("127.0.0.2".to_string())
+        .await
+        .unwrap();
+    server
+        .client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                passive_mode: Some(true),
+                idle_hold_time_secs: Some(0),
+                graceful_restart: Some(GracefulRestartConfig {
+                    enabled: Some(true),
+                    restart_time_secs: Some(60),
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let mut fake = FakePeer::connect_and_handshake_llgr(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        60,
+        0,
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    apply_import_accept_all(&server, "127.0.0.2").await;
+    announce_default_route(&server, &mut fake, Ipv4Addr::new(127, 0, 0, 2)).await;
+    drop(fake);
+    poll_peer_not_established(&server, "127.0.0.2").await;
+
+    // Past the first session's 2s Restart Time, well inside the second's 60s.
+    tokio::time::sleep_until(first_drop + Duration::from_millis(3500)).await;
+    let routes = server
+        .client
+        .list_routes(ListRoutesRequest::default())
+        .await
+        .unwrap();
+    assert!(
+        routes.iter().any(|r| route_has_prefix(r, "10.0.0.0/24")),
+        "stale route swept by the timer of the removed peer"
+    );
+}
