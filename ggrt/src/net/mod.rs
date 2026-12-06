@@ -165,8 +165,9 @@ impl std::str::FromStr for IpNetwork {
             if prefix_len > 32 {
                 return Err(format!("IPv4 prefix length {} exceeds 32", prefix_len));
             }
+            let mask = u32::MAX.checked_shl(32 - prefix_len as u32).unwrap_or(0);
             return Ok(IpNetwork::V4(Ipv4Net {
-                addr: ipv4_addr,
+                addr: Ipv4Addr::from(u32::from(ipv4_addr) & mask),
                 prefix_length: prefix_len,
             }));
         }
@@ -176,8 +177,9 @@ impl std::str::FromStr for IpNetwork {
             if prefix_len > 128 {
                 return Err(format!("IPv6 prefix length {} exceeds 128", prefix_len));
             }
+            let mask = u128::MAX.checked_shl(128 - prefix_len as u32).unwrap_or(0);
             return Ok(IpNetwork::V6(Ipv6Net {
-                addr: ipv6_addr,
+                addr: Ipv6Addr::from(u128::from(ipv6_addr) & mask),
                 prefix_length: prefix_len,
             }));
         }
@@ -469,6 +471,20 @@ mod tests {
                 addr: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0),
                 prefix_length: 32,
             })
+        );
+
+        // Host bits are masked
+        assert_eq!(
+            IpNetwork::from_str("10.0.0.7/24").unwrap(),
+            IpNetwork::from_str("10.0.0.0/24").unwrap()
+        );
+        assert_eq!(
+            IpNetwork::from_str("2001:db8::1/32").unwrap(),
+            IpNetwork::from_str("2001:db8::/32").unwrap()
+        );
+        assert_eq!(
+            IpNetwork::from_str("1.2.3.4/0").unwrap(),
+            IpNetwork::from_str("0.0.0.0/0").unwrap()
         );
 
         // Invalid format

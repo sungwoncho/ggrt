@@ -28,8 +28,9 @@ use crate::conf::bgp::{
     AddPathSend, AfiSafiConfig, LlgrConfig, MaxPrefixAction, MaxPrefixSetting, PeerAddr,
     PeerConfig, RpkiCacheConfig, TransportType,
 };
-use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
+use crate::net::IpNetwork;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_stream::StreamExt;
 use tonic::{Request, Response, Status};
@@ -938,28 +939,14 @@ impl BgpService for BgpGrpcService {
                 (key, description)
             }
             Some(proto::remove_route_request::Key::Prefix(ref prefix_str)) => {
-                let parts: Vec<&str> = prefix_str.split('/').collect();
-                if parts.len() != 2 {
-                    return Ok(Response::new(RemoveRouteResponse {
-                        success: false,
-                        message: "Invalid prefix format, expected CIDR".to_string(),
-                    }));
-                }
-                let addr: IpAddr = parts[0]
-                    .parse()
-                    .map_err(|_| Status::invalid_argument("Invalid IP address"))?;
-                let prefix_length: u8 = parts[1]
-                    .parse()
-                    .map_err(|_| Status::invalid_argument("Invalid prefix length"))?;
-                let prefix = match addr {
-                    IpAddr::V4(ipv4) => IpNetwork::V4(Ipv4Net {
-                        addr: ipv4,
-                        prefix_length,
-                    }),
-                    IpAddr::V6(ipv6) => IpNetwork::V6(Ipv6Net {
-                        addr: ipv6,
-                        prefix_length,
-                    }),
+                let prefix = match IpNetwork::from_str(prefix_str) {
+                    Ok(prefix) => prefix,
+                    Err(err) => {
+                        return Ok(Response::new(RemoveRouteResponse {
+                            success: false,
+                            message: format!("Invalid prefix '{}': {}", prefix_str, err),
+                        }));
+                    }
                 };
                 (RouteKey::Prefix(prefix), prefix_str.clone())
             }

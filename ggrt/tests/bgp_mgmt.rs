@@ -2733,3 +2733,36 @@ async fn test_config_originate_route() {
     );
     poll_route_withdrawal(&[&server]).await;
 }
+
+#[tokio::test]
+async fn test_add_route_host_bits_masked() {
+    let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
+
+    // Both are 10.0.0.0/24 on the wire, so they are one route.
+    for prefix in ["10.0.0.1/24", "10.0.0.2/24"] {
+        announce_route(
+            &server1,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+    poll_until(
+        || async { has_route(&server2, "10.0.0.0/24").await },
+        "server2 never learned 10.0.0.0/24",
+    )
+    .await;
+
+    // Removing by any spelling of the prefix removes the route.
+    server1
+        .client
+        .remove_route(RemoveRouteRequest {
+            key: Some(remove_route_request::Key::Prefix("10.0.0.7/24".to_string())),
+        })
+        .await
+        .unwrap();
+    poll_route_withdrawal(&[&server2]).await;
+}
