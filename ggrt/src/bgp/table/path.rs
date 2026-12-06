@@ -360,12 +360,14 @@ impl Path {
     }
 
     /// Extract origin AS from AS_PATH (RFC 6811 Section 2).
-    /// Returns None for empty AS_PATH (caller should use local AS).
-    /// Returns Some(0) for AS_SET/confederation final segment (cannot match any VRP).
+    /// Returns None for an empty AS_PATH or a confederation final segment
+    /// (the origin is the speaker's own AS; caller should use local AS).
+    /// Returns Some(0) for an AS_SET final segment (origin NONE, matches no VRP).
     pub fn origin_as(&self) -> Option<u32> {
         let last = self.as_path().last()?;
         match last.segment_type {
             AsPathSegmentType::AsSequence => last.asn_list.last().copied(),
+            AsPathSegmentType::AsConfedSequence | AsPathSegmentType::AsConfedSet => None,
             _ => Some(0),
         }
     }
@@ -1149,7 +1151,7 @@ mod tests {
                     segment_type: AsPathSegmentType::AsConfedSequence,
                     asn_list: vec![65001],
                 }],
-                Some(0),
+                None,
             ),
             (
                 "AS_SEQUENCE then AS_SET - last segment is AS_SET",

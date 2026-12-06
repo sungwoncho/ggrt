@@ -115,13 +115,9 @@ impl VrpTable {
     ///
     /// Returns Valid if any covering VRP matches the prefix length and origin AS,
     /// Invalid if covering VRPs exist but none match, or NotFound if no VRPs cover
-    /// the prefix.
+    /// the prefix. Origin AS 0 stands for "NONE" (final AS_PATH segment is an
+    /// AS_SET) and matches no VRP, so a covered route is Invalid.
     pub fn validate(&self, prefix: IpNetwork, origin_as: u32) -> RpkiValidation {
-        // Routes with AS 0 (AS_SET, confederation) cannot be validated.
-        if origin_as == 0 {
-            return RpkiValidation::NotFound;
-        }
-
         let covering = self.covering_vrps(prefix);
         if covering.is_empty() {
             return RpkiValidation::NotFound;
@@ -353,8 +349,13 @@ mod tests {
 
         assert_eq!(
             table.validate(v4(10, 0, 0, 0, 8), 0),
+            RpkiValidation::Invalid,
+            "origin NONE matches no VRP, so a covered route is Invalid"
+        );
+        assert_eq!(
+            table.validate(v4(11, 0, 0, 0, 8), 0),
             RpkiValidation::NotFound,
-            "origin AS 0 is always NotFound"
+            "origin NONE with no covering VRP is NotFound"
         );
     }
 
@@ -535,5 +536,62 @@ mod tests {
         assert_eq!(RpkiValidation::Valid.to_u8(), 0);
         assert_eq!(RpkiValidation::NotFound.to_u8(), 1);
         assert_eq!(RpkiValidation::Invalid.to_u8(), 2);
+    }
+
+    /// RFC 6811 Section 2: a final AS_SET gives origin NONE (Invalid when covered);
+    /// a final confederation segment gives the speaker's own AS.
+    #[test]
+    fn test_as_set_and_confed_origin_validation() {
+        use crate::bgp::msg_update::{AsPathSegment, AsPathSegmentType};
+        use crate::test_helpers::create_test_path_with;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let local_asn = 65010;
+        let mut table = VrpTable::new();
+        table.add(&[vrp(v4(10, 0, 0, 0, 8), 24, 65001)]);
+        table.add(&[vrp(v4(20, 0, 0, 0, 8), 24, local_asn)]);
+
+        let path_ending = |seg_type, asns: Vec<u32>| {
+            create_test_path_with(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                Ipv4Addr::new(1, 1, 1, 1),
+                |p| {
+                    p.attrs_mut().as_path = vec![
+                        AsPathSegment {
+                            segment_type: AsPathSegmentType::AsSequence,
+                            asn_list: vec![65002],
+                        },
+                        AsPathSegment {
+                            segment_type: seg_type,
+                            asn_list: asns,
+                        },
+                    ];
+                },
+            )
+        };
+
+        let cases = vec![
+            (
+                "AS_SET origin, covered by VRP -> Invalid",
+                v4(10, 1, 0, 0, 16),
+                path_ending(AsPathSegmentType::AsSet, vec![65001, 65003]),
+                RpkiValidation::Invalid,
+            ),
+            (
+                "AS_CONFED_SEQUENCE final -> own AS -> Valid",
+                v4(20, 1, 0, 0, 16),
+                path_ending(AsPathSegmentType::AsConfedSequence, vec![65020]),
+                RpkiValidation::Valid,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, prefix, path, expected) in cases {
+            let origin = path.origin_as().unwrap_or(local_asn);
+            let got = table.validate(prefix, origin);
+            if got != expected {
+                wrong.push((name, got));
+            }
+        }
+        assert!(wrong.is_empty(), "wrong RFC 6811 state: {wrong:?}");
     }
 }
