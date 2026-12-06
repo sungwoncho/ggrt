@@ -113,6 +113,17 @@ pub fn apply_tcp_md5(fd: RawFd, peer_addr: IpAddr, key: &[u8]) -> io::Result<()>
     setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_MD5SIG, sig)
 }
 
+/// Remove the TCP MD5 key for the given peer address from a socket (RFC 2385).
+///
+/// A zero-length key deletes the entry. ENOENT (no such key) is ignored.
+pub fn remove_tcp_md5(fd: RawFd, peer_addr: IpAddr) -> io::Result<()> {
+    let sig = tcp_md5sig(peer_addr, &[]);
+    match setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_MD5SIG, sig) {
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+        result => result,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +131,7 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::os::unix::io::AsRawFd;
     use std::ptr::addr_of;
+    use std::time::Duration;
     use tokio::net::TcpSocket;
 
     #[test]
@@ -167,6 +179,28 @@ mod tests {
             let result = apply_tcp_md5(socket.as_raw_fd(), peer_addr, key);
             assert!(result.is_ok(), "apply_tcp_md5 failed: {:?}", result.err());
         }
+    }
+
+    #[test]
+    fn test_remove_tcp_md5() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fd = listener.as_raw_fd();
+        let connect = || {
+            std::net::TcpStream::connect_timeout(
+                &listener.local_addr().unwrap(),
+                Duration::from_millis(300),
+            )
+        };
+
+        apply_tcp_md5(fd, loopback, b"test-bgp-md5-key").unwrap();
+        assert!(connect().is_err(), "unsigned SYN must be dropped");
+
+        remove_tcp_md5(fd, loopback).unwrap();
+        assert!(connect().is_ok(), "connect must work after key removal");
+
+        // Removing an absent key is not an error.
+        remove_tcp_md5(fd, loopback).unwrap();
     }
 
     #[test]
