@@ -257,8 +257,8 @@ impl Peer {
                             // RFC 7313 Section 4: MUST NOT send BoRR before EoR
                             // when Graceful Restart is negotiated.
                             if matches!(subtype, RouteRefreshSubtype::BoRR | RouteRefreshSubtype::EoRR) {
-                                let eor_sent = self.gr_state.as_ref()
-                                    .is_none_or(|gs| gs.eor_sent.contains(&afi_safi));
+                                let eor_sent = self.capabilities.graceful_restart.is_none()
+                                    || self.eor_sent.contains(&afi_safi);
                                 if !eor_sent {
                                     warn!(peer_ip = %peer_ip, ?afi, ?safi, ?subtype,
                                           "suppressing BoRR/EoRR: EoR not yet sent (RFC 7313)");
@@ -345,22 +345,13 @@ impl Peer {
                             }
                             debug!(peer_ip = %peer_ip, %afi_safi, "loc-rib sent");
 
-                            if let Some(gr_state) = &mut self.gr_state {
-                                gr_state.loc_rib_received.insert(afi_safi, true);
+                            self.loc_rib_sent.insert(afi_safi);
 
-                                // Check if all negotiated AFI/SAFIs have received loc-rib
-                                let all_complete = gr_state
-                                    .afi_safis
-                                    .iter()
-                                    .all(|afi_safi| gr_state.loc_rib_received.get(afi_safi).copied().unwrap_or(false));
-
-                                if all_complete {
-                                    // Send EOR markers for all negotiated AFI/SAFIs
-                                    let afi_safis: Vec<_> = gr_state.afi_safis.iter().copied().collect();
-                                    if let Err(e) = self.queue_eor_markers(&afi_safis) {
-                                        error!(peer_ip = %peer_ip, error = %e, "failed to queue EOR markers");
-                                    }
-                                }
+                            // RFC 4724 Section 2: EoR once the initial update
+                            // is done for every negotiated family, GR or not.
+                            let afi_safis = self.capabilities.afi_safis();
+                            if afi_safis.iter().all(|a| self.loc_rib_sent.contains(a)) {
+                                self.queue_eor_markers(&afi_safis);
                             }
                             if !self.send_queue_if_mrai_open().await {
                                 return false;

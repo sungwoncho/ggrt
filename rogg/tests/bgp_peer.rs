@@ -22,6 +22,7 @@ use rogg::bgp::grpc::proto::{
     Origin, Peer, RemoveRouteRequest, ResetType, RibType, Safi, SessionConfig,
 };
 use rogg::bgp::wire::community;
+use rogg::bgp::wire::msg::BgpMessage;
 use rogg::bgp::wire::msg_notification::{BgpError, OpenMessageError};
 use rogg::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use rogg::bgp::wire::msg_update_types::AS_TRANS;
@@ -904,12 +905,12 @@ async fn test_mrai_rate_limiting() {
             );
         }
 
-        // Verify all UPDATEs sent
+        // Verify all UPDATEs sent, plus the End-of-RIB
         poll_peer_stats(
             &server1,
             &server2.address.to_string(),
             ExpectedStats {
-                update_sent: Some(num_routes),
+                update_sent: Some(num_routes + 1),
                 ..Default::default()
             },
         )
@@ -1652,13 +1653,13 @@ async fn test_graceful_restart_reconnect() {
 
     // Server should send End-of-RIB marker after initial update
     use tokio::time::timeout;
-    let eor_result = timeout(Duration::from_secs(2), peer.read_update()).await;
+    let eor_result = timeout(Duration::from_secs(2), peer.read_message()).await;
     assert!(
         eor_result.is_ok(),
         "Server should send End-of-RIB marker after route update"
     );
     assert!(
-        eor_result.unwrap().is_eor(),
+        matches!(eor_result.unwrap(), BgpMessage::Update(u) if u.is_eor()),
         "Expected End-of-RIB marker (empty UPDATE)"
     );
 
@@ -2823,4 +2824,44 @@ async fn test_routes_before_disconnect_not_installed_after_reconnect() {
         "route from the dropped session must not be installed",
     )
     .await;
+}
+
+/// RFC 4724 Section 2: End-of-RIB follows the initial update on every
+/// session, including the first one, when no GR state exists yet.
+#[tokio::test]
+async fn test_eor_sent_on_first_gr_session() {
+    let server = setup_server_with_passive_peer().await;
+    announce_route(
+        &server,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.0.0.0/24".to_string(),
+            next_hop: "1.1.1.1".to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+
+    let mut peer = FakePeer::connect(None, &server).await;
+    peer.read_open().await;
+    peer.send_open_with_gr(65002, Ipv4Addr::new(2, 2, 2, 2), 300, 120, true)
+        .await;
+    peer.read_keepalive().await;
+    peer.send_keepalive().await;
+    poll_peer_state(&server, BgpState::Established).await;
+
+    let mut updates = Vec::new();
+    loop {
+        match peer.read_message().await {
+            BgpMessage::Update(update) => {
+                let is_eor = update.is_eor();
+                updates.push(update);
+                if is_eor {
+                    break;
+                }
+            }
+            other => panic!("unexpected message {:?}", other),
+        }
+    }
+    assert_eq!(updates.len(), 2, "route UPDATE, then End-of-RIB");
+    assert!(!updates[0].is_eor());
 }

@@ -2506,7 +2506,8 @@ impl FakePeer {
         assert!(matches!(msg, BgpMessage::Keepalive(_)));
     }
 
-    /// Read a NOTIFICATION message (skips any KEEPALIVEs) with 5s timeout
+    /// Read a NOTIFICATION message with 5s timeout. Skips KEEPALIVEs and
+    /// End-of-RIB markers.
     pub async fn read_notification(&mut self) -> NotificationMessage {
         let format = self.message_format();
         let result = timeout(Duration::from_secs(5), async {
@@ -2518,6 +2519,7 @@ impl FakePeer {
                 match msg {
                     BgpMessage::Notification(notif) => return notif,
                     BgpMessage::Keepalive(_) => continue, // Skip KEEPALIVEs sent by peer
+                    BgpMessage::Update(update) if update.is_eor() => continue,
                     _ => panic!("Expected NOTIFICATION, got unexpected message type"),
                 }
             }
@@ -2530,7 +2532,8 @@ impl FakePeer {
         }
     }
 
-    /// Read an UPDATE message (skips any KEEPALIVEs) with 5s timeout
+    /// Read an UPDATE message with 5s timeout. Skips KEEPALIVEs and
+    /// End-of-RIB markers; use `read_message` to see those.
     pub async fn read_update(&mut self) -> UpdateMessage {
         let format = self.message_format();
         let result = timeout(Duration::from_secs(5), async {
@@ -2540,6 +2543,7 @@ impl FakePeer {
                     .expect("Failed to read UPDATE");
 
                 match msg {
+                    BgpMessage::Update(update) if update.is_eor() => continue,
                     BgpMessage::Update(update) => return update,
                     BgpMessage::Keepalive(_) => continue, // Skip KEEPALIVEs sent by peer
                     _ => panic!("Expected UPDATE, got {:?}", msg),
@@ -2554,7 +2558,9 @@ impl FakePeer {
         }
     }
 
-    /// Read the raw bytes of an UPDATE message (skips any KEEPALIVEs) with 5s timeout
+    /// Read the raw bytes of an UPDATE message with 5s timeout. Skips
+    /// KEEPALIVEs and End-of-RIB markers (23 octets for IPv4, 29 for
+    /// other families).
     pub async fn read_update_bytes(&mut self) -> Vec<u8> {
         let result = timeout(Duration::from_secs(5), async {
             loop {
@@ -2562,6 +2568,12 @@ impl FakePeer {
                     .await
                     .expect("Failed to read UPDATE");
                 match bytes[18] {
+                    msg_type
+                        if msg_type == MessageType::Update.as_u8()
+                            && matches!(bytes.len(), 23 | 29) =>
+                    {
+                        continue
+                    }
                     msg_type if msg_type == MessageType::Update.as_u8() => return bytes,
                     msg_type if msg_type == MessageType::Keepalive.as_u8() => continue,
                     msg_type => panic!("Expected UPDATE, got message type {msg_type}"),

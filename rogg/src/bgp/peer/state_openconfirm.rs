@@ -68,6 +68,8 @@ impl Peer {
                 self.session = self.session.wrapping_add(1);
                 self.convergence_reported.clear();
                 self.cancel_gr_restart_timer();
+                self.loc_rib_sent.clear();
+                self.eor_sent.clear();
                 self.metric(
                     metrics::SESSION_ESTABLISHED_COUNT,
                     1,
@@ -571,8 +573,6 @@ mod tests {
             restart_timer: Some(timer),
             eor_received: HashSet::new(),
             afi_safis: HashSet::new(),
-            eor_sent: HashSet::new(),
-            loc_rib_received: HashMap::new(),
         });
         let (server_tx, mut server_rx) = mpsc::unbounded_channel();
         peer.server_tx = server_tx;
