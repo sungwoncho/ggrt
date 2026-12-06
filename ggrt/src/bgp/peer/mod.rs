@@ -61,6 +61,16 @@ pub struct GracefulRestartState {
     pub afi_safis: HashSet<AfiSafi>,
 }
 
+impl Drop for GracefulRestartState {
+    /// A dropped JoinHandle leaves its task running; without this the timer of a
+    /// removed peer fires against the stale routes of a re-added one.
+    fn drop(&mut self) {
+        if let Some(timer) = self.restart_timer.take() {
+            timer.abort();
+        }
+    }
+}
+
 /// Whether a peer may be several hops away: its `multihop`, else false for
 /// eBGP (RFC 4271 Section 6.3) and true for iBGP.
 pub(crate) fn is_multihop(config: &PeerConfig, session_type: SessionType) -> bool {
