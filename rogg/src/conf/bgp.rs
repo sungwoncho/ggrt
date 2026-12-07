@@ -689,6 +689,13 @@ impl PeerConfig {
                     entry.afi, entry.safi
                 ));
             }
+            // No RFC 8277 labeled NLRI support, so don't advertise SAFI 4.
+            if entry.safi == Safi::MplsLabel {
+                return Err(format!(
+                    "unsupported afi-safi: {}/{}",
+                    entry.afi, entry.safi
+                ));
+            }
         }
         Ok(())
     }

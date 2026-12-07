@@ -19,10 +19,10 @@ pub use utils::*;
 
 use rogg::bgp::grpc::proto::{
     add_route_request, remove_route_request, route, AddIpRouteRequest, AddLsRouteRequest,
-    AddRouteRequest, AddRpkiCacheRequest, AdminState, AfiSafi as ProtoAfiSafi, BgpState,
-    GracefulRestartConfig, ListRoutesRequest, LlgrConfig as ProtoLlgrConfig, LsAttribute, LsNlri,
-    LsNlriType, LsNodeAttribute, LsNodeDescriptor, LsProtocolId, Origin, RemoveRouteRequest,
-    RibType, Route, SessionConfig,
+    AddRouteRequest, AddRpkiCacheRequest, AdminState, AfiSafi as ProtoAfiSafi, AfiSafiConfig,
+    BgpState, GracefulRestartConfig, ListRoutesRequest, LlgrConfig as ProtoLlgrConfig, LsAttribute,
+    LsNlri, LsNlriType, LsNodeAttribute, LsNodeDescriptor, LsProtocolId, Origin,
+    RemoveRouteRequest, RibType, Route, SessionConfig,
 };
 use rogg::bgp::metrics;
 use rogg::bgp::peer::BgpState as FsmState;
@@ -1329,6 +1329,36 @@ async fn test_add_peer_invalid_ttl_min() {
             tonic::Code::InvalidArgument,
             "ttl_min={ttl}"
         );
+    }
+}
+
+#[tokio::test]
+async fn test_add_peer_unsupported_family() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    // (afi, safi, accepted)
+    let cases = [(1u32, 1u32, true), (1, 4, false), (2, 4, false)];
+    for (idx, (afi, safi, accepted)) in cases.into_iter().enumerate() {
+        let result = server
+            .client
+            .add_peer(
+                format!("127.0.0.{}", idx + 2),
+                Some(SessionConfig {
+                    afi_safis: vec![AfiSafiConfig {
+                        afi,
+                        safi,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .await;
+        match result {
+            Ok(_) => assert!(accepted, "afi={afi} safi={safi} should be rejected"),
+            Err(err) => {
+                assert!(!accepted, "afi={afi} safi={safi}: {err:?}");
+                assert!(err.message().contains("unsupported afi-safi"), "{err:?}");
+            }
+        }
     }
 }
 
