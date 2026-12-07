@@ -256,8 +256,9 @@ stateDiagram-v2
 - A failed dial goes to Active, not Idle: we keep listening for the peer
   and redial on the retry timer. This differs from RFC 4271.
 - With damping on, the idle hold time doubles on each consecutive failure,
-  up to 120 seconds (RFC 4271 Section 8.1.1). Failures from collisions
-  don't count.
+  up to 120 seconds, or up to the configured idle hold time when that is
+  larger, so damping never shortens it (RFC 4271 Section 8.1.1). Failures
+  from collisions don't count.
 - A passive peer never dials. It waits for the peer to connect.
 
 ### Collisions (RFC 4271 Section 6.8)
