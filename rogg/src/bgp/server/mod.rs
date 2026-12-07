@@ -72,7 +72,7 @@ use tokio::task::JoinHandle;
 /// PathAttrs for a configured `originate` entry. Locally-sourced, IGP origin,
 /// empty AS_PATH, default local-pref 100. Used by both startup-time
 /// initialization and runtime commit.
-fn originate_path_attrs(next_hop: NextHopAddr) -> PathAttrs {
+pub(crate) fn originate_path_attrs(next_hop: NextHopAddr) -> PathAttrs {
     PathAttrs {
         origin: Origin::IGP,
         as_path: vec![],

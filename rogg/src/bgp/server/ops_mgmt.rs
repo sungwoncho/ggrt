@@ -16,8 +16,8 @@ use super::config::{commit_config, save_config};
 use super::metrics::STATS_TIMEOUT;
 use super::Error;
 use super::{
-    bmp_route_format, AdminState, BgpServer, BmpOp, BmpPeerStats, GetPeerResponse,
-    GetPeersResponse, PeerInfo, PolicyDirection, ResetType, Table,
+    bmp_route_format, originate_path_attrs, parse_prefix_and_nexthop, AdminState, BgpServer, BmpOp,
+    BmpPeerStats, GetPeerResponse, GetPeersResponse, PeerInfo, PolicyDirection, ResetType, Table,
 };
 use crate::bgp::log::info;
 use crate::bgp::peer::{PeerOp, PeerStatistics};
@@ -859,7 +859,20 @@ impl BgpServer {
     ) {
         info!(?key, "removing route via request");
 
-        let delta = self.rib.remove_local_route(&key);
+        // A configured originate stays until the config drops it. Restore its
+        // attributes in case AddRoute replaced them.
+        let configured = self.config.originate.iter().find_map(|entry| {
+            parse_prefix_and_nexthop(&entry.prefix, &entry.nexthop)
+                .ok()
+                .filter(|(prefix, _)| RouteKey::Prefix(*prefix) == key)
+        });
+        let delta = match configured {
+            Some((_, next_hop)) => self
+                .rib
+                .add_local_route(key, originate_path_attrs(next_hop))
+                .unwrap_or_default(),
+            None => self.rib.remove_local_route(&key),
+        };
         self.propagate_routes(delta).await;
 
         let _ = response.send(Ok(()));

@@ -2100,8 +2100,9 @@ async fn test_ggsh_set_then_commit_persists() {
 
 /// Configure-mode commits with `originate` entries must reconcile with the
 /// loc-RIB at runtime: adds inject local routes, removes withdraw them, and
-/// nexthop changes round-trip as withdraw + announce. Pre-validation rejects
-/// invalid prefixes without touching server state.
+/// nexthop changes round-trip as withdraw + announce. RemoveRoute can't
+/// withdraw a configured route. Pre-validation rejects invalid prefixes
+/// without touching server state.
 #[tokio::test]
 async fn test_config_originate_route() {
     let server = start_test_server(test_config(65001, 1)).await;
@@ -2162,11 +2163,39 @@ async fn test_config_originate_route() {
     )])
     .await;
 
-    // 3) Drop every originate. loc-RIB must end empty.
+    // 3) RemoveRoute on a configured prefix keeps the configured route, also
+    // after AddRoute replaced it.
+    let remove = |prefix: &str| {
+        server.client.remove_route(RemoveRouteRequest {
+            key: Some(remove_route_request::Key::Prefix(prefix.to_string())),
+        })
+    };
+    remove("10.100.0.0/24").await.expect("remove configured");
+    announce_route(
+        &server,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.101.0.0/24".to_string(),
+            next_hop: "192.168.1.50".to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+    remove("10.101.0.0/24").await.expect("remove override");
+    poll_rib(&[(
+        &server,
+        vec![
+            local("10.99.0.0/24", "192.168.1.99"),
+            local("10.100.0.0/24", "192.168.1.2"),
+            local("10.101.0.0/24", "192.168.1.3"),
+        ],
+    )])
+    .await;
+
+    // 4) Drop every originate. loc-RIB must end empty.
     commit(vec![]).await.expect("commit 3");
     poll_route_withdrawal(&[&server]).await;
 
-    // 4) Bad prefix is rejected at validate-time. State stays clean.
+    // 5) Bad prefix is rejected at validate-time. State stays clean.
     let err = commit(vec![originate("not-a-prefix", "192.168.1.1")])
         .await
         .expect_err("bad prefix must be rejected");
