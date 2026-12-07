@@ -20,6 +20,7 @@ pub use utils::bmp::*;
 pub use utils::*;
 
 use ggrt::bgp::bmp::msg::MessageType as BmpMessageType;
+use ggrt::bgp::bmp::msg_statistics::StatType;
 use ggrt::bgp::bmp::msg_termination::TerminationReason;
 use ggrt::bgp::bmp::utils::PEER_HEADER_SIZE;
 use ggrt::bgp::grpc::proto::{
@@ -434,8 +435,6 @@ async fn test_bmp_termination_on_remove() {
 
 #[tokio::test]
 async fn test_bmp_statistics() {
-    use ggrt::bgp::bmp::msg_statistics::StatType;
-
     let mut bmp_server = FakeBmpServer::new().await;
     let server1 = start_test_server(test_config(65001, 1)).await;
     let server2 = start_test_server(test_config(65002, 2)).await;
@@ -530,6 +529,37 @@ async fn test_bmp_statistics() {
             peer_bgp_id: u32::from(server2.client.router_id),
             stats: vec![(StatType::RoutesInAdjRibIn as u16, 2)],
         })
+        .await;
+}
+
+#[tokio::test]
+async fn test_bmp_statistics_after_initial_peer_up() {
+    let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
+    let mut bmp_server = FakeBmpServer::new().await;
+
+    // The first statistics tick fires at once. RFC 7854 Section 3.3: Peer Up
+    // must still come before any other message about that peer.
+    server1
+        .client
+        .add_bmp_server(bmp_server.address(), Some(10))
+        .await
+        .unwrap();
+    bmp_server.accept().await;
+    let _initiation = bmp_server.read_initiation().await;
+
+    let (msg_type, _) = bmp_server.read_message().await;
+    assert_eq!(
+        msg_type,
+        BmpMessageType::PeerUpNotification as u8,
+        "first message after Initiation"
+    );
+    bmp_server
+        .assert_messages_skip_routes(&[ExpectedBmpMessage::Statistics(ExpectedStatistics {
+            peer_addr: server2.address,
+            peer_as: server2.asn,
+            peer_bgp_id: u32::from(server2.client.router_id),
+            stats: vec![(StatType::RoutesInAdjRibIn as u16, 0)],
+        })])
         .await;
 }
 
