@@ -471,6 +471,61 @@ async fn test_get_peer_stalled_peer_does_not_block_server() {
     assert_eq!(peer.unwrap().state, BgpState::Established as i32);
 }
 
+/// Message counters stay readable after the session goes down: in Idle
+/// (disabled here) and in Connect/Active (disabled on the other side).
+#[tokio::test]
+async fn test_get_peer_statistics_not_established() {
+    // (name, disable locally, notifications sent, notifications received)
+    let cases = [
+        ("disabled locally", true, 1, 0),
+        ("disabled by peer", false, 0, 1),
+    ];
+
+    for (name, disable_local, sent, received) in cases {
+        let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
+        let peer_addr = server2.address.to_string();
+        let before = server1
+            .client
+            .get_peer(peer_addr.clone())
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        assert!(before.open_received >= 1, "{name}: no OPEN counted");
+
+        if disable_local {
+            server1
+                .client
+                .disable_peer(peer_addr.clone())
+                .await
+                .unwrap();
+        } else {
+            server2
+                .client
+                .disable_peer(server1.address.to_string())
+                .await
+                .unwrap();
+        }
+        poll_peer_not_established(&server1, &peer_addr).await;
+
+        poll_until(
+            || async {
+                let Ok((Some(peer), Some(stats))) =
+                    server1.client.get_peer(peer_addr.clone()).await
+                else {
+                    return false;
+                };
+                peer.state != BgpState::Established as i32
+                    && stats.open_received == before.open_received
+                    && stats.notification_sent == before.notification_sent + sent
+                    && stats.notification_received == before.notification_received + received
+            },
+            &format!("{name}: statistics not readable while down"),
+        )
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn test_get_routes_empty() {
     let server1 = start_test_server(bgp_config(

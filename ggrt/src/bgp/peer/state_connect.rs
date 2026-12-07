@@ -51,6 +51,9 @@ impl Peer {
                         return false;
                     }
                     PeerOp::Shutdown(_) => return true,
+                    PeerOp::GetStatistics(response) => {
+                        let _ = response.send(self.statistics.clone());
+                    }
                     _ => {}
                 }
             }
@@ -107,6 +110,10 @@ impl Peer {
                     }
                     op = self.peer_rx.recv() => match op {
                         Some(PeerOp::SetConfig(config)) => self.config = *config,
+                        // Answer without abandoning the dial.
+                        Some(PeerOp::GetStatistics(response)) => {
+                            let _ = response.send(self.statistics.clone());
+                        }
                         Some(PeerOp::ManualStop) => {
                             self.try_process_event(&FsmEvent::ManualStop).await;
                             return false;
@@ -166,6 +173,9 @@ impl Peer {
                     }
                     Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                         self.on_conn_accepted(tcp_tx, tcp_rx).await;
+                    }
+                    Some(PeerOp::GetStatistics(response)) => {
+                        let _ = response.send(self.statistics.clone());
                     }
                     Some(PeerOp::Shutdown(subcode)) => {
                         return self.shutdown_before_open(subcode).await;

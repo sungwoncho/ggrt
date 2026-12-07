@@ -343,7 +343,7 @@ mod tests {
                 adj_rib_out_total: 2,
                 adj_rib_in_families: vec![(v4, 5)],
                 adj_rib_out_families: vec![(v4, 2)],
-                peer_tx: None,
+                peer_tx: mpsc::unbounded_channel().0,
             }],
             loc_rib_families: vec![(v4, 5)],
             rss_bytes: Some(4096),

@@ -167,6 +167,25 @@ bgpgg_messages_sent_total{{peer=\"127.0.0.2\",message_type=\"route_refresh\"}} 0
         not_found.starts_with("HTTP/1.1 404 Not Found\r\n"),
         "{not_found}"
     );
+
+    // The message counters stay exported after the session goes down.
+    server2
+        .client
+        .disable_peer(server1.address.to_string())
+        .await
+        .unwrap();
+    poll_peer_not_established(&server1, &server2.address.to_string()).await;
+    let notification_received =
+        "bgpgg_messages_received_total{peer=\"127.0.0.2\",message_type=\"notification\"} 1";
+    poll_until(
+        || async {
+            scrape(scrape_port, "/metrics")
+                .await
+                .is_some_and(|body| body.contains(notification_received))
+        },
+        "Timeout waiting for message counters while the peer is down",
+    )
+    .await;
 }
 
 #[tokio::test]
