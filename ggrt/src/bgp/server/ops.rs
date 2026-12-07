@@ -563,7 +563,11 @@ impl BgpServer {
 
         // RFC 7947: Warn if route-server client doesn't have ADD-PATH enabled
         if let Some(cfg) = self.config.find_peer(peer_ip) {
-            if cfg.rs_client && matches!(cfg.add_path_send, AddPathSend::Disabled) {
+            let send_disabled = capabilities
+                .afi_safis()
+                .iter()
+                .any(|afi_safi| cfg.effective_add_path_send(afi_safi) == AddPathSend::Disabled);
+            if cfg.rs_client && send_disabled {
                 warn!(
                     %peer_ip,
                     "Route server could hide paths without add-path. Enable add-path send."

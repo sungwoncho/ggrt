@@ -719,24 +719,40 @@ async fn test_addpath_graceful_restart_stale_sweep() {
 }
 
 /// ADD-PATH must be negotiated per AFI/SAFI: path_id only on the AFI that was negotiated.
-/// Entries from multiple ADD-PATH capabilities are merged.
+/// Covers the peer advertising ADD-PATH for one AFI only, entries from multiple
+/// ADD-PATH capabilities being merged, and the per-family `add_path_send`
+/// override enabling or disabling send for one family.
 #[tokio::test]
 async fn test_addpath_per_afi_safi_negotiation() {
+    let send_all = Some(AddPathSendMode::AddPathSendAll.into());
+    let send_off = Some(AddPathSendMode::AddPathSendDisabled.into());
+    // ADD-PATH send+receive for both IPv4 and IPv6 Unicast
+    let addpath_both = vec![69, 8, 0, 1, 1, 3, 0, 2, 1, 3];
     let cases = [
+        // (name, peer-level send, v4 send, v6 send, peer's ADD-PATH caps, v4 path_id, v6 path_id)
         (
-            "ipv4_only",
+            "peer_ipv4_only",
+            send_all,
+            None,
+            None,
             vec![build_addpath_capability_ipv4_unicast()],
-            true,  // v4 has path_id
-            false, // v6 does not
+            true,
+            false,
         ),
         (
-            "ipv6_only",
+            "peer_ipv6_only",
+            send_all,
+            None,
+            None,
             vec![build_addpath_capability_ipv6_unicast()],
-            false, // v4 does not
-            true,  // v6 has path_id
+            false,
+            true,
         ),
         (
             "both_separate_caps",
+            send_all,
+            None,
+            None,
             vec![
                 build_addpath_capability_ipv4_unicast(),
                 build_addpath_capability_ipv6_unicast(),
@@ -744,9 +760,29 @@ async fn test_addpath_per_afi_safi_negotiation() {
             true,
             true,
         ),
+        (
+            "family_enables_ipv4",
+            None,
+            send_all,
+            None,
+            vec![addpath_both.clone()],
+            true,
+            false,
+        ),
+        (
+            "family_disables_ipv4",
+            send_all,
+            send_off,
+            None,
+            vec![addpath_both.clone()],
+            false,
+            true,
+        ),
     ];
 
-    for (name, addpath_caps, expect_v4_path_id, expect_v6_path_id) in cases {
+    for (name, peer_send, v4_send, v6_send, addpath_caps, expect_v4_path_id, expect_v6_path_id) in
+        cases
+    {
         let server = start_test_server(bgp_config(
             65001,
             "127.0.0.1:0",
@@ -762,9 +798,18 @@ async fn test_addpath_per_afi_safi_negotiation() {
                 "127.0.0.2".to_string(),
                 Some(SessionConfig {
                     port: Some(fake.port() as u32),
-                    add_path_send: Some(AddPathSendMode::AddPathSendAll.into()),
+                    add_path_send: peer_send,
                     add_path_receive: Some(true),
-                    afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+                    afi_safis: vec![
+                        AfiSafiConfig {
+                            add_path_send: v4_send,
+                            ..afi_safi_ipv4_unicast()
+                        },
+                        AfiSafiConfig {
+                            add_path_send: v6_send,
+                            ..afi_safi_ipv6_unicast()
+                        },
+                    ],
                     ..Default::default()
                 }),
             )

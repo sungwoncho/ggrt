@@ -697,6 +697,16 @@ impl PeerConfig {
             .or(self.max_prefix)
     }
 
+    /// Get the effective ADD-PATH send mode for a given address family.
+    /// Returns the per-family override if present, else the peer-level default.
+    pub fn effective_add_path_send(&self, family: &AfiSafi) -> AddPathSend {
+        self.afi_safis
+            .iter()
+            .find(|c| c.afi == family.afi && c.safi == family.safi)
+            .and_then(|c| c.add_path_send)
+            .unwrap_or(self.add_path_send)
+    }
+
     /// Import policy names attached to the given family. Empty if the family
     /// is not listed in `afi_safis` or has no import policies.
     pub fn import_policy_for(&self, afi: Afi, safi: Safi) -> &[String] {
