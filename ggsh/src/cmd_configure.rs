@@ -13,58 +13,58 @@
 // limitations under the License.
 
 use std::collections::BTreeSet;
+use std::mem;
 use std::str::FromStr;
 
+use rogg::bgp::ConfigText;
 use rogg::conf::bgp::{Afi, Safi, TransportType};
-use rogg::conf::language::{Root, Service};
+use rogg::conf::language::{parse, Root, Service};
 use rogg::conf::language_bgp::{
     BgpLsBlock, BgpLsKey, BgpServiceBody, BmpServerBlock, BmpServerKey, CloudwatchEmfBlock,
     FamilyBlock, FamilyDirective, FamilyDirectiveKey, OriginateRoute, PeerBlock, PeerKey,
     PolicyBlock, PolicyRule, PrefixListBlock, PrometheusBlock, RpkiCacheBlock, RpkiCacheKey,
     Setting, TelemetryBlock, TopKey,
 };
+use tonic::Code;
 
+use crate::parser::Command;
 use crate::shell::{Shell, ShellLevel};
 
-pub fn enter_configure(shell: &mut Shell) -> Result<(), String> {
+pub async fn enter_configure(shell: &mut Shell) -> Result<(), String> {
     if shell.levels.last() != Some(&ShellLevel::Root) {
         return Err("already in configure mode".into());
     }
+    let config = fetch_config(shell).await?;
+    start_candidate(shell, config)?;
+    shell.enter_level(ShellLevel::Configure)
+}
 
-    let session_lock =
-        rogg::conf::fs::acquire_exclusive_lock(&shell.config_path, shell.session_uuid)?;
-
-    let text = match std::fs::read_to_string(&shell.config_path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(format!(
-                "failed to read {}: {}",
-                shell.config_path.display(),
-                e
-            ));
-        }
-    };
-
-    let root = match rogg::conf::language::parse(&text) {
-        Ok(r) => r,
-        Err(e) => {
-            drop(session_lock);
-            let _ = std::fs::remove_file(rogg::conf::fs::lock_path_for(&shell.config_path));
-            return Err(format!(
-                "failed to parse {}: {}",
-                shell.config_path.display(),
-                e
-            ));
-        }
-    };
-
-    shell.candidate = Some(root);
-    shell.session_lock = Some(session_lock);
-    shell.enter_level(ShellLevel::Configure)?;
+/// Start a candidate from the daemon's config.
+pub fn start_candidate(shell: &mut Shell, config: ConfigText) -> Result<(), String> {
+    shell.candidate = Some(parse_config(&config.text)?);
+    shell.base_version = Some(config.version);
+    shell.edits.clear();
     Ok(())
 }
 
+async fn fetch_config(shell: &mut Shell) -> Result<ConfigText, String> {
+    let client = shell.bgp().await?;
+    client
+        .get_config()
+        .await
+        .map_err(|status| format!("failed to fetch config: {}", status.message()))
+}
+
+fn parse_config(text: &str) -> Result<Root, String> {
+    if text.trim().is_empty() {
+        return Ok(Root::default());
+    }
+    parse(text).map_err(|e| format!("failed to parse config: {}", e))
+}
+
+/// Apply the candidate with ApplyConfig. If the config changed since
+/// `configure`, start over from the new config, replay the typed commands
+/// and show the diff, so the operator can review and commit again.
 pub async fn commit_configure(shell: &mut Shell) -> Result<(), String> {
     if !matches!(
         shell.levels.last(),
@@ -75,37 +75,52 @@ pub async fn commit_configure(shell: &mut Shell) -> Result<(), String> {
     let text = shell
         .candidate
         .as_ref()
-        .expect("candidate present whenever Configure level is on the stack")
+        .ok_or_else(|| "no candidate config".to_string())?
         .to_string();
-    let uuid = shell.session_uuid;
+    let base_version = shell.base_version.clone();
 
     let result = {
         let client = shell.bgp().await?;
-        client.commit_config(text, uuid).await
+        client.apply_config(text, base_version).await
     };
 
     match result {
-        Ok(()) => {
-            // Pop everything above Root and run the configure-mode cleanup.
+        Ok(_) => {
+            // Pop everything above Root and drop the candidate.
             while !matches!(shell.levels.last(), Some(ShellLevel::Root) | None) {
                 shell.levels.pop();
             }
-            let _ = std::fs::remove_file(rogg::conf::fs::lock_path_for(&shell.config_path));
-            shell.session_lock = None;
-            shell.candidate = None;
+            shell.exit_configure_mode();
             Ok(())
+        }
+        Err(status) if status.code() == Code::Aborted => {
+            rebase_candidate(shell).await?;
+            show_diff(shell).await?;
+            Err(
+                "config changed since configure: your commands were applied to the new \
+                 config, review the diff and commit again"
+                    .into(),
+            )
         }
         Err(status) => Err(format!("commit failed: {}", status.message())),
     }
 }
 
+/// Fetch the current config and replay the typed commands on it.
+async fn rebase_candidate(shell: &mut Shell) -> Result<(), String> {
+    let config = fetch_config(shell).await?;
+    let edits = mem::take(&mut shell.edits);
+    start_candidate(shell, config)?;
+    for (cmd, args) in &edits {
+        apply_edit(shell, *cmd, args)?;
+    }
+    shell.edits = edits;
+    Ok(())
+}
+
 pub async fn show_running_config(shell: &mut Shell) -> Result<(), String> {
-    let client = shell.bgp().await?;
-    let text = client
-        .get_running_config()
-        .await
-        .map_err(|status| format!("failed to fetch running config: {}", status.message()))?;
-    print!("{}", text);
+    let config = fetch_config(shell).await?;
+    print!("{}", config.text);
     Ok(())
 }
 
@@ -123,19 +138,7 @@ pub async fn show_diff(shell: &mut Shell) -> Result<(), String> {
         .candidate
         .clone()
         .ok_or_else(|| "no candidate config".to_string())?;
-    let running_text = {
-        let client = shell.bgp().await?;
-        client
-            .get_running_config()
-            .await
-            .map_err(|status| format!("failed to fetch running config: {}", status.message()))?
-    };
-    let running = if running_text.trim().is_empty() {
-        Root::default()
-    } else {
-        rogg::conf::language::parse(&running_text)
-            .map_err(|e| format!("failed to parse running config: {}", e))?
-    };
+    let running = parse_config(&fetch_config(shell).await?.text)?;
 
     let candidate_lines: BTreeSet<String> = flatten(&candidate).into_iter().collect();
     let running_lines: BTreeSet<String> = flatten(&running).into_iter().collect();
@@ -145,6 +148,59 @@ pub async fn show_diff(shell: &mut Shell) -> Result<(), String> {
     }
     for line in candidate_lines.difference(&running_lines) {
         println!("+ {}", line);
+    }
+    Ok(())
+}
+
+/// Apply one set/unset command to the candidate.
+pub fn apply_edit(shell: &mut Shell, cmd: Command, args: &[String]) -> Result<(), String> {
+    match cmd {
+        Command::SetTop(key) => apply_set_top(shell, key, &args[0])?,
+        Command::SetTopOriginate => apply_set_top_originate(shell, &args[0], &args[1])?,
+        Command::SetPeer(key) => apply_set_peer(shell, key, &args[0], &args[1])?,
+        Command::SetPeerFamily(directive) => {
+            apply_set_peer_family(shell, directive, &args[0], &args[1], &args[2], &args[3])?
+        }
+        Command::SetPolicyMatch => apply_set_policy_match(shell, &args[0], &args[1], &args[2])?,
+        Command::SetPolicyDefault => apply_set_policy_default(shell, &args[0], &args[1])?,
+        Command::SetPrefixListEntry => apply_set_prefix_list_entry(shell, &args[0], &args[1])?,
+        Command::SetBmpServer(key) => apply_set_bmp_server(shell, key, &args[0], &args[1])?,
+        Command::SetRpkiCache(key) => apply_set_rpki_cache(shell, key, &args[0], &args[1])?,
+        Command::SetBgpLs(key) => apply_set_bgp_ls(shell, key, &args[0])?,
+        Command::SetTelemetryJson => apply_set_telemetry_json(shell)?,
+        Command::SetTelemetryCloudwatchEmf => apply_set_telemetry_cloudwatch_emf(shell, &args[0])?,
+        Command::SetTelemetryPrometheus => apply_set_telemetry_prometheus(shell)?,
+        Command::SetTelemetryPrometheusListen => {
+            apply_set_telemetry_prometheus_listen(shell, &args[0])?
+        }
+
+        Command::UnsetTop(key) => apply_unset_top(shell, key)?,
+        Command::UnsetTopOriginate => apply_unset_top_originate(shell, &args[0])?,
+        Command::UnsetPeer => apply_unset_peer(shell, &args[0])?,
+        Command::UnsetPeerSetting(key) => apply_unset_peer_setting(shell, key, &args[0])?,
+        Command::UnsetPeerFamily => apply_unset_peer_family(shell, &args[0], &args[1], &args[2])?,
+        Command::UnsetPeerFamilyDirective(directive) => {
+            apply_unset_peer_family_directive(shell, directive, &args[0], &args[1], &args[2])?
+        }
+        Command::UnsetPolicy => apply_unset_policy(shell, &args[0])?,
+        Command::UnsetPrefixList => apply_unset_prefix_list(shell, &args[0])?,
+        Command::UnsetPrefixListEntry => apply_unset_prefix_list_entry(shell, &args[0], &args[1])?,
+        Command::UnsetBmpServer => apply_unset_bmp_server(shell, &args[0])?,
+        Command::UnsetBmpServerSetting(key) => {
+            apply_unset_bmp_server_setting(shell, key, &args[0])?
+        }
+        Command::UnsetRpkiCache => apply_unset_rpki_cache(shell, &args[0])?,
+        Command::UnsetRpkiCacheSetting(key) => {
+            apply_unset_rpki_cache_setting(shell, key, &args[0])?
+        }
+        Command::UnsetBgpLs => apply_unset_bgp_ls(shell)?,
+        Command::UnsetBgpLsSetting(key) => apply_unset_bgp_ls_setting(shell, key)?,
+        Command::UnsetTelemetry => apply_unset_telemetry(shell)?,
+        Command::UnsetTelemetryJson => apply_unset_telemetry_json(shell)?,
+        Command::UnsetTelemetryCloudwatchEmf => apply_unset_telemetry_cloudwatch_emf(shell)?,
+        Command::UnsetTelemetryPrometheus => apply_unset_telemetry_prometheus(shell)?,
+        Command::UnsetTelemetryPrometheusListen => apply_unset_telemetry_prometheus_listen(shell)?,
+        _ => return Err(format!("{:?} is not a config edit", cmd)),
     }
     Ok(())
 }
@@ -961,130 +1017,89 @@ fn flatten(root: &Root) -> Vec<String> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::path::PathBuf;
 
-    use rogg::conf::fs::lock_path_for;
-    use rogg::conf::testutil::TempDir;
-
-    fn test_shell(config_path: PathBuf) -> Shell {
-        Shell::new(HashMap::new(), None, config_path)
+    fn test_shell() -> Shell {
+        Shell::new(HashMap::new(), None)
     }
 
-    fn enter(shell: &mut Shell) {
-        enter_configure(shell).expect("enter");
+    /// A shell in `(config-bgp)` with an empty candidate.
+    fn setup_bgp() -> Shell {
+        let mut shell = test_shell();
+        start_candidate(
+            &mut shell,
+            ConfigText {
+                version: "v1".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+        shell.enter_level(ShellLevel::Configure).unwrap();
+        shell.enter_level(ShellLevel::BgpService).unwrap();
         shell
-            .enter_level(ShellLevel::BgpService)
-            .expect("enter service bgp");
-    }
-
-    /// `(TempDir, Shell)` already in `Config(BgpService)`. The TempDir is
-    /// returned so the rogg.conf path stays alive for the test's lifetime.
-    fn setup_bgp() -> (TempDir, Shell) {
-        let dir = TempDir::new().unwrap();
-        let mut shell = test_shell(dir.path().join("rogg.conf"));
-        enter(&mut shell);
-        (dir, shell)
-    }
-
-    #[test]
-    fn test_configure_lifecycle() {
-        let dir = TempDir::new().unwrap();
-        let config_path = dir.path().join("rogg.conf");
-        let lock_path = lock_path_for(&config_path);
-        let mut shell = test_shell(config_path.clone());
-        let uuid = shell.session_uuid;
-
-        enter_configure(&mut shell).expect("enter");
-        assert_eq!(shell.levels.last(), Some(&ShellLevel::Configure));
-        assert!(shell.candidate.is_some());
-        assert!(shell.session_lock.is_some());
-        assert_eq!(
-            std::fs::read_to_string(&lock_path).unwrap(),
-            uuid.to_string()
-        );
-
-        // exit from (config): pop Configure → run cleanup, leave Root.
-        assert_eq!(shell.exit_level(), None);
-        assert_eq!(shell.levels.last(), Some(&ShellLevel::Root));
-        assert!(shell.candidate.is_none());
-        assert!(shell.session_lock.is_none());
-        assert!(!lock_path.exists());
-
-        enter_configure(&mut shell).expect("re-enter");
-        assert_eq!(
-            std::fs::read_to_string(&lock_path).unwrap(),
-            uuid.to_string()
-        );
-    }
-
-    #[test]
-    fn test_enter_fails_when_locked() {
-        let dir = TempDir::new().unwrap();
-        let config_path = dir.path().join("rogg.conf");
-        let _holder =
-            rogg::conf::fs::acquire_exclusive_lock(&config_path, uuid::Uuid::new_v4()).unwrap();
-
-        let mut shell = test_shell(config_path);
-        let err = enter_configure(&mut shell).expect_err("should fail when locked");
-        assert!(
-            err.contains("another configure session is active"),
-            "got: {}",
-            err
-        );
-        assert_eq!(shell.levels.last(), Some(&ShellLevel::Root));
     }
 
     #[test]
     fn test_exit_at_root_quits_shell() {
-        let dir = TempDir::new().unwrap();
-        let mut shell = test_shell(dir.path().join("rogg.conf"));
+        let mut shell = test_shell();
         // Stack starts at [Root]; exit pops Root and signals shell quit.
         assert_eq!(shell.exit_level(), Some(0));
     }
 
     #[test]
-    fn test_failed_enter_does_not_clobber_holders_uuid() {
-        let dir = TempDir::new().unwrap();
-        let config_path = dir.path().join("rogg.conf");
-        let lock_path = lock_path_for(&config_path);
-        let holder_uuid = uuid::Uuid::new_v4();
-        let _holder = rogg::conf::fs::acquire_exclusive_lock(&config_path, holder_uuid).unwrap();
-
-        let mut shell_b = test_shell(config_path);
-        enter_configure(&mut shell_b).expect_err("ggsh-B enter rejected");
-
-        let content = std::fs::read_to_string(&lock_path).unwrap();
-        assert_eq!(content, holder_uuid.to_string());
-    }
-
-    #[test]
     fn test_exit_from_bgp_service_keeps_candidate() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
         apply_set_top(&mut shell, TopKey::Asn, "65001").unwrap();
 
-        // Stack: [Root, Configure, BgpService]. Pop BgpService → Configure.
+        // Stack: [Root, Configure, BgpService]. Pop BgpService -> Configure.
         assert_eq!(shell.exit_level(), None);
         assert_eq!(shell.levels.last(), Some(&ShellLevel::Configure));
-        assert!(shell.candidate.is_some());
         let Service::Bgp(body) = &shell.candidate.as_ref().unwrap().services[0];
         assert!(body.settings.contains(&Setting::Asn(65001)));
+
+        // Pop Configure -> Root: the candidate and its edits are dropped.
+        assert_eq!(shell.exit_level(), None);
+        assert_eq!(shell.levels.last(), Some(&ShellLevel::Root));
+        assert!(shell.candidate.is_none());
+        assert!(shell.base_version.is_none());
     }
 
     #[test]
-    fn test_exit_from_configure_releases_lock() {
-        let dir = TempDir::new().unwrap();
-        let config_path = dir.path().join("rogg.conf");
-        let mut shell = test_shell(config_path.clone());
-        enter_configure(&mut shell).expect("enter");
-        // Stack: [Root, Configure]. Pop Configure → cleanup; Root remains.
-        assert_eq!(shell.exit_level(), None);
-        assert_eq!(shell.levels.last(), Some(&ShellLevel::Root));
-        assert!(!lock_path_for(&config_path).exists());
+    fn test_start_candidate_replays_edits() {
+        let mut shell = setup_bgp();
+        let edits = vec![
+            (Command::SetTop(TopKey::Asn), vec!["65001".to_string()]),
+            (
+                Command::SetPeer(PeerKey::RemoteAs),
+                vec!["10.0.0.1".to_string(), "65002".to_string()],
+            ),
+        ];
+        // A fresh config with a peer someone else added.
+        start_candidate(
+            &mut shell,
+            ConfigText {
+                version: "v2".into(),
+                text: "service bgp {\n  asn 1\n  router-id 1.1.1.1\n  peer 10.0.0.9 {\n    remote-as 9\n  }\n}\n".into(),
+            },
+        )
+        .unwrap();
+        for (cmd, args) in &edits {
+            apply_edit(&mut shell, *cmd, args).unwrap();
+        }
+        assert_eq!(shell.base_version.as_deref(), Some("v2"));
+        let text = shell.candidate.as_ref().unwrap().to_string();
+        for want in [
+            "asn 65001",
+            "peer 10.0.0.9",
+            "peer 10.0.0.1",
+            "remote-as 65002",
+        ] {
+            assert!(text.contains(want), "{} missing from:\n{}", want, text);
+        }
     }
 
     #[test]
     fn test_apply_set_top() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_top(&mut shell, TopKey::Asn, "65001").unwrap();
         apply_set_top(&mut shell, TopKey::RouterId, "1.2.3.4").unwrap();
@@ -1100,7 +1115,7 @@ mod tests {
 
     #[test]
     fn test_apply_set_top_replaces() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_top(&mut shell, TopKey::Asn, "65001").unwrap();
         apply_set_top(&mut shell, TopKey::Asn, "65002").unwrap();
@@ -1117,7 +1132,7 @@ mod tests {
 
     #[test]
     fn test_apply_set_top_originate_appends_dedups() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_top_originate(&mut shell, "10.0.0.0/24", "192.168.1.1").unwrap();
         apply_set_top_originate(&mut shell, "10.0.1.0/24", "192.168.1.1").unwrap();
@@ -1144,7 +1159,7 @@ mod tests {
 
     #[test]
     fn test_apply_set_peer_creates_block() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_peer(&mut shell, PeerKey::RemoteAs, "10.0.0.1", "65001").unwrap();
         apply_set_peer(&mut shell, PeerKey::Interface, "10.0.0.1", "eth0").unwrap();
@@ -1159,7 +1174,7 @@ mod tests {
 
     #[test]
     fn test_apply_set_peer_replaces_setting() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_peer(&mut shell, PeerKey::RemoteAs, "10.0.0.1", "65001").unwrap();
         apply_set_peer(&mut shell, PeerKey::RemoteAs, "10.0.0.1", "65002").unwrap();
@@ -1177,7 +1192,7 @@ mod tests {
 
     #[test]
     fn test_apply_set_peer_family_directive() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_peer_family(
             &mut shell,
@@ -1202,7 +1217,7 @@ mod tests {
 
     #[test]
     fn test_apply_set_policy_match_then_default() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_policy_match(&mut shell, "mine-only", "my-prefixes", "accept").unwrap();
         apply_set_policy_default(&mut shell, "mine-only", "reject").unwrap();
@@ -1225,7 +1240,7 @@ mod tests {
 
     #[test]
     fn test_apply_set_prefix_list_appends_dedups() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_prefix_list_entry(&mut shell, "p", "10.0.0.0/24").unwrap();
         apply_set_prefix_list_entry(&mut shell, "p", "10.0.1.0/24").unwrap();
@@ -1242,7 +1257,7 @@ mod tests {
 
     #[test]
     fn test_apply_set_bmp_server() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_bmp_server(
             &mut shell,
@@ -1259,7 +1274,7 @@ mod tests {
 
     #[test]
     fn test_apply_set_rpki_cache_partial_update() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_rpki_cache(&mut shell, RpkiCacheKey::Preference, "127.0.0.1:323", "1").unwrap();
         apply_set_rpki_cache(&mut shell, RpkiCacheKey::Transport, "127.0.0.1:323", "ssh").unwrap();
@@ -1281,7 +1296,7 @@ mod tests {
 
     #[test]
     fn test_apply_set_bgp_ls() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_bgp_ls(&mut shell, BgpLsKey::InstanceId, "99").unwrap();
 
@@ -1291,7 +1306,7 @@ mod tests {
 
     #[test]
     fn test_apply_set_telemetry() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_telemetry_json(&mut shell).unwrap();
         apply_set_telemetry_prometheus(&mut shell).unwrap();
@@ -1327,7 +1342,7 @@ mod tests {
 
     #[test]
     fn test_apply_set_telemetry_prometheus_listen() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_telemetry_prometheus_listen(&mut shell, "0.0.0.0:9273").unwrap();
         assert_eq!(
@@ -1348,7 +1363,7 @@ mod tests {
 
     #[test]
     fn test_apply_unset_telemetry() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_telemetry_json(&mut shell).unwrap();
         apply_set_telemetry_prometheus(&mut shell).unwrap();
@@ -1374,7 +1389,7 @@ mod tests {
 
     #[test]
     fn test_flatten_telemetry() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_telemetry_json(&mut shell).unwrap();
         apply_set_telemetry_prometheus(&mut shell).unwrap();
@@ -1396,7 +1411,7 @@ mod tests {
 
     #[test]
     fn test_apply_unset_top() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
         apply_set_top(&mut shell, TopKey::Asn, "65001").unwrap();
 
         apply_unset_top(&mut shell, TopKey::Asn).unwrap();
@@ -1409,7 +1424,7 @@ mod tests {
 
     #[test]
     fn test_apply_unset_peer_removes_block() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
         apply_set_peer(&mut shell, PeerKey::RemoteAs, "10.0.0.1", "65001").unwrap();
 
         apply_unset_peer(&mut shell, "10.0.0.1").unwrap();
@@ -1422,7 +1437,7 @@ mod tests {
 
     #[test]
     fn test_apply_unset_peer_setting() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
         apply_set_peer(&mut shell, PeerKey::RemoteAs, "10.0.0.1", "65001").unwrap();
         apply_set_peer(&mut shell, PeerKey::Interface, "10.0.0.1", "eth0").unwrap();
 
@@ -1438,7 +1453,7 @@ mod tests {
 
     #[test]
     fn test_apply_unset_policy() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
         apply_set_policy_default(&mut shell, "p", "reject").unwrap();
         apply_unset_policy(&mut shell, "p").unwrap();
 
@@ -1448,7 +1463,7 @@ mod tests {
 
     #[test]
     fn test_apply_unset_prefix_list_entry() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
         apply_set_prefix_list_entry(&mut shell, "p", "10.0.0.0/24").unwrap();
         apply_set_prefix_list_entry(&mut shell, "p", "10.0.1.0/24").unwrap();
 
@@ -1464,7 +1479,7 @@ mod tests {
 
     #[test]
     fn test_apply_unset_rpki_cache_setting() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
         apply_set_rpki_cache(&mut shell, RpkiCacheKey::Preference, "127.0.0.1:323", "1").unwrap();
         apply_set_rpki_cache(&mut shell, RpkiCacheKey::Transport, "127.0.0.1:323", "tcp").unwrap();
 
@@ -1477,7 +1492,7 @@ mod tests {
 
     #[test]
     fn test_apply_unset_bgp_ls() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
         apply_set_bgp_ls(&mut shell, BgpLsKey::InstanceId, "5").unwrap();
 
         apply_unset_bgp_ls(&mut shell).unwrap();
@@ -1487,7 +1502,7 @@ mod tests {
 
     #[test]
     fn test_apply_unset_not_found_errors() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         for err in [
             apply_unset_top(&mut shell, TopKey::Asn),
@@ -1504,7 +1519,7 @@ mod tests {
 
     #[test]
     fn test_flatten_sorted_deterministic() {
-        let (_dir, mut shell) = setup_bgp();
+        let mut shell = setup_bgp();
 
         apply_set_top(&mut shell, TopKey::Asn, "65001").unwrap();
         apply_set_peer(&mut shell, PeerKey::RemoteAs, "10.0.0.1", "65002").unwrap();

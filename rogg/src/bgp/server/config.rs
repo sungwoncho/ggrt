@@ -18,14 +18,13 @@
 
 use super::prometheus::PrometheusChange;
 use super::Error;
-use super::{parse_prefix_and_nexthop, rpki_cache_to_transport, BgpServer};
+use super::{parse_prefix_and_nexthop, rpki_cache_to_transport, BgpServer, SERVICE_KIND};
 use crate::bgp::log::{error, info};
 use crate::bgp::metrics;
 use crate::bgp::policy::PolicyContext;
 use crate::bgp::rib::{RouteDelta, RoutePath};
 use crate::conf::bgp::{BgpConfig, TelemetrySink};
-use crate::conf::fs::persist_service_config;
-use crate::conf::language::Service;
+use crate::conf::fs::write_service_block;
 use crate::telemetry::{EmfSink, JsonSink, Sink, Unit};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -37,9 +36,11 @@ pub(crate) struct CheckedConfig {
     policy_ctx: PolicyContext,
 }
 
-/// A checked config and the sockets it needs, bound before the write.
+/// A checked config, its text as written, and the sockets it needs,
+/// bound before the write.
 struct PreparedConfig {
     checked: CheckedConfig,
+    text: String,
     prometheus: PrometheusChange,
 }
 
@@ -88,9 +89,11 @@ async fn check_and_write(
         .bind_prometheus(&checked.config)
         .await
         .map_err(Error::InvalidArgument)?;
-    write_config(server, &checked.config)?;
+    let text = checked.config.to_conf_str();
+    write_config(server, &text)?;
     Ok(PreparedConfig {
         checked,
+        text,
         prometheus,
     })
 }
@@ -148,13 +151,13 @@ fn check_addresses(config: &BgpConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Write `config` to `rogg.conf`. No-op without a config file.
-fn write_config(server: &BgpServer, config: &BgpConfig) -> Result<(), Error> {
+/// Write the `service bgp` block `text` to `rogg.conf`. No-op without a
+/// config file.
+fn write_config(server: &BgpServer, text: &str) -> Result<(), Error> {
     let Some(path) = &server.config_path else {
         return Ok(());
     };
-    let service = Service::Bgp(config.to_bgp_service_body());
-    persist_service_config(path, service).map_err(|e| {
+    write_service_block(path, SERVICE_KIND, text).map_err(|e| {
         error!(error = %e, "failed to write rogg.conf");
         Error::Internal(format!("failed to write rogg.conf: {}", e))
     })
@@ -164,8 +167,10 @@ fn write_config(server: &BgpServer, config: &BgpConfig) -> Result<(), Error> {
 async fn apply_config(server: &mut BgpServer, prepared: PreparedConfig, bind_addr: SocketAddr) {
     let PreparedConfig {
         checked: CheckedConfig { config, policy_ctx },
+        text,
         prometheus,
     } = prepared;
+    server.config_text = text;
     let old_config = server.config.clone();
     server.policy_ctx = policy_ctx;
     let changed_peers = server.reconfigure_peers(&config, bind_addr).await;

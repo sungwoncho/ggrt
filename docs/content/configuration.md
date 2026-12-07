@@ -11,15 +11,16 @@ rogg uses a custom configuration language stored in `rogg.conf`. The default pat
 rogg-bgpd --config /path/to/rogg.conf
 ```
 
-The daemon rewrites the file on every config change: a `ggsh` [configure mode](cli-reference.md#configure-mode) commit, and gRPC calls that change config such as `AddPeer`, `DisablePeer` or `AddPolicy`. Each write rotates the previous version into a numbered snapshot (`rogg.1.conf`, `rogg.2.conf`, ...) up to ten generations.
+The daemon rewrites the file on every config change: a `ggsh` [configure mode](cli-reference.md#configure-mode) commit, and gRPC calls that change config such as `AddPeer`, `DisablePeer` or `AddPolicy`. Each write keeps the file it replaced as `rogg.conf.prev`.
+
+All daemons share one `rogg.conf`, one `service` block each. A daemon rewrites only its own block and leaves the rest of the file as it is. Edit the file by hand only while the daemon is stopped: the next config change overwrites the block.
 
 ## Files and Paths
 
 | Path | Purpose |
 |---|---|
-| `/etc/rogg/rogg.conf` | Daemon configuration. Override with `rogg-bgpd --config <path>` and `ggsh --config <path>`. |
-| `/etc/rogg/rogg.<N>.conf` | Snapshots rotated on commit, up to `.10`. |
-| `/etc/rogg/rogg.conf.lock` | Sibling lock file. ggsh holds an exclusive flock for the duration of a configure session; concurrent sessions and imperative gRPC writes are refused. |
+| `/etc/rogg/rogg.conf` | Daemon configuration. Override with `rogg-bgpd --config <path>`. |
+| `/etc/rogg/rogg.conf.prev` | The file as it was before the last write. |
 | `/run/rogg/rogg-bgpd.json` | Daemon discovery file. Written by `rogg-bgpd` after listeners bind; read by `ggsh` so the client can find the gRPC endpoint without flags. Override with `rogg-bgpd --runtime-dir <dir>` and `ggsh --runtime-dir <dir>`. |
 | `${XDG_STATE_HOME:-$HOME/.local/state}/rogg/ggsh_history` | Per-user `ggsh` command history. |
 
@@ -213,10 +214,6 @@ formats and the full metric reference.
 ## Policy and Sets
 
 See [Policy](policy.md) for `policy`, `prefix-list`, `neighbor-set`, `as-path-set`, `community-set`, `ext-community-set`, and `large-community-set` blocks.
-
-## Snapshots
-
-Each commit through `ggsh` rotates the previous `rogg.conf` into `rogg.1.conf`, the prior `.1` into `.2`, and so on up to `.10`. List them with `ggsh show config history`.
 
 ## Complete Example
 

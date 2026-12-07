@@ -46,9 +46,10 @@ The handle covers what `ggsh` and the gRPC API do:
 - Policy: `add_defined_set`, `add_policy`, `set_policy_assignment`.
 - RPKI: `add_rpki_cache`, `rpki_validation`.
 - BMP: `add_bmp_server`.
-- `server_info`, `running_config`.
+- `server_info`.
+- Config: `config` returns the running config text and its version, `apply_config` replaces it.
 
-A server started from code has no config file: config changes apply in memory only, and `rollback_config` returns `Error::NoConfigFile`. With a config file (`BgpServer::new`), every call that changes config, such as `add_peer` or `add_policy`, saves it to `rogg.conf`.
+A server started from code has no config file: config changes apply in memory only. With a config file (`BgpServer::new`), every call that changes config, such as `add_peer` or `add_policy`, saves the `service bgp` block to `rogg.conf`.
 
 ## Metrics
 

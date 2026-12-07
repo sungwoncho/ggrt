@@ -186,7 +186,7 @@ async fn test_prometheus_reconfigure() {
     let mut new_config = server.read_conf();
     new_config.telemetry = Some(prometheus_telemetry(port_b));
     server
-        .commit_config(new_config.to_conf_str())
+        .apply_config(new_config.to_conf_str())
         .await
         .expect("commit listen change");
     assert_metric(&server, "ConfigReloadSuccessCount", &[], &[]).await;
@@ -203,7 +203,7 @@ async fn test_prometheus_reconfigure() {
     let mut new_config = server.read_conf();
     new_config.telemetry = None;
     server
-        .commit_config(new_config.to_conf_str())
+        .apply_config(new_config.to_conf_str())
         .await
         .expect("commit telemetry removal");
 
@@ -223,7 +223,7 @@ async fn test_prometheus_bind_failure_rejects_commit() {
 
     let mut new_config = server.read_conf();
     new_config.telemetry = Some(prometheus_telemetry(port));
-    let result = server.commit_config(new_config.to_conf_str()).await;
+    let result = server.apply_config(new_config.to_conf_str()).await;
     assert!(result.is_err(), "commit must fail when the bind fails");
     assert!(server.read_conf().telemetry.is_none());
 }

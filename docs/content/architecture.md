@@ -290,7 +290,7 @@ Use cases this has to serve, most need only one part:
 servers in-process the same way. The engine embeds. What's missing is an API:
 
 - `BgpServer::from_config` builds a server from a `BgpConfig` value with no
-  file: config changes apply in memory only, rollback fails. `BgpServer::new`
+  file: config changes apply in memory only. `BgpServer::new`
   reads `rogg.conf` and saves every config change to it. (Step 1, done.)
 - `rogg::bgp::Server::start(config)` (or `BgpServer::start`) binds, spawns the
   server on the caller's runtime and returns a handle. `Server::shutdown`,
@@ -354,7 +354,7 @@ servers in-process the same way. The engine embeds. What's missing is an API:
   way: protocols register sessions through a client and get up/down events.
 - **Config.** Each part starts from its typed config (`BgpConfig`, ...)
   built in code. The config path is optional. Without one, config changes
-  stay in memory and rollback returns an error.
+  stay in memory.
 - **Shared modules.** Types every protocol needs (`IpNetwork`, next hop,
   route source, admin distance, AFI) live in shared modules of `rogg`, such
   as `rogg::net`, not in `rogg::bgp`. `rogg::conf`, `rogg::telemetry` and
