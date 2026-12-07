@@ -1380,6 +1380,67 @@ async fn test_tcp_md5_mismatching_keys() {
     std::fs::remove_file(&key_b).ok();
 }
 
+// A key rotated inside md5-key-file must reach the listener, so a passive peer
+// accepts the next session signed with the new key.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_tcp_md5_key_file_rotation_passive() {
+    let key_a = write_key_file("rotate-a", b"old-key");
+    let key_b = write_key_file("rotate-b", b"old-key");
+
+    let server1 = start_test_server(test_config(65001, 1)).await;
+    let server2 = start_test_server(test_config(65002, 2)).await;
+
+    server1
+        .add_peer_with_config(
+            &server2,
+            SessionConfig {
+                md5_key_file: Some(key_a.clone()),
+                passive_mode: Some(true),
+                idle_hold_time_secs: Some(0),
+                ..Default::default()
+            },
+        )
+        .await;
+    server2
+        .add_peer_with_config(
+            &server1,
+            SessionConfig {
+                md5_key_file: Some(key_b.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+    poll_peers(&server1, vec![server2.to_peer(BgpState::Established)]).await;
+
+    std::fs::write(&key_a, b"new-key").unwrap();
+    std::fs::write(&key_b, b"new-key").unwrap();
+
+    let server1_addr = server1.address.to_string();
+    server2
+        .client
+        .disable_peer(server1_addr.clone())
+        .await
+        .unwrap();
+    poll_until(
+        || async {
+            server1.client.get_peers().await.is_ok_and(|peers| {
+                peers
+                    .iter()
+                    .all(|p| p.state != BgpState::Established as i32)
+            })
+        },
+        "server1 should drop the session",
+    )
+    .await;
+    server2.client.enable_peer(server1_addr).await.unwrap();
+
+    poll_peers(&server1, vec![server2.to_peer(BgpState::Established)]).await;
+
+    std::fs::remove_file(&key_a).ok();
+    std::fs::remove_file(&key_b).ok();
+}
+
 /// Build raw MP_REACH_NLRI attribute with 32-byte IPv6 next-hop (global + link-local).
 fn attr_mp_reach_ipv6_with_link_local(
     global: Ipv6Addr,

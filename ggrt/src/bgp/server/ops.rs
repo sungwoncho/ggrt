@@ -287,6 +287,13 @@ impl BgpServer {
         }
         info!(%peer_ip, ?state, "peer state changed");
 
+        // Waiting for a connection again: pick up a key rotated in md5-key-file.
+        if matches!(state, BgpState::Connect | BgpState::Active) {
+            if let Some(config) = self.config.find_peer(peer_ip) {
+                self.apply_listener_md5(peer_ip, config);
+            }
+        }
+
         // When peer becomes Established, send BMP PeerUp and propagate all routes
         if state == BgpState::Established {
             self.handle_peer_established(peer_ip).await;

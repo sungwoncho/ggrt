@@ -759,6 +759,17 @@ impl BgpServer {
         }
     }
 
+    /// Set the peer's TCP MD5 key on the listener, re-reading md5-key-file so
+    /// a key rotated in place applies to the next inbound session.
+    pub(crate) fn apply_listener_md5(&self, peer_ip: IpAddr, config: &PeerConfig) {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if let (Some(fd), Some(key)) = (self.listener_fd, config.read_md5_key()) {
+            if let Err(e) = apply_tcp_md5(fd, peer_ip, &key) {
+                error!(peer = %peer_ip, error = %e, "failed to set TCP MD5 on listener");
+            }
+        }
+    }
+
     /// Run the server until the future is dropped. `ggbgpd` and tests use
     /// this; library code should use `start`.
     pub async fn run(mut self) -> Result<(), Error> {
@@ -1355,12 +1366,7 @@ impl BgpServer {
         self.peers
             .insert(peer_ip, PeerInfo::new(config.admin_down, peer_tx.clone()));
 
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if let (Some(fd), Some(key)) = (self.listener_fd, config.read_md5_key()) {
-            if let Err(e) = apply_tcp_md5(fd, peer_ip, &key) {
-                error!(peer = %peer_ip, error = %e, "failed to set TCP MD5 on listener for new peer");
-            }
-        }
+        self.apply_listener_md5(peer_ip, &config);
 
         if !config.admin_down {
             if config.passive_mode {
