@@ -63,6 +63,9 @@ pub struct Shell {
     /// Version of the config the candidate started from. Commit fails if
     /// the daemon's config changed since.
     pub base_version: Option<String>,
+    /// The config text the candidate started from. Commit keeps its `#`
+    /// comments, which the candidate's parse drops.
+    pub base_text: String,
     /// The set/unset commands typed in this configure session, replayed on
     /// a fresh config when a commit hits a conflict.
     pub edits: Vec<(Command, Vec<String>)>,
@@ -80,6 +83,7 @@ impl Shell {
             levels: vec![ShellLevel::Root],
             candidate: None,
             base_version: None,
+            base_text: String::new(),
             edits: Vec::new(),
         }
     }
@@ -123,6 +127,7 @@ impl Shell {
     pub(crate) fn exit_configure_mode(&mut self) {
         self.candidate = None;
         self.base_version = None;
+        self.base_text.clear();
         self.edits.clear();
     }
 

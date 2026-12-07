@@ -322,12 +322,14 @@ async fn imperative_call_saves() {
 }
 
 /// The daemon rewrites only its own block: comments and other daemons'
-/// blocks stay byte for byte.
+/// blocks stay byte for byte. Comments inside its block are kept by single
+/// calls and by ggsh commits.
 #[tokio::test]
 async fn config_write_keeps_other_blocks() {
     let head = "# shared by all daemons\nservice ospf {\n  area 0 { } # backbone\n}\n\n";
     let tail = "\n# end\n";
-    let rogg = Rogg::new(&format!("{}{}{}", head, SEED_EMPTY, tail)).await;
+    let bgp = SEED_EMPTY.replace("  asn 65000\n", "  # our AS\n  asn 65000 # public\n");
+    let rogg = Rogg::new(&format!("{}{}{}", head, bgp, tail)).await;
 
     rogg.client
         .add_peer(
@@ -340,10 +342,24 @@ async fn config_write_keeps_other_blocks() {
         .await
         .expect("add_peer");
 
+    rogg.ggsh(
+        "configure
+service bgp
+peer 192.0.2.81 remote-as 65081
+commit
+",
+    );
+
     let text = std::fs::read_to_string(rogg.config_path()).unwrap();
     assert!(text.starts_with(head), "{}", text);
     assert!(text.ends_with(tail), "{}", text);
+    assert!(
+        text.contains("  # our AS\n  asn 65000 # public\n"),
+        "{}",
+        text
+    );
     assert!(text.contains("192.0.2.80"), "{}", text);
+    assert!(text.contains("192.0.2.81"), "{}", text);
 }
 
 /// ApplyConfig with a stale base version is rejected and changes nothing.

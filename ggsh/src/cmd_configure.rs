@@ -18,6 +18,7 @@ use std::str::FromStr;
 
 use rogg::bgp::ConfigText;
 use rogg::conf::bgp::{Afi, Safi, TransportType};
+use rogg::conf::comments::carry_comments;
 use rogg::conf::language::{parse, Root, Service};
 use rogg::conf::language_bgp::{
     BgpLsBlock, BgpLsKey, BgpServiceBody, BmpServerBlock, BmpServerKey, CloudwatchEmfBlock,
@@ -43,6 +44,7 @@ pub async fn enter_configure(shell: &mut Shell) -> Result<(), String> {
 pub fn start_candidate(shell: &mut Shell, config: ConfigText) -> Result<(), String> {
     shell.candidate = Some(parse_config(&config.text)?);
     shell.base_version = Some(config.version);
+    shell.base_text = config.text;
     shell.edits.clear();
     Ok(())
 }
@@ -77,6 +79,7 @@ pub async fn commit_configure(shell: &mut Shell) -> Result<(), String> {
         .as_ref()
         .ok_or_else(|| "no candidate config".to_string())?
         .to_string();
+    let text = carry_comments(&shell.base_text, &text);
     let base_version = shell.base_version.clone();
 
     let result = {
@@ -129,7 +132,10 @@ pub fn show_candidate(shell: &mut Shell) -> Result<(), String> {
         .candidate
         .as_ref()
         .ok_or_else(|| "no candidate config".to_string())?;
-    print!("{}", candidate);
+    print!(
+        "{}",
+        carry_comments(&shell.base_text, &candidate.to_string())
+    );
     Ok(())
 }
 

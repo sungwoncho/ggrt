@@ -415,7 +415,7 @@ impl BgpServer {
         }
         let new_config = BgpConfig::from_conf_str(&text)
             .map_err(|e| Error::InvalidArgument(format!("failed to parse config: {}", e)))?;
-        commit_config(self, new_config, bind_addr).await?;
+        commit_config(self, new_config, &text, bind_addr).await?;
         Ok(config_version(&self.config_text))
     }
 

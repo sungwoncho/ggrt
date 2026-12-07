@@ -1595,6 +1595,22 @@ async fn test_config_write_keeps_prev() {
     assert_eq!(server.read_conf().bmp_servers.len(), 2);
 }
 
+/// Comments in an applied config are kept, and so are they when a single
+/// call rewrites the config.
+#[tokio::test]
+async fn test_config_keeps_comments() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    let text = server.client.get_config().await.unwrap().text;
+    let commented = text.replacen("  asn ", "  # our AS\n  asn ", 1);
+    server.apply_config(commented).await.unwrap();
+
+    commit_once(&server, 11250).await;
+    let saved = fs::read_to_string(server.config_path()).unwrap();
+    assert!(saved.contains("  # our AS\n  asn 65001\n"), "{}", saved);
+    assert_eq!(server.client.get_config().await.unwrap().text, saved);
+    assert_eq!(server.read_conf().bmp_servers.len(), 1);
+}
+
 /// ApplyConfig with a base version applies only if the config is still at
 /// that version. Any change, imperative calls included, makes a new one.
 #[tokio::test]

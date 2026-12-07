@@ -24,6 +24,7 @@ use crate::bgp::metrics;
 use crate::bgp::policy::PolicyContext;
 use crate::bgp::rib::{RouteDelta, RoutePath};
 use crate::conf::bgp::{BgpConfig, TelemetrySink};
+use crate::conf::comments::carry_comments;
 use crate::conf::fs::write_service_block;
 use crate::telemetry::{EmfSink, JsonSink, Sink, Unit};
 use std::net::{IpAddr, SocketAddr};
@@ -44,14 +45,16 @@ struct PreparedConfig {
     prometheus: PrometheusChange,
 }
 
-/// Commit a whole config: `change_config` plus reload metrics.
+/// Commit a whole config parsed from `text`, plus reload metrics. The
+/// comments in `text` are kept.
 pub(crate) async fn commit_config(
     server: &mut BgpServer,
     new_config: BgpConfig,
+    text: &str,
     bind_addr: SocketAddr,
 ) -> Result<(), Error> {
     let start = Instant::now();
-    let result = change_config(server, new_config, bind_addr).await;
+    let result = check_write_apply(server, new_config, text, bind_addr).await;
     let name = if result.is_ok() {
         metrics::CONFIG_RELOAD_SUCCESS_COUNT
     } else {
@@ -68,14 +71,27 @@ pub(crate) async fn commit_config(
     result
 }
 
-/// Check, write, apply. Every config change goes through here. A failed
-/// check or write changes nothing.
+/// Change the config with a single call. The comments of the running
+/// config are kept.
 pub(crate) async fn change_config(
     server: &mut BgpServer,
     new_config: BgpConfig,
     bind_addr: SocketAddr,
 ) -> Result<(), Error> {
-    let prepared = check_and_write(server, new_config).await?;
+    let comments_from = server.config_text.clone();
+    check_write_apply(server, new_config, &comments_from, bind_addr).await
+}
+
+/// Check, write, apply. Every config change goes through here. A failed
+/// check or write changes nothing. `comments_from` is the text whose `#`
+/// comments the written text keeps.
+async fn check_write_apply(
+    server: &mut BgpServer,
+    new_config: BgpConfig,
+    comments_from: &str,
+    bind_addr: SocketAddr,
+) -> Result<(), Error> {
+    let prepared = check_and_write(server, new_config, comments_from).await?;
     apply_config(server, prepared, bind_addr).await;
     Ok(())
 }
@@ -83,13 +99,14 @@ pub(crate) async fn change_config(
 async fn check_and_write(
     server: &BgpServer,
     new_config: BgpConfig,
+    comments_from: &str,
 ) -> Result<PreparedConfig, Error> {
     let checked = check_config(&server.config, new_config)?;
     let prometheus = server
         .bind_prometheus(&checked.config)
         .await
         .map_err(Error::InvalidArgument)?;
-    let text = checked.config.to_conf_str();
+    let text = carry_comments(comments_from, &checked.config.to_conf_str());
     write_config(server, &text)?;
     Ok(PreparedConfig {
         checked,
