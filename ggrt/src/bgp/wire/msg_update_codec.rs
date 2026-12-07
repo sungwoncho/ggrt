@@ -473,12 +473,20 @@ fn is_confed_segment(segment_type: AsPathSegmentType) -> bool {
     )
 }
 
-/// Count non-confederation ASNs in an AS path
+/// Path length of a segment per RFC 4271 Section 9.1.2.2: an AS_SET counts as one
+fn segment_length(segment: &AsPathSegment) -> usize {
+    match segment.segment_type {
+        AsPathSegmentType::AsSet => 1,
+        _ => segment.asn_list.len(),
+    }
+}
+
+/// Count non-confederation ASNs in an AS path, an AS_SET counting as one
 fn count_non_confed_asns(path: &AsPath) -> usize {
     path.segments
         .iter()
         .filter(|seg| !is_confed_segment(seg.segment_type))
-        .map(|seg| seg.asn_list.len())
+        .map(segment_length)
         .sum()
 }
 
@@ -512,6 +520,11 @@ pub fn merge_as_paths(as_path: &AsPath, as4_path: &AsPath) -> AsPath {
                 break;
             }
         } else if prepended < prepend_count {
+            if segment.segment_type == AsPathSegmentType::AsSet {
+                result_segments.push(segment.clone());
+                prepended += 1;
+                continue;
+            }
             let take_count = (prepend_count - prepended).min(segment.asn_list.len());
             if take_count > 0 {
                 result_segments.push(AsPathSegment {
@@ -3117,7 +3130,7 @@ mod tests {
 
     #[test]
     fn test_merge_as_paths() {
-        use AsPathSegmentType::{AsConfedSequence, AsSequence};
+        use AsPathSegmentType::{AsConfedSequence, AsSequence, AsSet};
 
         struct TestCase {
             name: &'static str,
@@ -3184,6 +3197,22 @@ mod tests {
                 expected: vec![(AsSequence, vec![100]), (AsSequence, vec![200, 300])],
             },
             TestCase {
+                name: "as_set counts as one",
+                as_path: vec![(AsSequence, vec![100, 23456]), (AsSet, vec![23456])],
+                as4_path: vec![(AsSequence, vec![200]), (AsSet, vec![300, 400])],
+                expected: vec![
+                    (AsSequence, vec![100]),
+                    (AsSequence, vec![200]),
+                    (AsSet, vec![300, 400]),
+                ],
+            },
+            TestCase {
+                name: "as_set prepended whole",
+                as_path: vec![(AsSet, vec![100, 23456]), (AsSequence, vec![23456])],
+                as4_path: vec![(AsSequence, vec![200])],
+                expected: vec![(AsSet, vec![100, 23456]), (AsSequence, vec![200])],
+            },
+            TestCase {
                 name: "as4_path with confed segments filtered",
                 as_path: vec![(AsSequence, vec![100, 200])],
                 as4_path: vec![(AsConfedSequence, vec![50]), (AsSequence, vec![200])],
@@ -3232,9 +3261,10 @@ mod tests {
             (AsPathSegmentType::AsSequence, vec![100, 200]),
             (AsPathSegmentType::AsConfedSet, vec![70]),
             (AsPathSegmentType::AsSequence, vec![300]),
+            (AsPathSegmentType::AsSet, vec![400, 500]),
         ]);
 
-        assert_eq!(count_non_confed_asns(&path), 3); // 100, 200, 300
+        assert_eq!(count_non_confed_asns(&path), 4); // 100, 200, 300, {400, 500}
     }
 
     #[test]

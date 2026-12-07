@@ -44,6 +44,7 @@ use ggrt::bgp::grpc::proto::{
 use ggrt::bgp::wire::community;
 use ggrt::bgp::wire::ext_community::*;
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
+use ggrt::bgp::wire::msg_update_types::AsPathSegmentType::{self, AsSequence, AsSet};
 use ggrt::bgp::wire::msg_update_types::LargeCommunity;
 use ggrt::bgp::wire::msg_update_types::AS_TRANS;
 use ggrt::conf::bgp::{Afi, AfiSafiConfig, Safi};
@@ -2110,6 +2111,123 @@ async fn test_four_octet_asn_malformed_as4_path() {
 
     // AS4_PATH: discarded (was malformed - longer than AS_PATH)
     assert!(update.as4_path().is_none());
+}
+
+/// RFC 6793 Section 4.2.3: AS_PATH and AS4_PATH lengths are compared with
+/// RFC 4271 Section 9.1.2.2 counting, so an AS_SET counts as one.
+#[tokio::test]
+async fn test_four_octet_asn_merge_as_set() {
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    for addr in ["127.0.0.1", "127.0.0.2"] {
+        add_passive_peer(&mut config, addr);
+    }
+    let server = start_test_server(config).await;
+    for addr in ["127.0.0.1", "127.0.0.2"] {
+        apply_permit_all(&server, addr).await;
+    }
+
+    let mut old_speaker =
+        FakePeer::connect_and_handshake(None, &server, 65002, Ipv4Addr::new(2, 2, 2, 2), None)
+            .await;
+    let mut new_speaker = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        4200000003,
+        Ipv4Addr::new(3, 3, 3, 3),
+        Some(vec![build_capability_4byte_asn(4200000003)]),
+    )
+    .await;
+
+    fn encode(segments: &[(AsPathSegmentType, Vec<u32>)], four_byte: bool) -> Vec<u8> {
+        let mut value = Vec::new();
+        for (segment_type, asns) in segments {
+            value.push(*segment_type as u8);
+            value.push(asns.len() as u8);
+            for asn in asns {
+                if four_byte {
+                    value.extend_from_slice(&asn.to_be_bytes());
+                } else {
+                    value.extend_from_slice(&(*asn as u16).to_be_bytes());
+                }
+            }
+        }
+        value
+    }
+
+    let trans = AS_TRANS as u32;
+    let big = [4200000001, 4200000002, 4200000003];
+    let tests = [
+        (
+            "smaller set in AS4_PATH",
+            vec![(AsSequence, vec![65002, trans]), (AsSet, vec![trans])],
+            vec![(AsSequence, vec![big[0]]), (AsSet, vec![big[1], big[2]])],
+            vec![
+                (AsSequence, vec![65001, 65002]),
+                (AsSequence, vec![big[0]]),
+                (AsSet, vec![big[1], big[2]]),
+            ],
+        ),
+        (
+            "set with more members than AS_PATH length",
+            vec![(AsSequence, vec![65002, trans]), (AsSet, vec![trans])],
+            vec![(AsSequence, vec![big[0]]), (AsSet, big.to_vec())],
+            vec![
+                (AsSequence, vec![65001, 65002]),
+                (AsSequence, vec![big[0]]),
+                (AsSet, big.to_vec()),
+            ],
+        ),
+        (
+            "prepend stops before the set",
+            vec![
+                (AsSequence, vec![65002, trans, trans]),
+                (AsSet, vec![trans]),
+            ],
+            vec![(AsSequence, vec![big[0]]), (AsSet, vec![big[1], big[2]])],
+            vec![
+                (AsSequence, vec![65001, 65002, trans]),
+                (AsSequence, vec![big[0]]),
+                (AsSet, vec![big[1], big[2]]),
+            ],
+        ),
+    ];
+
+    for (name, as_path, as4_path, expected) in tests {
+        let as_path_value = encode(&as_path, false);
+        let as4_path_value = encode(&as4_path, true);
+        old_speaker
+            .send_raw(&build_raw_update(
+                &[],
+                &[
+                    &attr_origin_igp(),
+                    &build_attr_bytes(
+                        attr_flags::TRANSITIVE,
+                        attr_type_code::AS_PATH,
+                        as_path_value.len() as u8,
+                        &as_path_value,
+                    ),
+                    &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+                    &build_attr_bytes(
+                        attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+                        attr_type_code::AS4_PATH,
+                        as4_path_value.len() as u8,
+                        &as4_path_value,
+                    ),
+                ],
+                &[24, 10, 0, 0],
+                None,
+            ))
+            .await;
+
+        let update = new_speaker.read_update().await;
+        let got: Vec<(AsPathSegmentType, Vec<u32>)> = update
+            .as_path()
+            .expect("UPDATE should have AS_PATH")
+            .into_iter()
+            .map(|seg| (seg.segment_type, seg.asn_list))
+            .collect();
+        assert_eq!(got, expected, "{name}");
+    }
 }
 
 /// RFC 6793: Test server ignores malformed AS4_AGGREGATOR (invalid length)
