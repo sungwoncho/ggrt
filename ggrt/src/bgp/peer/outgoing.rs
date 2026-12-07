@@ -676,6 +676,13 @@ fn compute_export_path(
     if !evaluate_export_policy(policies, route_key, &mut exported) {
         return None;
     }
+    // RFC 9494 Section 4.3: LLGR_STALE MUST NOT be removed when the route is
+    // further advertised, so restore it if export policy removed it.
+    if path.communities().contains(&community::LLGR_STALE)
+        && !exported.communities().contains(&community::LLGR_STALE)
+    {
+        exported.attrs_mut().communities.push(community::LLGR_STALE);
+    }
 
     Some(
         Path::new(build_export_attrs(&exported, ctx, route_key)?)
