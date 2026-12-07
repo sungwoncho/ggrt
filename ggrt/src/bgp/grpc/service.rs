@@ -261,6 +261,10 @@ fn parse_add_ip_route(
         _ => return Err("Invalid origin value".to_string()),
     };
 
+    // RFC 7606 Section 7.2: peers treat an empty segment as malformed.
+    if req.as_path.iter().any(|seg| seg.asns.is_empty()) {
+        return Err("Invalid AS_PATH: empty segment".to_string());
+    }
     let as_path: Vec<AsPathSegment> = req
         .as_path
         .iter()

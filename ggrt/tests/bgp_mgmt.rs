@@ -1264,6 +1264,64 @@ async fn test_add_route_with_invalid_prefix_length() {
     assert_eq!(routes.len(), 0);
 }
 
+#[tokio::test]
+async fn test_add_route_rejects_invalid_attrs() {
+    let server = start_test_server(test_config(65001, 1)).await;
+
+    let empty_seq = vec![AsPathSegment {
+        segment_type: AsPathSegmentType::AsSequence as i32,
+        asns: vec![],
+    }];
+    let cases = vec![
+        (
+            "empty AS_PATH segment",
+            "10.0.0.0/24",
+            "192.0.2.1",
+            empty_seq,
+        ),
+        (
+            "IPv4 multicast next hop",
+            "10.0.0.0/24",
+            "224.0.0.5",
+            vec![],
+        ),
+        (
+            "IPv4 broadcast next hop",
+            "10.0.0.0/24",
+            "255.255.255.255",
+            vec![],
+        ),
+        (
+            "IPv6 multicast next hop",
+            "2001:db8::/32",
+            "ff02::5",
+            vec![],
+        ),
+    ];
+    for (name, prefix, next_hop, as_path) in cases {
+        let result = server
+            .client
+            .add_route(AddRouteRequest {
+                route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
+                    prefix: prefix.to_string(),
+                    next_hop: next_hop.to_string(),
+                    origin: Origin::Igp as i32,
+                    as_path,
+                    ..Default::default()
+                }))),
+            })
+            .await;
+        assert!(result.is_err(), "{name}: should be rejected");
+    }
+
+    let routes = server
+        .client
+        .list_routes(ListRoutesRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(routes.len(), 0);
+}
+
 /// API reports configured peer ASN when session is down.
 #[tokio::test]
 async fn test_peer_asn_api_fallback() {
