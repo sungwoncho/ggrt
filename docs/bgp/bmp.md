@@ -35,5 +35,6 @@ We connect to the collector and send:
 
 A collector added while the daemon runs first gets Peer Up for every
 established peer, then each peer's current routes. Messages are batched
-(up to 100 messages or 100 ms). A lost collector is retried with backoff,
-up to 30 seconds.
+(up to 100 messages or 100 ms). Queued messages are sent before each
+Statistics Report, so a collector gets a peer's Peer Up before its
+statistics. A lost collector is retried with backoff, up to 30 seconds.
