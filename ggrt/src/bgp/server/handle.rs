@@ -297,9 +297,15 @@ impl Server {
             .await
     }
 
-    pub async fn add_defined_set(&self, set: DefinedSetConfig) -> Result<(), Error> {
-        self.call(|response| MgmtOp::AddDefinedSet { set, response })
-            .await
+    /// Add a defined set. With `replace`, an existing set of the same type
+    /// and name is replaced, and the policies that use it pick up the change.
+    pub async fn add_defined_set(&self, set: DefinedSetConfig, replace: bool) -> Result<(), Error> {
+        self.call(|response| MgmtOp::AddDefinedSet {
+            set,
+            replace,
+            response,
+        })
+        .await
     }
 
     pub async fn remove_defined_set(

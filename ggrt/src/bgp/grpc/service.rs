@@ -1226,15 +1226,16 @@ impl BgpService for BgpGrpcService {
         &self,
         request: Request<AddDefinedSetRequest>,
     ) -> Result<Response<AddDefinedSetResponse>, Status> {
-        let set_config = request
-            .into_inner()
+        let inner = request.into_inner();
+        let set_config = inner
             .set
             .ok_or_else(|| Status::invalid_argument("set config required"))?;
         let set = proto_to_defined_set_config(&set_config)
             .map_err(|e| Status::invalid_argument(format!("invalid set config: {}", e)))?;
-        let (success, message) = reply(self.server.add_defined_set(set).await, || {
-            "defined set added".to_string()
-        });
+        let (success, message) = reply(
+            self.server.add_defined_set(set, inner.replace).await,
+            || "defined set added".to_string(),
+        );
         Ok(Response::new(AddDefinedSetResponse { success, message }))
     }
 
