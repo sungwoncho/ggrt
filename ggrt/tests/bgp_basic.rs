@@ -1028,6 +1028,42 @@ async fn test_next_hop_self_cross_family() {
     .await;
 }
 
+/// RFC 4271 Section 5.1.3: an originated route is not sent to a peer whose
+/// address is its NEXT_HOP.
+#[tokio::test]
+async fn test_originated_next_hop_is_peer_not_sent() {
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    add_passive_peer(&mut config, "127.0.0.2");
+    let server = start_test_server(config).await;
+    let mut peer = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65001,
+        Ipv4Addr::new(2, 2, 2, 2),
+        None,
+    )
+    .await;
+
+    for (prefix, next_hop) in [("10.1.0.0/24", "127.0.0.2"), ("10.2.0.0/24", "192.168.1.1")] {
+        announce_route(
+            &server,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: next_hop.to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+
+    let update = peer.read_update().await;
+    assert_eq!(update.nlri_prefixes(), vec!["10.2.0.0/24".parse().unwrap()]);
+    assert_eq!(
+        update.next_hop(),
+        Some(NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)))
+    );
+}
+
 /// MP_REACH_NLRI for IPv4 Unicast with a 16-byte IPv6 next hop (RFC 8950).
 fn attr_mp_reach_ipv4_with_ipv6_next_hop(next_hop: Ipv6Addr, nlri: &[u8]) -> Vec<u8> {
     let mut value = Vec::new();
