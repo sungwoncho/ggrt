@@ -78,8 +78,11 @@ async fn apply_config(server: &mut BgpServer, new_config: BgpConfig) -> Result<(
         server.telemetry.set_sink(build_telemetry_sink(&new_config));
     }
 
+    // Runtime now runs new_config, so later commits must diff against it
+    // even if persisting fails.
+    server.config = new_config;
     if let Some(path) = &server.config_path {
-        let service = Service::Bgp(new_config.to_bgp_service_body());
+        let service = Service::Bgp(server.config.to_bgp_service_body());
         if let Err(e) = persist_service_config(path, service) {
             error!(error = %e, "failed to persist rogg.conf after in-memory commit");
             return Err(Error::Internal(format!(
@@ -88,8 +91,6 @@ async fn apply_config(server: &mut BgpServer, new_config: BgpConfig) -> Result<(
             )));
         }
     }
-
-    server.config = new_config;
     Ok(())
 }
 

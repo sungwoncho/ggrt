@@ -33,6 +33,7 @@ use rogg::bgp::{Error as ApiError, Table};
 use rogg::conf::bgp::{Afi, AfiSafiConfig, BgpConfig, PeerConfig as ConfPeerConfig, Safi};
 use rogg::conf::language_bgp::OriginateRoute;
 use rogg::telemetry::CaptureSink;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use tokio::net::TcpSocket;
@@ -2176,4 +2177,48 @@ async fn test_config_originate_route() {
         err.message()
     );
     poll_route_withdrawal(&[&server]).await;
+}
+
+/// A commit that applies but fails to persist must still become the base
+/// for the next commit, or later diffs miss changes.
+#[tokio::test]
+async fn test_commit_persist_failure_keeps_applied_config() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    let base = server.read_conf();
+    let commit = |originate: Vec<OriginateRoute>| {
+        let mut cfg = base.clone();
+        cfg.originate = originate;
+        server.commit_config(cfg.to_conf_str())
+    };
+    let with_route = || {
+        vec![OriginateRoute {
+            prefix: "10.99.0.0/24".to_string(),
+            nexthop: "192.168.1.1".to_string(),
+        }]
+    };
+    let route = expected_route(
+        "10.99.0.0/24",
+        PathParams {
+            next_hop: "192.168.1.1".to_string(),
+            peer_address: "127.0.0.1".to_string(),
+            local_pref: Some(100),
+            ..Default::default()
+        },
+    );
+
+    commit(with_route()).await.expect("commit 1");
+    poll_rib(&[(&server, vec![route.clone()])]).await;
+
+    // Snapshot rotation can't remove a directory, so every persist fails.
+    fs::create_dir(server.snapshot_path(SNAPSHOT_COUNT)).unwrap();
+
+    for (originate, expected) in [(vec![], vec![]), (with_route(), vec![route])] {
+        let err = commit(originate).await.expect_err("persist must fail");
+        assert!(
+            err.message().contains("failed to persist"),
+            "got: {}",
+            err.message()
+        );
+        poll_rib(&[(&server, expected)]).await;
+    }
 }
