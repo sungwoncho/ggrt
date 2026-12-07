@@ -27,6 +27,7 @@ use crate::bgp::rpki::manager::{RpkiCacheState, RpkiOp};
 use crate::bgp::rpki::vrp::{RpkiValidation, Vrp};
 use crate::bgp::table::{PathAttrs, Rib, Route, RouteKey, RoutePath};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
+use crate::bgp::wire::msg_update::UpdateMessage;
 use crate::conf::bgp::{
     bmp_block_from_config, rpki_block_from_config, ActionsConfig, BmpConfig, DefinedSetConfig,
     PeerConfig, RpkiCacheConfig, StatementConfig,
@@ -245,6 +246,22 @@ pub(super) fn send_initial_bmp_state(
                     peer_as: asn,
                     peer_bgp_id: bgp_id,
                     update,
+                }));
+            }
+
+            // RFC 7854 Section 5: End-of-RIB marks the end of the dump for
+            // each of the peer's address families.
+            let afi_safis = conn
+                .capabilities
+                .as_ref()
+                .map(|caps| caps.afi_safis())
+                .unwrap_or_else(|| vec![AfiSafi::new(Afi::Ipv4, Safi::Unicast)]);
+            for afi_safi in afi_safis {
+                let _ = task_tx.send(Arc::new(BmpOp::RouteMonitoring {
+                    peer_ip,
+                    peer_as: asn,
+                    peer_bgp_id: bgp_id,
+                    update: UpdateMessage::new_eor(afi_safi.afi, afi_safi.safi, format),
                 }));
             }
         }
