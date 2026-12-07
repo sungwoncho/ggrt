@@ -16,6 +16,7 @@
 //! check everything that can fail, write `rogg.conf`, then apply in memory.
 //! Disk primitives live in `crate::conf::fs`.
 
+use super::prometheus::PrometheusChange;
 use super::Error;
 use super::{parse_prefix_and_nexthop, rpki_cache_to_transport, BgpServer};
 use crate::bgp::log::{error, info};
@@ -36,6 +37,12 @@ pub(crate) struct CheckedConfig {
     policy_ctx: PolicyContext,
 }
 
+/// A checked config and the sockets it needs, bound before the write.
+struct PreparedConfig {
+    checked: CheckedConfig,
+    prometheus: PrometheusChange,
+}
+
 /// Check, write, apply. A failed check or write changes nothing.
 pub(crate) async fn commit_config(
     server: &mut BgpServer,
@@ -43,15 +50,15 @@ pub(crate) async fn commit_config(
     bind_addr: SocketAddr,
 ) -> Result<(), Error> {
     let start = Instant::now();
-    let result = check_and_write(server, new_config);
+    let result = check_and_write(server, new_config).await;
     let name = if result.is_ok() {
         metrics::CONFIG_RELOAD_SUCCESS_COUNT
     } else {
         metrics::CONFIG_RELOAD_FAILURE_COUNT
     };
     let result = match result {
-        Ok(checked) => {
-            apply_config(server, checked, bind_addr).await;
+        Ok(prepared) => {
+            apply_config(server, prepared, bind_addr).await;
             Ok(())
         }
         Err(e) => Err(e),
@@ -67,10 +74,20 @@ pub(crate) async fn commit_config(
     result
 }
 
-fn check_and_write(server: &BgpServer, new_config: BgpConfig) -> Result<CheckedConfig, Error> {
+async fn check_and_write(
+    server: &BgpServer,
+    new_config: BgpConfig,
+) -> Result<PreparedConfig, Error> {
     let checked = check_config(&server.config, new_config)?;
+    let prometheus = server
+        .bind_prometheus(&checked.config)
+        .await
+        .map_err(Error::InvalidArgument)?;
     write_config(server, &checked.config)?;
-    Ok(checked)
+    Ok(PreparedConfig {
+        checked,
+        prometheus,
+    })
 }
 
 /// Run every check a new config must pass before anything changes.
@@ -131,14 +148,21 @@ fn write_config(server: &BgpServer, config: &BgpConfig) -> Result<(), Error> {
     })
 }
 
-/// Apply a checked config in memory.
-async fn apply_config(server: &mut BgpServer, checked: CheckedConfig, bind_addr: SocketAddr) {
-    let CheckedConfig { config, policy_ctx } = checked;
+/// Apply a checked config in memory. Can't fail.
+async fn apply_config(server: &mut BgpServer, prepared: PreparedConfig, bind_addr: SocketAddr) {
+    let PreparedConfig {
+        checked: CheckedConfig { config, policy_ctx },
+        prometheus,
+    } = prepared;
     let old_config = server.config.clone();
     server.policy_ctx = policy_ctx;
-    if let Err(e) = reconfigure_all(server, &old_config, &config, bind_addr).await {
-        error!(error = %e, "reconfigure failed after check passed");
-    }
+    let changed_peers = server.reconfigure_peers(&config, bind_addr).await;
+    server
+        .reconfigure_originate_routes(&old_config, &config)
+        .await;
+    server.reconfigure_bmp_servers(&old_config, &config);
+    server.reconfigure_rpki_caches(&old_config, &config);
+    server.apply_prometheus(prometheus);
 
     let old_sink = old_config
         .telemetry
@@ -155,18 +179,22 @@ async fn apply_config(server: &mut BgpServer, checked: CheckedConfig, bind_addr:
     let policies_changed = old_config.policy_definitions != config.policy_definitions
         || old_config.defined_sets != config.defined_sets;
     server.config = config;
-    if policies_changed {
-        reapply_policies(server).await;
+    let refresh = if policies_changed {
+        server.peers.keys().copied().collect()
+    } else {
+        changed_peers
+    };
+    if !refresh.is_empty() {
+        refresh_peer_policies(server, &refresh).await;
     }
 }
 
-/// Re-resolve every peer's policies from `server.policy_ctx`, re-run import
-/// on Adj-RIB-In and resend exports. Peers whose config changed were
-/// restarted by `reconfigure_peers` and resolve on their next handshake.
-async fn reapply_policies(server: &mut BgpServer) {
+/// Re-resolve the peers' policies from `server.policy_ctx` and
+/// `server.config`, re-run import on Adj-RIB-In and resend exports. Peers
+/// restarted by `reconfigure_peers` resolve on their next handshake.
+async fn refresh_peer_policies(server: &mut BgpServer, peer_ips: &[IpAddr]) {
     let mut delta = RouteDelta::new();
-    let peer_ips: Vec<IpAddr> = server.peers.keys().copied().collect();
-    for peer_ip in &peer_ips {
+    for peer_ip in peer_ips {
         let Some(asn) = server.peers.get(peer_ip).and_then(|peer| peer.conn.asn) else {
             continue;
         };
@@ -196,7 +224,7 @@ async fn reapply_policies(server: &mut BgpServer) {
     if delta.has_changes() {
         server.propagate_routes(delta).await;
     }
-    for peer_ip in &peer_ips {
+    for peer_ip in peer_ips {
         let families = server
             .peers
             .get(peer_ip)
@@ -208,7 +236,10 @@ async fn reapply_policies(server: &mut BgpServer) {
             server.resend_routes_to_peer(*peer_ip, family.afi, family.safi);
         }
     }
-    info!("policies reapplied after config change");
+    info!(
+        peers = peer_ips.len(),
+        "policies refreshed after config change"
+    );
 }
 
 /// Persist `server.config` to `server.config_path`. Used by the
@@ -219,23 +250,6 @@ pub(crate) fn save_config(server: &BgpServer) -> Result<(), Error> {
     let service = Service::Bgp(server.config.to_bgp_service_body());
     persist_service_config(path, service)
         .map_err(|e| Error::Internal(format!("failed to persist rogg.conf: {}", e)))
-}
-
-/// Apply the new config to runtime, one subsystem at a time. First failure
-/// aborts the rest and bubbles up; runtime is left in whatever partial state
-/// the failure produced.
-async fn reconfigure_all(
-    server: &mut BgpServer,
-    old: &BgpConfig,
-    new: &BgpConfig,
-    bind_addr: SocketAddr,
-) -> Result<(), String> {
-    server.reconfigure_peers(new, bind_addr).await;
-    server.reconfigure_originate_routes(old, new).await;
-    server.reconfigure_bmp_servers(old, new).await?;
-    server.reconfigure_rpki_caches(old, new).await?;
-    server.reconfigure_prometheus(new)?;
-    Ok(())
 }
 
 /// Map telemetry config to a metric sink. Shared by daemon startup and

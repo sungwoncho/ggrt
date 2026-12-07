@@ -213,3 +213,17 @@ async fn test_prometheus_reconfigure() {
     )
     .await;
 }
+
+/// A commit whose listen address can't be bound fails and changes nothing.
+#[tokio::test]
+async fn test_prometheus_bind_failure_rejects_commit() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = taken.local_addr().expect("local addr").port();
+
+    let mut new_config = server.read_conf();
+    new_config.telemetry = Some(prometheus_telemetry(port));
+    let result = server.commit_config(new_config.to_conf_str()).await;
+    assert!(result.is_err(), "commit must fail when the bind fails");
+    assert!(server.read_conf().telemetry.is_none());
+}

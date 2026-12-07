@@ -180,6 +180,8 @@ show candidate          # The in-memory candidate (config-bgp only)
 
 `asn`, `router-id`, `listen-addr`, and `grpc-listen-addr` cannot be changed at runtime. A commit that touches them returns an error; restart `rogg-bgpd` after editing `rogg.conf` directly.
 
+A commit that changes a peer's settings resets that peer's session. Changes to `admin-down`, `graceful-shutdown` and a family's import or export policy apply to the running session without a reset.
+
 ## Scripting
 
 ggsh accepts commands as positional arguments or on stdin and exits with a non-zero status on parse or execution errors:

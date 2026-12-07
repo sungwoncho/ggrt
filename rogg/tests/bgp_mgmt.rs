@@ -26,10 +26,15 @@ use rogg::bgp::grpc::proto::{
 };
 use rogg::bgp::metrics;
 use rogg::bgp::peer::BgpState as FsmState;
+use rogg::bgp::policy::DEFAULT_DENY_ALL;
 use rogg::bgp::server::BgpServer;
+use rogg::bgp::wire::community;
 use rogg::bgp::wire::msg_notification::{BgpError, CeaseSubcode};
 use rogg::bgp::{Error as ApiError, Rib};
-use rogg::conf::bgp::{BgpConfig, BmpConfig, PeerConfig as ConfPeerConfig, PrefixMatchConfig};
+use rogg::conf::bgp::{
+    afi_safi_entry_mut, Afi, BgpConfig, BmpConfig, PeerConfig as ConfPeerConfig, PrefixMatchConfig,
+    Safi,
+};
 use rogg::conf::language_bgp::OriginateRoute;
 use rogg::telemetry::CaptureSink;
 use std::net::{IpAddr, Ipv4Addr};
@@ -1865,6 +1870,105 @@ async fn test_commit_policy_change_takes_effect() {
             &format!("{}: committed policy blocks both routes", direction),
         )
         .await;
+    }
+}
+
+/// Graceful shutdown and policy assignment change by commit without a
+/// session reset: the remote never gets a NOTIFICATION.
+#[tokio::test]
+async fn test_commit_live_peer_changes_keep_session() {
+    struct TestCase {
+        desc: &'static str,
+        change: fn(&mut ConfPeerConfig),
+        // Routes server1 has from server2 after the commit, with their
+        // communities.
+        expected: Vec<(&'static str, Vec<u32>)>,
+    }
+    let cases = [
+        TestCase {
+            desc: "graceful shutdown",
+            change: |peer| peer.graceful_shutdown = true,
+            expected: vec![("10.0.0.0/24", vec![community::GRACEFUL_SHUTDOWN])],
+        },
+        TestCase {
+            desc: "export policy",
+            change: |peer| {
+                afi_safi_entry_mut(&mut peer.afi_safis, Afi::Ipv4, Safi::Unicast).export_policy =
+                    vec![DEFAULT_DENY_ALL.to_string()];
+            },
+            expected: vec![],
+        },
+    ];
+
+    for tc in cases {
+        let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
+        announce_route(
+            &server2,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: "10.0.0.0/24".to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+        let received = || async {
+            server1
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|route| match route.key {
+                    Some(route::Key::Prefix(prefix)) => {
+                        Some((prefix, route.paths[0].communities.clone()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        poll_until(
+            || async { received().await.len() == 1 },
+            &format!("{}: route arrives", tc.desc),
+        )
+        .await;
+
+        // Collision resolution during setup may already have sent a Cease.
+        let notifications = || async {
+            server1
+                .client
+                .get_peer(server2.address.to_string())
+                .await
+                .unwrap()
+                .1
+                .unwrap()
+                .notification_received
+        };
+        let before = notifications().await;
+
+        let text = server2.client.get_running_config().await.unwrap();
+        let mut candidate = BgpConfig::from_conf_str(&text).unwrap();
+        (tc.change)(candidate.find_peer_mut(server1.address).unwrap());
+        server2
+            .commit_config(candidate.to_conf_str())
+            .await
+            .expect("commit");
+
+        let expected: Vec<(String, Vec<u32>)> = tc
+            .expected
+            .iter()
+            .map(|(prefix, communities)| (prefix.to_string(), communities.clone()))
+            .collect();
+        poll_until(
+            || async { received().await == expected },
+            &format!("{}: change reaches server1", tc.desc),
+        )
+        .await;
+        assert_eq!(
+            notifications().await,
+            before,
+            "{}: session was reset",
+            tc.desc
+        );
     }
 }
 

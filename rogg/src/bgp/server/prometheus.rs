@@ -50,9 +50,12 @@ impl BgpServer {
         info!(%addr, "prometheus endpoint configured");
     }
 
-    /// Diff the configured prometheus listen address and restart the
-    /// listener on change. Called by `commit_config`.
-    pub(crate) fn reconfigure_prometheus(&mut self, new: &BgpConfig) -> Result<(), String> {
+    /// Bind the listener a new config needs, so a bind error fails the
+    /// check instead of the apply. Called by `commit_config`.
+    pub(crate) async fn bind_prometheus(
+        &self,
+        new: &BgpConfig,
+    ) -> Result<PrometheusChange, String> {
         let new_addr = match new
             .telemetry
             .as_ref()
@@ -67,26 +70,52 @@ impl BgpServer {
             None => None,
         };
         let old_addr = self.prometheus_listener.as_ref().map(|(addr, _)| *addr);
-        // Respawn a dead listener (e.g. bind failed) even on an unchanged
-        // address, so a commit retries instead of leaving the endpoint down.
+        // Rebind a dead listener (e.g. bind failed at startup) even on an
+        // unchanged address, so a commit retries.
         let listener_dead = self
             .prometheus_listener
             .as_ref()
             .is_some_and(|(_, task)| task.is_finished());
         if new_addr == old_addr && !listener_dead {
-            return Ok(());
+            return Ok(PrometheusChange::Keep);
         }
-        if let Some((addr, task)) = self.prometheus_listener.take() {
+        let Some(addr) = new_addr else {
+            return Ok(PrometheusChange::Stop);
+        };
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("failed to bind prometheus listener {}: {}", addr, e))?;
+        Ok(PrometheusChange::Start(addr, listener))
+    }
+
+    /// Apply what `bind_prometheus` decided.
+    pub(crate) fn apply_prometheus(&mut self, change: PrometheusChange) {
+        let (addr, listener) = match change {
+            PrometheusChange::Keep => return,
+            PrometheusChange::Stop => (None, None),
+            PrometheusChange::Start(addr, listener) => (Some(addr), Some(listener)),
+        };
+        if let Some((old_addr, task)) = self.prometheus_listener.take() {
             task.abort();
-            info!(%addr, "prometheus endpoint stopped");
+            info!(addr = %old_addr, "prometheus endpoint stopped");
         }
-        if let Some(addr) = new_addr {
-            let task = tokio::spawn(run_listener(addr, self.op_tx.clone()));
+        if let (Some(addr), Some(listener)) = (addr, listener) {
+            let op_tx = self.op_tx.clone();
+            let task = tokio::spawn(serve(listener, move || {
+                let op_tx = op_tx.clone();
+                async move { scrape(&op_tx).await }
+            }));
             self.prometheus_listener = Some((addr, task));
             info!(%addr, "prometheus endpoint configured");
         }
-        Ok(())
     }
+}
+
+/// What a commit does to the Prometheus listener.
+pub(crate) enum PrometheusChange {
+    Keep,
+    Stop,
+    Start(SocketAddr, TcpListener),
 }
 
 /// Listener task body: bind and serve scrapes until aborted.
