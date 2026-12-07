@@ -529,7 +529,7 @@ impl FakeBmpServer {
 
         let reason = match reason_code {
             1 => {
-                let notif_bytes = body[offset..].to_vec();
+                let notif_bytes = body[offset + BGP_HEADER_SIZE_BYTES..].to_vec();
                 let notif =
                     ggrt::bgp::wire::msg_notification::NotificationMessage::from_bytes(notif_bytes);
                 PeerDownReason::LocalNotification(notif)
@@ -544,7 +544,7 @@ impl FakeBmpServer {
                 PeerDownReason::LocalNoNotification(fsm_event)
             }
             3 => {
-                let notif_bytes = body[offset..].to_vec();
+                let notif_bytes = body[offset + BGP_HEADER_SIZE_BYTES..].to_vec();
                 let notif =
                     ggrt::bgp::wire::msg_notification::NotificationMessage::from_bytes(notif_bytes);
                 PeerDownReason::RemoteNotification(notif)
