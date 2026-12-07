@@ -339,14 +339,13 @@ impl Server {
         family: AfiSafi,
         direction: PolicyDirection,
         policy_names: Vec<String>,
-        default_action: Option<PolicyResult>,
+        _default_action: Option<PolicyResult>,
     ) -> Result<(), Error> {
         self.call(|response| MgmtOp::SetPolicyAssignment {
             peer_addr,
             family,
             direction,
             policy_names,
-            default_action,
             response,
         })
         .await
@@ -393,14 +392,6 @@ impl Server {
     pub async fn commit_config(&self, text: String, session_uuid: String) -> Result<(), Error> {
         self.call(|response| MgmtOp::CommitConfig {
             text,
-            session_uuid,
-            response,
-        })
-        .await
-    }
-
-    pub async fn save_config(&self, session_uuid: String) -> Result<(), Error> {
-        self.call(|response| MgmtOp::SaveConfig {
             session_uuid,
             response,
         })

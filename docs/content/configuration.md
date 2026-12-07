@@ -11,7 +11,7 @@ rogg uses a custom configuration language stored in `rogg.conf`. The default pat
 rogg-bgpd --config /path/to/rogg.conf
 ```
 
-The same file is read and rewritten by `ggsh` in [configure mode](cli-reference.md#configure-mode). Each commit rotates the previous version into a numbered snapshot (`rogg.1.conf`, `rogg.2.conf`, ...) up to ten generations.
+The daemon rewrites the file on every config change: a `ggsh` [configure mode](cli-reference.md#configure-mode) commit, and gRPC calls that change config such as `AddPeer`, `DisablePeer` or `AddPolicy`. Each write rotates the previous version into a numbered snapshot (`rogg.1.conf`, `rogg.2.conf`, ...) up to ten generations.
 
 ## Files and Paths
 

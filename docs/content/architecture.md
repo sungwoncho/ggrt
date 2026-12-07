@@ -290,8 +290,8 @@ Use cases this has to serve, most need only one part:
 servers in-process the same way. The engine embeds. What's missing is an API:
 
 - `BgpServer::from_config` builds a server from a `BgpConfig` value with no
-  file: commit applies in memory, save and rollback fail. `BgpServer::new`
-  reads `rogg.conf` and persists to it. (Step 1, done.)
+  file: config changes apply in memory only, rollback fails. `BgpServer::new`
+  reads `rogg.conf` and saves every config change to it. (Step 1, done.)
 - `rogg::bgp::Server::start(config)` (or `BgpServer::start`) binds, spawns the
   server on the caller's runtime and returns a handle. `Server::shutdown`,
   or dropping the last handle, sends Cease to peers and stops the tasks.
@@ -353,8 +353,8 @@ servers in-process the same way. The engine embeds. What's missing is an API:
   `rogg-ribd`). Protocol code doesn't know which one it has. BFD works the same
   way: protocols register sessions through a client and get up/down events.
 - **Config.** Each part starts from its typed config (`BgpConfig`, ...)
-  built in code. The config path is optional. Without one,
-  commit/save/rollback return an error.
+  built in code. The config path is optional. Without one, config changes
+  stay in memory and rollback returns an error.
 - **Shared modules.** Types every protocol needs (`IpNetwork`, next hop,
   route source, admin distance, AFI) live in shared modules of `rogg`, such
   as `rogg::net`, not in `rogg::bgp`. `rogg::conf`, `rogg::telemetry` and

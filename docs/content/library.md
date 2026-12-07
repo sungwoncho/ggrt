@@ -48,7 +48,7 @@ The handle covers what `ggsh` and the gRPC API do:
 - BMP: `add_bmp_server`.
 - `server_info`, `running_config`.
 
-A server started from code has no config file, so `save_config` and `rollback_config` return `Error::NoConfigFile`.
+A server started from code has no config file: config changes apply in memory only, and `rollback_config` returns `Error::NoConfigFile`. With a config file (`BgpServer::new`), every call that changes config, such as `add_peer` or `add_policy`, saves it to `rogg.conf`.
 
 ## Metrics
 

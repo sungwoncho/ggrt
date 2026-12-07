@@ -43,25 +43,18 @@ struct PreparedConfig {
     prometheus: PrometheusChange,
 }
 
-/// Check, write, apply. A failed check or write changes nothing.
+/// Commit a whole config: `change_config` plus reload metrics.
 pub(crate) async fn commit_config(
     server: &mut BgpServer,
     new_config: BgpConfig,
     bind_addr: SocketAddr,
 ) -> Result<(), Error> {
     let start = Instant::now();
-    let result = check_and_write(server, new_config).await;
+    let result = change_config(server, new_config, bind_addr).await;
     let name = if result.is_ok() {
         metrics::CONFIG_RELOAD_SUCCESS_COUNT
     } else {
         metrics::CONFIG_RELOAD_FAILURE_COUNT
-    };
-    let result = match result {
-        Ok(prepared) => {
-            apply_config(server, prepared, bind_addr).await;
-            Ok(())
-        }
-        Err(e) => Err(e),
     };
     server.telemetry.metric(
         name,
@@ -72,6 +65,18 @@ pub(crate) async fn commit_config(
         &[("DurationMs", &start.elapsed().as_millis())],
     );
     result
+}
+
+/// Check, write, apply. Every config change goes through here. A failed
+/// check or write changes nothing.
+pub(crate) async fn change_config(
+    server: &mut BgpServer,
+    new_config: BgpConfig,
+    bind_addr: SocketAddr,
+) -> Result<(), Error> {
+    let prepared = check_and_write(server, new_config).await?;
+    apply_config(server, prepared, bind_addr).await;
+    Ok(())
 }
 
 async fn check_and_write(
@@ -92,19 +97,26 @@ async fn check_and_write(
 
 /// Run every check a new config must pass before anything changes.
 pub(crate) fn check_config(old: &BgpConfig, new: BgpConfig) -> Result<CheckedConfig, Error> {
-    for peer in &new.peers {
-        peer.validate().map_err(Error::InvalidArgument)?;
-    }
-    for entry in &new.originate {
-        parse_prefix_and_nexthop(&entry.prefix, &entry.nexthop).map_err(Error::InvalidArgument)?;
-    }
     reject_unsupported_changes(old, &new).map_err(Error::InvalidArgument)?;
-    check_addresses(&new).map_err(Error::InvalidArgument)?;
-    let policy_ctx = PolicyContext::from_config(&new).map_err(Error::InvalidArgument)?;
+    let policy_ctx = check_values(&new).map_err(Error::InvalidArgument)?;
     Ok(CheckedConfig {
         config: new,
         policy_ctx,
     })
+}
+
+/// Check every value in `config` and build its policy context. Startup
+/// runs this too, so a running config always passes it.
+pub(crate) fn check_values(config: &BgpConfig) -> Result<PolicyContext, String> {
+    for peer in &config.peers {
+        peer.validate()
+            .map_err(|e| format!("peer {}: {}", peer.address, e))?;
+    }
+    for entry in &config.originate {
+        parse_prefix_and_nexthop(&entry.prefix, &entry.nexthop)?;
+    }
+    check_addresses(config)?;
+    PolicyContext::from_config(config)
 }
 
 /// Check the BMP, RPKI and Prometheus addresses that apply parses.
@@ -240,16 +252,6 @@ async fn refresh_peer_policies(server: &mut BgpServer, peer_ips: &[IpAddr]) {
         peers = peer_ips.len(),
         "policies refreshed after config change"
     );
-}
-
-/// Persist `server.config` to `server.config_path`. Used by the
-/// gRPC-imperative path which mutates `self.config` in place and asks the
-/// operator (or `auto-save`) to flush on demand.
-pub(crate) fn save_config(server: &BgpServer) -> Result<(), Error> {
-    let path = server.config_path.as_ref().ok_or(Error::NoConfigFile)?;
-    let service = Service::Bgp(server.config.to_bgp_service_body());
-    persist_service_config(path, service)
-        .map_err(|e| Error::Internal(format!("failed to persist rogg.conf: {}", e)))
 }
 
 /// Map telemetry config to a metric sink. Shared by daemon startup and
