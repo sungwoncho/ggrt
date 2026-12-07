@@ -18,7 +18,7 @@ use crate::bgp::log::{debug, error, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::msg::Message;
-use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
+use crate::bgp::wire::msg_notification::{BgpError, NotificationMessage};
 use crate::bgp::wire::msg_route_refresh::{RouteRefreshMessage, RouteRefreshSubtype};
 use crate::bgp::wire::multiprotocol::AfiSafi;
 use crate::telemetry::Unit;
@@ -275,20 +275,8 @@ impl Peer {
                             }
                         }
                         PeerOp::HardReset => {
-                            info!(peer_ip = %peer_ip, "hard reset requested");
-
-                            // Send CEASE/ADMINISTRATIVE_RESET notification
-                            let notif = NotificationMessage::new(
-                                BgpError::Cease(CeaseSubcode::AdministrativeReset),
-                                Vec::new()
-                            );
-
-                            let _ = self.send_notification(notif.clone());
-
-                            // Close connection and transition to Idle (FSM handles this)
-                            self.try_process_event(&FsmEvent::NotifMsgVerErr(notif)).await;
-
-                            // Do NOT return true - keep task alive for reconnection
+                            self.handle_hard_reset().await;
+                            // Keep the task alive so the session reconnects
                             return false;
                         }
                         PeerOp::Shutdown(subcode) => {
