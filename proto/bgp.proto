@@ -564,6 +564,7 @@ message ExtendedCommunity {
   message Color {
     bool is_transitive = 1;     // Type can be 0x03 (transitive) or 0x43 (non-transitive)
     uint32 color = 2;           // 32-bit color value (RFC 9012)
+    uint32 flags = 3;           // 16-bit flags, CO bits in the top two (RFC 9830)
   }
 
   message Encapsulation {
