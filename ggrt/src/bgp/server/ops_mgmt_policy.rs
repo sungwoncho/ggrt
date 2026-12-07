@@ -41,17 +41,30 @@ fn defined_set_type(set: &DefinedSetConfig) -> DefinedSetType {
     }
 }
 
+/// The name of `stmt` if it is a defined set of `set_type`.
+fn defined_set_stmt_name(set_type: DefinedSetType, stmt: &BgpStmt) -> Option<&String> {
+    match (set_type, stmt) {
+        (DefinedSetType::PrefixSet, BgpStmt::PrefixList(set)) => Some(&set.name),
+        (DefinedSetType::AsPathSet, BgpStmt::AsPathSet(set)) => Some(&set.name),
+        (DefinedSetType::CommunitySet, BgpStmt::CommunitySet(set)) => Some(&set.name),
+        (DefinedSetType::ExtCommunitySet, BgpStmt::ExtCommunitySet(set)) => Some(&set.name),
+        (DefinedSetType::NeighborSet, BgpStmt::NeighborSet(set)) => Some(&set.name),
+        (DefinedSetType::LargeCommunitySet, BgpStmt::LargeCommunitySet(set)) => Some(&set.name),
+        _ => None,
+    }
+}
+
 impl BgpServer {
     pub(super) async fn handle_add_defined_set(
         &mut self,
         set: DefinedSetConfig,
+        replace: bool,
         response: oneshot::Sender<Result<(), Error>>,
     ) {
-        if self
-            .policy_ctx
-            .defined_sets
-            .contains(defined_set_type(&set), set.name())
-        {
+        let set_type = defined_set_type(&set);
+        let name = set.name().to_string();
+        let exists = self.policy_ctx.defined_sets.contains(set_type, &name);
+        if exists && !replace {
             let _ = response.send(Err(Error::AlreadyExists(format!(
                 "defined set '{}' already exists",
                 set.name()
@@ -65,7 +78,12 @@ impl BgpServer {
                 return;
             }
         };
-        let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, block);
+        // A commit rebuilds the policies that use the set.
+        let is_set = |stmt: &BgpStmt| defined_set_stmt_name(set_type, stmt) == Some(&name);
+        let edit = |body: &mut BgpServiceBody| match exists {
+            true => set_stmt(&mut body.items, block, is_set),
+            false => push_block(&mut body.items, block),
+        };
         let _ = response.send(change_config(self, edit).await);
     }
 
@@ -88,18 +106,7 @@ impl BgpServer {
         // Idempotent: succeeds even if the set doesn't exist.
         let edit = |body: &mut BgpServiceBody| {
             remove_stmts(&mut body.items, |stmt| {
-                let set_name = match (set_type, stmt) {
-                    (DefinedSetType::PrefixSet, BgpStmt::PrefixList(set)) => &set.name,
-                    (DefinedSetType::AsPathSet, BgpStmt::AsPathSet(set)) => &set.name,
-                    (DefinedSetType::CommunitySet, BgpStmt::CommunitySet(set)) => &set.name,
-                    (DefinedSetType::ExtCommunitySet, BgpStmt::ExtCommunitySet(set)) => &set.name,
-                    (DefinedSetType::NeighborSet, BgpStmt::NeighborSet(set)) => &set.name,
-                    (DefinedSetType::LargeCommunitySet, BgpStmt::LargeCommunitySet(set)) => {
-                        &set.name
-                    }
-                    _ => return false,
-                };
-                *set_name == name
+                defined_set_stmt_name(set_type, stmt) == Some(&name)
             });
         };
         let _ = response.send(change_config(self, edit).await);
@@ -420,7 +427,7 @@ mod tests {
             }],
         });
         let (tx, rx) = oneshot::channel();
-        server.handle_add_defined_set(set, tx).await;
+        server.handle_add_defined_set(set, false, tx).await;
         assert_eq!(rx.await.unwrap(), Ok(()));
 
         let stmt = StatementConfig {

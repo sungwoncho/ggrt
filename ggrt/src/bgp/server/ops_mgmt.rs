@@ -113,6 +113,7 @@ pub enum MgmtOp {
     // Policy Management
     AddDefinedSet {
         set: DefinedSetConfig,
+        replace: bool,
         response: oneshot::Sender<Result<(), Error>>,
     },
     RemoveDefinedSet {
@@ -339,8 +340,12 @@ impl BgpServer {
             MgmtOp::GetBmpServers { response } => {
                 self.handle_get_bmp_servers(response);
             }
-            MgmtOp::AddDefinedSet { set, response } => {
-                self.handle_add_defined_set(set, response).await;
+            MgmtOp::AddDefinedSet {
+                set,
+                replace,
+                response,
+            } => {
+                self.handle_add_defined_set(set, replace, response).await;
             }
             MgmtOp::RemoveDefinedSet {
                 set_type,

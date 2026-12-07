@@ -286,6 +286,67 @@ async fn test_add_duplicate_set_fails() {
     assert!(err.message().contains("already exists"));
 }
 
+/// AddDefinedSet with replace swaps the set, and a policy assigned to a
+/// peer uses the new set.
+#[tokio::test]
+async fn test_replace_defined_set() {
+    let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
+    let server1_addr = server1.addr.to_string();
+    let server2_addr = server2.addr.to_string();
+    apply_import_accept_all(&server2, &server1_addr).await;
+    apply_export_prefix_reject_policy(
+        &server1,
+        &server2_addr,
+        "filter",
+        vec![("10.1.0.0/24", None)],
+    )
+    .await;
+    for prefix in ["10.1.0.0/24", "10.2.0.0/24"] {
+        announce_route(
+            &server1,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+    poll_until(
+        || async {
+            has_route(&server2, "10.2.0.0/24").await && !has_route(&server2, "10.1.0.0/24").await
+        },
+        "original set should apply",
+    )
+    .await;
+
+    server1
+        .client
+        .add_defined_set(
+            prefix_set_config("filter", vec![("10.2.0.0/24", None)]),
+            true,
+        )
+        .await
+        .unwrap();
+    let sets = server1.client.list_defined_sets().await.unwrap();
+    assert_eq!(sets.len(), 1);
+    match &sets[0].set_data {
+        Some(defined_set_info::SetData::PrefixSet(data)) => {
+            assert_eq!(data.prefixes.len(), 1);
+            assert_eq!(data.prefixes[0].prefix, "10.2.0.0/24");
+        }
+        other => panic!("expected prefix set, got {other:?}"),
+    }
+
+    poll_until(
+        || async {
+            has_route(&server2, "10.1.0.0/24").await && !has_route(&server2, "10.2.0.0/24").await
+        },
+        "replaced set should apply",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn test_list_defined_sets() {
     let server = start_test_server(bgp_config(
