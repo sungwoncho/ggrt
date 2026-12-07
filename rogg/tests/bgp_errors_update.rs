@@ -656,6 +656,47 @@ async fn test_update_as_path_first_as_mismatch() {
     assert!(routes.is_empty(), "route should be withdrawn");
 }
 
+/// RFC 4271 6.3: an empty AS_PATH from an eBGP peer has no first AS, so it
+/// fails enforce-first-as -> treat-as-withdraw (session stays up)
+#[tokio::test]
+async fn test_update_as_path_empty_ebgp() {
+    let (server, mut peer) = setup_server_and_fake_peer().await;
+
+    let msg = build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_empty(),
+            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+        ],
+        &[24, 10, 11, 12],
+        None,
+    );
+    peer.send_raw(&msg).await;
+
+    poll_peer_stats(
+        &server,
+        &peer.address,
+        ExpectedStats {
+            update_received: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    assert!(
+        verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await,
+        "peer should stay established (treat-as-withdraw)"
+    );
+
+    let routes = server
+        .client
+        .list_routes(ListRoutesRequest::default())
+        .await
+        .expect("get routes");
+    assert!(routes.is_empty(), "route should be withdrawn");
+}
+
 /// RFC 7606: optional attribute errors -> attribute-discard (session stays up, route installed)
 #[tokio::test]
 async fn test_update_optional_attribute_error() {
@@ -675,7 +716,7 @@ async fn test_update_optional_attribute_error() {
         &[],
         &[
             &attr_origin_igp(),
-            &attr_as_path_empty(),
+            &attr_as_path_2byte(vec![65002]),
             &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
             &invalid_attr,
         ],
@@ -729,7 +770,7 @@ async fn test_update_duplicate_attribute() {
         &[
             &attr_origin_igp(),
             &attr_origin_igp(),
-            &attr_as_path_empty(),
+            &attr_as_path_2byte(vec![65002]),
             &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
         ],
         nlri,
@@ -857,7 +898,7 @@ async fn test_update_ebgp_local_pref_stripped() {
         &[],
         &[
             &attr_origin_igp(),
-            &attr_as_path_empty(),
+            &attr_as_path_2byte(vec![65002]),
             &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
             &attr_local_pref(200),
         ],
@@ -1143,7 +1184,7 @@ async fn test_malformed_attribute_actions() {
     }
 
     let valid_origin = attr_origin_igp();
-    let valid_as_path = attr_as_path_empty();
+    let valid_as_path = attr_as_path_2byte(vec![65002]);
     let valid_next_hop = attr_next_hop(Ipv4Addr::new(10, 0, 0, 1));
     let valid_local_pref = attr_local_pref(200);
 
@@ -1299,7 +1340,7 @@ async fn test_malformed_attribute_actions() {
             capabilities: Some(vec![build_capability_4byte_asn(65002)]),
             attrs: vec![
                 valid_origin.clone(),
-                valid_as_path.clone(),
+                attr_as_path_4byte(vec![65002]),
                 valid_next_hop.clone(),
                 build_attr_bytes(
                     attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
@@ -1581,6 +1622,11 @@ async fn test_malformed_attribute_actions() {
     ];
 
     for case in test_cases {
+        let install_as_path = if case.capabilities.is_some() {
+            attr_as_path_4byte(vec![65002])
+        } else {
+            valid_as_path.clone()
+        };
         let server = setup_server_with_passive_peer().await;
         let mut peer = FakePeer::connect_and_handshake(
             None,
@@ -1597,7 +1643,7 @@ async fn test_malformed_attribute_actions() {
             &[],
             &[
                 &valid_origin,
-                &valid_as_path,
+                &install_as_path,
                 &valid_next_hop,
                 &valid_local_pref,
             ],
@@ -1717,7 +1763,7 @@ async fn test_malformed_withdrawn_routes_nlri() {
         &[],
         &[
             &attr_origin_igp(),
-            &attr_as_path_empty(),
+            &attr_as_path_2byte(vec![65002]),
             &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
         ],
         &[24, 10, 11, 12], // 10.11.12.0/24
@@ -1747,7 +1793,7 @@ async fn test_malformed_withdrawn_routes_nlri() {
     let malformed_withdrawn = vec![33, 10, 11, 12, 0, 0]; // prefix_len=33 is invalid
     let attrs: Vec<Vec<u8>> = vec![
         attr_origin_igp(),
-        attr_as_path_empty(),
+        attr_as_path_2byte(vec![65002]),
         attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
     ];
     let nlri = vec![24, 10, 11, 12]; // 10.11.12.0/24

@@ -137,7 +137,7 @@ async fn test_borr_eorr_stale_sweep() {
         &[],
         &[
             &attr_origin_igp(),
-            &attr_as_path_empty(),
+            &fake.as_path(),
             &attr_next_hop(fake.address.parse().unwrap()),
             &attr_local_pref(100),
         ],

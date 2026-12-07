@@ -953,15 +953,22 @@ fn validate_afi_safi(
     Ok(())
 }
 
-/// RFC 4271 6.3: Check first AS in path matches peer ASN.
+/// RFC 4271 6.3: Check first AS in path matches peer ASN. An empty AS_PATH
+/// has no first AS, so it fails.
 /// When leftmost AS is AS_TRANS (RFC 6793), skip the check -- the peer is an
 /// OLD speaker and AS4_PATH resolution already happened during Path building.
 fn check_first_as(path: &Path, peer_asn: u32, peer_ip: IpAddr) -> bool {
-    let Some(first_segment) = path.as_path().first() else {
-        return true;
-    };
-    let Some(&leftmost_as) = first_segment.asn_list.first() else {
-        return true;
+    let leftmost_as = path
+        .as_path()
+        .first()
+        .and_then(|segment| segment.asn_list.first());
+    let Some(&leftmost_as) = leftmost_as else {
+        warn!(
+            %peer_ip,
+            peer_asn,
+            "AS_PATH from eBGP peer is empty, treat-as-withdraw per RFC 7606"
+        );
+        return false;
     };
     if leftmost_as == AS_TRANS as u32 {
         return true;
