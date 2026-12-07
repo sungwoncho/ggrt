@@ -126,11 +126,46 @@ pub const fn from_four_octet_as(subtype: u8, asn: u32, local: u16) -> u64 {
 }
 
 /// Create a Color extended community (RFC 9012)
-/// Type 0x03: [Type][Subtype][Reserved (2 bytes)][Color (4 bytes)]
+/// Type 0x03: [Type][Subtype][Flags (2 bytes)][Color (4 bytes)]
 pub const fn from_color(color: u32) -> u64 {
+    from_color_flags(0, color)
+}
+
+/// Create a Color extended community with flags (CO bits, RFC 9830 Section 3)
+pub const fn from_color_flags(flags: u16, color: u32) -> u64 {
     ((TYPE_TRANSITIVE_OPAQUE as u64) << byte_shift(0))
         | ((SUBTYPE_COLOR as u64) << byte_shift(1))
+        | ((flags as u64) << byte_shift(3))
         | (color as u64)
+}
+
+/// Format Color flags and value: "color:N" with no flags, "color:CO:N" (as
+/// FRR writes it) when only the CO bits are set, else "color:0xFFFF:N".
+pub fn format_color(flags: u16, color: u32) -> String {
+    if flags == 0 {
+        format!("color:{}", color)
+    } else if flags & !COLOR_CO_MASK == 0 {
+        format!("color:{:02b}:{}", flags >> COLOR_CO_SHIFT, color)
+    } else {
+        format!("color:0x{:04x}:{}", flags, color)
+    }
+}
+
+const COLOR_CO_SHIFT: u16 = 14;
+const COLOR_CO_MASK: u16 = 0b11 << COLOR_CO_SHIFT;
+
+fn parse_color_flags(s: &str) -> Result<u16, ParseExtCommunityError> {
+    if let Some(hex_str) = s.strip_prefix("0x") {
+        return u16::from_str_radix(hex_str, 16).map_err(|_| ParseExtCommunityError::InvalidHex);
+    }
+    let co = match s {
+        "00" => 0b00,
+        "01" => 0b01,
+        "10" => 0b10,
+        "11" => 0b11,
+        _ => return Err(ParseExtCommunityError::InvalidFormat),
+    };
+    Ok(co << COLOR_CO_SHIFT)
 }
 
 /// Create an Encapsulation extended community (RFC 9012)
@@ -206,6 +241,7 @@ impl fmt::Display for ParseExtCommunityError {
 /// - "ro:4200000000:100" (Route Origin, four-octet AS)
 /// - "lb:65000:1000000" (Link Bandwidth, ASN:bytes-per-second)
 /// - "color:100" (Color community, RFC 9012)
+/// - "color:01:100" / "color:0x4000:100" (Color with CO bits or raw flags)
 /// - "encapsulation:8" (Encapsulation community, RFC 9012)
 /// - "router-mac:aa:bb:cc:dd:ee:ff" (Router's MAC community, RFC 9012)
 /// - "rpki:valid" / "rpki:not-found" / "rpki:invalid" (RFC 8097 Origin Validation State)
@@ -236,6 +272,15 @@ pub fn parse_extended_community(s: &str) -> Result<u64, ParseExtCommunityError> 
             .parse()
             .map_err(|_| ParseExtCommunityError::InvalidLocal)?;
         return Ok(from_color(color));
+    }
+
+    // Handle color:FLAGS:VALUE format (3 parts)
+    if parts.len() == 3 && parts[0] == "color" {
+        let flags = parse_color_flags(parts[1])?;
+        let color: u32 = parts[2]
+            .parse()
+            .map_err(|_| ParseExtCommunityError::InvalidLocal)?;
+        return Ok(from_color_flags(flags, color));
     }
 
     // Handle encapsulation:TYPE format (2 parts)
@@ -324,14 +369,15 @@ pub fn format_extended_community(extcomm: u64) -> String {
     if typ == TYPE_TRANSITIVE_OPAQUE {
         match subtype {
             SUBTYPE_COLOR => {
-                // [Type][Subtype][Reserved (2 bytes)][Color (4 bytes)]
+                // [Type][Subtype][Flags (2 bytes)][Color (4 bytes)]
+                let flags = u16::from_be_bytes([value_bytes[0], value_bytes[1]]);
                 let color = u32::from_be_bytes([
                     value_bytes[2],
                     value_bytes[3],
                     value_bytes[4],
                     value_bytes[5],
                 ]);
-                return format!("color:{}", color);
+                return format_color(flags, color);
             }
             SUBTYPE_ENCAPSULATION => {
                 // [Type][Subtype][Reserved (2 bytes)][Tunnel Type (2 bytes)]
@@ -649,12 +695,35 @@ mod tests {
 
     #[test]
     fn test_color_roundtrip() {
-        let test_cases = vec!["color:0", "color:100", "color:999999", "color:4294967295"];
+        let test_cases = vec![
+            "color:0",
+            "color:100",
+            "color:999999",
+            "color:4294967295",
+            "color:01:100",
+            "color:10:100",
+            "color:11:100",
+            "color:0x0001:100",
+            "color:0x4001:100",
+        ];
 
         for original in test_cases {
             let extcomm = parse_extended_community(original).unwrap();
             let formatted = format_extended_community(extcomm);
             assert_eq!(original, formatted);
+        }
+
+        // FRR "color 01:100" on the wire
+        assert_eq!(
+            parse_extended_community("color:01:100"),
+            Ok(0x030b_4000_0000_0064)
+        );
+        assert_eq!(
+            format_extended_community(0x030b_4000_0000_0064),
+            "color:01:100"
+        );
+        for bad in ["color:2:100", "color:0xzz:100", "color:01:x"] {
+            assert!(parse_extended_community(bad).is_err(), "{}", bad);
         }
     }
 
