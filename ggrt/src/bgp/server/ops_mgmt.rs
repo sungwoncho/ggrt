@@ -1360,6 +1360,7 @@ pub(super) fn send_initial_bmp_state(
 ) {
     use crate::bgp::peer::outgoing::batch_announcements;
     use crate::bgp::table::RoutePath;
+    use crate::bgp::wire::msg_update::UpdateMessage;
 
     // Send all PeerUp messages first
     for (peer_ip, peer_info) in &established_peers {
@@ -1409,6 +1410,22 @@ pub(super) fn send_initial_bmp_state(
                     peer_as: asn,
                     peer_bgp_id: bgp_id,
                     update,
+                }));
+            }
+
+            // RFC 7854 Section 5: End-of-RIB marks the end of the dump for
+            // each of the peer's address families.
+            let afi_safis = conn
+                .capabilities
+                .as_ref()
+                .map(|caps| caps.afi_safis())
+                .unwrap_or_else(|| vec![AfiSafi::new(Afi::Ipv4, Safi::Unicast)]);
+            for afi_safi in afi_safis {
+                let _ = task_tx.send(Arc::new(BmpOp::RouteMonitoring {
+                    peer_ip,
+                    peer_as: asn,
+                    peer_bgp_id: bgp_id,
+                    update: UpdateMessage::new_eor(afi_safi.afi, afi_safi.safi, format),
                 }));
             }
         }
