@@ -783,7 +783,7 @@ pub struct RpkiCacheConfig {
 }
 
 /// Container for all defined sets used in policy matching (YAML representation)
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct DefinedSetsConfig {
     #[serde(default)]
@@ -801,14 +801,14 @@ pub struct DefinedSetsConfig {
 }
 
 /// Named prefix set with masklength range support (YAML representation)
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct PrefixSetConfig {
     pub name: String,
     pub prefixes: Vec<PrefixMatchConfig>,
 }
 
 /// Prefix with optional masklength range (YAML representation)
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct PrefixMatchConfig {
     /// CIDR prefix like "10.0.0.0/8"
@@ -819,42 +819,42 @@ pub struct PrefixMatchConfig {
 }
 
 /// Named neighbor (IP address) set (YAML representation)
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct NeighborSetConfig {
     pub name: String,
     pub neighbors: Vec<String>,
 }
 
 /// Named AS path set with regex patterns (YAML representation)
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct AsPathSetConfig {
     pub name: String,
     pub patterns: Vec<String>,
 }
 
 /// Named community set (YAML representation)
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct CommunitySetConfig {
     pub name: String,
     pub communities: Vec<String>,
 }
 
 /// Named extended community set (YAML representation)
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct ExtCommunitySetConfig {
     pub name: String,
     pub ext_communities: Vec<String>,
 }
 
 /// Named large community set (YAML representation)
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct LargeCommunitySetConfig {
     pub name: String,
     pub large_communities: Vec<String>,
 }
 
 /// Enum wrapper for any defined set config type (used in management API)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DefinedSetConfig {
     PrefixSet(PrefixSetConfig),
     NeighborSet(NeighborSetConfig),
@@ -878,14 +878,14 @@ impl DefinedSetConfig {
 }
 
 /// Named policy definition from YAML config
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct PolicyDefinitionConfig {
     pub name: String,
     pub statements: Vec<StatementConfig>,
 }
 
 /// Statement definition from YAML
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct StatementConfig {
     #[serde(default)]
     pub name: Option<String>,
@@ -895,7 +895,7 @@ pub struct StatementConfig {
 }
 
 /// Conditions that must match for a statement to apply
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct ConditionsConfig {
     #[serde(default)]
@@ -940,7 +940,7 @@ pub struct ConditionsConfig {
 }
 
 /// Reference to a defined set with match option
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct MatchSetRefConfig {
     pub set_name: String,
@@ -974,7 +974,7 @@ pub enum RpkiValidationConfig {
 }
 
 /// Actions to apply when conditions match
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct ActionsConfig {
     #[serde(default)]
@@ -996,7 +996,7 @@ pub struct ActionsConfig {
 }
 
 /// MED action
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum MedActionConfig {
     /// Simple set: med: 100
@@ -1006,7 +1006,7 @@ pub enum MedActionConfig {
 }
 
 /// Community action
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct CommunityActionConfig {
     /// Operation: "add", "remove", "replace"
     pub operation: String,
@@ -1015,7 +1015,7 @@ pub struct CommunityActionConfig {
 }
 
 /// Extended Community action
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct ExtCommunityActionConfig {
     /// Operation: "add", "remove", "replace"
     pub operation: String,
@@ -1024,7 +1024,7 @@ pub struct ExtCommunityActionConfig {
 }
 
 /// Large Community action
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct LargeCommunityActionConfig {
     /// Operation: "add", "remove", "replace"
     pub operation: String,

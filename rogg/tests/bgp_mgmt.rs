@@ -29,7 +29,7 @@ use rogg::bgp::peer::BgpState as FsmState;
 use rogg::bgp::server::BgpServer;
 use rogg::bgp::wire::msg_notification::{BgpError, CeaseSubcode};
 use rogg::bgp::{Error as ApiError, Rib};
-use rogg::conf::bgp::{BgpConfig, PeerConfig as ConfPeerConfig};
+use rogg::conf::bgp::{BgpConfig, BmpConfig, PeerConfig as ConfPeerConfig, PrefixMatchConfig};
 use rogg::conf::language_bgp::OriginateRoute;
 use rogg::telemetry::CaptureSink;
 use std::net::{IpAddr, Ipv4Addr};
@@ -1740,8 +1740,7 @@ async fn test_apply_failure_no_revert() {
     assert!(server.snapshot_exists(1));
     assert!(!server.snapshot_exists(2), "only one rotation so far");
 
-    // Bad BMP address: peer validator and `reject_unsupported_changes` pass;
-    // apply fails inside `reconfigure_bmp_servers` when it parses the address.
+    // Bad BMP address: rejected by the check before anything changes.
     let bad_candidate = format!(
         "router-id {}\nasn 65001\nlisten-addr \"{}\"\nbmp-server \"not-a-valid-address\" {{}}\n",
         before.router_id, before.listen_addr
@@ -1749,7 +1748,7 @@ async fn test_apply_failure_no_revert() {
     let result = server.commit_config(bad_candidate).await;
     assert!(result.is_err(), "commit with bad BMP address must fail");
 
-    // ASN change parses fine but is rejected at apply time.
+    // ASN change parses fine but is rejected by the check.
     let mut asn_change = before.clone();
     asn_change.asn = 65099;
     let result = server.commit_config(asn_change.to_conf_str()).await;
@@ -1767,6 +1766,106 @@ async fn test_apply_failure_no_revert() {
         !server.snapshot_exists(2),
         "failed commit must not rotate snapshots"
     );
+}
+
+#[tokio::test]
+async fn test_commit_write_failure_changes_nothing() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    let before_text = server.client.get_running_config().await.unwrap();
+    let before_file = server.read_conf();
+
+    // A directory where the temp file goes makes the write fail.
+    let tmp = server.config_path().with_extension("conf.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+
+    let mut candidate = before_file.clone();
+    candidate.bmp_servers.push(BmpConfig {
+        address: "127.0.0.1:11600".to_string(),
+        statistics_timeout: None,
+    });
+    let result = server.commit_config(candidate.to_conf_str()).await;
+    assert!(result.is_err(), "commit must fail when the write fails");
+    assert_metric(&server, "ConfigReloadFailureCount", &[], &[]).await;
+
+    assert!(server.client.get_bmp_servers().await.unwrap().is_empty());
+    assert_eq!(
+        server.client.get_running_config().await.unwrap(),
+        before_text
+    );
+    assert!(server.read_conf().bmp_servers.is_empty());
+}
+
+/// A commit that changes only a policy's prefix set applies it to an
+/// established session, on import and on export.
+#[tokio::test]
+async fn test_commit_policy_change_takes_effect() {
+    for direction in ["import", "export"] {
+        let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
+        // The policy lives on the receiver for import, the sender for export.
+        let (policy_server, policy_peer) = match direction {
+            "import" => (&server1, server2.address.to_string()),
+            _ => (&server2, server1.address.to_string()),
+        };
+        apply_export_prefix_reject_policy(
+            policy_server,
+            &policy_peer,
+            "blocked",
+            vec![("10.1.0.0/24", None)],
+        )
+        .await;
+        if direction == "import" {
+            apply_policy_to_common_families(policy_server, &policy_peer, "import", "blocked").await;
+        }
+
+        for (i, prefix) in ["10.0.0.0/24", "10.1.0.0/24"].iter().enumerate() {
+            announce_route(
+                &server2,
+                RouteParams::Ip(Box::new(IpRouteParams {
+                    prefix: prefix.to_string(),
+                    next_hop: format!("192.168.1.{}", i + 1),
+                    ..Default::default()
+                })),
+            )
+            .await;
+        }
+        let received = || async {
+            server1
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|route| match &route.key {
+                    Some(route::Key::Prefix(prefix)) => Some(prefix.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        poll_until(
+            || async { received().await == vec!["10.0.0.0/24".to_string()] },
+            &format!("{}: only the unblocked route arrives", direction),
+        )
+        .await;
+
+        let text = policy_server.client.get_running_config().await.unwrap();
+        let mut candidate = BgpConfig::from_conf_str(&text).unwrap();
+        candidate.defined_sets.prefix_sets[0]
+            .prefixes
+            .push(PrefixMatchConfig {
+                prefix: "10.0.0.0/24".to_string(),
+                masklength_range: None,
+            });
+        policy_server
+            .commit_config(candidate.to_conf_str())
+            .await
+            .expect("commit");
+
+        poll_until(
+            || async { received().await.is_empty() },
+            &format!("{}: committed policy blocks both routes", direction),
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

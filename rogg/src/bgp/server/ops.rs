@@ -261,7 +261,7 @@ impl BgpServer {
 
     /// Resolve (import, export) policy maps for every configured family.
     /// Falls back to IPv4 Unicast if no families are configured (RFC 4760).
-    fn build_peer_policies(
+    pub(super) fn build_peer_policies(
         &self,
         peer_config: &PeerConfig,
         is_ebgp: bool,
@@ -885,7 +885,10 @@ impl BgpServer {
     }
 
     /// Re-run import policy on routes already in adj-rib-in (e.g. after VRP change).
-    fn reevaluate_routes(&mut self, routes: Vec<(IpAddr, Vec<RoutePath>)>) -> RouteDelta {
+    pub(super) fn reevaluate_routes(
+        &mut self,
+        routes: Vec<(IpAddr, Vec<RoutePath>)>,
+    ) -> RouteDelta {
         let local_asn = self.config.asn;
         let mut delta = RouteDelta::new();
         for (peer_ip, peer_routes) in routes {

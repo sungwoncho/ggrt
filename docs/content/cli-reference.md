@@ -59,7 +59,7 @@ AFIs accepted in show commands: `ipv4`, `ipv6`, `ls`. SAFIs: `unicast`, `multica
 
 ## Configure Mode
 
-Editing happens against an in-memory candidate copy of `rogg.conf`. `commit` validates, applies the new config to the running daemon, and atomically writes `rogg.conf` (rotating the prior version into `rogg.1.conf`). `exit` discards the candidate.
+Editing happens against an in-memory candidate copy of `rogg.conf`. `commit` checks the whole config first, then atomically writes `rogg.conf` (rotating the prior version into `rogg.1.conf`), then applies it to the running daemon. If the check or the write fails, nothing changes. `exit` discards the candidate.
 
 While configure mode is active, ggsh holds an exclusive lock (`<config>.lock`) - concurrent `configure` sessions and imperative gRPC mutations are refused.
 
