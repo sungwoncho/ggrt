@@ -2970,7 +2970,17 @@ fn parse_peer_block(
                 return Ok(PeerStmt::Llgr(parse_llgr_block(tokens, pos)?));
             }
             "family" => {}
-            _ => return Ok(PeerStmt::Setting(parse_setting(key, line, tokens, pos)?)),
+            _ => {
+                let setting = parse_setting(key, line, tokens, pos)?;
+                // Service-level settings would be silently ignored here.
+                if !PeerKey::all()
+                    .iter()
+                    .any(|peer_key| peer_key.as_str() == key)
+                {
+                    return Err(parse_err(line, format!("'{}' is not a peer setting", key)));
+                }
+                return Ok(PeerStmt::Setting(setting));
+            }
         }
         let afi_str = expect_arg(key, "afi", line, tokens, pos)?;
         let afi: Afi = afi_str
@@ -5820,6 +5830,14 @@ service bgp {
             (
                 "service bgp { peer x { weird-key x } }",
                 "unknown setting 'weird-key'",
+            ),
+            (
+                "service bgp { peer x { hold-time 9 } }",
+                "'hold-time' is not a peer setting",
+            ),
+            (
+                "service bgp { peer x { asn 65002 } }",
+                "'asn' is not a peer setting",
             ),
         ];
         for (input, expected) in cases {
