@@ -287,6 +287,8 @@ impl Peer {
 
                             // Close connection and transition to Idle (FSM handles this)
                             self.try_process_event(&FsmEvent::NotifMsgVerErr(notif)).await;
+                            // An operator reset is not peer oscillation (RFC 4271 Section 8.1.1).
+                            self.consecutive_down_count = 0;
 
                             // Do NOT return true - keep task alive for reconnection
                             return false;
