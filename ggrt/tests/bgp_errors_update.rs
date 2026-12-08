@@ -1746,7 +1746,7 @@ async fn test_malformed_attribute_actions() {
             treat_as_withdraw: false,
             discarded_attr: Some(DiscardedAttr::Aggregator),
         },
-        // RFC 7606 Section 3(c): AS4_PATH wrong flags -> treat-as-withdraw
+        // RFC 6793 Section 6: AS4_PATH wrong flags from a 2-byte peer -> attribute-discard
         Case {
             name: "as4_path_wrong_flags",
             peer_asn: 65002,
@@ -1757,10 +1757,10 @@ async fn test_malformed_attribute_actions() {
                 valid_nh.clone(),
                 build_attr_bytes(attr_flags::TRANSITIVE, attr_type_code::AS4_PATH, 0, &[]),
             ],
-            treat_as_withdraw: true,
+            treat_as_withdraw: false,
             discarded_attr: None,
         },
-        // RFC 7606 Section 3(c): AS4_AGGREGATOR wrong flags -> treat-as-withdraw
+        // RFC 6793 Section 6: AS4_AGGREGATOR wrong flags from a 2-byte peer -> attribute-discard
         Case {
             name: "as4_aggregator_wrong_flags",
             peer_asn: 65002,
@@ -1776,7 +1776,7 @@ async fn test_malformed_attribute_actions() {
                     &[],
                 ),
             ],
-            treat_as_withdraw: true,
+            treat_as_withdraw: false,
             discarded_attr: None,
         },
     ];
