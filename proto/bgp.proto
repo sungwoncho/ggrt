@@ -332,6 +332,8 @@ enum RpkiValidation {
 enum AsPathSegmentType {
     AS_SET = 0;
     AS_SEQUENCE = 1;
+    AS_CONFED_SEQUENCE = 2; // RFC 5065
+    AS_CONFED_SET = 3;      // RFC 5065
 }
 
 // AS_PATH segment

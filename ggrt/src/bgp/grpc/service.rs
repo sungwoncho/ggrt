@@ -152,21 +152,16 @@ fn route_to_proto(route: Route) -> ProtoRoute {
             as_path: path
                 .as_path()
                 .iter()
-                .filter_map(|segment| {
-                    // Filter out confederation segments per RFC 5065 (not exposed externally)
-                    match segment.segment_type {
-                        AsPathSegmentType::AsSet => Some(proto::AsPathSegment {
-                            segment_type: proto::AsPathSegmentType::AsSet as i32,
-                            asns: segment.asn_list.clone(),
-                        }),
-                        AsPathSegmentType::AsSequence => Some(proto::AsPathSegment {
-                            segment_type: proto::AsPathSegmentType::AsSequence as i32,
-                            asns: segment.asn_list.clone(),
-                        }),
-                        AsPathSegmentType::AsConfedSequence | AsPathSegmentType::AsConfedSet => {
-                            None
+                .map(|segment| proto::AsPathSegment {
+                    segment_type: match segment.segment_type {
+                        AsPathSegmentType::AsSet => proto::AsPathSegmentType::AsSet,
+                        AsPathSegmentType::AsSequence => proto::AsPathSegmentType::AsSequence,
+                        AsPathSegmentType::AsConfedSequence => {
+                            proto::AsPathSegmentType::AsConfedSequence
                         }
-                    }
+                        AsPathSegmentType::AsConfedSet => proto::AsPathSegmentType::AsConfedSet,
+                    } as i32,
+                    asns: segment.asn_list.clone(),
                 })
                 .collect(),
             next_hop: path.next_hop().global_addr().to_string(),
