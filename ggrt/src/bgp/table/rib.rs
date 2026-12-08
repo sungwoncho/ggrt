@@ -603,7 +603,7 @@ impl<A: PathIdAllocator> Rib<A> {
         for route in routes {
             match route {
                 PendingRoute::Withdraw((key, remote_path_id)) => {
-                    info!(route_key = ?key, peer_ip = %peer_ip, "withdrawing route from Loc-RIB");
+                    debug!(route_key = ?key, peer_ip = %peer_ip, "withdrawing route from Loc-RIB");
                     self.remove_peer_path(key, peer_ip, *remote_path_id);
                 }
                 PendingRoute::Announce(RoutePath {
@@ -622,7 +622,7 @@ impl<A: PathIdAllocator> Rib<A> {
                     };
                     let path = Arc::new(path);
                     if self.upsert_path(key, AcceptedPath { path, igp_metric }) {
-                        info!(route_key = ?key, peer_ip = %peer_ip, "adding route to Loc-RIB");
+                        debug!(route_key = ?key, peer_ip = %peer_ip, "adding route to Loc-RIB");
                     } else {
                         warn!(route_key = ?key, peer_ip = %peer_ip, "route rejected: max LS entries reached");
                         rejected.insert(key.clone());

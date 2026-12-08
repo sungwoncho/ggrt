@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::bgp::log::{info, warn};
+use crate::bgp::log::{debug, warn};
 use crate::bgp::table::{Path, RouteKey, RoutePath, RouteSource};
 use crate::bgp::wire::msg_update::{NlriField, UpdateMessage};
 use std::sync::Arc;
@@ -51,11 +51,11 @@ impl Peer {
     fn process_withdrawals(&self, update_msg: &UpdateMessage) -> Vec<Withdrawal> {
         let mut withdrawn = Vec::new();
         for entry in update_msg.withdrawn_routes() {
-            info!(prefix = ?entry.prefix, peer_ip = %self.addr, "withdrawing route");
+            debug!(prefix = ?entry.prefix, peer_ip = %self.addr, "withdrawing route");
             withdrawn.push((RouteKey::Prefix(entry.prefix), entry.path_id));
         }
         for ls_nlri in update_msg.ls_withdrawn_list() {
-            info!(nlri_type = ls_nlri.nlri_type, peer_ip = %self.addr, "withdrawing LS route");
+            debug!(nlri_type = ls_nlri.nlri_type, peer_ip = %self.addr, "withdrawing LS route");
             withdrawn.push((RouteKey::LinkState(Box::new(ls_nlri)), None));
         }
         withdrawn
@@ -108,14 +108,14 @@ impl Peer {
             let mut path_clone = path.clone();
             path_clone.remote_path_id = entry.path_id;
             let path_arc = Arc::new(path_clone);
-            info!(prefix = ?entry.prefix, peer_ip = %self.addr, med = ?path_arc.med(), "announcing route");
+            debug!(prefix = ?entry.prefix, peer_ip = %self.addr, med = ?path_arc.med(), "announcing route");
             announced.push(RoutePath {
                 key: RouteKey::Prefix(entry.prefix),
                 path: path_arc,
             });
         }
         for ls_nlri in ls_nlri {
-            info!(nlri_type = ls_nlri.nlri_type, peer_ip = %self.addr, "announcing LS route");
+            debug!(nlri_type = ls_nlri.nlri_type, peer_ip = %self.addr, "announcing LS route");
             announced.push(RoutePath {
                 key: RouteKey::LinkState(Box::new(ls_nlri)),
                 path: Arc::new(path.clone()),
