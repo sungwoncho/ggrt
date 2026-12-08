@@ -17,7 +17,9 @@ use super::{Peer, PeerError};
 use crate::bgp::server::ops::ServerOp;
 use crate::bgp::server::AdminState;
 use crate::bgp::types::PeerDownReason;
-use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
+use crate::bgp::wire::msg_notification::{
+    BgpError, CeaseSubcode, FsmErrorSubcode, NotificationMessage,
+};
 
 impl Peer {
     /// Handle OpenSent state transitions.
@@ -94,7 +96,7 @@ impl Peer {
 
             (BgpState::Idle, FsmEvent::NotifMsg(ref notif)) => {
                 let _ = self.send_notification(NotificationMessage::new(
-                    BgpError::FiniteStateMachineError,
+                    BgpError::FiniteStateMachineError(FsmErrorSubcode::UnexpectedMessageInOpenSent),
                     vec![],
                 ));
                 self.fsm.timers.stop_connect_retry();
@@ -108,8 +110,15 @@ impl Peer {
             | (BgpState::Idle, FsmEvent::IdleHoldTimerExpires)
             | (BgpState::Idle, FsmEvent::BgpKeepaliveReceived)
             | (BgpState::Idle, FsmEvent::BgpUpdateReceived) => {
+                // RFC 6608 Section 4: unexpected message in OpenSent -> subcode 1
+                let subcode = match event {
+                    FsmEvent::BgpKeepaliveReceived | FsmEvent::BgpUpdateReceived => {
+                        FsmErrorSubcode::UnexpectedMessageInOpenSent
+                    }
+                    _ => FsmErrorSubcode::Unspecified,
+                };
                 let _ = self.send_notification(NotificationMessage::new(
-                    BgpError::FiniteStateMachineError,
+                    BgpError::FiniteStateMachineError(subcode),
                     vec![],
                 ));
                 self.fsm.timers.stop_connect_retry();

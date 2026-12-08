@@ -17,7 +17,7 @@ use super::{outgoing_ttl, Peer, PeerConn, PeerError, PeerOp};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
 use crate::bgp::types::PeerDownReason;
-use crate::bgp::wire::msg_notification::{BgpError, NotificationMessage};
+use crate::bgp::wire::msg_notification::{BgpError, FsmErrorSubcode, NotificationMessage};
 use crate::net::create_and_bind_tcp_socket;
 use crate::telemetry::Unit;
 use std::net::SocketAddr;
@@ -252,7 +252,7 @@ impl Peer {
             (BgpState::Idle, FsmEvent::BgpKeepaliveReceived)
             | (BgpState::Idle, FsmEvent::BgpUpdateReceived) => {
                 let _ = self.send_notification(NotificationMessage::new(
-                    BgpError::FiniteStateMachineError,
+                    BgpError::FiniteStateMachineError(FsmErrorSubcode::Unspecified),
                     vec![],
                 ));
                 if self.fsm.timers.connect_retry_started.is_some() {

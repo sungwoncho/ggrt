@@ -20,7 +20,9 @@ use crate::bgp::server::ops::ServerOp;
 use crate::bgp::server::AdminState;
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::msg::{BgpMessage, Message};
-use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
+use crate::bgp::wire::msg_notification::{
+    BgpError, CeaseSubcode, FsmErrorSubcode, NotificationMessage,
+};
 use crate::telemetry::Unit;
 use std::time::Duration;
 
@@ -381,8 +383,12 @@ impl Peer {
     }
 
     /// Handle FSM error - sends FSM error notification and transitions to Idle
-    pub(super) async fn handle_fsm_error(&mut self, in_session: bool) -> Result<(), PeerError> {
-        let notif = NotificationMessage::new(BgpError::FiniteStateMachineError, vec![]);
+    pub(super) async fn handle_fsm_error(
+        &mut self,
+        in_session: bool,
+        subcode: FsmErrorSubcode,
+    ) -> Result<(), PeerError> {
+        let notif = NotificationMessage::new(BgpError::FiniteStateMachineError(subcode), vec![]);
         let _ = self.send_notification(notif.clone());
         self.disconnect(true, PeerDownReason::LocalNotification(notif));
         self.fsm.timers.stop_connect_retry();

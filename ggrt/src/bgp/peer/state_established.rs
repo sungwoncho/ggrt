@@ -18,7 +18,9 @@ use crate::bgp::log::{debug, error, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::msg::Message;
-use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
+use crate::bgp::wire::msg_notification::{
+    BgpError, CeaseSubcode, FsmErrorSubcode, NotificationMessage,
+};
 use crate::bgp::wire::msg_route_refresh::{RouteRefreshMessage, RouteRefreshSubtype};
 use crate::bgp::wire::multiprotocol::AfiSafi;
 use crate::telemetry::Unit;
@@ -86,10 +88,18 @@ impl Peer {
             (BgpState::Idle, FsmEvent::ConnectRetryTimerExpires)
             | (BgpState::Idle, FsmEvent::DelayOpenTimerExpires)
             | (BgpState::Idle, FsmEvent::IdleHoldTimerExpires)
-            | (BgpState::Idle, FsmEvent::BgpOpenWithDelayOpenTimer(_))
-            | (BgpState::Idle, FsmEvent::BgpHeaderErr(_))
+            | (BgpState::Idle, FsmEvent::BgpHeaderErr(_)) => {
+                return self
+                    .handle_fsm_error(true, FsmErrorSubcode::Unspecified)
+                    .await;
+            }
+
+            // RFC 6608 Section 4: unexpected OPEN in Established -> subcode 3
+            (BgpState::Idle, FsmEvent::BgpOpenWithDelayOpenTimer(_))
             | (BgpState::Idle, FsmEvent::BgpOpenMsgErr(_)) => {
-                return self.handle_fsm_error(true).await;
+                return self
+                    .handle_fsm_error(true, FsmErrorSubcode::UnexpectedMessageInEstablished)
+                    .await;
             }
 
             _ => {}
