@@ -770,6 +770,7 @@ mod tests {
     use crate::bgp::peer::fsm::BgpState;
     use crate::bgp::peer::states::tests::create_test_peer_with_state;
     use crate::bgp::table::{Path, PathAttrs, RouteSource};
+    use crate::bgp::test_helpers::{create_test_prefix, info_logs};
     use crate::bgp::wire::msg_notification::CeaseSubcode;
     use crate::bgp::wire::msg_open_types::{
         BgpCapabiltyCode, Capability, ExtendedNextHopCapability, LlgrEntry, OptionalParam,
@@ -777,6 +778,7 @@ mod tests {
     use crate::bgp::wire::msg_update::{
         AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, UpdateMessage,
     };
+    use crate::bgp::wire::msg_update_types::Nlri;
     use crate::bgp::wire::DEFAULT_FORMAT;
     use crate::conf::bgp::{AfiSafiConfig, LlgrConfig};
     use std::net::Ipv4Addr;
@@ -1063,6 +1065,34 @@ mod tests {
             peer.statistics.notification_sent, 0,
             "No NOTIFICATION should be sent for valid UPDATE"
         );
+    }
+
+    #[tokio::test]
+    async fn test_update_no_per_route_info_logs() {
+        let mut peer = create_test_peer_with_state(BgpState::Established).await;
+        let prefix = create_test_prefix();
+        let cases = [
+            (
+                "announce",
+                UpdateMessage::new(&test_path(), vec![prefix], DEFAULT_FORMAT),
+            ),
+            (
+                "withdraw",
+                UpdateMessage::new_withdraw(
+                    vec![Nlri {
+                        prefix,
+                        path_id: None,
+                    }],
+                    DEFAULT_FORMAT,
+                ),
+            ),
+        ];
+
+        for (name, update) in cases {
+            let ((announced, withdrawn), logs) = info_logs(|| peer.handle_update(update));
+            assert_eq!(announced.len() + withdrawn.len(), 1, "{name}");
+            assert_eq!(logs, "", "{name}");
+        }
     }
 
     #[test]
