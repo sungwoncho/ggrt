@@ -848,6 +848,8 @@ impl Peer {
         // MRAI state belongs to the session (RFC 4271 Section 8.2.2).
         self.send_queue.clear();
         self.last_update_sent = None;
+        // Routes received but not yet flushed belong to this session too.
+        self.pending_routes.clear();
         self.fsm.timers.stop_hold_timer();
         self.fsm.timers.stop_keepalive_timer();
         self.fsm.timers.stop_delay_open_timer();

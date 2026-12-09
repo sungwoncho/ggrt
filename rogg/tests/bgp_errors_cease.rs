@@ -517,3 +517,85 @@ async fn test_disable_peer_sends_admin_shutdown() {
         &BgpError::Cease(CeaseSubcode::AdministrativeShutdown)
     );
 }
+
+/// Routes read but not yet handed to the server when max-prefix terminates
+/// the session are dropped, not installed on the next session (RFC 4271
+/// Section 8.2.2).
+#[tokio::test]
+async fn test_max_prefix_terminate_drops_unflushed_routes() {
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        300,
+    ))
+    .await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.1".to_string(),
+            Some(SessionConfig {
+                passive_mode: Some(true),
+                max_prefix: Some(MaxPrefixSetting {
+                    limit: 1,
+                    action: MaxPrefixAction::Terminate as i32,
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let mut peer = FakePeer::connect(None, &server).await;
+    peer.handshake_open(65001, Ipv4Addr::new(2, 2, 2, 2), 300)
+        .await;
+    peer.handshake_keepalive().await;
+    poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+
+    // 1000 prefixes hit the flush watermark and the limit at once. Some of
+    // the UPDATEs behind them are read before the server stops the session.
+    let attrs: [&[u8]; 4] = [
+        &attr_origin_igp(),
+        &attr_as_path_empty(),
+        &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+        &attr_local_pref(100),
+    ];
+    let nlri: Vec<u8> = (0..1000u16)
+        .flat_map(|idx| [24, 10, (idx / 256) as u8, (idx % 256) as u8])
+        .collect();
+    let mut bytes = build_raw_update(&[], &attrs, &nlri, None);
+    for _ in 0..200 {
+        bytes.extend(build_raw_update(&[], &attrs, &[24, 10, 200, 0], None));
+    }
+    peer.send_raw(&bytes).await;
+
+    let notif = peer.read_notification().await;
+    assert_eq!(
+        notif.error(),
+        &BgpError::Cease(CeaseSubcode::MaxPrefixesReached)
+    );
+
+    server
+        .client
+        .enable_peer(peer.address.to_string())
+        .await
+        .expect("Failed to enable peer");
+    let mut peer = FakePeer::connect(None, &server).await;
+    peer.handshake_open(65001, Ipv4Addr::new(2, 2, 2, 2), 300)
+        .await;
+    peer.handshake_keepalive().await;
+    poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+
+    poll_while(
+        || async {
+            server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|routes| routes.is_empty())
+        },
+        Duration::from_secs(1),
+        "route from the previous session installed",
+    )
+    .await;
+}
