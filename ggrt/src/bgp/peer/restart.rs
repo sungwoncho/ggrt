@@ -59,13 +59,11 @@ impl Peer {
         }
 
         if let Some(gr_cap) = &self.capabilities.graceful_restart {
-            if gr_cap.families.is_empty() {
-                return false;
-            }
-            if !gr_cap.restart_time.is_zero() {
+            if !gr_cap.families.is_empty() && !gr_cap.restart_time.is_zero() {
                 return true;
             }
-            // RFC 9494 Section 4.2: restart_time=0 with nonzero LLST still preserves routes
+            // RFC 9494 Section 4.2: restart_time=0 or an empty family list
+            // with nonzero LLST still preserves routes
             if let Some(llgr_cap) = &self.capabilities.llgr {
                 return llgr_cap.entries.iter().any(|e| !e.stale_time.is_zero());
             }
@@ -101,16 +99,22 @@ impl Peer {
             return;
         };
 
-        let restart_time = gr_cap.restart_time;
+        // No GR families: the GR phase is skipped (RFC 9494 Section 4.1)
+        let gr_list = gr_cap.afi_safis();
+        let restart_time = if gr_list.is_empty() {
+            0
+        } else {
+            gr_cap.restart_time.get()
+        };
 
-        // Use the AFI/SAFIs the peer advertised for GR
-        let gr_afi_safis: HashSet<_> = gr_cap.afi_safis().into_iter().collect();
+        let gr_afi_safis: HashSet<_> = self.capabilities.retained_afi_safis().into_iter().collect();
 
         if gr_afi_safis.is_empty() {
             return;
         }
 
-        // RFC 9494: Collect LLGR-capable AFI/SAFIs and their stale times from peer cap
+        // RFC 9494: LLGR stale times of the GR families. LLGR-only families
+        // enter LLGR at disconnect instead.
         let llgr_afi_safis: Vec<(AfiSafi, StaleTime)> = self
             .capabilities
             .llgr
@@ -118,6 +122,7 @@ impl Peer {
             .map(|cap| {
                 cap.entries
                     .iter()
+                    .filter(|entry| gr_list.contains(&entry.afi_safi))
                     .map(|entry| (entry.afi_safi, entry.stale_time))
                     .collect()
             })
@@ -136,7 +141,7 @@ impl Peer {
         // Spawn restart timer. restart_time=0 with LLGR yields once to let
         // PeerDisconnected mark routes stale before firing (RFC 9494 Section 4.2).
         let timer = tokio::spawn(async move {
-            tokio::time::sleep(tokio::time::Duration::from_secs(restart_time.get().into())).await;
+            tokio::time::sleep(tokio::time::Duration::from_secs(restart_time.into())).await;
             let _ = server_tx.send(ServerOp::GracefulRestartTimerExpired {
                 peer_ip,
                 llgr_afi_safis,

@@ -21,7 +21,7 @@ use crate::bgp::wire::msg_open_types::{
     AddPathCapability, AddPathMode, ExtendedNextHopCapability, GracefulRestartCapability,
     LlgrCapability,
 };
-use crate::conf::bgp::Asn;
+use crate::conf::bgp::{Asn, StaleTime};
 use std::collections::HashSet;
 
 /// RFC 9494 Section 5: LLGR applies only to families we advertised it for.
@@ -136,6 +136,37 @@ impl PeerCapabilities {
         self.graceful_restart
             .as_ref()
             .map(|gr_cap| gr_cap.afi_safis())
+            .unwrap_or_default()
+    }
+
+    /// AFI/SAFIs whose routes are kept when the session drops: the GR
+    /// families plus the LLGR-only ones.
+    pub fn retained_afi_safis(&self) -> Vec<AfiSafi> {
+        let mut retained = self.gr_afi_safis();
+        retained.extend(
+            self.llgr_only_afi_safis()
+                .into_iter()
+                .map(|(afi_safi, _)| afi_safi),
+        );
+        retained
+    }
+
+    /// LLGR families (LLST > 0) missing from the GR capability, with their
+    /// LLST. They skip the GR phase (RFC 9494 Section 4.1).
+    pub fn llgr_only_afi_safis(&self) -> Vec<(AfiSafi, StaleTime)> {
+        if self.graceful_restart.is_none() {
+            return vec![];
+        }
+        let gr = self.gr_afi_safis();
+        self.llgr
+            .as_ref()
+            .map(|cap| {
+                cap.entries
+                    .iter()
+                    .filter(|entry| !entry.stale_time.is_zero() && !gr.contains(&entry.afi_safi))
+                    .map(|entry| (entry.afi_safi, entry.stale_time))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 

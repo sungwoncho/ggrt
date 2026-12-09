@@ -14,6 +14,7 @@
 
 //! Session changes reported by the peer tasks.
 
+use super::ops::ServerOp;
 use super::{
     BgpServer, BmpOp, BmpPeerIdentity, ConnectionInfo, LastSession, LocalNextHops, PeerInfo,
 };
@@ -22,7 +23,7 @@ use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp, SessionNum};
 use crate::bgp::policy::AfiSafiPolicies;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
-use crate::conf::bgp::{AddPathSend, Asn, PeerConfig};
+use crate::conf::bgp::{AddPathSend, Asn, PeerConfig, StaleTime};
 use crate::krib::{InterfaceInfo, SessionAddrs};
 use crate::telemetry::Unit;
 use std::collections::{HashMap, HashSet};
@@ -226,6 +227,16 @@ impl BgpServer {
             return;
         };
 
+        // RFC 9494 Section 4.1: LLGR-only families enter LLGR right away
+        let llgr_only: Vec<(AfiSafi, StaleTime)> = peer
+            .conn
+            .capabilities
+            .as_ref()
+            .map(|caps| caps.llgr_only_afi_safis())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(afi_safi, _)| gr_afi_safis.contains(afi_safi))
+            .collect();
         peer.conn.reset();
         self.rib.clear_adj_out(peer_ip);
         peer.rr_stale_timers.cancel_all();
@@ -266,6 +277,26 @@ impl BgpServer {
         if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
             peer_info.gr_stale_afi_safis = gr_afi_safis.iter().copied().collect();
         }
+
+        // A family already in LLGR keeps its timer (RFC 9494 Section 4.2)
+        let llgr_start: Vec<(AfiSafi, StaleTime)> = llgr_only
+            .into_iter()
+            .filter(|(afi_safi, _)| !llgr_families.contains(afi_safi))
+            .collect();
+        let llgr_start_families: Vec<AfiSafi> =
+            llgr_start.iter().map(|(afi_safi, _)| *afi_safi).collect();
+        let delta = self.rib.apply_llgr(peer_ip, &llgr_start_families);
+        if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
+            for (afi_safi, llst) in llgr_start {
+                peer_info.llgr_timers.run(
+                    afi_safi,
+                    llst.get().into(),
+                    ServerOp::LlgrTimerExpired { peer_ip, afi_safi },
+                    self.op_tx.clone(),
+                );
+            }
+        }
+        self.apply_delta(delta).await;
 
         // BMP: Peer Down notification (only if a PeerUp was emitted and no
         // Established connection remains).
@@ -403,7 +434,6 @@ impl BgpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::server::ops::ServerOp;
     use crate::bgp::server::test_helpers::make_server;
     use crate::bgp::table::{PathAttrs, RouteKey};
     use crate::bgp::wire::mp::{Afi, Safi};

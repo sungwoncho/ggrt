@@ -505,7 +505,7 @@ impl Peer {
 
         // RFC 4724: Extract GR AFI/SAFIs if routes should be preserved
         let gr_afi_safis = if self.should_preserve_routes_with_gr(&reason) {
-            self.capabilities.gr_afi_safis()
+            self.capabilities.retained_afi_safis()
         } else {
             vec![]
         };
