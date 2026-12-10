@@ -2385,8 +2385,13 @@ fn nlri(prefix: &str, path_id: Option<u32>) -> Vec<u8> {
 
 /// MP_UNREACH_NLRI withdrawing `nlri` from the given family.
 fn mp_unreach(afi: Afi, safi: Safi, nlri: &[u8]) -> Vec<u8> {
-    let mut value = (afi as u16).to_be_bytes().to_vec();
-    value.push(safi as u8);
+    mp_unreach_codes(afi as u16, safi as u8, nlri)
+}
+
+/// MP_UNREACH_NLRI withdrawing `nlri` from the family with these raw codes.
+fn mp_unreach_codes(afi: u16, safi: u8, nlri: &[u8]) -> Vec<u8> {
+    let mut value = afi.to_be_bytes().to_vec();
+    value.push(safi);
     value.extend_from_slice(nlri);
     build_attr_bytes(
         attr_flags::OPTIONAL,
@@ -2399,12 +2404,18 @@ fn mp_unreach(afi: Afi, safi: Safi, nlri: &[u8]) -> Vec<u8> {
 /// MP_REACH_NLRI announcing `nlri` in the given family, next hop 10.0.0.1
 /// or 2001:db8::1.
 fn mp_reach(afi: Afi, safi: Safi, nlri: &[u8]) -> Vec<u8> {
+    mp_reach_codes(afi as u16, safi as u8, nlri)
+}
+
+/// MP_REACH_NLRI announcing `nlri` in the family with these raw codes, next
+/// hop 2001:db8::1 for AFI 2, else 10.0.0.1.
+fn mp_reach_codes(afi: u16, safi: u8, nlri: &[u8]) -> Vec<u8> {
     let next_hop = match afi {
-        Afi::Ipv6 => "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets().to_vec(),
+        2 => "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets().to_vec(),
         _ => Ipv4Addr::new(10, 0, 0, 1).octets().to_vec(),
     };
-    let mut value = (afi as u16).to_be_bytes().to_vec();
-    value.push(safi as u8);
+    let mut value = afi.to_be_bytes().to_vec();
+    value.push(safi);
     value.push(next_hop.len() as u8);
     value.extend_from_slice(&next_hop);
     value.push(0); // Reserved
@@ -2428,6 +2439,69 @@ fn announce(afi: Afi, safi: Safi, prefix: &str, path_id: Option<u32>) -> Vec<u8>
     let mp_reach = mp_reach(afi, safi, &nlri(prefix, path_id));
     let attrs = [attr_origin_igp(), attr_as_path_2byte(vec![65002])];
     build_raw_update(&[], &[&attrs[0], &attrs[1], &mp_reach], &[], None)
+}
+
+/// RFC 4760 Section 6: MP_REACH_NLRI / MP_UNREACH_NLRI with AFI/SAFI codes
+/// rogg doesn't know (VPN, flowspec, EVPN, made up) can't have been
+/// negotiated, so they are discarded like known unnegotiated families. The
+/// session stays up and the unicast route stays installed.
+#[tokio::test]
+async fn test_update_unknown_afi_safi_discarded() {
+    let (server, mut peer) = setup_addpath_fake_peer().await;
+    apply_import_accept_all(&server, &peer.address).await;
+
+    peer.send_raw(&announce(Afi::Ipv4, Safi::Unicast, "10.1.0.0/24", Some(1)))
+        .await;
+    poll_until(
+        || async { route_prefixes(&server).await == vec!["10.1.0.0/24".to_string()] },
+        "10.1.0.0/24 not installed",
+    )
+    .await;
+
+    // (AFI, SAFI): VPN, flowspec, SAFI 0 and 200, EVPN, an unassigned AFI
+    let codes: [(u16, u8); 7] = [
+        (1, 128),
+        (2, 128),
+        (1, 133),
+        (1, 0),
+        (1, 200),
+        (25, 70),
+        (9999, 1),
+    ];
+    let attrs = [attr_origin_igp(), attr_as_path_2byte(vec![65002])];
+    for (afi, safi) in codes {
+        let unreach = mp_unreach_codes(afi, safi, &nlri("10.1.0.0/24", Some(1)));
+        let reach = mp_reach_codes(afi, safi, &nlri("10.60.0.0/24", Some(1)));
+        peer.send_raw(&build_raw_update(&[], &[&unreach], &[], None))
+            .await;
+        peer.send_raw(&build_raw_update(
+            &[],
+            &[&attrs[0], &attrs[1], &reach],
+            &[],
+            None,
+        ))
+        .await;
+        assert!(
+            verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await,
+            "AFI {afi} SAFI {safi}: session reset"
+        );
+    }
+
+    // UPDATEs are processed in order: once 10.9.0.0/24 is in, the ones above are too
+    peer.send_raw(&announce(Afi::Ipv4, Safi::Unicast, "10.9.0.0/24", Some(1)))
+        .await;
+    poll_until(
+        || async {
+            route_prefixes(&server)
+                .await
+                .contains(&"10.9.0.0/24".to_string())
+        },
+        "10.9.0.0/24 not installed",
+    )
+    .await;
+    let expected = vec!["10.1.0.0/24".to_string(), "10.9.0.0/24".to_string()];
+    assert_eq!(route_prefixes(&server).await, expected);
+    assert!(verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await);
 }
 
 async fn route_prefixes(server: &TestServer) -> Vec<String> {
