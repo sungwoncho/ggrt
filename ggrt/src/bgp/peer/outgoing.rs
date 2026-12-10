@@ -32,7 +32,7 @@ use crate::bgp::wire::ext_community::{
 use crate::bgp::wire::msg::{AfiSafiMask, Message, MessageFormat, MAX_MESSAGE_SIZE};
 use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, UpdateMessage};
 use crate::bgp::wire::msg_update_types::{
-    NextHopAddr, PathAttribute, NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED,
+    NextHopAddr, Nlri, PathAttribute, NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED,
 };
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::net::IpNetwork;
@@ -55,7 +55,8 @@ use tokio::sync::mpsc;
 pub struct AnnouncementBatch {
     pub afi_safi: AfiSafi,
     pub path: Arc<Path>,
-    pub keys: Vec<RouteKey>,
+    /// Routes with the path ID sent on the wire (None without ADD-PATH).
+    pub keys: Vec<(RouteKey, Option<PathId>)>,
 }
 
 impl AnnouncementBatch {
@@ -63,21 +64,24 @@ impl AnnouncementBatch {
     pub fn to_updates(&self, format: MessageFormat) -> Vec<UpdateMessage> {
         match self.afi_safi.afi {
             Afi::Ipv4 | Afi::Ipv6 => {
-                let prefixes: Vec<IpNetwork> = self
+                let nlri: Vec<Nlri> = self
                     .keys
                     .iter()
-                    .filter_map(|k| match k {
-                        RouteKey::Prefix(p) => Some(*p),
+                    .filter_map(|(key, path_id)| match key {
+                        RouteKey::Prefix(prefix) => Some(Nlri {
+                            prefix: *prefix,
+                            path_id: *path_id,
+                        }),
                         _ => None,
                     })
                     .collect();
-                UpdateMessage::new_announces(&self.path, prefixes, format)
+                UpdateMessage::new_announces(&self.path, nlri, format)
             }
             Afi::LinkState => {
                 let ls_nlri: Vec<LsNlri> = self
                     .keys
                     .iter()
-                    .filter_map(|k| match k {
+                    .filter_map(|(key, _)| match key {
                         RouteKey::LinkState(nlri) => Some((**nlri).clone()),
                         _ => None,
                     })
@@ -405,11 +409,11 @@ fn send_withdrawals(ctx: &PeerExportContext, withdrawn: Vec<Withdrawal>, format:
     }
 }
 
-/// Batching key: AFI/SAFI + path attributes + the path ID sent on the wire.
+/// Batching key: AFI/SAFI + path attributes.
 /// AFI/SAFI ensures different families never share a batch (RFC 4271 Section 6.3).
-/// The path ID is None unless ADD-PATH send is on for the family, so paths
-/// with the same attributes share UPDATEs (RFC 7911 Section 3).
-type BatchingKey = (AfiSafi, Interned<PathAttrs>, Option<PathId>);
+/// With ADD-PATH each NLRI carries its own path ID, so paths with the same
+/// attributes share UPDATEs (RFC 7911 Section 3).
+type BatchingKey = (AfiSafi, Interned<PathAttrs>);
 
 /// Group announcements by path attributes to enable batching
 /// Returns a vector of batches, where each batch contains a path and all prefixes sharing those attributes
@@ -422,7 +426,7 @@ pub(crate) fn batch_announcements(
     for RoutePath { key, path } in to_announce {
         let afi_safi = key.afi_safi();
         let path_id = path.path_id_for(add_path, &afi_safi);
-        let batch_key = (afi_safi, path.attrs.clone(), path_id);
+        let batch_key = (afi_safi, path.attrs.clone());
         let batch = batches
             .entry(batch_key)
             .or_insert_with(|| AnnouncementBatch {
@@ -430,7 +434,7 @@ pub(crate) fn batch_announcements(
                 path: Arc::clone(path),
                 keys: Vec::new(),
             });
-        batch.keys.push(key.clone());
+        batch.keys.push((key.clone(), path_id));
     }
 
     batches.into_values().collect()
@@ -729,10 +733,8 @@ struct EncodedUpdates {
 }
 
 impl EncodedUpdates {
-    fn skip(&mut self, batch: AnnouncementBatch, add_path: &AfiSafiMask) {
-        let path_id = batch.path.path_id_for(add_path, &batch.afi_safi);
-        self.skipped
-            .extend(batch.keys.into_iter().map(|key| (key, path_id)));
+    fn skip(&mut self, batch: AnnouncementBatch) {
+        self.skipped.extend(batch.keys);
     }
 }
 
@@ -764,7 +766,7 @@ fn encode_announcements(
             error!(peer_addr = %ctx.peer_addr, count = batch.keys.len(),
                    next_hop = %batch.path.next_hop(),
                    "IPv6 next hop for IPv4 routes not negotiated, not advertising");
-            encoded.skip(batch, &format.add_path);
+            encoded.skip(batch);
             continue;
         }
         let updates: Vec<Vec<u8>> = batch
@@ -779,7 +781,7 @@ fn encode_announcements(
             error!(peer_addr = %ctx.peer_addr, count = batch.keys.len(),
                    max_size = MAX_MESSAGE_SIZE,
                    "path attributes exceed maximum UPDATE size, not advertising");
-            encoded.skip(batch, &format.add_path);
+            encoded.skip(batch);
             continue;
         }
         encoded.updates.extend(updates);
@@ -1194,20 +1196,29 @@ mod tests {
             RoutePath::new(prefix(3), path([192, 168, 1, 1], 3)),
         ];
 
-        // (ADD-PATH mask, expected prefix groups)
+        // (ADD-PATH mask, expected (prefix, path ID) groups)
         let cases = [
             (
                 AfiSafiMask::NONE,
-                vec![vec![prefix(1), prefix(3)], vec![prefix(2)]],
+                vec![
+                    vec![(prefix(1), None), (prefix(3), None)],
+                    vec![(prefix(2), None)],
+                ],
             ),
             (
                 AfiSafiMask::ALL,
-                vec![vec![prefix(1)], vec![prefix(2)], vec![prefix(3)]],
+                vec![
+                    vec![
+                        (prefix(1), Some(PathId::from(1))),
+                        (prefix(3), Some(PathId::from(3))),
+                    ],
+                    vec![(prefix(2), Some(PathId::from(2)))],
+                ],
             ),
         ];
         for (add_path, expected) in cases {
             let batches = batch_announcements(&announcements, &add_path);
-            let mut actual: Vec<Vec<RouteKey>> =
+            let mut actual: Vec<Vec<(RouteKey, Option<PathId>)>> =
                 batches.into_iter().map(|batch| batch.keys).collect();
             actual.sort_by_key(|keys| format!("{keys:?}"));
             assert_eq!(actual, expected, "{add_path:?}");
