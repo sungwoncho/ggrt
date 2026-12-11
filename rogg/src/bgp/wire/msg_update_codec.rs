@@ -245,15 +245,10 @@ fn parse_mp_next_hop(next_hop: &[u8], afi: Afi) -> Result<NextHopAddr, ParserErr
         // RFC 8950: IPv6 next hop for IPv4 NLRI. Length was checked against
         // the negotiated capability.
         Afi::Ipv4 if next_hop.len() != 4 => parse_ipv6_next_hop(next_hop),
-        Afi::Ipv4 => {
-            let addr = exact::<4>(next_hop)
-                .map(Ipv4Addr::from)
-                .map_err(|_| invalid_next_hop())?;
-            if !is_valid_unicast_ipv4(u32::from(addr)) {
-                return Err(invalid_next_hop());
-            }
-            Ok(NextHopAddr::Ipv4(addr))
-        }
+        // Unusable unicast addresses are treat-as-withdraw, see unusable_mp_next_hop.
+        Afi::Ipv4 => exact::<4>(next_hop)
+            .map(|octets| NextHopAddr::Ipv4(octets.into()))
+            .map_err(|_| invalid_next_hop()),
         Afi::Ipv6 => parse_ipv6_next_hop(next_hop),
         // RFC 9552 Section 5.5: BGP-LS next-hop has no forwarding semantic,
         // so skip unicast validation (e.g. 0.0.0.0 is valid).
@@ -1112,6 +1107,24 @@ fn first_of_type(seen_type_codes: &mut HashSet<u8>, type_code: u8) -> Result<boo
     Ok(false)
 }
 
+/// An MP_REACH_NLRI announcing routes with an IPv4 next hop that isn't a
+/// usable unicast address. Treat-as-withdraw per RFC 4271 Section 6.3.
+fn unusable_mp_next_hop(attribute: &PathAttribute) -> bool {
+    let PathAttrValue::MpReachNlri(mp_reach) = &attribute.value else {
+        return false;
+    };
+    let NextHopAddr::Ipv4(addr) = mp_reach.next_hop else {
+        return false;
+    };
+    let unusable = mp_reach.afi == Afi::Ipv4
+        && !mp_reach.nlri.is_empty()
+        && !is_valid_unicast_ipv4(u32::from(addr));
+    if unusable {
+        warn!(next_hop = %addr, "invalid MP_REACH_NLRI next hop, treat-as-withdraw");
+    }
+    unusable
+}
+
 /// Parse all path attributes from the byte stream.
 ///
 /// Returns `(attributes, treat_as_withdraw)`. The flag is set if any
@@ -1137,6 +1150,7 @@ pub(super) fn read_path_attributes(
         match result {
             PathAttrResult::Parsed(attribute) => {
                 if first_of_type(&mut seen_type_codes, attribute.type_code())? {
+                    treat_as_withdraw |= unusable_mp_next_hop(&attribute);
                     path_attributes.push(attribute);
                 }
             }

@@ -437,65 +437,57 @@ async fn test_update_invalid_origin_attribute() {
     assert!(routes.is_empty(), "Route should be withdrawn");
 }
 
-/// RFC 7606: invalid NEXT_HOP -> treat-as-withdraw (session stays up)
+/// RFC 4271 Section 6.3: an unusable IPv4 next hop, in NEXT_HOP or in
+/// MP_REACH_NLRI, withdraws the route and keeps the session up.
 #[tokio::test]
 async fn test_update_invalid_next_hop_attribute() {
-    let test_cases = vec![
-        ("0.0.0.0", [0x00, 0x00, 0x00, 0x00]),
-        ("255.255.255.255", [0xff, 0xff, 0xff, 0xff]),
-        ("224.0.0.1", [0xe0, 0x00, 0x00, 0x01]),
+    let bad_next_hops = [
+        ("0.0.0.0", Ipv4Addr::new(0, 0, 0, 0)),
+        ("255.255.255.255", Ipv4Addr::new(255, 255, 255, 255)),
+        ("224.0.0.1", Ipv4Addr::new(224, 0, 0, 1)),
     ];
+    let nlri: &[u8] = &[24, 10, 11, 12];
+    let origin = attr_origin_igp();
+    let as_path = attr_as_path_2byte(vec![65002]);
+    let good = build_raw_update(
+        &[],
+        &[
+            &origin,
+            &as_path,
+            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+        ],
+        nlri,
+        None,
+    );
 
-    for (name, ip_bytes) in test_cases {
-        let (server, mut peer) = setup_server_and_fake_peer().await;
-
-        let invalid_next_hop_attr = build_attr_bytes(
-            attr_flags::TRANSITIVE,
-            attr_type_code::NEXT_HOP,
-            4,
-            &ip_bytes,
-        );
-
-        let nlri = &[24, 10, 11, 12];
-        let msg = build_raw_update(
+    for (name, addr) in bad_next_hops {
+        let classic = build_raw_update(&[], &[&origin, &as_path, &attr_next_hop(addr)], nlri, None);
+        let mp = build_raw_update(
             &[],
-            &[
-                &attr_origin_igp(),
-                &attr_as_path_empty(),
-                &invalid_next_hop_attr,
-            ],
-            nlri,
+            &[&origin, &as_path, &attr_mp_reach(1, &addr.octets(), nlri)],
+            &[],
             None,
         );
+        for (form, bad) in [("next_hop", classic), ("mp_reach", mp)] {
+            let (server, mut peer) = setup_server_and_fake_peer().await;
+            peer.send_raw(&good).await;
+            poll_until(
+                || async { route_prefixes(&server).await == ["10.11.12.0/24"] },
+                &format!("{form} {name}: route installed"),
+            )
+            .await;
 
-        peer.send_raw(&msg).await;
-
-        poll_peer_stats(
-            &server,
-            &peer.address,
-            ExpectedStats {
-                update_received: Some(1),
-                ..Default::default()
-            },
-        )
-        .await;
-
-        assert!(
-            verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await,
-            "Test case: {} - peer should stay established (treat-as-withdraw)",
-            name
-        );
-
-        let routes = server
-            .client
-            .list_routes(ListRoutesRequest::default())
-            .await
-            .expect("get routes");
-        assert!(
-            routes.is_empty(),
-            "Test case: {} - route should be withdrawn",
-            name
-        );
+            peer.send_raw(&bad).await;
+            poll_until(
+                || async { route_prefixes(&server).await.is_empty() },
+                &format!("{form} {name}: route withdrawn"),
+            )
+            .await;
+            assert!(
+                verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await,
+                "{form} {name}: peer should stay established (treat-as-withdraw)"
+            );
+        }
     }
 }
 
