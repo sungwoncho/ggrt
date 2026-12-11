@@ -38,7 +38,7 @@ use crate::bgp::rpki::vrp::VrpTable;
 use crate::bgp::table::rib_loc::LocRibConfig;
 use crate::bgp::table::{PathAttrs, Rib, RouteKey};
 use crate::bgp::types::PeerDownReason;
-use crate::bgp::wire::msg::{Message, MessageFormat, PRE_OPEN_FORMAT};
+use crate::bgp::wire::msg::{Message, MessageFormat, MAX_MESSAGE_SIZE, PRE_OPEN_FORMAT};
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::msg_update::{NextHopAddr, UpdateMessage};
@@ -551,16 +551,34 @@ impl PeerInfo {
 }
 
 /// Format for re-encoding a peer's received routes for BMP, as on the
-/// session. Without a session: 4-byte ASN and no other capabilities.
+/// session but always with a 4-byte AS_PATH. ggrt keeps only the merged
+/// AS_PATH of a 2-byte peer, not the AS4_PATH it sent, so it can't send the
+/// path as received. RFC 7854 Section 4.2 allows reformatting to 4-byte
+/// AS_PATH with the A flag clear and no AS4_PATH. Without a session: no
+/// other capabilities.
 pub(crate) fn bmp_route_format(peer_info: Option<&PeerInfo>) -> MessageFormat {
-    peer_info
+    let format = peer_info
         .and_then(|peer| peer.established_conn())
         .and_then(|conn| conn.capabilities.as_ref())
         .map(|caps| caps.receive_format(None))
-        .unwrap_or(MessageFormat {
-            use_4byte_asn: true,
-            ..PRE_OPEN_FORMAT
-        })
+        .unwrap_or(PRE_OPEN_FORMAT);
+    MessageFormat {
+        use_4byte_asn: true,
+        ..format
+    }
+}
+
+/// Whether a Route Monitoring UPDATE fits MAX_MESSAGE_SIZE. Reformatting a
+/// 2-byte peer's AS_PATH can grow a received UPDATE past it, and a collector
+/// can't decode a larger one (RFC 4271 Section 4), so it is not sent.
+pub(crate) fn bmp_update_fits(peer_ip: IpAddr, update: &UpdateMessage) -> bool {
+    let len = update.serialize().len();
+    if len > MAX_MESSAGE_SIZE as usize {
+        warn!(%peer_ip, len, max_size = MAX_MESSAGE_SIZE,
+              "BMP: route monitoring UPDATE exceeds maximum size, not sending");
+        return false;
+    }
+    true
 }
 
 pub struct BgpServer {
