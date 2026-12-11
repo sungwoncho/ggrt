@@ -889,23 +889,12 @@ impl UpdateMessage {
             .map_err(|_| malformed_attribute_list())?;
         let nlri = body.rest();
 
-        // RFC 7606 Section 3: syntactically incorrect Withdrawn Routes field
-        // SHOULD be handled as treat-as-withdraw.
-        let (withdrawn_routes, mut treat_as_withdraw) =
-            match parse_nlri_list(withdrawn, ipv4_add_path) {
-                Ok(routes) => (routes, false),
-                Err(_) => {
-                    warn!(
-                        withdrawn_routes_len,
-                        "malformed withdrawn routes NLRI, treat-as-withdraw per RFC 7606 Section 3"
-                    );
-                    (vec![], true)
-                }
-            };
+        // RFC 7606 Section 5.3: treat-as-withdraw needs the withdrawn routes,
+        // so a malformed Withdrawn Routes field resets the session.
+        let withdrawn_routes = parse_nlri_list(withdrawn, ipv4_add_path)?;
 
-        let (mut path_attributes, attr_treat_as_withdraw) =
+        let (mut path_attributes, mut treat_as_withdraw) =
             read_path_attributes(attrs, format, skip_attrs)?;
-        treat_as_withdraw |= attr_treat_as_withdraw;
 
         let nlri_list: Vec<Nlri> = match total_path_attributes_len {
             0 => vec![],

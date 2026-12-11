@@ -74,8 +74,6 @@ pub fn malformed_attr_action(attr_type_code: u8, is_ebgp: bool) -> PathAttrError
         // Section 7.10: eBGP -> discard, iBGP -> treat-as-withdraw
         attr_type_code::CLUSTER_LIST if is_ebgp => PathAttrError::Discard,
         attr_type_code::CLUSTER_LIST => PathAttrError::TreatAsWithdraw,
-        // Section 7.12 / 3(j): simple layout, NLRI position is deterministic
-        attr_type_code::MP_UNREACH_NLRI => PathAttrError::TreatAsWithdraw,
         // RFC 9012 Section 13
         attr_type_code::TUNNEL_ENCAPSULATION => PathAttrError::TreatAsWithdraw,
         // RFC 6793: attribute-discard
