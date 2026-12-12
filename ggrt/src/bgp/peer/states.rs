@@ -207,7 +207,10 @@ impl Peer {
             // Check if we transitioned out of OpenSent/OpenConfirm
             match self.fsm.state() {
                 BgpState::OpenSent | BgpState::OpenConfirm => {}
-                _ => return false,
+                state => {
+                    self.on_left_open_states(state);
+                    return false;
+                }
             }
         }
     }

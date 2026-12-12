@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::fsm::{BgpState, FsmEvent};
-use super::{outgoing_ttl, Peer, PeerConn, PeerError, PeerOp};
+use super::{outgoing_ttl, Peer, PeerConn, PeerError, PeerOp, INITIAL_HOLD_TIME};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
 use crate::bgp::types::PeerDownReason;
@@ -23,8 +23,6 @@ use crate::telemetry::Unit;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::time::sleep;
-
-const INITIAL_HOLD_TIME: Duration = Duration::from_secs(240);
 
 impl Peer {
     /// Handle Connect state - attempt TCP connection or wait for DelayOpen timer.

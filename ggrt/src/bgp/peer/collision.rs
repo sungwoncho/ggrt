@@ -16,20 +16,24 @@
 //!
 //! What we do when the peer connects to us, by our state:
 //!
-//! | Our state                                               | New connection                                        |
-//! |---------------------------------------------------------|-------------------------------------------------------|
-//! | Idle                                                    | start the session on it                               |
-//! | Idle, auto-restart off or manually stopped              | close it                                              |
-//! | Connect or Active, no connection yet                    | run the session on it                                 |
-//! | Connect, Active or OpenSent, on our outbound connection | wait: both sides connected, the peer's OPEN picks one |
-//! | OpenSent or OpenConfirm, on an inbound connection       | wait: the peer may have reconnected                   |
-//! | Anything else before Established                        | close it                                              |
-//! | Established, no graceful restart                        | close it with a Cease                                 |
-//! | Established, graceful restart                           | send our OPEN, wait: the peer may have restarted      |
+//! | Our state                                                            | New connection                                        |
+//! |----------------------------------------------------------------------|-------------------------------------------------------|
+//! | Idle                                                                 | start the session on it                               |
+//! | Idle, auto-restart off or manually stopped                           | close it                                              |
+//! | Connect or Active, no connection yet                                 | run the session on it                                 |
+//! | Connect, Active, OpenSent or OpenConfirm, on our outbound connection | wait: both sides connected, the peer's OPEN picks one |
+//! | OpenSent or OpenConfirm, on an inbound connection                    | wait: the peer may have reconnected                   |
+//! | Anything else before Established                                     | close it                                              |
+//! | Established, no graceful restart                                     | close it with a Cease                                 |
+//! | Established, graceful restart                                        | send our OPEN, wait: the peer may have restarted      |
 //!
 //! A held connection ends with the first of:
 //! - Collision: the peer's OPEN on either connection. The connection dialed by
 //!   the side with the higher BGP ID wins (RFC 4271 Section 6.8, RFC 6286).
+//!   The loser is closed with Cease/Connection Collision Resolution (RFC 4486).
+//!   A held connection that takes over from OpenConfirm restarts the
+//!   handshake in OpenSent.
+//! - `conn` reaches Established: the held collision is closed with a Cease.
 //! - Reconnect: the peer's OPEN on it before Established. The peer gave up
 //!   its earlier connection, so we close that one and continue on the new one
 //!   (RFC 4271 Section 8.2.2 tracks it until its OPEN). A newer reconnect
@@ -43,7 +47,7 @@
 
 use super::fsm::{BgpState, FsmEvent};
 use super::messages::extract_capabilities;
-use super::{Peer, PeerConn};
+use super::{Peer, PeerConn, INITIAL_HOLD_TIME};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
 use crate::bgp::types::PeerDownReason;
@@ -58,7 +62,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 /// A connection held next to `conn`.
 pub(super) enum PendingConn {
-    /// Accepted while `conn` is dialed and before OpenConfirm.
+    /// Accepted while `conn` is dialed and not yet Established.
     Collision(PeerConn),
     /// Accepted in OpenSent or OpenConfirm while `conn` is also inbound.
     Reconnect(PeerConn),
@@ -117,7 +121,7 @@ impl Peer {
                 self.connection_ready().await;
                 true
             }
-            BgpState::Connect | BgpState::Active | BgpState::OpenSent
+            BgpState::Connect | BgpState::Active | BgpState::OpenSent | BgpState::OpenConfirm
                 if self.conn_dialed && self.conn_pending.is_none() =>
             {
                 self.hold_collision(tcp_tx, tcp_rx);
@@ -128,6 +132,7 @@ impl Peer {
                 false
             }
             BgpState::Connect | BgpState::Active | BgpState::OpenSent | BgpState::OpenConfirm => {
+                // A collision already held, or `conn` accepted in Connect/Active
                 debug!(peer_ip = %self.addr, "dropping accepted connection");
                 false
             }
@@ -140,6 +145,8 @@ impl Peer {
                 if gr_negotiated {
                     self.hold_gr_restart(tcp_tx, tcp_rx);
                 } else {
+                    // RFC 4271 Section 6.8: a collision with an Established
+                    // session closes the new connection.
                     info!(peer_ip = %self.addr, "rejecting connection: session established without GR");
                     Self::reject_connection(tcp_tx, tcp_rx);
                 }
@@ -298,11 +305,42 @@ impl Peer {
         self.local_config.asn > remote_asn
     }
 
-    /// The dialed connection won the collision: drop the held one silently.
+    /// The dialed connection won the collision: close the held one.
     fn drop_collision_dialed_wins(&mut self) {
-        info!(peer_ip = %self.addr, "collision: dialed connection wins, dropping accepted connection");
+        info!(peer_ip = %self.addr, "collision: dialed connection wins, closing accepted connection");
         self.collision_event(metrics::COLLISION_DIALED_WINS_COUNT);
-        self.conn_pending = None;
+        if let Some(PendingConn::Collision(conn)) = self.conn_pending.take() {
+            Self::close_collision_loser(conn);
+        }
+    }
+
+    /// The handshake left OpenSent/OpenConfirm for `state`. A held collision
+    /// is dropped; if `conn` reached Established, it lost (RFC 4271 Section
+    /// 6.8) and is closed with a Cease.
+    pub(super) fn on_left_open_states(&mut self, state: BgpState) {
+        if !self.collision_held() {
+            return;
+        }
+        let Some(PendingConn::Collision(conn)) = self.conn_pending.take() else {
+            return;
+        };
+        if state == BgpState::Established {
+            info!(peer_ip = %self.addr, "collision: session established, closing accepted connection");
+            self.collision_event(metrics::COLLISION_DIALED_WINS_COUNT);
+            Self::close_collision_loser(conn);
+        }
+    }
+
+    /// Close a connection that lost a collision with Cease/Connection
+    /// Collision Resolution (RFC 4271 Section 6.8, RFC 4486 Section 4). The
+    /// connection's write task sends it after `conn` is dropped, so the write
+    /// cannot block the peer loop.
+    fn close_collision_loser(conn: PeerConn) {
+        let notif = NotificationMessage::new(
+            BgpError::Cease(CeaseSubcode::ConnectionCollisionResolution),
+            vec![],
+        );
+        let _ = conn.write_notification(notif.serialize());
     }
 
     /// The held connection won the collision: close `conn` and continue on
@@ -380,10 +418,18 @@ impl Peer {
     }
 
     /// Make `conn` the session's connection, start the handshake on it as if
-    /// it just connected, then replay what the peer already sent on it.
+    /// it just connected, then replay what the peer already sent on it. From
+    /// OpenConfirm, the handshake restarts in OpenSent on the new connection.
     async fn continue_on(&mut self, conn: PeerConn, received: Vec<BgpMessage>) {
         self.conn = Some(conn);
         self.conn_dialed = false;
+        if self.fsm.state() == BgpState::OpenConfirm {
+            self.fsm.restart_open_sent();
+            self.fsm.timers.stop_keepalive_timer();
+            self.fsm.timers.set_initial_hold_time(INITIAL_HOLD_TIME);
+            self.fsm.timers.start_hold_timer();
+            self.notify_state_change();
+        }
         if self.fsm.state() == BgpState::OpenSent {
             if let Err(e) = self.send_open() {
                 error!(peer_ip = %self.addr, error = %e, "failed to send OPEN on new connection");
@@ -416,12 +462,15 @@ impl Peer {
         }
     }
 
-    /// Reject an accepted connection: send Cease/ConnectionRejected and close.
-    /// Runs in a background task to avoid blocking the peer loop on the write.
+    /// Reject an accepted connection: send Cease/Connection Collision
+    /// Resolution and close. Runs in a background task to avoid blocking the
+    /// peer loop on the write.
     pub(super) fn reject_connection(mut tcp_tx: OwnedWriteHalf, tcp_rx: OwnedReadHalf) {
         tokio::spawn(async move {
-            let notif =
-                NotificationMessage::new(BgpError::Cease(CeaseSubcode::ConnectionRejected), vec![]);
+            let notif = NotificationMessage::new(
+                BgpError::Cease(CeaseSubcode::ConnectionCollisionResolution),
+                vec![],
+            );
             let _ = tcp_tx.write_all(&notif.serialize()).await;
             drop(tcp_rx);
         });
