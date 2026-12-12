@@ -237,6 +237,43 @@ async fn test_unknown_subtype_ignored() {
     .await;
 }
 
+/// RFC 2918 Section 4: a ROUTE-REFRESH for an <AFI, SAFI> we don't know
+/// (VPNv4, EVPN, AFI 3, flowspec) is ignored and the session stays up.
+#[tokio::test]
+async fn test_unknown_family_ignored() {
+    let (server, mut fake) = setup_enhanced_rr_peers().await;
+    announce_route(
+        &server,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.0.0.0/24".to_string(),
+            next_hop: "127.0.0.2".to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+
+    for (afi, subtype, safi) in [
+        (1, 0, 128),
+        (25, 0, 70),
+        (3, 0, 1),
+        (1, 1, 133),
+        (1, 2, 133),
+    ] {
+        fake.send_raw(&build_raw_route_refresh(afi, subtype, safi))
+            .await;
+    }
+    // A known family is still answered on the same session.
+    fake.send_raw(&build_raw_route_refresh(1, 0, 1)).await;
+    loop {
+        match fake.read_message().await {
+            BgpMessage::Notification(notif) => panic!("session reset: {:?}", notif),
+            BgpMessage::RouteRefresh(rr) if rr.subtype == RouteRefreshSubtype::BoRR => break,
+            _ => {}
+        }
+    }
+    poll_peer_established(&server, "127.0.0.2").await;
+}
+
 /// RFC 7313: When enhanced RR is not negotiated, BoRR/EoRR should be ignored.
 #[tokio::test]
 async fn test_borr_ignored_without_capability() {
