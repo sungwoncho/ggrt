@@ -417,7 +417,7 @@ impl Peer {
         info!(peer_ip = %self.addr, hold_time = hold_time, "timers initialized");
 
         // Notify server that handshake is complete
-        let _ = self.server_tx.send(ServerOp::PeerHandshakeComplete {
+        self.send_server_op(ServerOp::PeerHandshakeComplete {
             peer_ip: self.addr,
             asn: peer_asn,
         });
@@ -489,14 +489,18 @@ impl Peer {
                 let delta = self.handle_message(message).await?;
                 self.fsm.timers.reset_hold_timer();
 
-                // Accumulate into ordered event list; the established loop
-                // flushes periodically so multiple UPDATEs coalesce into
-                // a single ServerOp::PeerUpdate preserving temporal order.
                 if let Some((announced, withdrawn)) = delta {
-                    self.pending_routes
-                        .extend(withdrawn.into_iter().map(PendingRoute::Withdraw));
-                    self.pending_routes
-                        .extend(announced.into_iter().map(PendingRoute::Announce));
+                    let routes: Vec<PendingRoute> = withdrawn
+                        .into_iter()
+                        .map(PendingRoute::Withdraw)
+                        .chain(announced.into_iter().map(PendingRoute::Announce))
+                        .collect();
+                    if !routes.is_empty() {
+                        self.send_server_op(ServerOp::PeerUpdate {
+                            peer_ip: self.addr,
+                            routes,
+                        });
+                    }
                 }
                 Ok(())
             }
@@ -642,7 +646,7 @@ impl Peer {
 
         match subtype {
             RouteRefreshSubtype::Normal => {
-                let _ = self.server_tx.send(ServerOp::RouteRefresh {
+                self.send_server_op(ServerOp::RouteRefresh {
                     peer_ip: self.addr,
                     afi,
                     safi,
@@ -664,9 +668,7 @@ impl Peer {
                           "ignoring BoRR received before EoR (RFC 7313)");
                     return;
                 }
-                // Routes received before BoRR must be marked stale by it.
-                self.flush_pending_routes();
-                let _ = self.server_tx.send(ServerOp::RouteRefreshBoRR {
+                self.send_server_op(ServerOp::RouteRefreshBoRR {
                     peer_ip: self.addr,
                     afi,
                     safi,
@@ -677,10 +679,7 @@ impl Peer {
                     warn!(peer_ip = %self.addr, "EoRR received but enhanced route refresh not negotiated");
                     return;
                 }
-                // Flush pending routes so the server processes them
-                // before the stale sweep triggered by EoRR.
-                self.flush_pending_routes();
-                let _ = self.server_tx.send(ServerOp::RouteRefreshEoRR {
+                self.send_server_op(ServerOp::RouteRefreshEoRR {
                     peer_ip: self.addr,
                     afi,
                     safi,

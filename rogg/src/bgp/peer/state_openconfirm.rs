@@ -83,7 +83,7 @@ impl Peer {
                     if let (Ok(local_addr), Ok(remote_addr)) =
                         (conn.tx.local_addr(), conn.tx.peer_addr())
                     {
-                        let _ = self.server_tx.send(ServerOp::PeerConnectionInfo {
+                        self.send_server_op(ServerOp::PeerConnectionInfo {
                             peer_ip: self.addr,
                             // A dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d.
                             local_address: local_addr.ip().to_canonical(),

@@ -31,14 +31,16 @@ use crate::conf::bgp::{LlgrConfig, PeerConfig};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Error};
+use std::mem;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use std::time::{Duration, Instant};
 
 use crate::bgp::metrics;
 use crate::telemetry::{MetricRecord, Unit, Value};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 
 /// Runtime Graceful Restart state for a peer (RFC 4724)
@@ -295,7 +297,45 @@ enum QueuedMessage {
     RouteRefresh(Vec<u8>),
 }
 
-/// A pending route announcement or withdrawal awaiting flush to server.
+/// A peer's ops for the server, in the order the peer sent them. On each
+/// `ServerOp::PeerOpsQueued` the server takes all of them. The peer stops
+/// reading its socket while [`ServerOpQueue::LIMIT`] ops are queued.
+#[derive(Default)]
+pub struct ServerOpQueue {
+    ops: Mutex<Vec<ServerOp>>,
+    drained: Notify,
+}
+
+impl ServerOpQueue {
+    /// Queued ops at which the peer stops reading.
+    const LIMIT: usize = 20;
+
+    fn lock(&self) -> MutexGuard<'_, Vec<ServerOp>> {
+        self.ops.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_full(&self) -> bool {
+        self.lock().len() >= Self::LIMIT
+    }
+
+    /// Append `op`. Returns true if the queue was empty, so the server must
+    /// be sent a `PeerOpsQueued`.
+    fn push(&self, op: ServerOp) -> bool {
+        let mut ops = self.lock();
+        let was_empty = ops.is_empty();
+        ops.push(op);
+        was_empty
+    }
+
+    /// Take all queued ops.
+    pub fn take(&self) -> Vec<ServerOp> {
+        let ops = mem::take(&mut *self.lock());
+        self.drained.notify_one();
+        ops
+    }
+}
+
+/// A received route announcement or withdrawal for the server.
 #[derive(Debug, Clone)]
 pub enum PendingRoute {
     Announce(RoutePath),
@@ -549,8 +589,8 @@ pub struct Peer {
     capabilities: PeerCapabilities,
     /// Graceful Restart runtime state (RFC 4724)
     gr_state: Option<GracefulRestartState>,
-    /// Accumulated route events awaiting flush to server, in temporal order.
-    pending_routes: Vec<PendingRoute>,
+    /// Input not yet taken by the server.
+    server_ops: Arc<ServerOpQueue>,
     /// AFI/SAFIs whose session_convergence was emitted this session.
     convergence_reported: HashSet<AfiSafi>,
 }
@@ -599,7 +639,7 @@ impl Peer {
             received_open: None,
             capabilities: PeerCapabilities::default(),
             gr_state: None,
-            pending_routes: Vec::new(),
+            server_ops: Arc::default(),
             convergence_reported: HashSet::new(),
         }
     }
@@ -616,19 +656,18 @@ impl Peer {
         context: &[(&str, &dyn fmt::Display)],
     ) {
         let record = MetricRecord::new(name, value, unit, dimensions, dimension_sets, context);
-        let _ = self.server_tx.send(ServerOp::Metric(record));
+        self.send_server_op(ServerOp::Metric(record));
     }
 
-    fn pending_route_count(&self) -> usize {
-        self.pending_routes.len()
-    }
-
-    /// Flush accumulated route events to the server in temporal order.
-    fn flush_pending_routes(&mut self) {
-        let _ = self.server_tx.send(ServerOp::PeerUpdate {
-            peer_ip: self.addr,
-            routes: std::mem::take(&mut self.pending_routes),
-        });
+    /// Queue `op` for the server. If the queue was empty, tell the server
+    /// with a `PeerOpsQueued`. Otherwise one is already on its way.
+    fn send_server_op(&self, op: ServerOp) {
+        if self.server_ops.push(op) {
+            let _ = self.server_tx.send(ServerOp::PeerOpsQueued {
+                peer_ip: self.addr,
+                queue: self.server_ops.clone(),
+            });
+        }
     }
 
     /// Main peer task - handles the full lifecycle of a BGP peer.
@@ -843,7 +882,7 @@ impl Peer {
                 self.start_gr_restart_timer();
             }
 
-            let _ = self.server_tx.send(ServerOp::PeerDisconnected {
+            self.send_server_op(ServerOp::PeerDisconnected {
                 peer_ip: self.addr,
                 reason,
                 gr_afi_safis,
@@ -867,7 +906,7 @@ impl Peer {
 
     /// Notify server of state change.
     fn notify_state_change(&self) {
-        let _ = self.server_tx.send(ServerOp::PeerStateChanged {
+        self.send_server_op(ServerOp::PeerStateChanged {
             peer_ip: self.addr,
             state: self.fsm.state(),
         });
@@ -923,12 +962,8 @@ impl Peer {
                 }
             }
 
-            // Flush any pending route updates so the server processes them
-            // before the stale sweep triggered by GracefulRestartComplete.
-            self.flush_pending_routes();
-
             // Notify server to remove stale routes for this AFI/SAFI
-            let _ = self.server_tx.send(ServerOp::GracefulRestartComplete {
+            self.send_server_op(ServerOp::GracefulRestartComplete {
                 peer_ip: self.addr,
                 afi_safi,
             });
@@ -1160,7 +1195,7 @@ pub mod test_helpers {
             received_open: None,
             capabilities: PeerCapabilities::default(),
             gr_state: None,
-            pending_routes: Vec::new(),
+            server_ops: Arc::default(),
             convergence_reported: HashSet::new(),
         }
     }

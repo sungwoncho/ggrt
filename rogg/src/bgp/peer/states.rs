@@ -561,7 +561,7 @@ impl Peer {
             CeaseSubcode::MaxPrefixesReached => AdminState::PrefixLimitReached,
             _ => AdminState::Down,
         };
-        let _ = self.server_tx.send(ServerOp::SetAdminState {
+        self.send_server_op(ServerOp::SetAdminState {
             peer_ip: self.addr,
             state: admin_state,
         });
@@ -628,6 +628,7 @@ pub(super) mod tests {
     use crate::conf::bgp::PeerConfig;
     use std::collections::HashSet;
     use std::net::SocketAddr;
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
@@ -692,7 +693,7 @@ pub(super) mod tests {
             received_open: None,
             capabilities: PeerCapabilities::default(),
             gr_state: None,
-            pending_routes: Vec::new(),
+            server_ops: Arc::default(),
         }
     }
 

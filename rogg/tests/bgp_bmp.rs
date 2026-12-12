@@ -659,10 +659,9 @@ async fn test_initial_dump_large_announcement_is_split() {
     assert_eq!(announced, count as usize);
 }
 
-/// BMP mirrors received UPDATEs, but the peer task coalesces back-to-back
-/// UPDATEs into one batch (up to ROUTE_FLUSH_WATERMARK, 1000 routes). The
-/// mirrored announcements and withdrawals must still fit 4096 octets
-/// (RFC 4271 Section 4).
+/// BMP mirrors received UPDATEs, but the server processes back-to-back
+/// UPDATEs from a peer as one batch. The mirrored announcements and
+/// withdrawals must still fit 4096 octets (RFC 4271 Section 4).
 #[tokio::test]
 async fn test_route_monitoring_large_update_is_split() {
     let mut bmp_server = FakeBmpServer::new().await;

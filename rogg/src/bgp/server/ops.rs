@@ -16,7 +16,7 @@ use super::metrics::MetricsSnapshot;
 use super::{AdminState, BgpServer, BmpOp, BmpPeerIdentity, BmpPeerStats, PeerInfo};
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
-use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute};
+use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute, ServerOpQueue};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rpki::vrp::{Vrp, VrpTable};
 use crate::bgp::table::rib_loc::RouteDelta;
@@ -37,6 +37,7 @@ use crate::net::{
 };
 use crate::telemetry::{MetricRecord, Unit};
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Instant;
@@ -61,6 +62,11 @@ pub enum ServerOp {
         sent_open: OpenMessage,
         received_open: OpenMessage,
         negotiated_capabilities: PeerCapabilities,
+    },
+    /// A peer's `ServerOpQueue` has ops. Sent once per empty to non-empty.
+    PeerOpsQueued {
+        peer_ip: IpAddr,
+        queue: Arc<ServerOpQueue>,
     },
     PeerUpdate {
         peer_ip: IpAddr,
@@ -141,14 +147,46 @@ pub enum ServerOp {
 impl BgpServer {
     pub(crate) async fn handle_server_op(&mut self, op: ServerOp) {
         match op {
+            ServerOp::PeerOpsQueued { peer_ip, queue } => {
+                self.handle_queued_ops(peer_ip, &queue).await
+            }
+            op => self.handle_op(op).await,
+        }
+    }
+
+    /// Process a peer's queued ops in order, with consecutive `PeerUpdate`s
+    /// as one batch.
+    async fn handle_queued_ops(&mut self, peer_ip: IpAddr, queue: &ServerOpQueue) {
+        let mut routes = Vec::new();
+        for op in queue.take() {
+            match op {
+                ServerOp::PeerUpdate { routes: batch, .. } => routes.extend(batch),
+                op => {
+                    if !routes.is_empty() {
+                        self.handle_peer_update(peer_ip, mem::take(&mut routes))
+                            .await;
+                    }
+                    self.handle_op(op).await;
+                }
+            }
+        }
+        if !routes.is_empty() {
+            self.handle_peer_update(peer_ip, routes).await;
+        }
+    }
+
+    async fn handle_op(&mut self, op: ServerOp) {
+        match op {
+            // Peers never put a PeerOpsQueued in their own queue
+            ServerOp::PeerOpsQueued { .. } => {}
+            ServerOp::PeerUpdate { peer_ip, routes } => {
+                self.handle_peer_update(peer_ip, routes).await;
+            }
             ServerOp::PeerStateChanged { peer_ip, state } => {
                 self.handle_peer_state_changed(peer_ip, state).await;
             }
             ServerOp::PeerHandshakeComplete { peer_ip, asn } => {
                 self.handle_peer_handshake_complete(peer_ip, asn);
-            }
-            ServerOp::PeerUpdate { peer_ip, routes } => {
-                self.handle_peer_update(peer_ip, routes).await;
             }
             ServerOp::PeerConnectionInfo {
                 peer_ip,

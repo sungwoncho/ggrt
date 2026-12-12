@@ -204,6 +204,46 @@ peer task owns both and picks one:
   graceful restart was negotiated, so the routes are kept. Otherwise it is
   rejected.
 
+### From peer task to server
+
+Each peer task has its own queue of ops for the server (`ServerOpQueue`):
+a `PeerUpdate` per UPDATE, state changes, BoRR/EoRR, disconnects. The ops
+don't go on the server's channel. When a peer's queue goes from empty to
+non-empty, the peer sends one `PeerOpsQueued` there instead, which says
+"peer A has ops queued". Further ops only go into the queue.
+
+```
+ TCP from A                                 TCP from B
+     |                                          |
+     v                                          v
+ +-------------+                            +-------------+
+ | Peer task A |                            | Peer task B |
+ +-------------+                            +-------------+
+     | push                                     | push
+     v                                          v
+ A's queue: [update][update][EoRR]          B's queue: [update]
+     |                                          |
+     | PeerOpsQueued, if the queue was empty    |
+     v                                          v
+ +----------------------------------------------------------+
+ | Server channel: [PeerOpsQueued A][PeerOpsQueued B][...]  |
+ +----------------------------------------------------------+
+     |
+     v
+ Server, on PeerOpsQueued A: take all of A's queue, leaving it
+ empty, and process it in order, consecutive updates as one batch
+```
+
+- Ops from one peer are processed in the order the peer sent them. Routes
+  received before a disconnect or a BoRR are always processed before it.
+- Routes pile up while the server is busy, so batches grow with load. An
+  idle server processes a route right away.
+- While 20 or more ops are queued, the peer task stops reading its
+  connection. TCP flow control then slows down a peer that sends faster
+  than the server keeps up, and its routes can't delay other peers'.
+  Messages left unread meanwhile still count as received for the hold
+  timer.
+
 ## Errors in UPDATEs (RFC 7606)
 
 A malformed attribute doesn't reset the session:
