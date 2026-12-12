@@ -18,13 +18,13 @@ use super::config::{
 use super::metrics::STATS_TIMEOUT;
 use super::Error;
 use super::{
-    bmp_route_format, AdminState, BgpServer, BmpOp, BmpPeerStats, ConfigSnapshot, GetPeerResponse,
-    GetPeersResponse, PeerInfo, PolicyDirection, ResetType, Table,
+    bmp_announce_updates, bmp_route_format, AdminState, BgpServer, BmpOp, BmpPeerStats,
+    ConfigSnapshot, GetPeerResponse, GetPeersResponse, PeerInfo, PolicyDirection, ResetType, Table,
 };
 use crate::bgp::log::info;
 use crate::bgp::peer::{PeerOp, PeerStatistics};
 use crate::bgp::policy::DefinedSetType;
-use crate::bgp::table::{PathAttrs, Rib, Route, RouteKey};
+use crate::bgp::table::{PathAttrs, Rib, Route, RouteKey, RoutePath};
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
@@ -1366,9 +1366,6 @@ pub(super) fn send_initial_bmp_state(
     established_peers: Vec<(IpAddr, &PeerInfo)>,
     rib: &Rib,
 ) {
-    use crate::bgp::peer::outgoing::batch_announcements;
-    use crate::bgp::table::RoutePath;
-
     // Send all PeerUp messages first
     for (peer_ip, peer_info) in &established_peers {
         let Some(conn) = peer_info.established_conn() else {
@@ -1410,8 +1407,7 @@ pub(super) fn send_initial_bmp_state(
                     })
                 })
                 .collect();
-            let batches = batch_announcements(&announcements, &format.add_path);
-            for update in batches.iter().flat_map(|batch| batch.to_updates(format)) {
+            for update in bmp_announce_updates(&announcements, format) {
                 let _ = task_tx.send(Arc::new(BmpOp::RouteMonitoring {
                     peer_ip,
                     peer_as: asn,
