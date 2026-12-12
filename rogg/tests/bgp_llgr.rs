@@ -816,13 +816,15 @@ async fn test_disable_peer_flushes_stale_routes() {
 }
 
 /// A connection that fails before Established keeps the GR stale routes in
-/// Adj-RIB-In, like in Loc-RIB.
+/// Adj-RIB-In, like in Loc-RIB, so a later EoRR (RFC 7313) still sweeps them.
 #[tokio::test]
 async fn test_failed_reconnect_keeps_gr_stale_routes() {
     let server = setup_llgr_server(120, None, "127.0.0.2").await;
     let caps = || {
         Some(vec![
             build_multiprotocol_capability_ipv4_unicast(),
+            vec![2, 0],
+            build_enhanced_route_refresh_capability(),
             build_capability_4byte_asn(65002),
             build_gr_capability(120, false),
         ])
@@ -842,7 +844,7 @@ async fn test_failed_reconnect_keeps_gr_stale_routes() {
     drop(failed);
     poll_peer_state(&server, BgpState::Active).await;
 
-    let _fake =
+    let mut fake =
         FakePeer::connect_and_handshake(Some("127.0.0.2"), &server, 65002, router_id, caps()).await;
     poll_peer_established(&server, "127.0.0.2").await;
     let adj_in = server
@@ -855,4 +857,13 @@ async fn test_failed_reconnect_keeps_gr_stale_routes() {
         .await
         .unwrap();
     assert!(adj_in.iter().any(|r| route_has_prefix(r, "10.0.0.0/24")));
+
+    fake.send_raw(&build_raw_route_refresh(1, 1, 1)).await;
+    fake.send_raw(&build_raw_route_refresh(1, 2, 1)).await;
+    poll_routes_swept(
+        &server,
+        "EoRR did not sweep the GR stale route",
+        Duration::from_secs(10),
+    )
+    .await;
 }
