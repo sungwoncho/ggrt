@@ -81,6 +81,8 @@ peer upstream1 {
   rs-client false
   enforce-first-as true
   send-rpki-community false
+  accept-tunnel-encap false
+  send-tunnel-encap false
   admin-down false
 
   family ipv4 unicast {
@@ -112,6 +114,8 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `enforce-first-as` | bool | Reject UPDATE if peer ASN is not first in AS_PATH (default `true`). |
 | `send-rpki-community` | bool | Attach RPKI Origin Validation State extended community (RFC 8097). |
 | `extended-next-hop` | bool | Negotiate IPv4 routes with IPv6 next hops (RFC 8950). |
+| `accept-tunnel-encap` | bool | Keep the Tunnel Encapsulation attribute and Encapsulation extended community on received routes (default `false` for eBGP, `true` for iBGP). See [Tunnel Encapsulation](tunnel-encapsulation.md). |
+| `send-tunnel-encap` | bool | Keep them on sent routes (default `false` for eBGP, `true` for iBGP). |
 | `admin-down` | bool | Administratively disable the peer. |
 | `idle-hold-time-secs` | u64 | Idle hold time before retry. |
 | `delay-open-time-secs` | u64 | Delay before sending OPEN. |
@@ -149,8 +153,11 @@ service bgp {
   ...
   originate 10.0.0.0/24 nexthop 192.168.1.1
   originate 2001:db8::/32 nexthop fe80::1
+  originate 10.10.0.0/16 nexthop 192.168.1.1 tunnel-encap dc-east
 }
 ```
+
+`tunnel-encap <name>` attaches the tunnels of a `tunnel-set` (see [Tunnel Encapsulation](tunnel-encapsulation.md)).
 
 ## RPKI Cache
 
@@ -198,6 +205,19 @@ bgp-ls {
 }
 ```
 
+## Tunnel Encapsulation
+
+Global settings for the Tunnel Encapsulation attribute (RFC 9012):
+
+```
+tunnel-encap {
+  allow-special-endpoints false  # Accept tunnel endpoints in special-purpose address blocks (RFC 6890)
+  ignore-in-selection false      # Don't make routes with only unusable tunnels unresolvable
+}
+```
+
+See [Tunnel Encapsulation](tunnel-encapsulation.md) for what rogg does with the attribute and the per-peer defaults.
+
 ## Telemetry
 
 Emit operational metrics to a sink. `json` and `cloudwatch-emf` are push sinks
@@ -221,7 +241,7 @@ formats and the full metric reference.
 
 ## Policy and Sets
 
-See [Policy](policy.md) for `policy`, `prefix-list`, `neighbor-set`, `as-path-set`, `community-set`, `ext-community-set`, and `large-community-set` blocks.
+See [Policy](policy.md) for `policy`, `prefix-list`, `neighbor-set`, `as-path-set`, `community-set`, `ext-community-set`, `large-community-set`, and `tunnel-set` blocks.
 
 ## Snapshots
 

@@ -36,12 +36,41 @@ ext-community-set rt-set {
 large-community-set lc-set {
   65000:100:200
 }
+
+tunnel-set dc-east {
+  tunnel vxlan {
+    endpoint 192.0.2.10
+    vni 100
+    color 10
+  }
+  tunnel gre {
+    endpoint next-hop
+    key 7
+  }
+}
 ```
 
 `prefix-list` entries can take an optional masklength qualifier:
 
 - `<prefix> exact` - match only the exact masklength.
 - `<prefix> ge N` / `le M` - match masklengths in the given range.
+
+A `tunnel-set` is not matched against: it lists the tunnels that `set tunnel-encap` and `originate` attach. Each `tunnel <type>` block takes:
+
+| Line | Description |
+|---|---|
+| `endpoint <addr\|next-hop>` | Required. Tunnel egress endpoint. |
+| `vni <N>` | VXLAN, NVGRE: virtual network identifier. |
+| `mac <mac>` | VXLAN, NVGRE: inner destination MAC. |
+| `key <N>` | GRE, MPLS-in-GRE: GRE key. |
+| `session-id <N>` / `cookie <hex>` | L2TPv3. |
+| `color <N>` | Color, may repeat. |
+| `protocol <ipv4\|ipv6\|mpls\|ethernet\|N>` | Allowed payload, may repeat. |
+| `udp-port <N>` | UDP destination port. |
+| `ds <N>` | DS byte of the outer IP header. |
+| `label <N>` | MPLS label to push, may repeat, topmost first. |
+
+See [Tunnel Encapsulation](tunnel-encapsulation.md) for tunnel type names.
 
 ## Policy Blocks
 
@@ -92,6 +121,9 @@ A policy is evaluated top to bottom; the first statement whose match clauses all
 | `match route-type <ebgp\|ibgp\|local>` | |
 | `match community <AA:NN>` | Inline community match. |
 | `match rpki <valid\|invalid\|not-found>` | RFC 8097 origin validation state. |
+| `match tunnel-encap` | Route has a tunnel (Tunnel Encapsulation attribute or Encapsulation extended community). |
+| `match tunnel-type <type>` | Route has a tunnel of this type, by name or number. |
+| `match tunnel-color <N>` | Route has a tunnel with this color. |
 | `match afi-safi <afi-safi>` | |
 | `match ls-nlri-type <type>` | BGP-LS NLRI type. |
 | `match ls-protocol-id <id>` | |
@@ -117,6 +149,9 @@ The `any` / `all` / `invert` modifier on set matches:
 | `set ext-community <add\|remove\|replace> <...>` | Edit extended communities. |
 | `set large-community <add\|remove\|replace> <GA:LD1:LD2>...` | Edit large communities. |
 | `set rpki-state <valid\|invalid\|not-found>` | Override RPKI state. |
+| `set tunnel-encap <tunnel-set>` | Replace the route's tunnels with those of a `tunnel-set`. |
+| `set tunnel-encap remove` | Remove all tunnels: the attribute and Encapsulation extended communities. |
+| `set tunnel-encap remove-type <type>` | Remove tunnels of one type. |
 
 ### Disposition
 
@@ -138,4 +173,6 @@ peer customer1 {
 }
 ```
 
-Each family takes one `import` and one `export` policy. Setting it again through `ggsh configure` replaces the previous binding.
+Each family takes one `import` and one `export` policy.
+
+On eBGP sessions, the Tunnel Encapsulation attribute is removed before the import policy runs and after the export policy runs, unless the peer has `accept-tunnel-encap` or `send-tunnel-encap` (see [Tunnel Encapsulation](tunnel-encapsulation.md#session-defaults)). An export policy can't send tunnels to an eBGP peer without `send-tunnel-encap true`. Setting it again through `ggsh configure` replaces the previous binding.

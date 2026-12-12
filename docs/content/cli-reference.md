@@ -57,6 +57,24 @@ show version
 
 AFIs accepted in show commands: `ipv4`, `ipv6`, `ls`. SAFIs: `unicast`, `multicast`.
 
+Routes with tunnels ([Tunnel Encapsulation](tunnel-encapsulation.md)) show one line per tunnel:
+
+```
+ggsh> show bgp routes 10.10.0.0/16
+  10.10.0.0/16
+    via 192.0.2.1  lp 100  path 65001
+        communities: color:10 encap:ip-in-ip
+        tunnel: vxlan  endpoint 192.0.2.10  vni 100  mac 00:00:5e:00:53:01  color 10
+        tunnel: gre  endpoint next-hop  key 7  udp-port 4789 (ignored)
+        tunnel: type 99  endpoint 192.0.2.11 (unknown type, passed on)
+
+Total routes: 1
+```
+
+`encap:<type>` is the Encapsulation extended community: a tunnel of that type to the next hop. `(ignored)` marks a parameter rogg doesn't use; it is still passed on. With `service rib`, a tunnel whose endpoint is unreachable or whose type can't be built is marked `(unusable)`.
+
+`show bgp peers <peer>` shows `Tunnel Encap: accept in, send out` (or `filter in`, `filter out`) for the setting in effect.
+
 ## Configure Mode
 
 Editing happens against an in-memory candidate copy of `rogg.conf`. `commit` validates, applies the new config to the running daemon, and atomically writes `rogg.conf` (rotating the prior version into `rogg.1.conf`). `exit` discards the candidate.
@@ -95,6 +113,7 @@ enhanced-rr-stale-ttl <seconds>
 
 ```
 originate <prefix> nexthop <addr>
+originate <prefix> nexthop <addr> tunnel-encap <tunnel-set>
 ```
 
 ### Peer
@@ -114,6 +133,8 @@ peer <name> graceful-shutdown <bool>
 peer <name> enforce-first-as <bool>
 peer <name> send-rpki-community <bool>
 peer <name> extended-next-hop <bool>
+peer <name> accept-tunnel-encap <bool>
+peer <name> send-tunnel-encap <bool>
 peer <name> admin-down <bool>
 peer <name> family <afi> <safi> import policy <policy>
 peer <name> family <afi> <safi> export policy <policy>
@@ -143,6 +164,9 @@ rpki-cache <host:port> expire-interval <seconds>
 
 bgp-ls instance-id <u64>
 
+tunnel-encap allow-special-endpoints <bool>
+tunnel-encap ignore-in-selection <bool>
+
 telemetry json                                 # JSON sink (mutually exclusive with cloudwatch-emf)
 telemetry cloudwatch-emf namespace <namespace> # CloudWatch EMF sink
 telemetry prometheus                           # Prometheus endpoint, default 127.0.0.1:9273
@@ -167,6 +191,7 @@ unset prefix-list <name> <prefix>     # Remove one entry
 unset bmp-server <addr>
 unset rpki-cache <addr>
 unset bgp-ls
+unset tunnel-encap
 unset telemetry                       # Remove all telemetry sinks
 ```
 
