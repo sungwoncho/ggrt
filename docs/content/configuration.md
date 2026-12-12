@@ -157,7 +157,7 @@ service bgp {
 }
 ```
 
-`tunnel-encap <name>` attaches the tunnels of a `tunnel-set` (see [Tunnel Encapsulation](tunnel-encapsulation.md)).
+`tunnel-encap <name>` attaches the IP-in-IP tunnels of a `tunnel-set` (see [Tunnel Encapsulation](tunnel-encapsulation.md)).
 
 ## RPKI Cache
 
@@ -212,7 +212,6 @@ Global settings for the Tunnel Encapsulation attribute (RFC 9012):
 ```
 tunnel-encap {
   allow-special-endpoints false  # Accept tunnel endpoints in special-purpose address blocks (RFC 6890)
-  ignore-in-selection false      # Don't make routes with only unusable tunnels unresolvable
 }
 ```
 

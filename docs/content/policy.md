@@ -38,14 +38,12 @@ large-community-set lc-set {
 }
 
 tunnel-set dc-east {
-  tunnel vxlan {
+  tunnel ip-in-ip {
     endpoint 192.0.2.10
-    vni 100
     color 10
   }
-  tunnel gre {
+  tunnel ip-in-ip {
     endpoint next-hop
-    key 7
   }
 }
 ```
@@ -55,22 +53,16 @@ tunnel-set dc-east {
 - `<prefix> exact` - match only the exact masklength.
 - `<prefix> ge N` / `le M` - match masklengths in the given range.
 
-A `tunnel-set` is not matched against: it lists the tunnels that `set tunnel-encap` and `originate` attach. Each `tunnel <type>` block takes:
+A `tunnel-set` is not matched against: it lists the tunnels that `set tunnel-encap` and `originate` attach. Only `tunnel ip-in-ip` blocks are allowed. Each takes:
 
 | Line | Description |
 |---|---|
 | `endpoint <addr\|next-hop>` | Required. Tunnel egress endpoint. |
-| `vni <N>` | VXLAN, NVGRE: virtual network identifier. |
-| `mac <mac>` | VXLAN, NVGRE: inner destination MAC. |
-| `key <N>` | GRE, MPLS-in-GRE: GRE key. |
-| `session-id <N>` / `cookie <hex>` | L2TPv3. |
 | `color <N>` | Color, may repeat. |
-| `protocol <ipv4\|ipv6\|mpls\|ethernet\|N>` | Allowed payload, may repeat. |
-| `udp-port <N>` | UDP destination port. |
+| `protocol <ipv4\|ipv6>` | Allowed payload, may repeat. Both when absent. |
 | `ds <N>` | DS byte of the outer IP header. |
-| `label <N>` | MPLS label to push, may repeat, topmost first. |
 
-See [Tunnel Encapsulation](tunnel-encapsulation.md) for tunnel type names.
+See [Tunnel Encapsulation](tunnel-encapsulation.md).
 
 ## Policy Blocks
 
@@ -122,8 +114,8 @@ A policy is evaluated top to bottom; the first statement whose match clauses all
 | `match community <AA:NN>` | Inline community match. |
 | `match rpki <valid\|invalid\|not-found>` | RFC 8097 origin validation state. |
 | `match tunnel-encap` | Route has a tunnel (Tunnel Encapsulation attribute or Encapsulation extended community). |
-| `match tunnel-type <type>` | Route has a tunnel of this type, by name or number. |
-| `match tunnel-color <N>` | Route has a tunnel with this color. |
+| `match tunnel-type <ip-in-ip\|N>` | Route has a tunnel of this type, IP-in-IP or any type number. |
+| `match tunnel-color <N>` | Route has an IP-in-IP tunnel with this color. |
 | `match afi-safi <afi-safi>` | |
 | `match ls-nlri-type <type>` | BGP-LS NLRI type. |
 | `match ls-protocol-id <id>` | |
@@ -151,7 +143,7 @@ The `any` / `all` / `invert` modifier on set matches:
 | `set rpki-state <valid\|invalid\|not-found>` | Override RPKI state. |
 | `set tunnel-encap <tunnel-set>` | Replace the route's tunnels with those of a `tunnel-set`. |
 | `set tunnel-encap remove` | Remove all tunnels: the attribute and Encapsulation extended communities. |
-| `set tunnel-encap remove-type <type>` | Remove tunnels of one type. |
+| `set tunnel-encap remove-type <ip-in-ip\|N>` | Remove tunnels of one type, any type number. |
 
 ### Disposition
 
@@ -173,6 +165,6 @@ peer customer1 {
 }
 ```
 
-Each family takes one `import` and one `export` policy.
+Each family takes one `import` and one `export` policy. Setting it again through `ggsh configure` replaces the previous binding.
 
-On eBGP sessions, the Tunnel Encapsulation attribute is removed before the import policy runs and after the export policy runs, unless the peer has `accept-tunnel-encap` or `send-tunnel-encap` (see [Tunnel Encapsulation](tunnel-encapsulation.md#session-defaults)). An export policy can't send tunnels to an eBGP peer without `send-tunnel-encap true`. Setting it again through `ggsh configure` replaces the previous binding.
+On eBGP sessions, the Tunnel Encapsulation attribute is removed before the import policy runs and after the export policy runs, unless the peer has `accept-tunnel-encap` or `send-tunnel-encap` (see [Tunnel Encapsulation](tunnel-encapsulation.md#session-defaults)). An export policy can't send tunnels to an eBGP peer without `send-tunnel-encap true`.

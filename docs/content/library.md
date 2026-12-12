@@ -55,19 +55,17 @@ The handle covers what `ggsh` and the gRPC API do:
 `PathAttrs::tunnel_encap` holds a route's Tunnel Encapsulation attribute ([RFC 9012](tunnel-encapsulation.md)). Attach tunnels to a route you add:
 
 ```rust
-use rogg::bgp::{Tunnel, TunnelEncap, TunnelEndpoint, TunnelType};
+use rogg::bgp::{Tunnel, TunnelEncap, TunnelEndpoint};
 
-let vxlan = Tunnel::new(TunnelType::VXLAN, TunnelEndpoint::Addr("192.0.2.10".parse()?))
-    .with_vni(100)
-    .with_color(10);
+let tunnel = Tunnel::ip_in_ip(TunnelEndpoint::Addr("192.0.2.10".parse()?)).with_color(10);
 let attrs = PathAttrs {
-    tunnel_encap: Some(TunnelEncap::new(vec![vxlan])),
+    tunnel_encap: Some(TunnelEncap::new(vec![tunnel])),
     ..PathAttrs::local(NextHopAddr::from(next_hop))
 };
 bgp.add_route(prefix, attrs).await?;
 ```
 
-Routes from `routes` carry the attribute as received, with each tunnel's `state()`: usable, or ignored and why. `PeerConfig::accept_tunnel_encap` and `send_tunnel_encap` are the per-peer filters; `None` means the default for the session type.
+Routes from `routes` carry the attribute as received. Each tunnel's `ip_in_ip()` gives the decoded IP-in-IP parameters, or `None` for other types, which are kept as raw bytes. `PeerConfig::accept_tunnel_encap` and `send_tunnel_encap` are the per-peer filters; `None` means the default for the session type.
 
 A server started from code has no config file, so `save_config` and `rollback_config` return `Error::NoConfigFile`.
 

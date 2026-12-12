@@ -63,15 +63,15 @@ Routes with tunnels ([Tunnel Encapsulation](tunnel-encapsulation.md)) show one l
 ggsh> show bgp routes 10.10.0.0/16
   10.10.0.0/16
     via 192.0.2.1  lp 100  path 65001
-        communities: color:10 encap:ip-in-ip
-        tunnel: vxlan  endpoint 192.0.2.10  vni 100  mac 00:00:5e:00:53:01  color 10
-        tunnel: gre  endpoint next-hop  key 7  udp-port 4789 (ignored)
-        tunnel: type 99  endpoint 192.0.2.11 (unknown type, passed on)
+        communities: color:10 encap:7
+        tunnel: ip-in-ip  endpoint 192.0.2.10  color 10  ds 46
+        tunnel: ip-in-ip  endpoint next-hop  protocol mpls (ignored)
+        tunnel: type 8 (passed on)
 
 Total routes: 1
 ```
 
-`encap:<type>` is the Encapsulation extended community: a tunnel of that type to the next hop. `(ignored)` marks a parameter rogg doesn't use; it is still passed on. With `service rib`, a tunnel whose endpoint is unreachable or whose type can't be built is marked `(unusable)`.
+`encap:<type>` is the Encapsulation extended community: a tunnel of that type to the next hop. `(ignored)` marks a parameter rogg doesn't use; it is still passed on. Tunnels of types other than IP-in-IP show only their type number and are passed on unchanged.
 
 `show bgp peers <peer>` shows `Tunnel Encap: accept in, send out` (or `filter in`, `filter out`) for the setting in effect.
 
@@ -165,7 +165,6 @@ rpki-cache <host:port> expire-interval <seconds>
 bgp-ls instance-id <u64>
 
 tunnel-encap allow-special-endpoints <bool>
-tunnel-encap ignore-in-selection <bool>
 
 telemetry json                                 # JSON sink (mutually exclusive with cloudwatch-emf)
 telemetry cloudwatch-emf namespace <namespace> # CloudWatch EMF sink
