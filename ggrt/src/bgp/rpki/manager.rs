@@ -111,6 +111,21 @@ pub enum CacheEvent {
     Expired(SocketAddr),
 }
 
+impl CacheEvent {
+    fn cache_addr(&self) -> SocketAddr {
+        match self {
+            CacheEvent::Batch(batch) => batch.cache_addr,
+            CacheEvent::Disconnected(addr) | CacheEvent::Expired(addr) => *addr,
+        }
+    }
+}
+
+/// A CacheEvent tagged with the generation of the session that sent it.
+pub struct SessionEvent {
+    pub generation: u64,
+    pub event: CacheEvent,
+}
+
 /// How far a cache session got with its cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SyncState {
@@ -125,6 +140,8 @@ enum SyncState {
 /// Handle to a running CacheSession task.
 struct CacheSessionHandle {
     config: RtrCacheConfig,
+    /// Tells this session's events from those of a stopped one at the same address.
+    generation: u64,
     state: SyncState,
     shutdown_tx: oneshot::Sender<()>,
     /// Held to prevent the spawned task from being detached.
@@ -136,9 +153,9 @@ pub struct RtrManager {
     /// Receives commands (AddCache, RemoveCache) from the server.
     command_rx: mpsc::UnboundedReceiver<RpkiOp>,
     /// Receives events (Batch, Disconnected, Expired) from cache sessions.
-    event_rx: mpsc::UnboundedReceiver<CacheEvent>,
+    event_rx: mpsc::UnboundedReceiver<SessionEvent>,
     /// Cloned to each cache session so they can send events back.
-    event_tx: mpsc::UnboundedSender<CacheEvent>,
+    event_tx: mpsc::UnboundedSender<SessionEvent>,
     /// Sends VRP updates to the server.
     server_tx: mpsc::UnboundedSender<ServerOp>,
     sessions: HashMap<SocketAddr, CacheSessionHandle>,
@@ -146,6 +163,8 @@ pub struct RtrManager {
     per_cache_vrps: HashMap<SocketAddr, HashSet<Vrp>>,
     /// All configured caches, keyed by address.
     all_configs: HashMap<SocketAddr, RtrCacheConfig>,
+    /// Generation of the next spawned session.
+    next_generation: u64,
 }
 
 impl RtrManager {
@@ -162,6 +181,7 @@ impl RtrManager {
             sessions: HashMap::new(),
             per_cache_vrps: HashMap::new(),
             all_configs: HashMap::new(),
+            next_generation: 0,
         }
     }
 
@@ -188,14 +208,8 @@ impl RtrManager {
                 }
                 event = self.event_rx.recv() => {
                     match event {
-                        Some(CacheEvent::Batch(batch)) => {
-                            self.handle_batch(batch);
-                        }
-                        Some(CacheEvent::Disconnected(addr)) => {
-                            self.handle_disconnected(addr);
-                        }
-                        Some(CacheEvent::Expired(addr)) => {
-                            self.handle_expired(addr);
+                        Some(event) => {
+                            self.handle_event(event);
                         }
                         None => {
                             // All senders dropped (shouldn't happen while we hold event_tx)
@@ -256,6 +270,25 @@ impl RtrManager {
 
         if !removed.is_empty() {
             self.send_vrp_update(vec![], removed);
+        }
+    }
+
+    /// Handle an event from a cache session. Events from a session we stopped
+    /// or removed are dropped: they may still be queued after the stop.
+    fn handle_event(&mut self, event: SessionEvent) {
+        let addr = event.event.cache_addr();
+        let live = self
+            .sessions
+            .get(&addr)
+            .is_some_and(|handle| handle.generation == event.generation);
+        if !live {
+            debug!(%addr, "dropping event from stopped cache session");
+            return;
+        }
+        match event.event {
+            CacheEvent::Batch(batch) => self.handle_batch(batch),
+            CacheEvent::Disconnected(addr) => self.handle_disconnected(addr),
+            CacheEvent::Expired(addr) => self.handle_expired(addr),
         }
     }
 
@@ -407,8 +440,10 @@ impl RtrManager {
         let addr = config.addr;
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let manager_tx = self.event_tx.clone();
+        let generation = self.next_generation;
+        self.next_generation += 1;
 
-        let session = CacheSession::new(config.clone(), manager_tx, shutdown_rx);
+        let session = CacheSession::new(config.clone(), generation, manager_tx, shutdown_rx);
         let join_handle = tokio::spawn(async move {
             session.run().await;
         });
@@ -417,6 +452,7 @@ impl RtrManager {
             addr,
             CacheSessionHandle {
                 config,
+                generation,
                 state: SyncState::Connecting,
                 shutdown_tx,
                 _join_handle: join_handle,
@@ -491,10 +527,13 @@ mod tests {
         manager
             .all_configs
             .insert(addr(port), config(port, preference));
+        let generation = manager.next_generation;
+        manager.next_generation += 1;
         manager.sessions.insert(
             addr(port),
             CacheSessionHandle {
                 config: config(port, preference),
+                generation,
                 state,
                 shutdown_tx,
                 _join_handle: tokio::spawn(async {}),
@@ -670,5 +709,57 @@ mod tests {
 
         assert!(manager.per_cache_vrps.is_empty());
         assert!(server_op_rx.try_recv().is_err());
+    }
+
+    // A batch already queued when its session was stopped or removed must not
+    // bring the cache's VRPs back.
+    #[tokio::test]
+    async fn test_drop_events_from_stopped_session() {
+        enum Stop {
+            None,
+            Tier,
+            Remove,
+            Restart,
+        }
+        let cases = [
+            ("live session", Stop::None, true),
+            ("stopped for a better tier", Stop::Tier, false),
+            ("removed", Stop::Remove, false),
+            ("stopped and started again", Stop::Restart, false),
+        ];
+        for (name, stop, want_vrps) in cases {
+            let (_, command_rx) = mpsc::unbounded_channel();
+            let (server_tx, _server_op_rx) = mpsc::unbounded_channel();
+            let mut manager = RtrManager::new(command_rx, server_tx);
+            let backup = config(1, 2);
+            manager.handle_add_cache(backup.clone());
+            manager.spawn_session(backup.clone());
+            let generation = manager.sessions[&addr(1)].generation;
+
+            match stop {
+                Stop::None => {}
+                Stop::Tier => manager.stop_tiers_worse_than(1),
+                Stop::Remove => manager.handle_remove_cache(addr(1)),
+                Stop::Restart => {
+                    manager.stop_tiers_worse_than(1);
+                    manager.spawn_session(backup);
+                }
+            }
+
+            manager.handle_event(SessionEvent {
+                generation,
+                event: CacheEvent::Batch(VrpBatch {
+                    cache_addr: addr(1),
+                    session_id: 1,
+                    serial: Serial(1),
+                    vrps: HashSet::from([vrp("10.99.0.0/24", 24, 65099)]),
+                }),
+            });
+            assert_eq!(
+                manager.per_cache_vrps.contains_key(&addr(1)),
+                want_vrps,
+                "{name}"
+            );
+        }
     }
 }
