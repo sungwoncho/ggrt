@@ -358,10 +358,13 @@ impl BgpServer {
         peer.conn.reset();
         peer.adj_rib_out.clear();
         peer.rr_stale_timers.cancel_all();
-        // RFC 4724 Section 4.2: only families in the GR capability are retained
-        for (afi_safi, _) in peer.adj_rib_in.family_counts() {
-            if !gr_afi_safis.contains(&afi_safi) {
-                peer.adj_rib_in.clear_afi_safi(afi_safi);
+        // RFC 4724 Section 4.2: only families in the GR capability are retained.
+        // A session that never got Established leaves both RIBs as they are.
+        if was_established {
+            for (afi_safi, _) in peer.adj_rib_in.family_counts() {
+                if !gr_afi_safis.contains(&afi_safi) {
+                    peer.adj_rib_in.clear_afi_safi(afi_safi);
+                }
             }
         }
         if gr_afi_safis.is_empty() {
