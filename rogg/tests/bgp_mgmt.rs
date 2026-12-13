@@ -30,7 +30,10 @@ use rogg::bgp::server::BgpServer;
 use rogg::bgp::wire::msg_notification::{BgpError, CeaseSubcode};
 use rogg::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use rogg::bgp::{Error as ApiError, Table};
-use rogg::conf::bgp::{Afi, AfiSafiConfig, BgpConfig, PeerConfig as ConfPeerConfig, Safi};
+use rogg::conf::bgp::{
+    Afi, AfiSafiConfig, BgpConfig, BmpConfig, PeerConfig as ConfPeerConfig, PrometheusConfig,
+    RpkiCacheConfig, Safi, TelemetryConfig,
+};
 use rogg::conf::language_bgp::OriginateRoute;
 use rogg::telemetry::CaptureSink;
 use std::net::{IpAddr, Ipv4Addr};
@@ -1847,8 +1850,7 @@ async fn test_apply_failure_no_revert() {
     assert!(server.snapshot_exists(1));
     assert!(!server.snapshot_exists(2), "only one rotation so far");
 
-    // Bad BMP address: peer validator and `reject_unsupported_changes` pass;
-    // apply fails inside `reconfigure_bmp_servers` when it parses the address.
+    // Bad BMP address: rejected before anything is applied.
     let bad_candidate = format!(
         "router-id {}\nasn 65001\nlisten-addr \"{}\"\nbmp-server \"not-a-valid-address\" {{}}\n",
         before.router_id, before.listen_addr
@@ -2176,4 +2178,79 @@ async fn test_config_originate_route() {
         err.message()
     );
     poll_route_withdrawal(&[&server]).await;
+}
+
+/// A commit with a bad BMP, RPKI or Prometheus address fails before it
+/// touches peers or originated routes.
+#[tokio::test]
+async fn test_commit_bad_service_address_changes_nothing() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    let peer_ip: IpAddr = "10.0.0.99".parse().unwrap();
+    let mut good = server.read_conf();
+    good.originate = vec![OriginateRoute {
+        prefix: "10.99.0.0/24".to_string(),
+        nexthop: "192.168.1.1".to_string(),
+    }];
+    good.peers.push(ConfPeerConfig::new(peer_ip, 65002));
+    server
+        .commit_config(good.to_conf_str())
+        .await
+        .expect("good commit");
+    let route = expected_route(
+        "10.99.0.0/24",
+        PathParams {
+            next_hop: "192.168.1.1".to_string(),
+            peer_address: "127.0.0.1".to_string(),
+            local_pref: Some(100),
+            ..Default::default()
+        },
+    );
+    poll_rib(&[(&server, vec![route.clone()])]).await;
+
+    // Each bad commit drops the originate and the peer, plus a bad address.
+    let mut base = good;
+    base.originate.clear();
+    base.peers
+        .retain(|peer| peer.address != peer_ip.to_string());
+    let mut bad_bmp = base.clone();
+    bad_bmp.bmp_servers.push(BmpConfig {
+        address: "10.0.0.300:11019".to_string(),
+        statistics_timeout: None,
+    });
+    let mut bad_rpki = base.clone();
+    bad_rpki.rpki_caches.push(RpkiCacheConfig {
+        address: "10.0.0.300:3323".to_string(),
+        ..Default::default()
+    });
+    let mut bad_prometheus = base;
+    bad_prometheus.telemetry = Some(TelemetryConfig {
+        sink: None,
+        prometheus: Some(PrometheusConfig {
+            listen: "10.0.0.300:9273".to_string(),
+        }),
+    });
+    for (name, bad) in [
+        ("BMP", bad_bmp),
+        ("RPKI", bad_rpki),
+        ("prometheus", bad_prometheus),
+    ] {
+        let err = server
+            .commit_config(bad.to_conf_str())
+            .await
+            .expect_err("bad address must fail the commit");
+        assert!(
+            err.message().contains("10.0.0.300"),
+            "{}: got {}",
+            name,
+            err.message()
+        );
+
+        poll_rib(&[(&server, vec![route.clone()])]).await;
+        let peers = server.client.get_peers().await.unwrap();
+        assert!(
+            peers.iter().any(|peer| peer.address == "10.0.0.99"),
+            "{}: failed commit removed the peer",
+            name
+        );
+    }
 }

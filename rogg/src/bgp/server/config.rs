@@ -18,7 +18,7 @@
 //! merge) live in `crate::conf::fs`.
 
 use super::Error;
-use super::{parse_prefix_and_nexthop, BgpServer};
+use super::{parse_prefix_and_nexthop, rpki_cache_to_transport, BgpServer};
 use crate::bgp::log::error;
 use crate::bgp::metrics;
 use crate::conf::bgp::{BgpConfig, TelemetrySink};
@@ -59,6 +59,7 @@ async fn apply_config(server: &mut BgpServer, new_config: BgpConfig) -> Result<(
     for entry in &new_config.originate {
         parse_prefix_and_nexthop(&entry.prefix, &entry.nexthop).map_err(Error::InvalidArgument)?;
     }
+    validate_service_addresses(&new_config).map_err(Error::InvalidArgument)?;
     reject_unsupported_changes(&server.config, &new_config).map_err(Error::InvalidArgument)?;
 
     let old_config = server.config.clone();
@@ -133,6 +134,35 @@ pub fn build_telemetry_sink(config: &BgpConfig) -> Option<Arc<dyn Sink>> {
         }
         None => None,
     }
+}
+
+/// Check the BMP, RPKI and Prometheus addresses before anything is applied.
+fn validate_service_addresses(config: &BgpConfig) -> Result<(), String> {
+    for bmp in &config.bmp_servers {
+        bmp.address
+            .parse::<SocketAddr>()
+            .map_err(|e| format!("invalid BMP server address '{}': {}", bmp.address, e))?;
+    }
+    for cache in &config.rpki_caches {
+        cache
+            .address
+            .parse::<SocketAddr>()
+            .map_err(|e| format!("invalid RPKI cache address '{}': {}", cache.address, e))?;
+        rpki_cache_to_transport(cache)?;
+    }
+    if let Some(prometheus) = config
+        .telemetry
+        .as_ref()
+        .and_then(|telemetry| telemetry.prometheus.as_ref())
+    {
+        prometheus.listen.parse::<SocketAddr>().map_err(|e| {
+            format!(
+                "invalid prometheus listen address '{}': {}",
+                prometheus.listen, e
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Reject changes to fields that require a daemon restart: identity (asn,

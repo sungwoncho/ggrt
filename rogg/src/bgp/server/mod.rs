@@ -110,7 +110,7 @@ pub(crate) fn parse_prefix_and_nexthop(
 }
 
 /// Convert RPKI cache transport config to runtime RtrTransport.
-fn rpki_cache_to_transport(config: &RpkiCacheConfig) -> Result<RtrTransport, String> {
+pub(super) fn rpki_cache_to_transport(config: &RpkiCacheConfig) -> Result<RtrTransport, String> {
     match config.transport {
         TransportType::Tcp => Ok(RtrTransport::Tcp),
         TransportType::Ssh => {
