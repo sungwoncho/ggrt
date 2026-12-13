@@ -112,7 +112,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `idle-hold-time-secs` | u64 | Idle hold time before retry. |
 | `delay-open-time-secs` | u64 | Delay before sending OPEN. |
 | `damp-peer-oscillations` | bool | Exponential backoff on flaps. |
-| `min-route-advertisement-interval-secs` | u64 | MRAI. |
+| `min-route-advertisement-interval-secs` | u64 | MRAI: changes made within the interval are sent together when it ends, each prefix once with its latest state. |
 | `allow-automatic-stop` | bool | FSM `AutomaticStop` enabled. |
 | `send-notification-without-open` | bool | Send NOTIFICATION before OPEN. |
 | `add-path-receive` | bool | Accept multiple paths per prefix (RFC 7911), for IPv4 and IPv6. |

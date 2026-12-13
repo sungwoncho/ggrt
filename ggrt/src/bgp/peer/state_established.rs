@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use super::fsm::{BgpState, FsmEvent};
-use super::{Peer, PeerError, PeerOp, QueuedMessage};
+use super::send_queue::QueuedMessage;
+use super::{Peer, PeerError, PeerOp};
 use crate::bgp::log::{debug, error, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::types::PeerDownReason;
