@@ -30,11 +30,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::Instant;
+use tokio::time::{timeout, Instant};
 
 // Batching constants
 const MAX_BATCH_SIZE: usize = 100;
 const MAX_BATCH_TIME: Duration = Duration::from_millis(100);
+/// Time allowed for the Termination message when a collector is removed.
+const STOP_TERMINATION_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Individual BMP task handling one destination
 pub struct BmpTask {
@@ -68,29 +70,48 @@ impl BmpTask {
         }
     }
 
-    pub async fn run(mut self, sys_name: String, sys_descr: String) {
+    /// Runs until the channel closes, or until `stop` fires: then the queued
+    /// messages are dropped and the connection is closed at once.
+    pub async fn run(mut self, sys_name: String, sys_descr: String, stop: oneshot::Receiver<()>) {
         info!(addr = %self.addr, "BMP task starting");
 
-        // Send Initiation message
-        let initiation = BmpMessage::Initiation(InitiationMessage::new(&sys_name, &sys_descr, &[]));
-        self.send(&initiation).await;
-
-        // Main event loop
-        self.event_loop().await;
-
-        // Flush any pending batched messages before sending Termination
-        if !self.batch.is_empty() {
-            self.flush().await;
-        }
-
-        // Send Termination message before exiting
         let termination = BmpMessage::Termination(TerminationMessage::new(
             TerminationReason::PermanentlyAdminClose,
             &[],
         ));
-        self.send(&termination).await;
+        let stopped = tokio::select! {
+            _ = self.serve(&sys_name, &sys_descr) => false,
+            Ok(()) = stop => true,
+        };
+
+        if stopped {
+            info!(addr = %self.addr, "BMP task stopped, dropping queued messages");
+            self.batch.clear();
+            self.rx.close();
+            let sent = self.destination.is_ready()
+                && timeout(STOP_TERMINATION_TIMEOUT, self.send(&termination))
+                    .await
+                    .is_ok();
+            if !sent {
+                self.destination.reset();
+            }
+        } else {
+            self.send(&termination).await;
+        }
 
         info!(addr = %self.addr, "BMP task exiting");
+    }
+
+    /// Sends Initiation, then queued messages until the channel closes.
+    async fn serve(&mut self, sys_name: &str, sys_descr: &str) {
+        let initiation = BmpMessage::Initiation(InitiationMessage::new(sys_name, sys_descr, &[]));
+        self.send(&initiation).await;
+
+        self.event_loop().await;
+
+        if !self.batch.is_empty() {
+            self.flush().await;
+        }
     }
 
     async fn event_loop(&mut self) {
@@ -266,5 +287,69 @@ impl BmpTask {
 
             self.send(&msg).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::destination::tests::small_buffer_pair;
+    use super::super::destination::BmpTcpClient;
+    use super::*;
+    use crate::bgp::wire::msg::{AfiSafiMask, MessageFormat};
+    use crate::bgp::wire::msg_update::UpdateMessage;
+    use crate::bgp::wire::nlri_v4;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn test_stop_drops_backlog_of_stalled_collector() {
+        let (ours, mut collector) = small_buffer_pair().await;
+        let destination =
+            BmpDestination::TcpClient(BmpTcpClient::connected(ours, Duration::from_secs(3600)));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (server_tx, _server_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let addr = collector.local_addr().unwrap();
+        let task = BmpTask::new(addr, destination, rx, server_tx, None);
+        let handle = tokio::spawn(task.run(String::new(), String::new(), stop_rx));
+
+        let format = MessageFormat {
+            use_4byte_asn: true,
+            add_path: AfiSafiMask::NONE,
+            afi_safis: AfiSafiMask::ALL,
+            is_ebgp: false,
+            enhanced_rr: false,
+            extended_next_hop: AfiSafiMask::NONE,
+        };
+        let withdrawn = (0..800)
+            .map(|i| nlri_v4(10, (i >> 8) as u8, i as u8, 0, 24, None))
+            .collect();
+        let update = UpdateMessage::new_withdraw(withdrawn, format);
+        let op = Arc::new(BmpOp::RouteMonitoring {
+            peer_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            peer_as: 65001,
+            peer_bgp_id: 1,
+            update,
+        });
+        // About 6 MB: far more than the socket buffers hold.
+        for _ in 0..2000 {
+            tx.send(Arc::clone(&op)).unwrap();
+        }
+
+        // The collector reads nothing. Once the task is writing, stopping must
+        // end it at once and close the connection without sending the backlog.
+        collector.readable().await.unwrap();
+        stop_tx.send(()).unwrap();
+        timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("task must exit while the collector is stalled")
+            .unwrap();
+        assert!(tx.is_closed());
+
+        let mut received = Vec::new();
+        let _ = timeout(Duration::from_secs(5), collector.read_to_end(&mut received))
+            .await
+            .expect("connection must be closed");
+        assert!(received.len() < 1 << 20, "got {} bytes", received.len());
     }
 }
