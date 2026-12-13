@@ -273,6 +273,122 @@ CONF
     cleanup
 }
 
+# Peer1 sends an IPv6 route to peer2 over a link-local eBGP session. VETH1
+# also has a global address, which must be the global part of the next hop
+# (RFC 2545 Section 3). Peer2 passes the route to its iBGP peer3 without the
+# link-local, so peer3 sees the global address.
+test_link_local_global_next_hop() {
+    echo "=== Global next hop over a link-local session ==="
+    local p1_grpc=unix:$TMPDIR/peer1.sock
+    local p2_grpc=unix:$TMPDIR/peer2.sock
+    local p3_grpc=unix:$TMPDIR/peer3.sock
+    mkdir -p "$TMPDIR"
+
+    ip netns add "$NS1"
+    ip netns add "$NS2"
+    ip netns add "$NS3"
+    ip link add "$VETH1" type veth peer name "$VETH2"
+    ip link add "$VETH3" type veth peer name "$VETH4"
+    ip link set "$VETH1" netns "$NS1"
+    ip link set "$VETH2" netns "$NS2"
+    ip link set "$VETH3" netns "$NS2"
+    ip link set "$VETH4" netns "$NS3"
+    ip netns exec "$NS1" ip -6 addr add 2001:db8:200::1/64 dev "$VETH1" nodad
+    ip netns exec "$NS2" ip -6 addr add 2001:db8:201::2/64 dev "$VETH3" nodad
+    ip netns exec "$NS3" ip -6 addr add 2001:db8:201::3/64 dev "$VETH4" nodad
+    local ns
+    for ns in "$NS1" "$NS2" "$NS3"; do
+        ip netns exec "$ns" ip link set lo up
+    done
+    ip netns exec "$NS1" ip link set "$VETH1" up
+    ip netns exec "$NS2" ip link set "$VETH2" up
+    ip netns exec "$NS2" ip link set "$VETH3" up
+    ip netns exec "$NS3" ip link set "$VETH4" up
+
+    local ll1 ll2
+    poll_until "no link-local address on $VETH1/$VETH2" 10 \
+        "ip netns exec $NS1 ip -6 addr show dev $VETH1 scope link | grep -v tentative | grep -q fe80 &&
+         ip netns exec $NS2 ip -6 addr show dev $VETH2 scope link | grep -v tentative | grep -q fe80"
+    ll1=$(ip netns exec "$NS1" ip -6 addr show dev "$VETH1" scope link | grep -oP 'fe80::\S+' | head -1 | cut -d/ -f1)
+    ll2=$(ip netns exec "$NS2" ip -6 addr show dev "$VETH2" scope link | grep -oP 'fe80::\S+' | head -1 | cut -d/ -f1)
+
+    cat > "$TMPDIR/peer1.conf" <<CONF
+service bgp {
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr [::]:13179
+  originate 2001:db8:99::/48 nexthop 2001:db8:ffff::1
+  policy all {
+    default accept
+  }
+  peer peer2 {
+    addr $ll2%$VETH1
+    remote-as 65002
+    port 13179
+    family ipv6 unicast {
+      export policy all
+    }
+  }
+}
+CONF
+
+    cat > "$TMPDIR/peer2.conf" <<CONF
+service bgp {
+  asn 65002
+  router-id 2.2.2.2
+  listen-addr [::]:13179
+  policy all {
+    default accept
+  }
+  peer peer1 {
+    addr $ll1%$VETH2
+    remote-as 65001
+    port 13179
+    family ipv6 unicast {
+      import policy all
+    }
+  }
+  peer peer3 {
+    addr 2001:db8:201::3
+    remote-as 65002
+    port 13179
+    family ipv6 unicast {
+    }
+  }
+}
+CONF
+
+    cat > "$TMPDIR/peer3.conf" <<CONF
+service bgp {
+  asn 65002
+  router-id 3.3.3.3
+  listen-addr [::]:13179
+  peer peer2 {
+    addr 2001:db8:201::2
+    remote-as 65002
+    port 13179
+    family ipv6 unicast {
+    }
+  }
+}
+CONF
+
+    ip netns exec "$NS1" "$BGPD" --config "$TMPDIR/peer1.conf" --grpc-socket "$TMPDIR/peer1.sock" &
+    PEER1_PID=$!
+    ip netns exec "$NS2" "$BGPD" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
+    PEER2_PID=$!
+    ip netns exec "$NS3" "$BGPD" --config "$TMPDIR/peer3.conf" --grpc-socket "$TMPDIR/peer3.sock" &
+    PEER3_PID=$!
+
+    poll_until "2001:db8:99::/48 not received by peer2 via $ll1" 30 \
+        "ip netns exec $NS2 $GGSH --bgp-addr $p2_grpc show bgp routes | grep -A1 -F '2001:db8:99::/48' | grep -qF 'via $ll1 '"
+    poll_until "2001:db8:99::/48 not received by peer3 via 2001:db8:200::1" 30 \
+        "ip netns exec $NS3 $GGSH --bgp-addr $p3_grpc show bgp routes | grep -A1 -F '2001:db8:99::/48' | grep -qF 'via 2001:db8:200::1 '"
+    echo "  peer2 via $ll1, peer3 via 2001:db8:200::1"
+
+    cleanup
+}
+
 # Two daemons over a veth link with IPv4 and IPv6 addresses. Peer1 originates
 # PREFIX and advertises it with next-hop-self; peer2 must see it via NEXT_HOP.
 # A1/A2 are the peer addresses as configured.
@@ -823,6 +939,7 @@ CONF
 
 test_link_local_peering
 test_link_local_other_link
+test_link_local_global_next_hop
 test_local_next_hop "IPv6 route over IPv4 session" 0.0.0.0:13179 \
     10.200.0.1 10.200.0.2 ipv6 2001:db8:99::/48 2001:db8:ffff::1 2001:db8:200::1
 test_local_next_hop "IPv4 route over IPv6 session" "[::]:13179" \
