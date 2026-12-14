@@ -300,6 +300,7 @@ message AddIpRouteRequest {
     repeated LargeCommunity large_communities = 10;
     optional string originator_id = 11;
     repeated string cluster_list = 12;
+    optional string tunnel_set = 13;  // Name of a configured tunnel-set whose tunnels the route carries (RFC 9012)
 }
 
 // BGP-LS route injection (RFC 9552)

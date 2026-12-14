@@ -88,9 +88,9 @@ pub enum MgmtOp {
         response: oneshot::Sender<Result<(), Error>>,
     },
     /// Originate routes, saved as `originate` and `originate-ls` entries in
-    /// one config change.
+    /// one config change. An IP route may name a `tunnel-set`.
     AddRoutes {
-        routes: Vec<(RouteKey, PathAttrs)>,
+        routes: Vec<(RouteKey, PathAttrs, Option<String>)>,
         response: oneshot::Sender<Result<(), Error>>,
     },
     RemoveRoute {
@@ -664,16 +664,25 @@ impl BgpServer {
         let _ = response.send(Ok(()));
     }
 
-    async fn handle_add_routes(&mut self, routes: Vec<(RouteKey, PathAttrs)>) -> Result<(), Error> {
+    async fn handle_add_routes(
+        &mut self,
+        routes: Vec<(RouteKey, PathAttrs, Option<String>)>,
+    ) -> Result<(), Error> {
         let identifier = self.config.bgp_ls.instance_id;
         let mut ip_entries = Vec::new();
         let mut ls_entries = Vec::new();
-        for (key, attrs) in routes {
+        for (key, attrs, tunnel_set) in routes {
             match key {
                 RouteKey::Prefix(prefix) => {
-                    let entry = OriginateRoute::from_route(&prefix, &attrs)
+                    let mut entry = OriginateRoute::from_route(&prefix, &attrs)
                         .map_err(Error::InvalidArgument)?;
+                    entry.tunnel_encap = tunnel_set;
                     ip_entries.push((prefix, entry));
+                }
+                RouteKey::LinkState(_) if tunnel_set.is_some() => {
+                    return Err(Error::InvalidArgument(
+                        "a BGP-LS route can't carry a tunnel-set".to_string(),
+                    ));
                 }
                 RouteKey::LinkState(nlri) => {
                     let entry = OriginateLsRoute::from_route(&nlri, &attrs)

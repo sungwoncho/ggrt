@@ -32,17 +32,18 @@ use rogg::bgp::policy::DEFAULT_DENY_ALL;
 use rogg::bgp::server::BgpServer;
 use rogg::bgp::wire::msg_notification::{BgpError, CeaseSubcode};
 use rogg::bgp::wire::msg_update::{attr_flags, attr_type_code};
-use rogg::bgp::{Error as ApiError, Table};
+use rogg::bgp::{Error as ApiError, NextHopAddr, PathAttrs, Table};
 use rogg::conf::bgp::{
     AddPathSend, Afi, AfiSafi, AfiSafiConfig, BgpConfig, BmpConfig, LlgrConfig, MaxPrefixAction,
-    MaxPrefixSetting, PeerConfig as ConfPeerConfig, PrefixMatchConfig, Safi,
+    MaxPrefixSetting, PeerConfig as ConfPeerConfig, PrefixMatchConfig, Safi, TunnelConfig,
+    TunnelSetConfig,
 };
 use rogg::conf::fs::prev_path_for;
 use rogg::conf::language::{lines, Root, Service};
 use rogg::conf::language_bgp::{
     BgpServiceBody, BodyStmt, FamilyBlock, FamilyDirective, LsLinkBlock, LsNlriKind, LsNodeBlock,
     LsPrefixBlock, OriginateLsBlock, OriginateLsRoute, OriginateRoute, PeerBlock, PeerStmt,
-    PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, Setting,
+    PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, Setting, TunnelEndpointConfig,
 };
 use rogg::telemetry::CaptureSink;
 use std::fs;
@@ -159,7 +160,17 @@ async fn test_server_without_config_file() {
 
 #[tokio::test]
 async fn test_bgp_handle() {
-    let server1 = start_test_server(test_config(65001, 1)).await;
+    let mut config1 = test_config(65001, 1);
+    config1.defined_sets.tunnel_sets = vec![TunnelSetConfig {
+        name: "edge".to_string(),
+        tunnels: vec![TunnelConfig {
+            endpoint: TunnelEndpointConfig::Addr("10.0.0.10".parse().unwrap()),
+            colors: vec![],
+            protocols: vec![],
+            ds: None,
+        }],
+    }];
+    let server1 = start_test_server(config1).await;
     let server2 = start_test_server(test_config(65002, 2)).await;
     let bgp = &server1.bgp;
     let peer_ip = server2.addr;
@@ -225,6 +236,23 @@ async fn test_bgp_handle() {
         assert_eq!(got, want);
     }
     assert!(bgp.routes(Table::Loc, None).await.unwrap().is_empty());
+
+    let attrs = PathAttrs::local(NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)));
+    let prefix = "10.0.0.0/24".parse().unwrap();
+    let missing = bgp
+        .add_route_with_tunnel_set(prefix, attrs.clone(), "missing".to_string())
+        .await;
+    assert!(
+        matches!(missing, Err(ApiError::InvalidArgument(_))),
+        "{:?}",
+        missing
+    );
+    bgp.add_route_with_tunnel_set(prefix, attrs, "edge".to_string())
+        .await
+        .unwrap();
+    let routes = bgp.routes(Table::Loc, None).await.unwrap();
+    assert_eq!(routes.len(), 1);
+    assert!(routes[0].paths[0].attrs.tunnel_encap.is_some());
 }
 
 #[tokio::test]
@@ -2086,10 +2114,19 @@ async fn test_config_calls_save_to_rogg_conf() {
 }
 
 /// IP and BGP-LS routes added or removed through the API stay that way
-/// after a restart from rogg.conf.
+/// after a restart from rogg.conf. An IP route can name a tunnel-set.
 #[tokio::test]
 async fn test_added_routes_survive_restart() {
     let mut config = test_config(65001, 1);
+    config.defined_sets.tunnel_sets = vec![TunnelSetConfig {
+        name: "edge".to_string(),
+        tunnels: vec![TunnelConfig {
+            endpoint: TunnelEndpointConfig::Addr("10.0.0.10".parse().unwrap()),
+            colors: vec![10],
+            protocols: vec![],
+            ds: None,
+        }],
+    }];
     config.originate = vec![OriginateRoute {
         prefix: "10.0.0.0/24".to_string(),
         nexthop: "192.168.1.1".to_string(),
@@ -2155,10 +2192,24 @@ async fn test_added_routes_survive_restart() {
         .add_route_stream(vec![
             add(ip_route("10.2.0.0/24")),
             add(ip_route("10.3.0.0/24")),
+            add(AddIpRouteRequest {
+                tunnel_set: Some("edge".to_string()),
+                ..ip_route("10.4.0.0/24")
+            }),
         ])
         .await
         .unwrap();
-    assert_eq!(added, 2);
+    assert_eq!(added, 3);
+    // A tunnel-set that isn't configured is refused.
+    let missing = server
+        .client
+        .add_route(add(AddIpRouteRequest {
+            tunnel_set: Some("missing".to_string()),
+            ..ip_route("10.5.0.0/24")
+        }))
+        .await;
+    let err = missing.unwrap_err();
+    assert!(err.message().contains("tunnel-set 'missing'"), "{}", err);
     // Adding a prefix again replaces its entry.
     server
         .client
@@ -2217,6 +2268,7 @@ async fn test_added_routes_survive_restart() {
              originator-id 1.1.1.1 cluster-list 2.2.2.2",
             "originate 10.2.0.0/24 nexthop 192.168.1.1",
             "originate 10.3.0.0/24 nexthop 192.168.1.1 med 10",
+            "originate 10.4.0.0/24 nexthop 192.168.1.1 tunnel-encap edge",
         ]
     );
     let ls_entry = |as_number: u32, router_id: &str, name: &str| {
@@ -2255,7 +2307,13 @@ async fn test_added_routes_survive_restart() {
         }
     };
     let before = routes(&server).await;
-    assert_eq!(before.len(), 5);
+    assert_eq!(before.len(), 6);
+    let tunnels: Vec<usize> = before
+        .iter()
+        .flat_map(|route| route.paths.iter())
+        .map(|path| path.tunnel_encap.len())
+        .collect();
+    assert_eq!(tunnels.iter().sum::<usize>(), 1, "{:?}", tunnels);
     for route in &before {
         if let Some(route::Key::LsNlri(nlri)) = &route.key {
             assert_eq!(nlri.identifier, 5);

@@ -608,8 +608,10 @@ fn peer_to_proto(peer: GetPeersResponse) -> ProtoPeer {
     }
 }
 
-/// Build the route key and attributes for an IP route.
-fn ip_route_from_proto(ip: proto::AddIpRouteRequest) -> Result<(RouteKey, PathAttrs), String> {
+/// Build the route key, attributes and tunnel-set name for an IP route.
+fn ip_route_from_proto(
+    ip: proto::AddIpRouteRequest,
+) -> Result<(RouteKey, PathAttrs, Option<String>), String> {
     let (prefix, next_hop, origin, as_path) = parse_add_ip_route(&ip)?;
     let extended_communities: Vec<u64> = ip
         .extended_communities
@@ -653,7 +655,7 @@ fn ip_route_from_proto(ip: proto::AddIpRouteRequest) -> Result<(RouteKey, PathAt
         tunnel_encap: None,
         partial_attrs: vec![],
     };
-    Ok((RouteKey::Prefix(prefix), attrs))
+    Ok((RouteKey::Prefix(prefix), attrs, ip.tunnel_set))
 }
 
 /// Build the route key and attributes for a BGP-LS route.
@@ -861,16 +863,16 @@ impl BgpService for BgpGrpcService {
         &self,
         request: Request<AddRouteRequest>,
     ) -> Result<Response<AddRouteResponse>, Status> {
-        let (key, attrs, description) = match request.into_inner().route {
+        let (route, description) = match request.into_inner().route {
             Some(proto::add_route_request::Route::Ls(ls)) => {
                 let (key, attrs) = ls_route_from_proto(*ls).map_err(Status::invalid_argument)?;
                 let description = ls_description(&key);
-                (key, attrs, description)
+                ((key, attrs, None), description)
             }
             Some(proto::add_route_request::Route::Ip(ip)) => {
                 let description = ip.prefix.clone();
-                let (key, attrs) = ip_route_from_proto(*ip).map_err(Status::invalid_argument)?;
-                (key, attrs, description)
+                let route = ip_route_from_proto(*ip).map_err(Status::invalid_argument)?;
+                (route, description)
             }
             None => {
                 return Ok(Response::new(AddRouteResponse {
@@ -880,9 +882,8 @@ impl BgpService for BgpGrpcService {
             }
         };
 
-        let (success, message) = reply(self.server.add_route(key, attrs).await, || {
-            format!("Route {} added", description)
-        });
+        let result = self.server.add_routes_with_tunnel_sets(vec![route]).await;
+        let (success, message) = reply(result, || format!("Route {} added", description));
         Ok(Response::new(AddRouteResponse { success, message }))
     }
 
@@ -904,7 +905,7 @@ impl BgpService for BgpGrpcService {
         }
 
         let count = routes.len() as u64;
-        let response = match self.server.add_routes(routes).await {
+        let response = match self.server.add_routes_with_tunnel_sets(routes).await {
             Ok(()) => AddRouteStreamResponse {
                 count,
                 message: format!("{} routes added", count),

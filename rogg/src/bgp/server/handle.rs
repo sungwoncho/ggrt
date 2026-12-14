@@ -218,6 +218,31 @@ impl Server {
     /// Originate several routes. They are saved to the config in one change:
     /// if it fails, none of them is added.
     pub async fn add_routes(&self, routes: Vec<(RouteKey, PathAttrs)>) -> Result<(), Error> {
+        let routes = routes
+            .into_iter()
+            .map(|(key, attrs)| (key, attrs, None))
+            .collect();
+        self.add_routes_with_tunnel_sets(routes).await
+    }
+
+    /// Originate an IP route with the tunnels of a configured `tunnel-set`.
+    /// It is saved as an `originate` entry that names the set.
+    pub async fn add_route_with_tunnel_set(
+        &self,
+        prefix: IpNetwork,
+        attrs: PathAttrs,
+        tunnel_set: String,
+    ) -> Result<(), Error> {
+        self.add_routes_with_tunnel_sets(vec![(RouteKey::Prefix(prefix), attrs, Some(tunnel_set))])
+            .await
+    }
+
+    /// Originate several routes, each optionally with a `tunnel-set`, in one
+    /// config change.
+    pub(crate) async fn add_routes_with_tunnel_sets(
+        &self,
+        routes: Vec<(RouteKey, PathAttrs, Option<String>)>,
+    ) -> Result<(), Error> {
         self.call(|response| MgmtOp::AddRoutes { routes, response })
             .await
     }

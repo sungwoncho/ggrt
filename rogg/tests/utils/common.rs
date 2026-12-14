@@ -1386,6 +1386,7 @@ pub async fn announce_route(server: &TestServer, params: RouteParams) {
                     .collect(),
                 originator_id: ip.originator_id,
                 cluster_list: ip.cluster_list,
+                tunnel_set: None,
             }))),
         },
         RouteParams::Ls(ls) => AddRouteRequest {

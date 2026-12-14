@@ -44,7 +44,7 @@ cargo run -p rogg --example add_peer -- <peer-ip> <peer-asn>
 The handle covers what `ggsh` and the gRPC API do:
 
 - Peers: `add_peer`, `remove_peer`, `enable_peer`, `disable_peer`, `reset_peer`, `peers`, `peer`.
-- Routes: `add_route`, `add_routes`, `remove_route`, `remove_routes`, `routes`.
+- Routes: `add_route`, `add_routes`, `add_route_with_tunnel_set`, `remove_route`, `remove_routes`, `routes`.
 - Policy: `add_defined_set`, `add_policy`, `set_policy_assignment`.
 - RPKI: `add_rpki_cache`, `rpki_validation`.
 - BMP: `add_bmp_server`.
@@ -55,19 +55,13 @@ A server started from code has no config file: config changes apply in memory on
 
 ## Tunnel Encapsulation
 
-`PathAttrs::tunnel_encap` holds a route's Tunnel Encapsulation attribute ([RFC 9012](tunnel-encapsulation.md)). Attach tunnels to a route you add:
+`PathAttrs::tunnel_encap` holds a route's Tunnel Encapsulation attribute ([RFC 9012](tunnel-encapsulation.md)). To originate a route with tunnels, define a tunnel-set in `Config` (`defined_sets.tunnel_sets`, the same as a `tunnel-set` block in `rogg.conf`) and name it:
 
 ```rust
-use rogg::bgp::{Tunnel, TunnelEncap, TunnelEndpoint};
-use std::sync::Arc;
-
-let tunnel = Tunnel::ip_in_ip(TunnelEndpoint::Addr("10.0.0.10".parse()?)).with_color(10);
-let attrs = PathAttrs {
-    tunnel_encap: Some(Arc::new(TunnelEncap::new(vec![tunnel]))),
-    ..PathAttrs::local(NextHopAddr::from(next_hop))
-};
-bgp.add_route(prefix, attrs).await?;
+bgp.add_route_with_tunnel_set("10.10.0.0/16".parse()?, attrs, "edge-tunnels".to_string()).await?;
 ```
+
+`add_route` refuses a route whose `tunnel_encap` is set, since it couldn't be saved as an `originate` line.
 
 Routes from `routes` carry the attribute as received. Each tunnel's `ip_in_ip()` gives the decoded IP-in-IP parameters, or `None` for other types, which are kept as raw bytes. `PeerConfig::tunnel_encap_accept` and `tunnel_encap_send` turn off the per-peer filters (default `false`).
 
