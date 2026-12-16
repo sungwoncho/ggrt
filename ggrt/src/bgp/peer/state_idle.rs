@@ -34,7 +34,8 @@ impl Peer {
     /// and Event 13 (IdleHoldTimer_Expires) apply to passive peers.
     async fn handle_idle_state_passive(&mut self) -> bool {
         let idle_hold_time = self.get_idle_hold_time();
-        let auto_reconnect = idle_hold_time.is_some() && !self.manually_stopped;
+        let auto_reconnect =
+            idle_hold_time.is_some() && !self.manually_stopped && !self.no_common_family;
         let idle_hold_deadline = if auto_reconnect {
             Instant::now() + idle_hold_time.unwrap()
         } else {
@@ -48,6 +49,7 @@ impl Peer {
                         Some(PeerOp::ManualStartPassive) => {
                             debug!(peer_ip = %self.addr, "ManualStartPassive received");
                             self.manually_stopped = false;
+                            self.no_common_family = false;
                             self.try_process_event(&FsmEvent::ManualStartPassive).await;
                             return false;
                         }
@@ -95,7 +97,8 @@ impl Peer {
     /// Non-passive mode: wait for ManualStart, AutomaticStart, or auto-reconnect timer.
     async fn handle_idle_state_active(&mut self) -> bool {
         let idle_hold_time = self.get_idle_hold_time();
-        let auto_reconnect = idle_hold_time.is_some() && !self.manually_stopped;
+        let auto_reconnect =
+            idle_hold_time.is_some() && !self.manually_stopped && !self.no_common_family;
         let idle_hold_deadline = if auto_reconnect {
             Instant::now() + idle_hold_time.unwrap()
         } else {
@@ -109,6 +112,7 @@ impl Peer {
                         Some(PeerOp::ManualStart) => {
                             debug!(peer_ip = %self.addr, "ManualStart received");
                             self.manually_stopped = false;
+                            self.no_common_family = false;
                             self.try_process_event(&FsmEvent::ManualStart).await;
                             return false;
                         }

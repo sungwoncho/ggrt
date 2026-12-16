@@ -383,6 +383,7 @@ impl Peer {
         // caps — base BGP-4 (RFC 4271) carries IPv4 Unicast without capabilities.
         if negotiated.multiprotocol.is_empty() && !peer_capabilities.multiprotocol.is_empty() {
             warn!(peer_ip = %self.addr, "no common AFI/SAFI with peer");
+            self.no_common_family = true;
             let data: Vec<u8> = local_capabilities
                 .afi_safis()
                 .iter()
@@ -398,6 +399,7 @@ impl Peer {
                 "no common AFI/SAFI",
             ));
         }
+        self.no_common_family = false;
         self.capabilities = negotiated;
 
         // RFC 4724: Update FSM with GR status
