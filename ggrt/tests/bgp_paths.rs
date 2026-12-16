@@ -2587,3 +2587,125 @@ async fn test_route_too_large_to_send_withdraws_previous() {
         }
     }
 }
+
+/// Type codes of the path attributes in a raw UPDATE, in wire order.
+fn update_attr_types(update: &[u8]) -> Vec<u8> {
+    let body = &update[19..];
+    let withdrawn_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+    let attrs_start = 2 + withdrawn_len + 2;
+    let attrs_len = u16::from_be_bytes([body[2 + withdrawn_len], body[3 + withdrawn_len]]) as usize;
+    let attrs = &body[attrs_start..attrs_start + attrs_len];
+    let mut types = Vec::new();
+    let mut offset = 0;
+    while offset < attrs.len() {
+        let flags = attrs[offset];
+        types.push(attrs[offset + 1]);
+        let (len, header) = if flags & attr_flags::EXTENDED_LENGTH != 0 {
+            let len = u16::from_be_bytes([attrs[offset + 2], attrs[offset + 3]]) as usize;
+            (len, 4)
+        } else {
+            (attrs[offset + 2] as usize, 3)
+        };
+        offset += header + len;
+    }
+    types
+}
+
+/// RFC 7606 Section 5.1: MP_REACH_NLRI is the first attribute we send. RFC
+/// 4271 Section 5: the others go in ascending type order, whatever order
+/// they arrived in, including AS4_PATH/AS4_AGGREGATOR for 2-octet AS peers
+/// and unknown transitive attributes.
+#[tokio::test]
+async fn test_sent_attribute_order() {
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    add_passive_peer(&mut config, "127.0.0.2");
+    config.peers[0].afi_safis = vec![
+        AfiSafiConfig::new(Afi::Ipv4, Safi::Unicast),
+        AfiSafiConfig::new(Afi::Ipv6, Safi::Unicast),
+    ];
+    let server = start_test_server(config).await;
+    apply_permit_all(&server, "127.0.0.2").await;
+    let mut upstream = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        400000,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            build_multiprotocol_capability_ipv4_unicast(),
+            build_multiprotocol_capability_ipv6_unicast(),
+            build_capability_4byte_asn(400000),
+        ]),
+    )
+    .await;
+
+    let mut four_octet = connect_fake_peer(&server, "127.0.0.3", 65003).await;
+    let mut two_octet = FakePeer::new("127.0.0.4:0", 65004).await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.4".to_string(),
+            Some(SessionConfig {
+                port: Some(two_octet.port() as u32),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    apply_export_accept_all(&server, "127.0.0.4").await;
+    two_octet
+        .accept_and_handshake(
+            65004,
+            Ipv4Addr::new(4, 4, 4, 4),
+            Some(vec![build_multiprotocol_capability_ipv4_unicast()]),
+        )
+        .await;
+
+    let unknown = |attr_type: u8| {
+        build_attr_bytes(
+            attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+            attr_type,
+            2,
+            &[0xbe, 0xef],
+        )
+    };
+    let ipv4_attrs = [
+        unknown(246),
+        attr_communities(&[0x00010064]),
+        unknown(245),
+        attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+        attr_aggregator(400000, Ipv4Addr::new(2, 2, 2, 2)),
+        attr_as_path_4byte(vec![400000]),
+        attr_origin_igp(),
+    ];
+    let ipv6_attrs = [
+        attr_mp_reach_ipv6(
+            "2001:db8::1".parse().unwrap(),
+            &[32, 0x20, 0x01, 0x0d, 0xb8],
+        ),
+        attr_communities(&[0x00010064]),
+        attr_as_path_4byte(vec![400000]),
+        attr_origin_igp(),
+    ];
+    let update = |attrs: &[Vec<u8>], nlri: &[u8]| {
+        let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
+        build_raw_update(&[], &attrs, nlri, None)
+    };
+    upstream
+        .send_raw(&update(&ipv4_attrs, &[24, 10, 0, 0]))
+        .await;
+
+    assert_eq!(
+        update_attr_types(&four_octet.read_update_bytes().await),
+        vec![1, 2, 3, 7, 8, 245, 246]
+    );
+    assert_eq!(
+        update_attr_types(&two_octet.read_update_bytes().await),
+        vec![1, 2, 3, 7, 8, 17, 18, 245, 246]
+    );
+
+    upstream.send_raw(&update(&ipv6_attrs, &[])).await;
+    assert_eq!(
+        update_attr_types(&four_octet.read_update_bytes().await),
+        vec![14, 1, 2, 8]
+    );
+}
