@@ -275,9 +275,11 @@ CONF
 
 # Two daemons over a veth link with IPv4 and IPv6 addresses. Peer1 originates
 # PREFIX and advertises it with next-hop-self; peer2 must see it via NEXT_HOP.
-# A1/A2 are the peer addresses as configured.
+# A1/A2 are the peer addresses as configured. ASN2 is peer2's AS (default
+# iBGP). The link-local addresses are fe80::1 (peer1) and fe80::2 (peer2).
 test_local_next_hop() {
     local desc=$1 listen=$2 a1=$3 a2=$4 family=$5 prefix=$6 originate_nh=$7 next_hop=$8
+    local asn2=${9:-65001}
     echo "=== Local next hop: $desc ==="
     local p1_grpc=unix:$TMPDIR/peer1.sock
     local p2_grpc=unix:$TMPDIR/peer2.sock
@@ -292,6 +294,10 @@ test_local_next_hop() {
     ip netns exec "$NS2" ip addr add 10.200.0.2/24 dev "$VETH2"
     ip netns exec "$NS1" ip -6 addr add 2001:db8:200::1/64 dev "$VETH1" nodad
     ip netns exec "$NS2" ip -6 addr add 2001:db8:200::2/64 dev "$VETH2" nodad
+    ip netns exec "$NS1" ip link set "$VETH1" addrgenmode none
+    ip netns exec "$NS2" ip link set "$VETH2" addrgenmode none
+    ip netns exec "$NS1" ip -6 addr add fe80::1/64 dev "$VETH1" nodad
+    ip netns exec "$NS2" ip -6 addr add fe80::2/64 dev "$VETH2" nodad
     for ns in "$NS1" "$NS2"; do
         ip netns exec "$ns" ip link set lo up
     done
@@ -303,13 +309,18 @@ service bgp {
   asn 65001
   router-id 1.1.1.1
   listen-addr $listen
+  policy accept-all {
+    default accept
+  }
   originate $prefix nexthop $originate_nh
   peer peer2 {
     addr $a2
-    remote-as 65001
+    remote-as $asn2
     port 13179
     next-hop-self true
     family $family unicast {
+      import policy accept-all
+      export policy accept-all
     }
   }
 }
@@ -317,14 +328,19 @@ CONF
 
     cat > "$TMPDIR/peer2.conf" <<CONF
 service bgp {
-  asn 65001
+  asn $asn2
   router-id 2.2.2.2
   listen-addr $listen
+  policy accept-all {
+    default accept
+  }
   peer peer1 {
     addr $a1
     remote-as 65001
     port 13179
     family $family unicast {
+      import policy accept-all
+      export policy accept-all
     }
   }
 }
@@ -837,5 +853,9 @@ test_krib_install "$BGPD" 30 "
 "
 test_krib_link_local_next_hop
 test_krib_recursive_next_hop
+# RFC 2545 Section 3: an eBGP peer on our subnet gets our link-local address
+# too, without an interface in its config. ggsh shows the link-local one.
+test_local_next_hop "IPv6 eBGP peer on a shared link" "[::]:13179" \
+    2001:db8:200::1 2001:db8:200::2 ipv6 2001:db8:99::/48 2001:db8:ffff::1 fe80::1 65002
 
 echo "All Linux system tests passed"

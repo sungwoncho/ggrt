@@ -649,6 +649,7 @@ mod tests {
             index: iface_index(index),
             name: name.to_string(),
             addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
+            subnets: Vec::new(),
             up: true,
         }
     }

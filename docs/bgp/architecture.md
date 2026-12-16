@@ -324,6 +324,10 @@ link-local and multicast addresses:
   hop, and a `next-hop-self` peer isn't sent the route.
 - A dual-stack listener reports IPv4 sessions as `::ffff:a.b.c.d`. We store
   them as plain IPv4.
+- On an IPv6 session, eBGP peers also get the link-local address of the
+  session's interface next to the global one (RFC 2545 Section 3): peers
+  with `%<interface>` in their address, and peers whose address is in one
+  of that interface's subnets.
 
 ## BMP (RFC 7854)
 

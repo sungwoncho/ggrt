@@ -410,8 +410,17 @@ impl BgpServer {
             .config
             .find_peer(peer_ip)
             .is_some_and(|cfg| cfg.interface().is_some());
+        // RFC 2545 Section 3: a peer on our subnet also gets our link-local.
+        let on_subnet = match (local_addr, peer_ip) {
+            (IpAddr::V6(local), IpAddr::V6(peer)) => {
+                !local.is_unicast_link_local()
+                    && !peer.is_unicast_link_local()
+                    && iface.is_some_and(|iface| iface.on_ipv6_subnet(peer))
+            }
+            _ => false,
+        };
         let link_local = iface
-            .filter(|_| on_named_iface)
+            .filter(|_| on_named_iface || on_subnet)
             .and_then(InterfaceInfo::link_local);
         let addrs = iface
             .map(|iface| iface.addrs.as_slice())
