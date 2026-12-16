@@ -19,7 +19,7 @@ use ggrt::bgp::grpc::proto::{
     extended_community::{Community, Opaque},
     ExtendedCommunity, ListRoutesRequest, Route, RpkiValidation, SessionConfig,
 };
-use ggrt::bgp::rpki::rtr::ErrorCode;
+use ggrt::bgp::rpki::rtr::{ErrorCode, Message};
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
 use ggrt::bgp::wire::ext_community::from_rpki_state_community;
 use ggrt::conf::bgp::{
@@ -1219,6 +1219,65 @@ async fn test_rpki_fatal_error_resets_session() {
             ],
         )])
         .await;
+    }
+}
+
+/// RFC 8210 Section 5.1: a Session ID mismatch in a Cache Response or an End
+/// of Data ends the session with Corrupt Data and flushes the cache's VRPs.
+#[tokio::test]
+async fn test_rpki_session_id_mismatch_flushes() {
+    for in_end_of_data in [false, true] {
+        let mut cache = FakeTcpCache::listen().await;
+        let (server1, server2) = setup_rpki_peer(
+            vec![RpkiCacheConfig {
+                addr: cache.addr(),
+                ..Default::default()
+            }],
+            65002,
+        )
+        .await;
+
+        cache.accept().await;
+        cache.read_reset_query().await;
+        cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
+        announce_and_verify_rpki(&server2, &server1, "10.0.0.0/24", RpkiValidation::RpkiValid)
+            .await;
+
+        cache.send_notify().await;
+        cache.read_serial_query().await;
+        if in_end_of_data {
+            cache
+                .send_vrps_with_eod_session(&[vrp4(192, 168, 0, 0, 16, 24, 65002)], 999)
+                .await;
+        } else {
+            cache.send_cache_response(999).await;
+        }
+        match cache.read_message().await {
+            Message::ErrorReport(report) => assert_eq!(report.error_code, ErrorCode::CorruptData),
+            other => panic!("expected ErrorReport, got {other:?}"),
+        }
+
+        // Flushed before any reconnect; the VRP from the bad sync is not used.
+        announce_route(
+            &server2,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: "192.168.1.0/24".to_string(),
+                next_hop: server2.addr.to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+        poll_rib(&[(
+            &server1,
+            vec![
+                rpki_v4_route("10.0.0.0/24", RpkiValidation::RpkiNotFound, &server2),
+                rpki_v4_route("192.168.1.0/24", RpkiValidation::RpkiNotFound, &server2),
+            ],
+        )])
+        .await;
+
+        cache.accept().await;
+        cache.read_reset_query().await;
     }
 }
 
