@@ -20,6 +20,7 @@ use crate::bgp::server::{
     AdminState, Error, GetPeersResponse, PolicyDirection, ResetType, Server, Table,
 };
 use crate::bgp::table::{PathAttrs, Route, RouteKey, RouteSource};
+use crate::bgp::wire::large_community::dedup_large_communities;
 use crate::bgp::wire::msg_update::{
     AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathAttrValue,
 };
@@ -618,11 +619,13 @@ fn ip_route_from_proto(ip: proto::AddIpRouteRequest) -> Result<(RouteKey, PathAt
         .map(proto_extcomm_to_u64)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("Invalid extended community: {e}"))?;
-    let large_communities = ip
+    let mut large_communities = ip
         .large_communities
         .iter()
         .map(proto_large_community_to_internal)
         .collect();
+    // RFC 8092 Section 5: duplicates must not be sent.
+    dedup_large_communities(&mut large_communities);
     let originator_id = ip
         .originator_id
         .as_ref()

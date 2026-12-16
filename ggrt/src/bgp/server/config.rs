@@ -33,7 +33,7 @@ use crate::bgp::wire::bgpls_nlri::{
     LsNlri, LsNlriBody, LsNlriType, NodeDescriptor, PrefixDescriptor,
 };
 use crate::bgp::wire::ext_community::{format_extended_community, parse_extended_community};
-use crate::bgp::wire::large_community::LargeCommunity;
+use crate::bgp::wire::large_community::{dedup_large_communities, LargeCommunity};
 use crate::bgp::wire::msg_update::{NextHopAddr, Origin};
 use crate::bgp::wire::msg_update_types::{Aggregator, AsPathSegment, AsPathSegmentType};
 use crate::bgp::wire::multiprotocol::{Afi, Safi};
@@ -561,6 +561,8 @@ impl OriginateRoute {
             cluster_list: self.cluster_list.clone().into(),
             ..PathAttrs::local(next_hop)
         };
+        // RFC 8092 Section 5: duplicates must not be sent.
+        dedup_large_communities(&mut attrs.large_communities);
         if let Some(name) = &self.tunnel_encap {
             let config = tunnel_sets
                 .iter()

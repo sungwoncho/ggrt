@@ -2518,6 +2518,65 @@ async fn test_large_community_set_over_255_bytes_readvertises() {
     assert!(verify_peers(server3, vec![server2.to_peer(BgpState::Established)]).await);
 }
 
+/// RFC 8092 Section 5: repeated large communities, received or added with
+/// AddRoute, are removed and never sent.
+#[tokio::test]
+async fn test_duplicate_large_communities_removed() {
+    let server = setup_server_with_passive_peer().await;
+    let mut upstream = FakePeer::connect_and_handshake(
+        None,
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![build_capability_4byte_asn(65002)]),
+    )
+    .await;
+    let mut downstream = connect_fake_peer(&server, "127.0.0.3", 65003).await;
+
+    let lc_a = LargeCommunity::new(65010, 5, 5);
+    let lc_b = LargeCommunity::new(65010, 6, 6);
+
+    // Received: 10.0.0.0/24 with a, b, a
+    let mut value = Vec::new();
+    for lc in [lc_a, lc_b, lc_a] {
+        value.extend_from_slice(&lc.to_bytes());
+    }
+    let large_communities = build_attr_bytes(
+        attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+        attr_type_code::LARGE_COMMUNITIES,
+        value.len() as u8,
+        &value,
+    );
+    let update = build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_4byte(vec![65002]),
+            &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+            &large_communities,
+        ],
+        &[24, 10, 0, 0],
+        None,
+    );
+    upstream.send_raw(&update).await;
+    let received = downstream.read_update().await;
+    assert_eq!(received.large_communities(), Some(vec![lc_a, lc_b]));
+
+    // AddRoute: 10.0.1.0/24 with b, a, b, a
+    announce_route(
+        &server,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.0.1.0/24".to_string(),
+            next_hop: "192.168.1.1".to_string(),
+            large_communities: vec![lc_b, lc_a, lc_b, lc_a],
+            ..Default::default()
+        })),
+    )
+    .await;
+    let received = downstream.read_update().await;
+    assert_eq!(received.large_communities(), Some(vec![lc_b, lc_a]));
+}
+
 /// RFC 4271 Sections 9.2 and 9.1.3: a route too large to send is not
 /// advertised, and the version advertised before is withdrawn.
 #[tokio::test]

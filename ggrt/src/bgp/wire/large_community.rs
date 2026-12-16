@@ -16,6 +16,8 @@
 // Large community = 12 bytes
 // Format: [Global Administrator (4 bytes)][Local Data Part 1 (4 bytes)][Local Data Part 2 (4 bytes)]
 
+use std::collections::HashSet;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LargeCommunity {
     pub global_admin: u32,
@@ -78,6 +80,12 @@ impl std::fmt::Display for ParseLargeCommunityError {
             }
         }
     }
+}
+
+/// Removes repeated values, keeping the first of each (RFC 8092 Section 5).
+pub fn dedup_large_communities(large_communities: &mut Vec<LargeCommunity>) {
+    let mut seen = HashSet::with_capacity(large_communities.len());
+    large_communities.retain(|lc| seen.insert(*lc));
 }
 
 /// Parse a large community from a string
@@ -182,6 +190,26 @@ mod tests {
 
         for (input, expected_error) in test_cases {
             assert_eq!(parse_large_community(input), Err(expected_error));
+        }
+    }
+
+    #[test]
+    fn test_dedup_large_communities() {
+        let a = LargeCommunity::new(65010, 5, 5);
+        let b = LargeCommunity::new(65010, 6, 6);
+        let test_cases = [
+            (vec![], vec![]),
+            (vec![a], vec![a]),
+            (vec![a, b], vec![a, b]),
+            (vec![a, b, a], vec![a, b]),
+            (vec![b, a, a, b], vec![b, a]),
+            (vec![a; 50], vec![a]),
+        ];
+
+        for (input, expected) in test_cases {
+            let mut lcs = input.clone();
+            dedup_large_communities(&mut lcs);
+            assert_eq!(lcs, expected, "input {input:?}");
         }
     }
 
