@@ -81,6 +81,8 @@ pub fn rpki_validation_to_config(state: RpkiValidation) -> RpkiValidationConfig 
 pub struct VrpTable {
     ipv4: PrefixTrie<Ipv4Net, Vec<Vrp>>,
     ipv6: PrefixTrie<Ipv6Net, Vec<Vrp>>,
+    /// Number of distinct VRPs; a prefix can carry several.
+    vrp_count: usize,
 }
 
 impl VrpTable {
@@ -88,15 +90,19 @@ impl VrpTable {
         VrpTable {
             ipv4: PrefixTrie::new(),
             ipv6: PrefixTrie::new(),
+            vrp_count: 0,
         }
     }
 
     /// Add VRPs to the table, deduplicating entries.
     pub fn add(&mut self, vrps: &[Vrp]) {
         for vrp in vrps {
-            match vrp.prefix {
+            let added = match vrp.prefix {
                 IpNetwork::V4(net) => add_entry(&mut self.ipv4, net, vrp.clone()),
                 IpNetwork::V6(net) => add_entry(&mut self.ipv6, net, vrp.clone()),
+            };
+            if added {
+                self.vrp_count += 1;
             }
         }
     }
@@ -104,9 +110,12 @@ impl VrpTable {
     /// Remove VRPs from the table. Removes trie nodes when their entry list becomes empty.
     pub fn remove(&mut self, vrps: &[Vrp]) {
         for vrp in vrps {
-            match vrp.prefix {
+            let removed = match vrp.prefix {
                 IpNetwork::V4(net) => remove_entry(&mut self.ipv4, &net, vrp),
                 IpNetwork::V6(net) => remove_entry(&mut self.ipv6, &net, vrp),
+            };
+            if removed {
+                self.vrp_count -= 1;
             }
         }
     }
@@ -156,9 +165,10 @@ impl VrpTable {
         result
     }
 
-    /// Total number of prefix entries (trie nodes with values) across both AFIs.
+    /// Total number of distinct VRPs across both AFIs. A prefix with several
+    /// VRPs (other max lengths or origin ASes) counts each of them.
     pub fn len(&self) -> usize {
-        self.ipv4.len() + self.ipv6.len()
+        self.vrp_count
     }
 
     pub fn is_empty(&self) -> bool {
@@ -172,23 +182,31 @@ impl Default for VrpTable {
     }
 }
 
-fn add_entry<K: Prefix>(trie: &mut PrefixTrie<K, Vec<Vrp>>, key: K, vrp: Vrp) {
+/// Adds `vrp` under `key`. Returns true if it was not already present.
+fn add_entry<K: Prefix>(trie: &mut PrefixTrie<K, Vec<Vrp>>, key: K, vrp: Vrp) -> bool {
     if let Some(vrps) = trie.get_mut(&key) {
-        if !vrps.contains(&vrp) {
-            vrps.push(vrp);
+        if vrps.contains(&vrp) {
+            return false;
         }
+        vrps.push(vrp);
     } else {
         trie.insert(key, vec![vrp]);
     }
+    true
 }
 
-fn remove_entry<K: Prefix>(trie: &mut PrefixTrie<K, Vec<Vrp>>, key: &K, vrp: &Vrp) {
-    if let Some(vrps) = trie.get_mut(key) {
-        vrps.retain(|existing| existing != vrp);
-        if vrps.is_empty() {
-            trie.remove(key);
-        }
+/// Removes `vrp` from `key`. Returns true if it was present.
+fn remove_entry<K: Prefix>(trie: &mut PrefixTrie<K, Vec<Vrp>>, key: &K, vrp: &Vrp) -> bool {
+    let Some(vrps) = trie.get_mut(key) else {
+        return false;
+    };
+    let before = vrps.len();
+    vrps.retain(|existing| existing != vrp);
+    let removed = vrps.len() != before;
+    if vrps.is_empty() {
+        trie.remove(key);
     }
+    removed
 }
 
 #[cfg(test)]
@@ -517,6 +535,25 @@ mod tests {
         // Remove from a prefix that doesn't exist
         table.remove(&[vrp(v4(192, 168, 0, 0, 16), 24, 65001)]);
         assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn test_len_counts_vrps_not_prefixes() {
+        let mut table = VrpTable::new();
+        let a = vrp(v4(10, 95, 0, 0, 24), 24, 65099);
+        let b = vrp(v4(10, 95, 0, 0, 24), 32, 65099);
+        let c = vrp(v4(10, 95, 0, 0, 24), 24, 65100);
+        let d = vrp(v6(0x2001_0db8 << 96, 32), 48, 65099);
+
+        table.add(&[a.clone(), b.clone(), c.clone(), d.clone(), a.clone()]);
+        assert_eq!(table.len(), 4, "three VRPs on one prefix plus one IPv6");
+
+        table.remove(&[b, vrp(v4(10, 95, 0, 0, 24), 25, 65099)]);
+        assert_eq!(table.len(), 3, "removing an absent VRP leaves the count");
+
+        table.remove(&[a, c, d]);
+        assert_eq!(table.len(), 0);
+        assert!(table.is_empty());
     }
 
     #[test]
