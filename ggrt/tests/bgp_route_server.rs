@@ -431,6 +431,57 @@ async fn test_rs_attribute_transparency() {
     }
 }
 
+/// RFC 4271 Section 5.1.2: routes the RS originates itself carry its ASN to
+/// clients; RFC 7947 Section 2.2.2.1 only covers routes passed on from clients.
+#[tokio::test]
+async fn test_rs_own_route_has_rs_asn() {
+    let client1 = start_test_server(test_config(65001, 1)).await;
+    let rs = start_test_server(test_config(65000, 2)).await;
+    let client2 = start_test_server(test_config(65002, 3)).await;
+
+    setup_route_server(&rs, vec![&client1, &client2]).await;
+
+    announce_route(
+        &rs,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.99.1.0/24".to_string(),
+            next_hop: rs.addr.to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+    announce_route(
+        &client1,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.0.0.0/24".to_string(),
+            next_hop: client1.addr.to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+
+    for (prefix, next_hop, as_path) in [
+        ("10.99.1.0/24", rs.addr, vec![65000]),
+        ("10.0.0.0/24", client1.addr, vec![65001]),
+    ] {
+        poll_route_exists(
+            &client2,
+            expected_route(
+                prefix,
+                PathParams {
+                    next_hop: next_hop.to_string(),
+                    peer_addr: rs.addr.to_string(),
+                    as_path: vec![as_sequence(as_path)],
+                    origin: Some(Origin::Igp),
+                    local_pref: Some(100),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await;
+    }
+}
+
 /// RFC 7947 Section 2.2: RS preserves unknown optional attributes (transitive and
 /// non-transitive). Normal eBGP drops non-transitive unknown attrs; RS must not.
 ///
