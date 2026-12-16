@@ -620,7 +620,7 @@ async fn test_active_active_stable_after_convergence() {
 }
 
 /// RFC 4271 8.2.2: a peer we hold in Idle (admin down) has its inbound
-/// connections refused.
+/// connections refused with Cease/Connection Rejected (RFC 4486 Section 4).
 #[tokio::test]
 async fn test_idle_peer_refuses_inbound() {
     let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
@@ -633,7 +633,12 @@ async fn test_idle_peer_refuses_inbound() {
         .unwrap();
     let server = start_test_server(config).await;
 
-    let fake_peer = FakePeer::connect(None, &server).await;
+    let mut fake_peer = FakePeer::connect(None, &server).await;
+    let notif = fake_peer.read_notification().await;
+    assert_eq!(
+        notif.error(),
+        &BgpError::Cease(CeaseSubcode::ConnectionRejected)
+    );
     let mut stream = fake_peer.stream.unwrap();
     assert_conn_closed(&mut stream).await;
 

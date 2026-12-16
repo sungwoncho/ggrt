@@ -32,6 +32,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::net::Ipv4Addr;
 use tokio::io::AsyncWriteExt;
+use tokio::time::timeout;
 
 #[tokio::test]
 async fn test_peer_down() {
@@ -593,65 +594,84 @@ async fn test_allow_automatic_start_false() {
             let peers = server.client.get_peers().await.unwrap();
             peers.len() == 1 && peers[0].state == BgpState::Idle as i32
         },
-        std::time::Duration::from_secs(3),
+        Duration::from_secs(3),
         "Peer should stay in Idle with allow_automatic_start=false",
     )
     .await;
 }
 
-/// Test that manually stopped peer doesn't auto-reconnect even with idle_hold_time configured
+/// Consecutive session drops double the idle hold. A received Cease
+/// Connection Rejected counts; a collision loss doesn't (RFC 4486 Section 4).
 #[tokio::test]
 async fn test_damp_peer_oscillations() {
-    let server = start_test_server(bgp_config(
-        65001,
-        "127.0.0.1:0",
-        Ipv4Addr::new(1, 1, 1, 1),
-        3,
-    ))
-    .await;
-    let mut peer = FakePeer::new("127.0.0.2:0", 65002).await;
-    let port = peer.port();
+    // (name, Cease subcode the peer ends each session with, damped)
+    let cases: Vec<(&str, Option<u8>, bool)> = vec![
+        ("tcp close", None, true),
+        ("connection rejected", Some(5), true),
+        ("collision resolution", Some(7), false),
+    ];
 
-    // idle_hold_time=1s, damping=true. After 2 downs: 1s * 2^2 = 4s
-    server
-        .client
-        .add_peer(
-            "127.0.0.2".to_string(),
-            Some(SessionConfig {
-                port: Some(port as u32),
-                idle_hold_time_secs: Some(1),
-                damp_peer_oscillations: Some(true),
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-    // 2 rapid connect/disconnect cycles to build up consecutive_down_count
-    for _ in 0..2 {
-        peer.accept().await;
-        peer.accept_handshake_open(65002, Ipv4Addr::new(2, 2, 2, 2), 90)
-            .await;
-        peer.handshake_keepalive().await;
-        poll_until(
-            || async { verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await },
-            "Timeout waiting for Established",
-        )
+    for (name, cease_subcode, damped) in cases {
+        let server = start_test_server(bgp_config(
+            65001,
+            "127.0.0.1:0",
+            Ipv4Addr::new(1, 1, 1, 1),
+            3,
+        ))
         .await;
-        peer.stream.as_mut().unwrap().shutdown().await.ok();
-    }
+        let mut peer = FakePeer::new("127.0.0.2:0", 65002).await;
+        let port = peer.port();
 
-    // After 2 downs: idle_hold = 1s * 2^2 = 4s
-    // Wait for Idle then verify it stays in Idle for 2s (proving backoff > base 1s)
-    poll_until_stable(
-        || async {
-            let peers = server.client.get_peers().await.unwrap();
-            peers.len() == 1 && peers[0].state == BgpState::Idle as i32
-        },
-        std::time::Duration::from_secs(2),
-        "Damping should keep peer in Idle",
-    )
-    .await;
+        // idle_hold_time=1s, damping=true. After 2 downs: 1s * 2^2 = 4s
+        server
+            .client
+            .add_peer(
+                "127.0.0.2".to_string(),
+                Some(SessionConfig {
+                    port: Some(port as u32),
+                    idle_hold_time_secs: Some(1),
+                    damp_peer_oscillations: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        for _ in 0..2 {
+            peer.accept().await;
+            peer.accept_handshake_open(65002, Ipv4Addr::new(2, 2, 2, 2), 90)
+                .await;
+            peer.handshake_keepalive().await;
+            poll_until(
+                || async { verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await },
+                "Timeout waiting for Established",
+            )
+            .await;
+            if let Some(subcode) = cease_subcode {
+                peer.send_raw(&build_raw_notification(6, subcode, &[], None))
+                    .await;
+            }
+            peer.stream.as_mut().unwrap().shutdown().await.ok();
+        }
+
+        if damped {
+            // Wait for Idle, then check it stays there for 2s (backoff > base 1s)
+            poll_until_stable(
+                || async {
+                    let peers = server.client.get_peers().await.unwrap();
+                    peers.len() == 1 && peers[0].state == BgpState::Idle as i32
+                },
+                Duration::from_secs(2),
+                &format!("{name}: damping should keep peer in Idle"),
+            )
+            .await;
+        } else {
+            // Base idle hold of 1s: we dial again well before the damped 4s
+            timeout(Duration::from_secs(3), peer.accept())
+                .await
+                .unwrap_or_else(|_| panic!("{name}: expected a redial on the base idle hold"));
+        }
+    }
 }
 
 /// Test PassiveTcpEstablishment - server waits for remote to connect (RFC 4271 8.1.1)
@@ -686,7 +706,7 @@ async fn test_passive_mode() {
             let peers = server.client.get_peers().await.unwrap();
             peers.len() == 1 && peers[0].state == BgpState::Active as i32
         },
-        std::time::Duration::from_secs(2),
+        Duration::from_secs(2),
         "Passive peer should stay in Active",
     )
     .await;
@@ -1576,7 +1596,7 @@ async fn test_graceful_restart() {
                     };
                     routes.len() == 1
                 },
-                std::time::Duration::from_secs(1),
+                Duration::from_secs(1),
                 &format!("{}: routes should be retained during GR timer", tc.name),
             )
             .await;
@@ -2229,8 +2249,7 @@ async fn test_reject_incoming_when_established_no_gr() {
     use tokio::io::AsyncReadExt;
     let mut stream = reconnecting_peer.stream.unwrap();
     let mut buf = [0u8; 1024];
-    let result =
-        tokio::time::timeout(std::time::Duration::from_millis(500), stream.read(&mut buf)).await;
+    let result = timeout(Duration::from_millis(500), stream.read(&mut buf)).await;
 
     // Should get EOF (connection closed), NOTIFICATION, or timeout
     match result {
@@ -2375,7 +2394,7 @@ async fn test_peer_asn_validation() {
                             .all(|p| p.state != BgpState::Established as i32)
                     })
                 },
-                std::time::Duration::from_secs(3),
+                Duration::from_secs(3),
                 &format!("{}: should NOT reach Established", name),
             )
             .await;

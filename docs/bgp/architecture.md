@@ -257,7 +257,8 @@ stateDiagram-v2
   and redial on the retry timer. This differs from RFC 4271.
 - With damping on, the idle hold time doubles on each consecutive failure,
   up to 120 seconds (RFC 4271 Section 8.1.1). Failures from collisions
-  don't count.
+  don't count. A peer that refuses us with Cease/Connection Rejected does
+  (RFC 4486 Section 4).
 - A passive peer never dials. It waits for the peer to connect.
 
 ### Collisions (RFC 4271 Section 6.8)
