@@ -913,43 +913,61 @@ async fn test_update_no_nlri_valid() {
     );
 }
 
+/// RFC 4271 Section 6.3: multicast prefixes in the NLRI field are ignored;
+/// prefixes that only overlap 224.0.0.0/4 are not.
 #[tokio::test]
 async fn test_update_multicast_nlri_ignored() {
     let (server, mut peer) = setup_server_and_fake_peer().await;
+    apply_import_accept_all(&server, &peer.addr).await;
 
-    // Send UPDATE with multicast NLRI (224.0.0.0/24)
-    let multicast_nlri = &[24, 224, 0, 0];
+    let nlri = [
+        // 224.0.0.0/24: ignored.
+        &[24, 224, 0, 0][..],
+        // 224.0.0.0/3: covers more than multicast, kept.
+        &[3, 224],
+        // 128.0.0.0/1 with host bits set (0xe0): kept.
+        &[1, 0xe0],
+    ]
+    .concat();
     let msg = build_raw_update(
         &[],
         &[
             &attr_origin_igp(),
-            &attr_as_path_empty(),
+            &attr_as_path_2byte(vec![65002]),
             &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
         ],
-        multicast_nlri,
+        &nlri,
         None,
     );
-
     peer.send_raw(&msg).await;
 
-    // Wait for UPDATE to be received
-    poll_peer_stats(
-        &server,
-        &peer.addr,
-        ExpectedStats {
-            update_received: Some(1),
-            ..Default::default()
-        },
+    let prefixes = || async {
+        server
+            .client
+            .list_routes(ListRoutesRequest::default())
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|route| match route.key {
+                Some(route::Key::Prefix(prefix)) => Some(prefix),
+                _ => None,
+            })
+            .collect::<Vec<String>>()
+    };
+    poll_until(
+        || async { prefixes().await.len() == 2 },
+        "two non-multicast routes should be installed",
     )
     .await;
-
-    // Multicast prefix should be silently ignored, not installed
-    let routes = server
-        .client
-        .list_routes(ListRoutesRequest::default())
-        .await
-        .expect("Failed to get routes");
-    assert!(routes.is_empty(), "Multicast NLRI should be ignored");
+    let prefixes = prefixes().await;
+    assert!(
+        prefixes.contains(&"224.0.0.0/3".to_string()),
+        "{prefixes:?}"
+    );
+    assert!(
+        prefixes.iter().any(|prefix| prefix.ends_with("/1")),
+        "{prefixes:?}"
+    );
 }
 
 /// RFC 7606: eBGP peers should have LOCAL_PREF silently stripped by parser

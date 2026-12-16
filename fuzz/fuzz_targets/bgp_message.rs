@@ -120,7 +120,7 @@ fn update_checks(fmt: MessageFormat, body: &[u8], first: &UpdateMessage, second:
         .collect();
     let leaked: Vec<_> = withdrawn
         .union(&announced)
-        .filter(|prefix| expected.foreign.contains(*prefix) && !unicast.contains(*prefix))
+        .filter(|prefix| expected.foreign.contains(*prefix))
         .collect();
     check!(
         "foreign-safi",

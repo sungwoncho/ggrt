@@ -129,9 +129,10 @@ pub struct Ipv4Net {
 }
 
 impl Ipv4Net {
-    /// Returns true if this is a multicast prefix (224.0.0.0/4).
+    /// Returns true if this prefix is within 224.0.0.0/4 (multicast). Host
+    /// bits are ignored.
     pub fn is_multicast(&self) -> bool {
-        self.addr.octets()[0] >= 224 && self.addr.octets()[0] <= 239
+        self.prefix_length >= 4 && self.addr.octets()[0] & 0xf0 == 224
     }
 }
 
@@ -436,17 +437,25 @@ mod tests {
 
     #[test]
     fn test_ipv4net_is_multicast() {
-        let multicast = Ipv4Net {
-            addr: Ipv4Addr::new(224, 0, 0, 1),
-            prefix_length: 24,
-        };
-        assert!(multicast.is_multicast());
-
-        let unicast = Ipv4Net {
-            addr: Ipv4Addr::new(10, 0, 0, 0),
-            prefix_length: 24,
-        };
-        assert!(!unicast.is_multicast());
+        let cases = [
+            ([224, 0, 0, 1], 24, true),
+            ([239, 255, 0, 0], 16, true),
+            ([224, 0, 0, 0], 4, true),
+            ([10, 0, 0, 0], 24, false),
+            ([240, 0, 0, 0], 4, false),
+            // Covers more than 224.0.0.0/4.
+            ([224, 0, 0, 0], 3, false),
+            // 128.0.0.0/1 and 192.0.0.0/2 with host bits set.
+            ([224, 0, 0, 0], 1, false),
+            ([234, 0, 0, 0], 2, false),
+        ];
+        for (octets, prefix_length, want) in cases {
+            let net = Ipv4Net {
+                addr: Ipv4Addr::from(octets),
+                prefix_length,
+            };
+            assert_eq!(net.is_multicast(), want, "{octets:?}/{prefix_length}");
+        }
     }
 
     #[test]
