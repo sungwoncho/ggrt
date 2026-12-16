@@ -91,6 +91,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FakeCache<S> {
         self.send_sync(self.session_id, vrps, 1).await;
     }
 
+    /// Send a complete sync whose End of Data carries `eod_session_id`.
+    pub async fn send_vrps_with_eod_session(&mut self, vrps: &[Vrp], eod_session_id: u16) {
+        self.send_sync(eod_session_id, vrps, 1).await;
+    }
+
     /// Send VRP withdrawals: Cache Response + prefix PDUs (flags=0) + End of Data.
     pub async fn send_vrp_withdrawals(&mut self, vrps: &[Vrp]) {
         self.send_sync(self.session_id, vrps, 0).await;
@@ -105,10 +110,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FakeCache<S> {
         stream.write_all(&msg.serialize()).await.unwrap();
     }
 
-    async fn send_sync(&mut self, session_id: u16, vrps: &[Vrp], flags: u8) {
+    async fn send_sync(&mut self, eod_session_id: u16, vrps: &[Vrp], flags: u8) {
         let stream = self.stream.as_mut().expect("not connected");
 
-        let cache_response = Message::CacheResponse(CacheResponse { session_id });
+        let cache_response = Message::CacheResponse(CacheResponse {
+            session_id: self.session_id,
+        });
         stream.write_all(&cache_response.serialize()).await.unwrap();
 
         for vrp in vrps {
@@ -133,7 +140,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FakeCache<S> {
 
         self.serial += 1;
         let end_of_data = Message::EndOfData(EndOfData {
-            session_id,
+            session_id: eod_session_id,
             serial: Serial(self.serial),
             refresh_interval: 3600,
             retry_interval: 600,
@@ -256,6 +263,12 @@ impl FakeTcpCache {
 
     pub async fn send_cache_response(&mut self, session_id: u16) {
         self.cache.send_cache_response(session_id).await;
+    }
+
+    pub async fn send_vrps_with_eod_session(&mut self, vrps: &[Vrp], eod_session_id: u16) {
+        self.cache
+            .send_vrps_with_eod_session(vrps, eod_session_id)
+            .await;
     }
 
     pub async fn send_raw(&mut self, bytes: &[u8]) {
