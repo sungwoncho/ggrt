@@ -20,11 +20,39 @@ use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::msg_notification::{BgpError, NotificationMessage};
 use crate::net::create_and_bind_tcp_socket;
 use crate::telemetry::Unit;
+use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::time::sleep;
+use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
+use tokio::time::{timeout_at, Instant};
 
 const INITIAL_HOLD_TIME: Duration = Duration::from_secs(240);
+
+/// Our TCP connection attempt, given up at ConnectRetry expiry.
+pub(super) struct Dial {
+    task: JoinHandle<io::Result<TcpStream>>,
+    deadline: Instant,
+}
+
+impl Drop for Dial {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The dial's result, or None once ConnectRetry expired. Pending without a
+/// dial.
+pub(super) async fn wait_dial(dial: Option<&mut Dial>) -> Option<io::Result<TcpStream>> {
+    let Some(dial) = dial else {
+        return std::future::pending().await;
+    };
+    match timeout_at(dial.deadline, &mut dial.task).await {
+        Ok(Ok(result)) => Some(result),
+        Ok(Err(e)) => Some(Err(io::Error::other(e))),
+        Err(_) => None,
+    }
+}
 
 impl Peer {
     /// Handle Connect state - attempt TCP connection or wait for DelayOpen timer.
@@ -71,38 +99,45 @@ impl Peer {
                 },
                 None => None,
             };
-            let dial = create_and_bind_tcp_socket(
-                self.config.local_addr,
-                peer_addr,
-                md5_key.as_deref(),
-                outgoing_ttl(&self.config, self.local_config.asn),
-                ttl_min,
-                if_index,
-            );
-            tokio::pin!(dial);
-            let connect_retry = sleep(Duration::from_secs(self.local_config.connect_retry_secs));
-            tokio::pin!(connect_retry);
+            let local_addr = self.config.local_addr;
+            let ttl = outgoing_ttl(&self.config, self.local_config.asn);
+            let deadline = Instant::now() + Duration::from_secs(self.local_config.connect_retry_secs);
+            self.dial = Some(Dial {
+                task: tokio::spawn(async move {
+                    create_and_bind_tcp_socket(
+                        local_addr,
+                        peer_addr,
+                        md5_key.as_deref(),
+                        ttl,
+                        ttl_min,
+                        if_index,
+                    )
+                    .await
+                }),
+                deadline,
+            });
             loop {
+                let dial = self.dial.as_mut();
                 tokio::select! {
-                    result = &mut dial => {
+                    result = wait_dial(dial) => {
+                        self.dial = None;
                         match result {
-                            Ok(stream) => {
+                            Some(Ok(stream)) => {
                                 info!(peer_ip = %self.addr, "TCP connection established");
                                 let (rx, tx) = stream.into_split();
                                 self.conn = Some(PeerConn::new(tx, rx));
                                 self.conn_dialed = true;
                                 self.connection_ready().await;
                             }
-                            Err(e) => {
+                            Some(Err(e)) => {
                                 debug!(peer_ip = %self.addr, error = %e, "TCP connection failed");
-                                self.on_dial_ended(FsmEvent::TcpConnectionFails).await;
+                                self.try_process_event(&FsmEvent::TcpConnectionFails).await;
+                            }
+                            None => {
+                                debug!(peer_ip = %self.addr, "ConnectRetryTimer expired");
+                                self.try_process_event(&FsmEvent::ConnectRetryTimerExpires).await;
                             }
                         }
-                        return false;
-                    }
-                    _ = &mut connect_retry => {
-                        debug!(peer_ip = %self.addr, "ConnectRetryTimer expired");
-                        self.on_dial_ended(FsmEvent::ConnectRetryTimerExpires).await;
                         return false;
                     }
                     op = self.peer_rx.recv() => match op {
@@ -111,12 +146,12 @@ impl Peer {
                             self.try_process_event(&FsmEvent::ManualStop).await;
                             return false;
                         }
-                        // RFC 4271 Section 6.8: keep dialing. The peer may already
-                        // see our dial and resolve the collision on it.
-                        Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx })
-                            if self.conn_pending.is_none() =>
-                        {
-                            self.hold_collision(tcp_tx, tcp_rx);
+                        // RFC 4271 Section 8.2.2: start the session on it now.
+                        // The dial goes on: the peer may already see it and
+                        // resolve the collision on it (RFC 4271 Section 6.8).
+                        Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
+                            self.on_conn_accepted(tcp_tx, tcp_rx).await;
+                            return false;
                         }
                         Some(PeerOp::Shutdown(subcode)) => {
                             return self.shutdown_before_open(subcode).await;
@@ -136,6 +171,7 @@ impl Peer {
     async fn handle_connect_delay_open_wait(&mut self) -> bool {
         let conn = self.conn.as_mut().expect("connection should exist");
         let pending_rx = self.conn_pending.as_mut().map(|p| &mut p.conn_mut().msg_rx);
+        let dial = self.dial.as_mut();
         let mut timer_interval = tokio::time::interval(Duration::from_millis(100));
 
         tokio::select! {
@@ -144,6 +180,9 @@ impl Peer {
             }
             result = async { match pending_rx { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
                 self.on_pending_msg(result).await;
+            }
+            result = wait_dial(dial) => {
+                self.on_late_dial(result);
             }
             _ = timer_interval.tick() => {
                 // RFC 4271 8.2.2: Check ConnectRetryTimer first (Event 9 in Connect state)
