@@ -182,9 +182,10 @@ routes while it sends them again, then remove the ones it didn't resend.
 
 - **Graceful restart** marks when the session drops and sweeps when the
   peer sends End-of-RIB or the restart timer expires. If the session drops
-  again first, routes still stale from the last restart are removed. The
-  server remembers which families a restart marked, so routes stale only
-  from a route refresh are kept.
+  again first, routes still stale from the last restart are removed. If
+  the peer has LLGR for that family, they move to the LLGR phase instead.
+  The server remembers which families a restart marked, so routes stale
+  only from a route refresh are kept.
 - **LLGR** keeps stale routes longer at low preference. When it starts,
   routes tagged NO_LLGR are dropped and the rest are tagged LLGR_STALE.
 - **Route refresh** marks when the peer sends a BoRR and sweeps on EoRR or

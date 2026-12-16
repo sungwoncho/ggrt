@@ -198,6 +198,21 @@ impl PeerCapabilities {
             .unwrap_or_default()
     }
 
+    /// LLGR AFI/SAFIs with a nonzero Long-Lived Stale Time, and that time
+    /// (RFC 9494)
+    pub fn llgr_afi_safis(&self) -> Vec<(AfiSafi, u32)> {
+        self.llgr
+            .as_ref()
+            .map(|cap| {
+                cap.entries
+                    .iter()
+                    .filter(|entry| entry.stale_time > 0)
+                    .map(|entry| (entry.afi_safi, entry.stale_time))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Check if ADD-PATH send is negotiated for a specific AFI/SAFI
     pub fn add_path_send_negotiated(&self, afi_safi: &AfiSafi) -> bool {
         self.add_path
@@ -1033,6 +1048,7 @@ impl Peer {
                 peer_ip: self.addr,
                 reason,
                 gr_afi_safis,
+                llgr_afi_safis: self.capabilities.llgr_afi_safis(),
             });
         }
     }
