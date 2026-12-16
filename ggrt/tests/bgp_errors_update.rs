@@ -824,57 +824,88 @@ async fn test_update_optional_attribute_error() {
     .await;
 }
 
-/// RFC 7606: duplicate non-MP attributes are silently discarded (keep first)
+/// RFC 7606 Section 3(g): repeated non-MP attributes are discarded unparsed,
+/// keeping the first, even when a later copy is malformed.
 #[tokio::test]
 async fn test_update_duplicate_attribute() {
+    let attr_origin_egp = || {
+        build_attr_bytes(
+            attr_flags::TRANSITIVE,
+            attr_type_code::ORIGIN,
+            1,
+            &[Origin::EGP as u8],
+        )
+    };
+    let test_cases: Vec<(&str, Vec<u8>, [u8; 4])> = vec![
+        ("valid second copy", attr_origin_igp(), [24, 10, 11, 1]),
+        (
+            "second copy with bad value",
+            build_attr_bytes(attr_flags::TRANSITIVE, attr_type_code::ORIGIN, 1, &[5]),
+            [24, 10, 11, 2],
+        ),
+        (
+            "second copy with bad length",
+            build_attr_bytes(attr_flags::TRANSITIVE, attr_type_code::ORIGIN, 2, &[0, 0]),
+            [24, 10, 11, 3],
+        ),
+        (
+            "second copy with bad flags",
+            build_attr_bytes(attr_flags::OPTIONAL, attr_type_code::ORIGIN, 1, &[0]),
+            [24, 10, 11, 4],
+        ),
+    ];
+
     let (server, mut peer) = setup_server_and_fake_peer().await;
     apply_import_accept_all(&server, &peer.addr).await;
 
-    // Send UPDATE with two ORIGIN attributes (duplicate) - silently keep first
-    let nlri = &[24, 10, 11, 12];
-    let msg = build_raw_update(
-        &[],
-        &[
-            &attr_origin_igp(),
-            &attr_origin_igp(),
-            &attr_as_path_2byte(vec![65002]),
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
-        ],
-        nlri,
-        None,
-    );
+    for (count, (name, second_origin, nlri)) in test_cases.iter().enumerate() {
+        let msg = build_raw_update(
+            &[],
+            &[
+                &attr_origin_egp(),
+                second_origin,
+                &attr_as_path_2byte(vec![65002]),
+                &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+            ],
+            nlri,
+            None,
+        );
+        peer.send_raw(&msg).await;
 
-    peer.send_raw(&msg).await;
+        poll_peer_stats(
+            &server,
+            &peer.addr,
+            ExpectedStats {
+                update_received: Some(count as u64 + 1),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await,
+            "{name}: peer should stay established"
+        );
 
-    // RFC 7606: duplicate non-MP attrs silently discarded, session stays up
-    poll_peer_stats(
-        &server,
-        &peer.addr,
-        ExpectedStats {
-            update_received: Some(1),
-            ..Default::default()
-        },
-    )
-    .await;
-
-    assert!(
-        verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await,
-        "Peer should stay established (duplicate attr discarded)"
-    );
-
-    // Route should be installed successfully
-    poll_until(
-        || async {
-            let routes = server
-                .client
-                .list_routes(ListRoutesRequest::default())
-                .await
-                .unwrap_or_default();
-            routes.iter().any(|r| route_has_prefix(r, "10.11.12.0/24"))
-        },
-        "route 10.11.12.0/24 should be installed",
-    )
-    .await;
+        let prefix = format!("10.11.{}.0/24", nlri[3]);
+        poll_until(
+            || async {
+                let routes = server
+                    .client
+                    .list_routes(ListRoutesRequest::default())
+                    .await
+                    .unwrap_or_default();
+                routes.iter().any(|route| {
+                    route_has_prefix(route, &prefix)
+                        && route
+                            .paths
+                            .iter()
+                            .all(|path| path.origin == ProtoOrigin::Egp as i32)
+                })
+            },
+            &format!("{name}: {prefix} should be installed with the first ORIGIN"),
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
