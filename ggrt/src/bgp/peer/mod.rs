@@ -675,6 +675,9 @@ pub struct Peer {
     capabilities_suppressed: bool,
     /// True if ManualStop was received - disables auto-reconnect until ManualStart
     manually_stopped: bool,
+    /// We ended the last session for having no AFI/SAFI in common: no
+    /// automatic restart (RFC 5492 Section 3).
+    no_common_family: bool,
     /// Timestamp when Established state was entered (for stability-based damping reset)
     established_at: Option<Instant>,
     /// Number of the current or last Established session, counted from 1.
@@ -746,6 +749,7 @@ impl Peer {
             // Admin-down peers must not auto-start or accept connections
             // until an explicit ManualStart.
             manually_stopped: config.admin_down,
+            no_common_family: false,
             config,
             established_at: None,
             session_num: 0,
@@ -1323,6 +1327,7 @@ pub mod test_helpers {
             consecutive_down_count: 0,
             capabilities_suppressed: false,
             manually_stopped: false,
+            no_common_family: false,
             established_at: None,
             session_num: 0,
             mrai_interval: Duration::from_secs(0),

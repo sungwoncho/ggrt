@@ -258,6 +258,9 @@ stateDiagram-v2
 - With damping on, the idle hold time doubles on each consecutive failure,
   up to 120 seconds (RFC 4271 Section 8.1.1). Failures from collisions
   don't count.
+- After we refuse a peer for having no address family in common (OPEN
+  error Unsupported Capability), we don't restart on our own. We wait for
+  the peer to connect or for an operator to start it (RFC 5492 Section 3).
 - A passive peer never dials. It waits for the peer to connect.
 
 ### Collisions (RFC 4271 Section 6.8)
