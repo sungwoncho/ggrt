@@ -843,6 +843,14 @@ fn select_paths_for_export(
     }
 }
 
+/// Whether adj-rib-out already holds `route` with the same attributes: the
+/// same path ID (ADD-PATH), or the one path sent for the prefix.
+fn already_sent(adj_rib_out: &AdjRibOut, route: &RoutePath, send_add_path: bool) -> bool {
+    adj_rib_out.sent(&route.key).any(|(path_id, attrs)| {
+        (!send_add_path || path_id == route.path.local_path_id) && *attrs == route.path.attrs
+    })
+}
+
 /// Build withdrawal NLRIs for withdrawn paths.
 /// ADD-PATH mode: one withdrawal per path_id. Normal mode: one withdrawal if all paths removed.
 fn build_withdrawals_for_route(
@@ -874,11 +882,15 @@ fn build_withdrawals_for_route(
 /// Unified for both ADD-PATH and non-ADD-PATH peers. The only difference is:
 /// - Candidate selection: all paths (ADD-PATH) vs best path only
 /// - Withdrawal NLRIs: path_id included (ADD-PATH) vs omitted
+///
+/// Unless `resend` is set, a path whose exported attributes equal what
+/// adj-rib-out holds for it is not announced again.
 pub fn propagate_routes_to_peer(
     ctx: &PeerExportContext,
     delta: &RouteDelta,
     loc_rib: &LocRib,
     adj_rib_out: &mut AdjRibOut,
+    resend: bool,
 ) {
     let add_path = &ctx.send_format.add_path;
     for afi_safi in ctx.afi_safis() {
@@ -901,7 +913,9 @@ pub fn propagate_routes_to_peer(
             .collect();
         let announcements: Vec<RoutePath> = selected
             .iter()
-            .flat_map(|(_, export_paths)| export_paths.iter().cloned())
+            .flat_map(|(_, export_paths)| export_paths.iter())
+            .filter(|route| resend || !already_sent(adj_rib_out, route, send_add_path))
+            .cloned()
             .collect();
         let encoded = encode_announcements(ctx, &announcements, ctx.send_format);
 
@@ -2802,5 +2816,31 @@ mod tests {
         let ibgp_ctx = make_peer_export_ctx(65001, 65001, false, false, false);
         assert!(!ibgp_ctx.is_ebgp());
         assert!(ibgp_ctx.is_ibgp());
+    }
+
+    #[test]
+    fn test_already_sent() {
+        let key = RouteKey::Prefix("10.0.0.0/24".parse().unwrap());
+        let path = |id: u32, med: u32| {
+            let mut path = make_path(
+                RouteSource::Local,
+                vec![],
+                NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
+            );
+            path.local_path_id = Some(PathId::from(id));
+            path.update_attrs(|attrs| attrs.med = Some(med));
+            RoutePath::new(key.clone(), path)
+        };
+        let mut adj_rib_out = AdjRibOut::new();
+        assert!(!already_sent(&adj_rib_out, &path(1, 10), true));
+
+        adj_rib_out.insert_path(key.clone(), &path(1, 10).path);
+        assert!(already_sent(&adj_rib_out, &path(1, 10), true));
+        assert!(!already_sent(&adj_rib_out, &path(1, 20), true));
+        // ADD-PATH: another path ID is another path.
+        assert!(!already_sent(&adj_rib_out, &path(2, 10), true));
+        // Without ADD-PATH the peer holds one route per prefix.
+        assert!(already_sent(&adj_rib_out, &path(2, 10), false));
+        assert!(!already_sent(&adj_rib_out, &path(2, 20), false));
     }
 }

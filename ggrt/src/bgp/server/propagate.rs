@@ -137,7 +137,7 @@ impl BgpServer {
             };
 
             let (loc_rib, adj_rib_out) = self.rib.export_tables(*peer_addr);
-            propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out);
+            propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out, false);
         }
     }
 
@@ -230,7 +230,7 @@ impl BgpServer {
             changed: all_keys,
         };
         let (loc_rib, adj_rib_out) = self.rib.export_tables(peer_ip);
-        propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out);
+        propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out, true);
 
         info!(%peer_ip, ?afi, "resent routes to peer");
     }

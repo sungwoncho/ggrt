@@ -20,6 +20,8 @@ use ggrt::bgp::grpc::proto::{
     Origin, RemoveRouteRequest, ResetType, RibType, Route, SessionConfig,
 };
 use ggrt::bgp::wire::msg::Message;
+use ggrt::net::IpNetwork;
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
 /// ADD-PATH config: send all paths + receive path IDs
@@ -1000,4 +1002,101 @@ async fn test_addpath_ibgp() {
         }],
     )])
     .await;
+}
+
+/// A change to one path of a prefix is sent to an ADD-PATH peer for that
+/// path only: the unchanged path is not re-sent.
+///
+///   FakePeer source --[iBGP, 2 paths]--> Server --[eBGP + ADD-PATH send]--> FakePeer sink
+#[tokio::test]
+async fn test_addpath_send_skips_unchanged_paths() {
+    let (server, mut source) =
+        setup_fakepeer_addpath(Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(2, 2, 2, 2), None).await;
+
+    let mut sink = FakePeer::new("127.0.0.3:0", 65002).await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.3".to_string(),
+            Some(SessionConfig {
+                port: Some(sink.port() as u32),
+                add_path_send: Some(AddPathSendMode::AddPathSendAll.into()),
+                min_route_advertisement_interval_secs: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    apply_export_accept_all(&server, "127.0.0.3").await;
+    sink.accept_and_handshake(
+        65002,
+        Ipv4Addr::new(3, 3, 3, 3),
+        Some(vec![
+            build_multiprotocol_capability_ipv4_unicast(),
+            build_capability_4byte_asn(65002),
+            build_addpath_capability_ipv4_unicast(),
+        ]),
+    )
+    .await;
+
+    let path_update = |path_id: u32, community: u32, prefix: &[u8]| {
+        build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_empty(),
+                &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+                &attr_local_pref(100),
+                &attr_communities(&[community]),
+            ],
+            &addpath_nlri(path_id, prefix),
+            None,
+        )
+    };
+    let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
+    let marker: IpNetwork = "10.0.1.0/24".parse().unwrap();
+
+    source.send_raw(&path_update(1, 1, &[24, 10, 0, 0])).await;
+    source.send_raw(&path_update(2, 2, &[24, 10, 0, 0])).await;
+
+    // Path ID the server uses toward the sink for each path.
+    let mut ids = HashMap::new();
+    while ids.len() < 2 {
+        let update = sink.read_update().await;
+        let community = update.communities().unwrap()[0];
+        for nlri in update.nlri_list() {
+            assert_eq!(nlri.prefix, prefix);
+            ids.insert(community, nlri.path_id.unwrap());
+        }
+    }
+    let unchanged_id = ids[&1];
+    let changed_id = ids[&2];
+
+    // Change path 2 three times, then announce a marker prefix. Each change
+    // must reach the sink as path 2 alone.
+    let mut changes = (3..6).map(|community| path_update(2, community, &[24, 10, 0, 0]));
+    let mut expected = 3;
+    source.send_raw(&changes.next().unwrap()).await;
+    loop {
+        let update = sink.read_update().await;
+        let nlri = update.nlri_list();
+        if nlri.iter().any(|n| n.prefix == marker) {
+            break;
+        }
+        for n in &nlri {
+            assert_eq!(n.prefix, prefix);
+            assert_ne!(n.path_id, Some(unchanged_id), "unchanged path re-sent");
+            assert_eq!(n.path_id, Some(changed_id));
+        }
+        if nlri.is_empty() {
+            continue;
+        }
+        assert_eq!(update.communities(), Some(vec![expected]));
+        expected += 1;
+        match changes.next() {
+            Some(change) => source.send_raw(&change).await,
+            None => source.send_raw(&path_update(1, 9, &[24, 10, 0, 1])).await,
+        }
+    }
+    assert_eq!(expected, 6);
 }
