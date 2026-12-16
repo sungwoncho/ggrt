@@ -282,7 +282,18 @@ impl BgpServer {
         if state == BgpState::Established {
             peer.last_session = peer.conn.asn.map(|asn| LastSession {
                 asn,
-                local_addr: peer.conn.conn_info.as_ref().map(|ci| ci.local_addr),
+                local_addrs: peer
+                    .conn
+                    .conn_info
+                    .as_ref()
+                    .map(|ci| {
+                        [
+                            ci.next_hops.ipv4.map(IpAddr::V4),
+                            ci.next_hops.ipv6.map(IpAddr::V6),
+                            ci.next_hops.link_local.map(IpAddr::V6),
+                        ]
+                    })
+                    .unwrap_or_default(),
             });
         }
         info!(%peer_ip, ?state, "peer state changed");
@@ -1115,7 +1126,7 @@ impl BgpServer {
             peer_ip,
             peer_asn: session.asn,
             local_asn: self.config.asn,
-            local_addr: session.local_addr,
+            local_addrs: session.local_addrs.into_iter().flatten().collect(),
             local_bgp_id: self.config.router_id,
             cluster_id: self.config.cluster_id(),
             enforce_first_as: peer_cfg.enforce_first_as,
@@ -1177,7 +1188,7 @@ struct IngressChecks {
     peer_ip: IpAddr,
     peer_asn: u32,
     local_asn: u32,
-    local_addr: Option<IpAddr>,
+    local_addrs: Vec<IpAddr>,
     local_bgp_id: Ipv4Addr,
     cluster_id: Ipv4Addr,
     enforce_first_as: bool,
@@ -1193,7 +1204,7 @@ impl IngressChecks {
         let is_ebgp = self.is_ebgp();
         withdraw_invalid_routes(routes, |path| {
             (is_ebgp && self.enforce_first_as && !check_first_as(path, self.peer_asn, self.peer_ip))
-                || is_next_hop_local(path, self.local_addr)
+                || is_next_hop_local(path, &self.local_addrs, self.peer_ip)
                 || has_as_path_loop(path, self.local_asn)
                 || (!is_ebgp && has_route_reflector_loop(path, self.local_bgp_id, self.cluster_id))
         });
@@ -1256,16 +1267,25 @@ fn scrub_ebgp_pending_routes(routes: &mut [PendingRoute]) {
     }
 }
 
-/// RFC 4271 5.1.3a: NEXT_HOP must not be local address.
-fn is_next_hop_local(path: &Path, local_addr: Option<IpAddr>) -> bool {
-    let Some(local_ip) = local_addr else {
-        return false;
+/// RFC 4271 Section 6.3: NEXT_HOP must not be one of our addresses, in any
+/// family or IPv4-mapped form.
+fn is_next_hop_local(path: &Path, local_addrs: &[IpAddr], peer_ip: IpAddr) -> bool {
+    let next_hops = match path.attrs.next_hop {
+        NextHopAddr::Ipv4(addr) => [Some(IpAddr::V4(addr)), None],
+        NextHopAddr::Ipv6(addr) => [Some(IpAddr::V6(addr)), None],
+        NextHopAddr::Ipv6WithLinkLocal(global, link_local) => {
+            [Some(IpAddr::V6(global)), Some(IpAddr::V6(link_local))]
+        }
     };
-    match (&path.attrs.next_hop, local_ip) {
-        (NextHopAddr::Ipv4(nh), IpAddr::V4(local)) => nh == &local,
-        (NextHopAddr::Ipv6(nh), IpAddr::V6(local)) => nh == &local,
-        _ => false,
+    let is_local = next_hops.into_iter().flatten().any(|next_hop| {
+        local_addrs
+            .iter()
+            .any(|local| local.to_canonical() == next_hop.to_canonical())
+    });
+    if is_local {
+        warn!(%peer_ip, next_hop = %path.attrs.next_hop, "NEXT_HOP is our own address, ignoring route");
     }
+    is_local
 }
 
 /// RFC 4271 9.1.2: AS_PATH must not contain local ASN.
@@ -1353,6 +1373,7 @@ fn ipv4_next_hop(addrs: &[IpAddr]) -> Option<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::rpki::vrp::RpkiValidation;
 
     fn addrs(list: &[&str]) -> Vec<IpAddr> {
         list.iter().map(|addr| addr.parse().unwrap()).collect()
@@ -1395,6 +1416,50 @@ mod tests {
         for (list, expected) in cases {
             let expected = expected.map(|addr| addr.parse::<Ipv6Addr>().unwrap());
             assert_eq!(ipv6_next_hop(&addrs(&list)), expected, "{:?}", list);
+        }
+    }
+
+    #[test]
+    fn test_is_next_hop_local() {
+        let local_v4 = Ipv4Addr::new(172, 31, 171, 2);
+        let local_v6: Ipv6Addr = "fd00:171::2".parse().unwrap();
+        let local_ll: Ipv6Addr = "fe80::2".parse().unwrap();
+        let other_v6: Ipv6Addr = "fd00:171::9".parse().unwrap();
+        let local_addrs = [
+            IpAddr::V4(local_v4),
+            IpAddr::V6(local_v6),
+            IpAddr::V6(local_ll),
+        ];
+        let cases = [
+            (NextHopAddr::Ipv4(local_v4), true),
+            (NextHopAddr::Ipv4(Ipv4Addr::new(172, 31, 171, 9)), false),
+            (NextHopAddr::Ipv6(local_v6), true),
+            (NextHopAddr::Ipv6(local_v4.to_ipv6_mapped()), true),
+            (NextHopAddr::Ipv6(other_v6), false),
+            (
+                NextHopAddr::Ipv6WithLinkLocal(local_v6, "fe80::9".parse().unwrap()),
+                true,
+            ),
+            (NextHopAddr::Ipv6WithLinkLocal(other_v6, local_ll), true),
+            (
+                NextHopAddr::Ipv6WithLinkLocal(other_v6, "fe80::9".parse().unwrap()),
+                false,
+            ),
+        ];
+        let peer_ip = IpAddr::V4(Ipv4Addr::new(172, 31, 171, 50));
+        for (next_hop, expected) in cases {
+            let path = Path {
+                local_path_id: None,
+                remote_path_id: None,
+                stale: false,
+                rpki_state: RpkiValidation::NotFound,
+                attrs: Interned::from(PathAttrs::local(next_hop)),
+            };
+            assert_eq!(
+                is_next_hop_local(&path, &local_addrs, peer_ip),
+                expected,
+                "{next_hop}"
+            );
         }
     }
 }

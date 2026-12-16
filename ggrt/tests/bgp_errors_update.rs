@@ -520,38 +520,87 @@ async fn test_update_invalid_next_hop_attribute() {
 
 // RFC 4271 5.1.3 NEXT_HOP semantic validation tests
 
+/// RFC 4271 Section 6.3: a NEXT_HOP that is our own address is ignored, also
+/// in another family than the session's or in IPv4-mapped form.
 #[tokio::test]
 async fn test_next_hop_is_local_addr_rejected() {
-    // Server bound to 127.0.0.1, FakePeer sends UPDATE with NEXT_HOP = 127.0.0.1
-    let (server, mut peer) = setup_server_and_fake_peer().await;
+    // The server's session address is 127.0.0.1.
+    let mapped_local = Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped().octets();
+    let mapped_local_with_link_local: Vec<u8> = mapped_local
+        .iter()
+        .chain("fe80::1".parse::<Ipv6Addr>().unwrap().octets().iter())
+        .copied()
+        .collect();
+    let v6_nlri: &[u8] = &[48, 0x20, 0x01, 0x0d, 0xb8, 0, 0x72];
+    let cases: [(&str, Vec<u8>, &[u8]); 4] = [
+        (
+            "classic NEXT_HOP",
+            attr_next_hop(Ipv4Addr::new(127, 0, 0, 1)),
+            &[24, 10, 11, 12],
+        ),
+        (
+            "ipv4 mp_reach",
+            attr_mp_reach(1, &Ipv4Addr::new(127, 0, 0, 1).octets(), &[24, 10, 11, 13]),
+            &[],
+        ),
+        (
+            "ipv6 mp_reach, ipv4-mapped",
+            attr_mp_reach(2, &mapped_local, v6_nlri),
+            &[],
+        ),
+        (
+            "ipv6 mp_reach, ipv4-mapped + link-local",
+            attr_mp_reach(2, &mapped_local_with_link_local, v6_nlri),
+            &[],
+        ),
+    ];
 
-    // Send UPDATE with NEXT_HOP = server's local address (127.0.0.1)
-    let nlri = &[24, 10, 11, 12]; // 10.11.12.0/24
-    let msg = build_raw_update(
-        &[],
-        &[
-            &attr_origin_igp(),
-            &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 1)), // Server's local addr
-        ],
-        nlri,
-        None,
-    );
-    peer.send_raw(&msg).await;
+    for (name, next_hop_attr, nlri) in cases {
+        let (server, mut peer) = setup_dual_stack_fake_peer().await;
+        peer.send_raw(&build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_4byte(vec![65002]),
+                &next_hop_attr,
+            ],
+            nlri,
+            None,
+        ))
+        .await;
+        // A valid route after it: once it shows up, the first UPDATE is done.
+        peer.send_raw(&build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_4byte(vec![65002]),
+                &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+            ],
+            &[24, 10, 99, 0],
+            None,
+        ))
+        .await;
 
-    // Give server time to process
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-    // Route should NOT be installed (NEXT_HOP = local address)
-    let routes = server
-        .client
-        .list_routes(ListRoutesRequest::default())
-        .await
-        .expect("Failed to get routes");
-    assert!(
-        routes.is_empty(),
-        "Route should be rejected when NEXT_HOP is local address"
-    );
+        poll_rib(&[(
+            &server,
+            vec![expected_route(
+                "10.99.0.0/24",
+                PathParams {
+                    next_hop: "10.0.0.1".to_string(),
+                    peer_addr: peer.addr.clone(),
+                    as_path: vec![as_sequence(vec![65002])],
+                    origin: Some(ProtoOrigin::Igp),
+                    local_pref: Some(100),
+                    ..Default::default()
+                },
+            )],
+        )])
+        .await;
+        assert!(
+            verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await,
+            "{name}: peer should stay established"
+        );
+    }
 }
 
 /// RFC 7606: malformed AS_PATH (parse errors) -> treat-as-withdraw (session stays up)
