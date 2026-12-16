@@ -116,6 +116,7 @@ impl<K: Prefix, V> PrefixTrie<K, V> {
         }
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.len
     }
