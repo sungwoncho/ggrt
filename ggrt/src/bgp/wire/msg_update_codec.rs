@@ -25,7 +25,7 @@ use super::msg_update_types::{
 use super::multiprotocol::{Afi, AfiSafi, Safi};
 use super::tunnel_encap::TunnelEncap;
 use super::utils::{is_valid_unicast_ipv4, parse_nlri_list, parse_nlri_v6_list, ParserError};
-use crate::bgp::log::warn;
+use crate::bgp::log::{debug, warn};
 use crate::net::IpNetwork;
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
@@ -149,6 +149,30 @@ pub(super) fn validate_well_known_mandatory_attributes(
         return false;
     }
 
+    true
+}
+
+/// Check the NEXT_HOP address, which only the classic NLRI field uses
+/// (RFC 4760 Section 3). Without classic NLRI an unusable one is ignored and
+/// removed. Returns false if the classic NLRI's NEXT_HOP is unusable
+/// (RFC 4271 Section 6.3), which is treat-as-withdraw.
+pub(super) fn check_classic_next_hop(
+    path_attributes: &mut Vec<PathAttribute>,
+    has_classic_nlri: bool,
+) -> bool {
+    let usable = |attr: &PathAttribute| match attr.value {
+        PathAttrValue::NextHop(NextHopAddr::Ipv4(addr)) => is_valid_unicast_ipv4(u32::from(addr)),
+        _ => true,
+    };
+    if path_attributes.iter().all(usable) {
+        return true;
+    }
+    if has_classic_nlri {
+        warn!("invalid NEXT_HOP, treat-as-withdraw per RFC 7606");
+        return false;
+    }
+    debug!("ignoring invalid NEXT_HOP in UPDATE without classic NLRI per RFC 4760 Section 3");
+    path_attributes.retain(usable);
     true
 }
 
@@ -788,10 +812,8 @@ fn parse_attr_value(
             }
         },
         AttrType::NextHop => match read_attr_next_hop(attr_data) {
-            Ok(addr) if is_valid_unicast_ipv4(u32::from(addr)) => {
-                PathAttrValue::NextHop(NextHopAddr::Ipv4(addr))
-            }
-            _ => {
+            Ok(addr) => PathAttrValue::NextHop(NextHopAddr::Ipv4(addr)),
+            Err(_) => {
                 warn!("invalid NEXT_HOP per RFC 7606");
                 return None;
             }
@@ -1857,36 +1879,63 @@ mod tests {
     }
 
     #[test]
-    fn test_read_path_attribute_next_hop_invalid_addr() {
+    fn test_check_classic_next_hop() {
+        // (name, NEXT_HOP, has classic NLRI, expected result, NEXT_HOP kept)
         let test_cases = vec![
-            ("0.0.0.0", [0x00, 0x00, 0x00, 0x00]),
-            ("255.255.255.255", [0xff, 0xff, 0xff, 0xff]),
-            ("224.0.0.1", [0xe0, 0x00, 0x00, 0x01]),
-            ("239.255.255.255", [0xef, 0xff, 0xff, 0xff]),
+            ("valid", Ipv4Addr::new(10, 0, 0, 1), true, true, true),
+            (
+                "valid, mp only",
+                Ipv4Addr::new(10, 0, 0, 1),
+                false,
+                true,
+                true,
+            ),
+            ("0.0.0.0", Ipv4Addr::UNSPECIFIED, true, false, true),
+            ("255.255.255.255", Ipv4Addr::BROADCAST, true, false, true),
+            ("224.0.0.1", Ipv4Addr::new(224, 0, 0, 1), true, false, true),
+            (
+                "239.255.255.255",
+                Ipv4Addr::new(239, 255, 255, 255),
+                true,
+                false,
+                true,
+            ),
+            (
+                "0.0.0.0, mp only",
+                Ipv4Addr::UNSPECIFIED,
+                false,
+                true,
+                false,
+            ),
+            (
+                "224.0.0.1, mp only",
+                Ipv4Addr::new(224, 0, 0, 1),
+                false,
+                true,
+                false,
+            ),
         ];
 
-        for (name, ip_bytes) in test_cases {
-            let input: Vec<u8> = vec![
-                PathAttrFlag::TRANSITIVE,
-                AttrType::NextHop as u8,
-                0x04,
-                ip_bytes[0],
-                ip_bytes[1],
-                ip_bytes[2],
-                ip_bytes[3],
-            ];
-
-            // RFC 7606: invalid NEXT_HOP address -> treat-as-withdraw
-            let (result, offset) = read_path_attribute(&input, DEFAULT_FORMAT, &[]).unwrap();
-            assert!(
-                matches!(
-                    result,
-                    PathAttrResult::Malformed(PathAttrError::TreatAsWithdraw)
-                ),
-                "Failed for {}",
-                name
+        for (name, addr, has_classic_nlri, expected, kept) in test_cases {
+            let next_hop = PathAttribute {
+                flags: PathAttrFlag(PathAttrFlag::TRANSITIVE),
+                value: PathAttrValue::NextHop(NextHopAddr::Ipv4(addr)),
+            };
+            let origin = PathAttribute {
+                flags: PathAttrFlag(PathAttrFlag::TRANSITIVE),
+                value: PathAttrValue::Origin(Origin::IGP),
+            };
+            let mut attrs = vec![origin.clone(), next_hop.clone()];
+            assert_eq!(
+                check_classic_next_hop(&mut attrs, has_classic_nlri),
+                expected,
+                "{name}"
             );
-            assert_eq!(offset, 7, "Failed for {}", name);
+            let expected_attrs = match kept {
+                true => vec![origin, next_hop],
+                false => vec![origin],
+            };
+            assert_eq!(attrs, expected_attrs, "{name}");
         }
     }
 

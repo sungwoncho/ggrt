@@ -2230,6 +2230,54 @@ async fn test_update_classic_nlri_keeps_next_hop_attr() {
     }
 }
 
+/// RFC 4760 Section 3: a NEXT_HOP in an UPDATE whose only routes are in
+/// MP_REACH_NLRI is ignored, even if it isn't a usable address.
+#[tokio::test]
+async fn test_update_mp_only_ignores_next_hop_attr() {
+    let mp_next_hop = Ipv4Addr::new(172, 31, 161, 51);
+    let test_cases = [
+        ("0.0.0.0", Ipv4Addr::UNSPECIFIED),
+        ("255.255.255.255", Ipv4Addr::BROADCAST),
+        ("224.0.0.1", Ipv4Addr::new(224, 0, 0, 1)),
+    ];
+
+    for (name, next_hop) in test_cases {
+        let (server, mut peer) = setup_dual_stack_fake_peer().await;
+        let msg = build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_4byte(vec![65002]),
+                &attr_next_hop(next_hop),
+                &attr_mp_reach(1, &mp_next_hop.octets(), &[24, 10, 61, 84]),
+            ],
+            &[],
+            None,
+        );
+        peer.send_raw(&msg).await;
+
+        poll_rib(&[(
+            &server,
+            vec![expected_route(
+                "10.61.84.0/24",
+                PathParams {
+                    next_hop: mp_next_hop.to_string(),
+                    peer_addr: peer.addr.clone(),
+                    as_path: vec![as_sequence(vec![65002])],
+                    origin: Some(ProtoOrigin::Igp),
+                    local_pref: Some(100),
+                    ..Default::default()
+                },
+            )],
+        )])
+        .await;
+        assert!(
+            verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await,
+            "{name}: peer should stay established"
+        );
+    }
+}
+
 /// Server with an eBGP FakePeer at 127.0.0.2 that negotiated IPv4 and IPv6
 /// unicast.
 async fn setup_dual_stack_fake_peer() -> (TestServer, FakePeer) {
