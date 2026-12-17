@@ -190,7 +190,9 @@ fn remove_entry<K: Prefix>(trie: &mut PrefixTrie<K, Vec<Vrp>>, key: &K, vrp: &Vr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use crate::bgp::test_helpers::create_test_path_with;
+    use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     fn v4(a: u8, b: u8, c: u8, d: u8, len: u8) -> IpNetwork {
         IpNetwork::V4(Ipv4Net {
@@ -542,10 +544,6 @@ mod tests {
     /// a final confederation segment gives the speaker's own AS.
     #[test]
     fn test_as_set_and_confed_origin_validation() {
-        use crate::bgp::msg_update::{AsPathSegment, AsPathSegmentType};
-        use crate::test_helpers::create_test_path_with;
-        use std::net::{IpAddr, Ipv4Addr};
-
         let local_asn = 65010;
         let mut table = VrpTable::new();
         table.add(&[vrp(v4(10, 0, 0, 0, 8), 24, 65001)]);
