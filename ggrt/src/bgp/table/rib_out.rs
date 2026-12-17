@@ -36,6 +36,18 @@ impl From<&Path> for SentPath {
     }
 }
 
+impl From<&SentPath> for Path {
+    fn from(sent: &SentPath) -> Self {
+        Path {
+            local_path_id: sent.path_id,
+            remote_path_id: None,
+            attrs: sent.attrs.clone(),
+            stale: false,
+            rpki_state: RpkiValidation::NotFound,
+        }
+    }
+}
+
 /// The paths sent for one route. Most routes have one.
 enum SentPaths {
     One(SentPath),
@@ -156,17 +168,28 @@ impl AdjRibOut {
                 paths: paths
                     .as_slice()
                     .iter()
-                    .map(|sent| {
-                        Arc::new(Path {
-                            local_path_id: sent.path_id,
-                            remote_path_id: None,
-                            attrs: sent.attrs.clone(),
-                            stale: false,
-                            rpki_state: RpkiValidation::NotFound,
-                        })
-                    })
+                    .map(|sent| Arc::new(Path::from(sent)))
                     .collect(),
             })
+            .collect()
+    }
+
+    /// Keys of one family's routes.
+    pub fn get_keys(&self, afi_safi: AfiSafi) -> Vec<RouteKey> {
+        self.paths
+            .keys()
+            .filter(|key| key.afi_safi() == afi_safi)
+            .cloned()
+            .collect()
+    }
+
+    /// The paths sent at `key`.
+    pub fn get_paths(&self, key: &RouteKey) -> Vec<RoutePath> {
+        let paths = self.paths.get(key).map(SentPaths::as_slice);
+        paths
+            .unwrap_or_default()
+            .iter()
+            .map(|sent| RoutePath::new(key.clone(), Path::from(sent)))
             .collect()
     }
 

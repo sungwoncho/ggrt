@@ -16,6 +16,7 @@
 //! memory, for the server. Also converts between `originate` and
 //! `originate-ls` config and Loc-RIB routes.
 
+use super::resend::ResendReason;
 use super::rpki::rpki_cache_to_transport;
 use super::BgpServer;
 use super::Error;
@@ -365,7 +366,7 @@ async fn refresh_peers(server: &mut BgpServer, peer_ips: &[IpAddr]) {
             .map(|caps| caps.afi_safis())
             .unwrap_or_default();
         for family in families {
-            server.send_routes_to_peer(*peer_ip, family.afi, family.safi);
+            server.queue_resend(*peer_ip, family, ResendReason::ConfigChanged);
         }
     }
     info!(

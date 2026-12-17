@@ -15,6 +15,7 @@
 //! Management requests for peers.
 
 use super::metrics::STATS_TIMEOUT;
+use super::resend::ResendReason;
 use super::Error;
 use super::{AdminState, BgpServer, GetPeerResponse, GetPeersResponse, PeerInfo, ResetType};
 use crate::bgp::log::info;
@@ -160,7 +161,7 @@ impl BgpServer {
         response: oneshot::Sender<Result<(), Error>>,
     ) {
         for afi_safi in afi_safis {
-            self.resend_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
+            self.queue_resend(peer_ip, *afi_safi, ResendReason::SoftOut);
         }
         let _ = response.send(Ok(()));
     }

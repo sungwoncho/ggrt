@@ -18,6 +18,7 @@
 //! Each address family waits on its own. Until it is done, its routes aren't
 //! installed or advertised, and we don't send End-of-RIB.
 
+use super::resend::ResendReason;
 use super::{AdminState, BgpServer, PeerInfo};
 use crate::bgp::log::info;
 use crate::bgp::peer::PeerOp;
@@ -230,7 +231,7 @@ impl BgpServer {
         }
     }
 
-    /// Installs and advertises the family's best routes, then sends End-of-RIB.
+    /// Installs the family's best routes and queues them for the peers.
     fn install_and_advertise(&mut self, afi_safi: AfiSafi) {
         let routes = self.rib.loc().routes(Some(afi_safi));
         let keys: Vec<RouteKey> = routes.map(|dest| dest.key.clone()).collect();
@@ -246,13 +247,7 @@ impl BgpServer {
             if !capabilities.is_some_and(|caps| caps.supports_afi_safi(&afi_safi)) {
                 continue;
             }
-            self.send_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
-            if let Some(peer) = self.peers.get(&peer_ip) {
-                let _ = peer.peer_op_tx.send(PeerOp::SendEndOfRib {
-                    session_num: peer.conn.session_num,
-                    afi_safi,
-                });
-            }
+            self.queue_resend(peer_ip, afi_safi, ResendReason::InitialTable);
         }
     }
 }
@@ -263,7 +258,7 @@ mod tests {
     use crate::bgp::peer::{BgpState, PeerCapabilities, SessionNum};
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::server::ops_peer::{PeerEvent, PeerEventBody};
-    use crate::bgp::server::test_helpers::peer_task_id;
+    use crate::bgp::server::test_helpers::{peer_task_id, run_resends};
     use crate::bgp::table::PathAttrs;
     use crate::bgp::wire::msg_open_types::GracefulRestartCapability;
     use crate::bgp::wire::msg_update::NextHopAddr;
@@ -401,6 +396,7 @@ mod tests {
                     },
                 })
                 .await;
+            run_resends(&mut server);
             assert!(peer_op_rx.try_recv().is_err(), "{}: sent too early", name);
 
             if eor_received {
@@ -411,6 +407,7 @@ mod tests {
                 server.handle_peer_event(eor).await;
             }
             server.check_deferral();
+            run_resends(&mut server);
             assert_eq!(server.restart_mgr.deferral.is_none(), selected, "{}", name);
             let sent_deferred = matches!(
                 peer_op_rx.try_recv(),

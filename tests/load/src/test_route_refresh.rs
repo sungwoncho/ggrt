@@ -35,9 +35,9 @@ use tokio::net::TcpSocket;
 use tokio::sync::mpsc;
 
 const TABLE_ROUTES: usize = 200_000;
-const REQUESTS: usize = 100;
+const REQUESTS: usize = 10;
 const MARKER_PAIRS: usize = 1000;
-const FLOODER_ADDR: &str = "127.0.0.31";
+const FLOODER_ADDRS: [&str; 4] = ["127.0.0.31", "127.0.0.32", "127.0.0.33", "127.0.0.34"];
 
 /// OPEN from AS 65200 with 4-byte ASN, route refresh and enhanced route
 /// refresh capabilities.
@@ -78,9 +78,9 @@ const EORR: [u8; 23] = [
     0, 1, 2, 1, // AFI 1, EoRR, SAFI 1
 ];
 
-/// UPDATE from the flooder for `prefix`.
-fn flooder_update(prefix: IpNetwork) -> Vec<u8> {
-    let nh: Ipv4Addr = FLOODER_ADDR.parse().unwrap();
+/// UPDATE from the flooder at `addr` for `prefix`.
+fn flooder_update(addr: &str, prefix: IpNetwork) -> Vec<u8> {
+    let nh: Ipv4Addr = addr.parse().unwrap();
     create_update_message(
         vec![prefix],
         nh,
@@ -93,14 +93,16 @@ fn flooder_update(prefix: IpNetwork) -> Vec<u8> {
 }
 
 /// Add a peer that is exported the full table and can send route refresh.
-/// Returns its write half and a channel of the BoRR/EoRR it receives.
+/// Returns its write half and a channel of the BoRR/EoRR it receives, once it
+/// has the initial table.
 async fn connect_flooder(
     client: &mut BgpClient,
+    addr: &str,
     target: SocketAddr,
 ) -> (OwnedWriteHalf, mpsc::UnboundedReceiver<RouteRefreshSubtype>) {
     client
         .add_peer(AddPeerRequest {
-            addr: FLOODER_ADDR.to_string(),
+            addr: addr.to_string(),
             config: Some(SessionConfig {
                 passive_mode: Some(true),
                 ..Default::default()
@@ -112,7 +114,7 @@ async fn connect_flooder(
     for direction in ["import", "export"] {
         client
             .set_policy_assignment(SetPolicyAssignmentRequest {
-                peer_addr: FLOODER_ADDR.to_string(),
+                peer_addr: addr.to_string(),
                 afi: 1,
                 safi: 1,
                 direction: direction.to_string(),
@@ -123,9 +125,7 @@ async fn connect_flooder(
     }
 
     let socket = TcpSocket::new_v4().unwrap();
-    socket
-        .bind(format!("{FLOODER_ADDR}:0").parse().unwrap())
-        .unwrap();
+    socket.bind(format!("{addr}:0").parse().unwrap()).unwrap();
     let mut stream = socket.connect(target).await.unwrap();
     stream.write_all(&FLOODER_OPEN).await.unwrap();
     read_bgp_message_bytes(&mut stream).await.unwrap(); // OPEN
@@ -134,8 +134,8 @@ async fn connect_flooder(
         .await
         .unwrap();
 
-    let (mut read, write) = stream.into_split();
-    let (rr_tx, rr_rx) = mpsc::unbounded_channel();
+    let (mut read, mut write) = stream.into_split();
+    let (rr_tx, mut rr_rx) = mpsc::unbounded_channel();
     let format = MessageFormat {
         use_4byte_asn: true,
         add_path: AfiSafiMask::NONE,
@@ -151,11 +151,23 @@ async fn connect_flooder(
             }
         }
     });
+
+    // A refresh is answered after the initial table
+    request_refresh(&mut write, &mut rr_rx).await;
     (write, rr_rx)
 }
 
-/// A burst of ROUTE-REFRESH from one peer must not delay another peer's
-/// UPDATEs by one full resend per request.
+/// Request one resend and wait until it is received.
+async fn request_refresh(
+    flooder: &mut OwnedWriteHalf,
+    rr_rx: &mut mpsc::UnboundedReceiver<RouteRefreshSubtype>,
+) {
+    flooder.write_all(&ROUTE_REFRESH).await.unwrap();
+    assert_eq!(rr_rx.recv().await, Some(RouteRefreshSubtype::BoRR));
+    assert_eq!(rr_rx.recv().await, Some(RouteRefreshSubtype::EoRR));
+}
+
+/// Resends to one peer must not hold up another peer's UPDATEs.
 #[tokio::test]
 async fn test_route_refresh_flood_latency() {
     tracing_subscriber::fmt()
@@ -178,21 +190,26 @@ async fn test_route_refresh_flood_latency() {
     announce(&mut upstream, &table).await;
     wait_for_routes(&mut client, TABLE_ROUTES).await;
 
-    let (mut flooder, mut rr_rx) = connect_flooder(&mut client, target).await;
+    let mut flooders = Vec::new();
+    for addr in FLOODER_ADDRS {
+        flooders.push(connect_flooder(&mut client, addr, target).await);
+    }
 
     // Time one resend
+    let (flooder, rr_rx) = &mut flooders[0];
     let start = Instant::now();
-    flooder.write_all(&ROUTE_REFRESH).await.unwrap();
-    assert_eq!(rr_rx.recv().await, Some(RouteRefreshSubtype::BoRR));
-    assert_eq!(rr_rx.recv().await, Some(RouteRefreshSubtype::EoRR));
+    request_refresh(flooder, rr_rx).await;
     let one_resend = start.elapsed();
 
-    // Send a burst. Once its first resend starts, the burst is queued ahead
-    // of anything the upstream peer sends next.
-    flooder
-        .write_all(&ROUTE_REFRESH.repeat(REQUESTS))
-        .await
-        .unwrap();
+    // Every flooder sends a burst. Once the first resend starts, the bursts are
+    // queued ahead of anything the upstream peer sends next.
+    for (flooder, _) in &mut flooders {
+        flooder
+            .write_all(&ROUTE_REFRESH.repeat(REQUESTS))
+            .await
+            .unwrap();
+    }
+    let (_, rr_rx) = &mut flooders[0];
     assert_eq!(rr_rx.recv().await, Some(RouteRefreshSubtype::BoRR));
 
     // Time a new upstream route
@@ -202,10 +219,11 @@ async fn test_route_refresh_flood_latency() {
     wait_for_routes(&mut client, TABLE_ROUTES + 1).await;
     let delay = start.elapsed();
 
-    tracing::info!("one resend: {one_resend:?}, new route after {REQUESTS} requests: {delay:?}");
-    // One resend per request would take about REQUESTS * one_resend
+    tracing::info!("one resend: {one_resend:?}, new route during the bursts: {delay:?}");
+    // Waiting for a resend to every flooder would take about four times
+    // one_resend
     assert!(
-        delay < one_resend * 10,
+        delay < one_resend,
         "new route took {delay:?}, one resend takes {one_resend:?}"
     );
 
@@ -237,17 +255,14 @@ async fn test_borr_eorr_flood_latency() {
     wait_for_routes(&mut client, TABLE_ROUTES).await;
     let table_load_time = start.elapsed();
 
-    let (mut flooder, mut rr_rx) = connect_flooder(&mut client, target).await;
-    // Wait until the initial table is sent to the flooder
-    flooder.write_all(&ROUTE_REFRESH).await.unwrap();
-    assert_eq!(rr_rx.recv().await, Some(RouteRefreshSubtype::BoRR));
-    assert_eq!(rr_rx.recv().await, Some(RouteRefreshSubtype::EoRR));
+    let addr = FLOODER_ADDRS[0];
+    let (mut flooder, _rr_rx) = connect_flooder(&mut client, addr, target).await;
 
     // The flooder's route after the markers lands once all of them are
     // processed.
     let own = generate_test_routes(Ipv4Addr::new(201, 0, 0, 0), 1, 24);
     let mut burst = [BORR, EORR].concat().repeat(MARKER_PAIRS);
-    burst.extend(flooder_update(own[0]));
+    burst.extend(flooder_update(addr, own[0]));
     let start = Instant::now();
     flooder.write_all(&burst).await.unwrap();
     let new_route = generate_test_routes(Ipv4Addr::new(200, 0, 0, 0), 1, 24);
