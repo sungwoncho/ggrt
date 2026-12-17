@@ -2189,10 +2189,10 @@ mod tests {
             vec![as_seq(vec![65002])],
             NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
         );
-        path.attrs_mut().med = Some(10);
+        path.update_attrs(|attrs| attrs.med = Some(10));
         let route = vec![RoutePath {
             key: RouteKey::Prefix(IpNetwork::V4(Ipv4Net {
-                address: Ipv4Addr::new(10, 1, 4, 0),
+                addr: Ipv4Addr::new(10, 1, 4, 0),
                 prefix_length: 24,
             })),
             path: Arc::new(path),
@@ -2620,7 +2620,7 @@ mod tests {
                 addr: Ipv4Addr::new(10, 1, 0, 0),
                 prefix_length: 24,
             }));
-            let attrs = build_export_attrs(&path, &ctx, &route_key).unwrap();
+            let attrs = build_export_attrs(&path, &ctx, &route_key, None).unwrap();
             assert_eq!(attrs.tunnel_encap.is_some(), tunnel_encap_send, "{name}");
             let expected = if tunnel_encap_send {
                 vec![route_target, from_encapsulation(7)]
