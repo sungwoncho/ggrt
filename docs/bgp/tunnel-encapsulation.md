@@ -156,9 +156,9 @@ Each `tunnel <type>` block takes a type from the table at the top. See
 [Policy](policy.md#defined-sets) for the parameters each type takes.
 
 `set tunnel-encap` replaces the route's tunnels. A tunnel with only an
-endpoint of `next-hop` is sent as the Encapsulation extended community, as
-RFC 9012 Section 4.1 requires. See
-[Policy](policy.md) for the match and set clauses.
+endpoint, either `next-hop` or the address sent as the route's next hop, is
+sent as the Encapsulation extended community, as RFC 9012 Section 4.1
+requires. See [Policy](policy.md) for the match and set clauses.
 
 `endpoint next-hop` follows the next hop as it is sent: with
 `next-hop-self`, the tunnel ends at this router. ggrt doesn't rewrite

@@ -1476,6 +1476,141 @@ async fn test_policy_tunnel_encap() {
     }
 }
 
+/// RFC 9012 Section 4.1: a tunnel we attach whose endpoint is the next hop we
+/// send, with no other sub-TLV, goes out as the Encapsulation extended
+/// community. A tunnel we received is passed on as it is. The server is
+/// AS 65001; 127.0.0.2 (AS 65002) sends routes with next hop 10.0.0.2, which
+/// the iBGP peer 127.0.0.3 gets unchanged.
+#[tokio::test]
+async fn test_tunnel_encap_endpoint_is_next_hop() {
+    let to_next_hop = Tunnel::new_ip_in_ip(TunnelEndpoint::Addr("10.0.0.2".parse().unwrap()));
+    let set_tunnels = "statement { set tunnel-encap to-next-hop\n accept }";
+    let accept_all = "statement { accept }";
+    let encap_ip_in_ip = Some(vec![from_encapsulation(IP_IN_IP)]);
+
+    // (name, import statements, export statements, tunnel sent, tunnels
+    //  received, ext communities received)
+    let cases = [
+        (
+            "export policy",
+            accept_all,
+            set_tunnels,
+            None,
+            None,
+            encap_ip_in_ip.clone(),
+        ),
+        (
+            "import policy",
+            set_tunnels,
+            accept_all,
+            None,
+            None,
+            encap_ip_in_ip.clone(),
+        ),
+        (
+            "received",
+            accept_all,
+            accept_all,
+            Some(to_next_hop.clone()),
+            Some(vec![to_next_hop]),
+            None,
+        ),
+    ];
+    for (name, import, export, tunnel, want_tunnels, want_ext) in cases {
+        let text = format!(
+            "service bgp {{
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr 127.0.0.1:0
+  tunnel-set to-next-hop {{
+    tunnel ip-in-ip {{
+      endpoint 10.0.0.2
+    }}
+  }}
+  originate 10.1.0.0/24 nexthop 10.0.0.2 tunnel-encap to-next-hop
+  policy from-sender {{
+    {import}
+  }}
+  policy to-receiver {{
+    {export}
+  }}
+  peer sender {{
+    addr 127.0.0.2
+    passive true
+    tunnel-encap-accept true
+    family ipv4 unicast {{
+      import policy from-sender
+    }}
+  }}
+  peer receiver {{
+    addr 127.0.0.3
+    passive true
+    tunnel-encap-send true
+    family ipv4 unicast {{
+      export policy to-receiver
+    }}
+  }}
+}}
+"
+        );
+        let config = BgpConfig::from_conf_str(&text).unwrap();
+        let server = start_test_server(config).await;
+        let mut receiver = FakePeer::connect_and_handshake(
+            Some("127.0.0.3"),
+            &server,
+            65001,
+            Ipv4Addr::new(3, 3, 3, 3),
+            None,
+        )
+        .await;
+        let originated = receiver.read_update().await;
+        assert_eq!(originated.tunnel_encap(), None, "{name}: originated");
+        assert_eq!(
+            originated.extended_communities(),
+            encap_ip_in_ip,
+            "{name}: originated"
+        );
+
+        let mut sender = FakePeer::connect_and_handshake(
+            Some("127.0.0.2"),
+            &server,
+            65002,
+            Ipv4Addr::new(2, 2, 2, 2),
+            None,
+        )
+        .await;
+        let mut attrs = vec![
+            attr_origin_igp(),
+            attr_as_path_2byte(vec![65002]),
+            attr_next_hop(Ipv4Addr::new(10, 0, 0, 2)),
+        ];
+        if let Some(tunnel) = tunnel {
+            let value = TunnelEncap {
+                tunnels: vec![tunnel],
+            }
+            .to_bytes();
+            attrs.push(build_attr_bytes(
+                attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+                attr_type_code::TUNNEL_ENCAPSULATION,
+                value.len() as u8,
+                &value,
+            ));
+        }
+        let attr_refs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
+        sender
+            .send_raw(&build_raw_update(&[], &attr_refs, &[24, 192, 168, 1], None))
+            .await;
+
+        let update = receiver.read_update().await;
+        assert_eq!(
+            update.tunnel_encap().map(|encap| encap.tunnels),
+            want_tunnels,
+            "{name}"
+        );
+        assert_eq!(update.extended_communities(), want_ext, "{name}");
+    }
+}
+
 /// RFC 4271 Section 5: a Tunnel Encapsulation attribute that policy
 /// attaches to a learned route has Partial set; on a route we originate it
 /// is clear.

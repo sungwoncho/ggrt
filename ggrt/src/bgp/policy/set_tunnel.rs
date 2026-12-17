@@ -79,6 +79,7 @@ impl TunnelSet {
                 tunnels: self.tunnels.clone(),
             })
         });
+        attrs.tunnels_attached = attrs.tunnel_encap.is_some();
     }
 }
 

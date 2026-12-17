@@ -653,6 +653,7 @@ fn ip_route_from_proto(ip: proto::AddIpRouteRequest) -> Result<(RouteKey, PathAt
         ls_attr: None,
         tunnel_encap: None,
         partial_attrs: ThinVec::new(),
+        tunnels_attached: false,
     };
     Ok((RouteKey::Prefix(prefix), attrs))
 }
@@ -691,6 +692,7 @@ fn ls_route_from_proto(ls: proto::AddLsRouteRequest) -> Result<(RouteKey, PathAt
         ls_attr: ls_attr.map(Box::new),
         tunnel_encap: None,
         partial_attrs: ThinVec::new(),
+        tunnels_attached: false,
     };
     Ok((RouteKey::LinkState(Box::new(nlri)), attrs))
 }
