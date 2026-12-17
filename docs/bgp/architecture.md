@@ -244,8 +244,10 @@ peer task owns both and picks one:
   close. We keep the session and run the OPEN and KEEPALIVE exchange on
   the new connection. If the peer completes it, the peer has restarted:
   the new connection replaces the old session and the routes are kept.
-  If the peer closes it instead, we drop it and keep the session.
-  Without graceful restart, the new connection is rejected.
+  If the peer closes it instead, we drop it and keep the session. If the
+  old connection ends first, by closing or by its hold timer, the new one
+  takes over and the routes are kept. Without graceful restart, the new
+  connection is rejected.
 
 ## Errors in UPDATEs (RFC 7606)
 

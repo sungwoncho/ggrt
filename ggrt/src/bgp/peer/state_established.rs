@@ -21,6 +21,7 @@ use crate::bgp::wire::msg::Message;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_route_refresh::{RouteRefreshMessage, RouteRefreshSubtype};
 use crate::bgp::wire::multiprotocol::AfiSafi;
+use crate::bgp::wire::utils::ParserError;
 use crate::telemetry::Unit;
 use std::time::{Duration, Instant};
 
@@ -98,7 +99,7 @@ impl Peer {
     }
 
     /// Send the queue if MRAI allows. Returns false if the session went down.
-    fn send_queue_if_mrai_open(&mut self) -> bool {
+    async fn send_queue_if_mrai_open(&mut self) -> bool {
         let mrai_open = self
             .last_update_sent
             .is_none_or(|sent| sent.elapsed() >= self.mrai_interval);
@@ -107,6 +108,9 @@ impl Peer {
         }
         if let Err(e) = self.flush_send_queue() {
             error!(peer_ip = %self.addr, error = %e, "failed to send queued messages");
+            if self.on_conn_lost().await {
+                return false;
+            }
             self.disconnect(
                 true,
                 PeerDownReason::LocalNoNotification(FsmEvent::BgpUpdateReceived),
@@ -190,6 +194,12 @@ impl Peer {
                                 }
                             }
                         }
+                        Some(Err(ParserError::IoError(_))) | None
+                            if self.conn_pending.is_some() =>
+                        {
+                            self.on_conn_lost().await;
+                            return false;
+                        }
                         Some(Err(e)) => {
                             // Header validation error from read task
                             error!(peer_ip = %peer_ip, error = ?e, "error reading message");
@@ -228,7 +238,7 @@ impl Peer {
                                 continue;
                             }
                             self.send_queue.push(QueuedMessage::Update(update));
-                            if !self.send_queue_if_mrai_open() {
+                            if !self.send_queue_if_mrai_open().await {
                                 return false;
                             }
                         }
@@ -270,7 +280,7 @@ impl Peer {
                             info!(peer_ip = %peer_ip, ?afi, ?safi, ?subtype, "queued ROUTE_REFRESH");
                             self.send_queue
                                 .push(QueuedMessage::RouteRefresh(refresh_msg.serialize()));
-                            if !self.send_queue_if_mrai_open() {
+                            if !self.send_queue_if_mrai_open().await {
                                 return false;
                             }
                         }
@@ -325,7 +335,7 @@ impl Peer {
                             debug!(peer_ip = %peer_ip, %afi_safi, "loc-rib sent");
 
                             self.queue_eor(afi_safi);
-                            if !self.send_queue_if_mrai_open() {
+                            if !self.send_queue_if_mrai_open().await {
                                 return false;
                             }
                         }
@@ -355,6 +365,9 @@ impl Peer {
                     // Hold timer check
                     if self.fsm.timers.hold_timer_expired() {
                         error!(peer_ip = %peer_ip, "hold timer expired");
+                        if self.on_conn_lost().await {
+                            return false;
+                        }
                         self.try_process_event(&FsmEvent::HoldTimerExpires).await;
                         return false;
                     }
@@ -363,6 +376,9 @@ impl Peer {
                     if self.fsm.timers.keepalive_timer_expired() {
                         if let Err(e) = self.process_event(&FsmEvent::KeepaliveTimerExpires).await {
                             error!(peer_ip = %peer_ip, error = %e, "failed to send keepalive");
+                            if self.on_conn_lost().await {
+                                return false;
+                            }
                             self.disconnect(true, PeerDownReason::LocalNoNotification(FsmEvent::KeepaliveTimerExpires));
                             return false;
                         }
@@ -376,7 +392,7 @@ impl Peer {
 
                 // MRAI timer - send the queue
                 _ = sleep_future, if next_send_time.is_some() => {
-                    if !self.send_queue_if_mrai_open() {
+                    if !self.send_queue_if_mrai_open().await {
                         return false;
                     }
                 }

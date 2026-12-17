@@ -833,7 +833,7 @@ async fn test_collision_delay_open() {
 /// Drain leftover session messages (KEEPALIVE, EOR) until EOF, asserting the
 /// connection closes without a NOTIFICATION (GR route preservation).
 async fn assert_closed_without_notification(stream: &mut tokio::net::TcpStream) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let msg =
             tokio::time::timeout_at(deadline, read_bgp_message(&mut *stream, PRE_OPEN_FORMAT))
@@ -858,6 +858,42 @@ async fn gr_handshake(fake: &mut FakePeer, server: &TestServer) {
     fake.send_keepalive().await;
     fake.read_keepalive().await;
     poll_peer_state(server, BgpState::Established).await;
+}
+
+/// A passive server with an Established GR peer that announced 10.0.0.0/24.
+async fn setup_gr_peer_with_route(hold_time: u16) -> (TestServer, FakePeer) {
+    let server = setup_server_with_passive_peer().await;
+    let mut fake = FakePeer::connect(None, &server).await;
+    fake.asn = 65002;
+    fake.read_open().await;
+    fake.send_open_with_gr(65002, Ipv4Addr::new(2, 2, 2, 2), hold_time, 120, false)
+        .await;
+    fake.send_keepalive().await;
+    fake.read_keepalive().await;
+    poll_peer_state(&server, BgpState::Established).await;
+    let update = build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_2byte(vec![65002]),
+            &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+        ],
+        &[24, 10, 0, 0],
+        None,
+    );
+    fake.send_raw(&update).await;
+    poll_until(
+        || has_route(&server, "10.0.0.0/24"),
+        "route should be in the RIB",
+    )
+    .await;
+    (server, fake)
+}
+
+/// The OPEN of a GR peer that restarted (R=1, F=1).
+async fn send_restart_open(fake: &mut FakePeer) {
+    fake.send_open_with_gr(65002, Ipv4Addr::new(2, 2, 2, 2), 300, 120, true)
+        .await;
 }
 
 /// A new connection while Established with GR is adopted only after the peer
@@ -916,4 +952,54 @@ async fn test_gr_reconnect_candidate() {
     let mut old = fake.stream.take().unwrap();
     assert_closed_without_notification(&mut old).await;
     poll_peer_state(&server, BgpState::Established).await;
+}
+
+/// The old connection ends while a GR restart is held: we continue on the new
+/// one and keep the routes (RFC 4724 Section 4.2).
+#[tokio::test]
+async fn test_gr_reconnect_old_connection_ends() {
+    enum OldConn {
+        Closes,
+        HoldTimerExpires,
+    }
+    // (name, how the old connection ends, peer's OPEN sent before that)
+    let cases = [
+        ("closed after OPEN", OldConn::Closes, true),
+        ("closed before OPEN", OldConn::Closes, false),
+        ("hold timer after OPEN", OldConn::HoldTimerExpires, true),
+        ("hold timer before OPEN", OldConn::HoldTimerExpires, false),
+    ];
+    for (name, old_conn, open_first) in cases {
+        let hold_time = match old_conn {
+            OldConn::Closes => 300,
+            OldConn::HoldTimerExpires => 6,
+        };
+        let (server, mut fake) = setup_gr_peer_with_route(hold_time).await;
+
+        let mut restarted = fake.connect_again(&server).await;
+        restarted.read_open().await;
+        if open_first {
+            send_restart_open(&mut restarted).await;
+        }
+        let mut old = fake.stream.take().unwrap();
+        match old_conn {
+            OldConn::Closes => drop(old),
+            OldConn::HoldTimerExpires => assert_closed_without_notification(&mut old).await,
+        }
+        if !open_first {
+            poll_peer_state(&server, BgpState::OpenSent).await;
+            send_restart_open(&mut restarted).await;
+        }
+        restarted.read_keepalive().await;
+        assert!(
+            has_route(&server, "10.0.0.0/24").await,
+            "{name}: route was dropped"
+        );
+        restarted.send_keepalive().await;
+        poll_peer_state(&server, BgpState::Established).await;
+        assert!(
+            has_route(&server, "10.0.0.0/24").await,
+            "{name}: route was dropped"
+        );
+    }
 }
