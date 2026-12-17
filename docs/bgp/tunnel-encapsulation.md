@@ -73,9 +73,11 @@ tunnel types and parameters it doesn't read. The exceptions come from
 RFC 9012 Section 13:
 
 - A tunnel of a type in the table above whose endpoint is missing, given
-  twice, has the wrong length, or is an address that can't be a
-  destination (for example 0.0.0.0/8, 127.0.0.0/8, 224.0.0.0/4, the documentation ranges such as
-  192.0.2.0/24, ::1, ff00::/8) is dropped from the attribute.
+  twice, has the wrong length, or is a special-purpose address that can't
+  be a destination or isn't forwarded (RFC 6890, for example 0.0.0.0/8,
+  127.0.0.0/8, the documentation ranges such as 192.0.2.0/24, ::1,
+  fe80::/10) is dropped from the attribute. Multicast endpoints are not
+  dropped.
 - If no tunnels are left, the attribute's lengths don't add up, or it
   isn't marked transitive, the route is treated as withdrawn (RFC 7606).
   The session stays up.
