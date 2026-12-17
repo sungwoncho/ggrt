@@ -143,15 +143,6 @@ pub(super) fn proto_to_statement_config(
         }
     });
 
-    if let Some(a) = &proto.actions {
-        if !a.add_communities.is_empty() && !a.remove_communities.is_empty() {
-            return Err(
-                "add_communities and remove_communities cannot be set in the same statement"
-                    .to_string(),
-            );
-        }
-    }
-
     let actions = proto.actions.map(|a| ActionsConfig {
         local_pref: a.local_pref,
         med: a.med.map(MedActionConfig::Set),
@@ -378,39 +369,39 @@ pub(super) fn policy_info_to_proto(info: PolicyInfoResponse) -> PolicyInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grpc::proto::StatementConfig as ProtoStatementConfig;
+    use crate::bgp::grpc::proto::StatementConfig as ProtoStatementConfig;
 
-    fn statement(add: &[&str], remove: &[&str]) -> ProtoStatementConfig {
-        ProtoStatementConfig {
-            actions: Some(ProtoActionsConfig {
-                accept: Some(true),
-                add_communities: add.iter().map(|c| c.to_string()).collect(),
-                remove_communities: remove.iter().map(|c| c.to_string()).collect(),
+    #[test]
+    fn test_statement_community_actions() {
+        let remove = ("remove", "65001:666");
+        let add = ("add", "65000:100");
+        // (add_communities, remove_communities, expected actions in order)
+        let cases = [
+            (vec![add.1], vec![], vec![add]),
+            (vec![], vec![remove.1], vec![remove]),
+            (vec![add.1], vec![remove.1], vec![remove, add]),
+        ];
+        for (add_communities, remove_communities, expected) in cases {
+            let statement = proto_to_statement_config(ProtoStatementConfig {
+                actions: Some(ProtoActionsConfig {
+                    add_communities: add_communities.into_iter().map(String::from).collect(),
+                    remove_communities: remove_communities.into_iter().map(String::from).collect(),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
+            })
+            .unwrap();
+            let actions: Vec<_> = statement
+                .actions
+                .community
+                .iter()
+                .map(|action| (action.operation.as_str(), action.communities.join(" ")))
+                .collect();
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(operation, community)| (operation, community.to_string()))
+                .collect();
+            assert_eq!(actions, expected);
         }
-    }
-
-    #[test]
-    fn test_statement_add_and_remove_communities_rejected() {
-        assert!(proto_to_statement_config(statement(&["65000:100"], &["65001:666"])).is_err());
-    }
-
-    #[test]
-    fn test_statement_single_community_op() {
-        let add = proto_to_statement_config(statement(&["65000:100"], &[])).unwrap();
-        let c = add.actions.community.unwrap();
-        assert_eq!(
-            (c.operation.as_str(), c.communities),
-            ("add", vec!["65000:100".to_string()])
-        );
-
-        let remove = proto_to_statement_config(statement(&[], &["65001:666"])).unwrap();
-        let c = remove.actions.community.unwrap();
-        assert_eq!(
-            (c.operation.as_str(), c.communities),
-            ("remove", vec!["65001:666".to_string()])
-        );
     }
 }
