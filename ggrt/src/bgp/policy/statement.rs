@@ -1488,7 +1488,7 @@ mod tests {
         });
         let path = create_path(RouteSource::Local);
         let key = RouteKey::Prefix(IpNetwork::V4(Ipv4Net {
-            address: Ipv4Addr::new(10, 1, 0, 0),
+            addr: Ipv4Addr::new(10, 1, 0, 0),
             prefix_length: 24,
         }));
         let cases = [
