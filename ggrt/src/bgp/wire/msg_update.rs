@@ -3294,10 +3294,6 @@ mod tests {
 
     #[test]
     fn test_ls_treat_as_withdraw_keeps_session() {
-        use crate::bgp::bgpls_nlri::{
-            build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
-        };
-
         let ls_nlri = build_ls_nlri(
             LsNlriType::Node,
             LsProtocolId::IsIsL1,
@@ -3324,7 +3320,7 @@ mod tests {
         bytes[2..4].copy_from_slice(&attrs_len.to_be_bytes());
         bytes.extend_from_slice(&[0x80, 4, 3, 0, 0, 1]);
 
-        let decoded = UpdateMessage::from_bytes(bytes, DEFAULT_FORMAT).unwrap();
+        let decoded = UpdateMessage::from_bytes(bytes, DEFAULT_FORMAT, &[]).unwrap();
         assert!(decoded.ls_nlri_list().is_empty());
         let withdrawn = decoded.ls_withdrawn_list();
         assert_eq!(withdrawn.len(), 1);
