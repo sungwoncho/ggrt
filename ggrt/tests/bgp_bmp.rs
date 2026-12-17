@@ -279,7 +279,7 @@ async fn test_hard_reset_peer_down_is_local() {
 
     server1
         .client
-        .reset_peer(server2.address.to_string(), ResetType::Hard, None, None)
+        .reset_peer(server2.addr.to_string(), ResetType::Hard, None, None)
         .await
         .unwrap();
 
@@ -288,14 +288,14 @@ async fn test_hard_reset_peer_down_is_local() {
     bmp_server
         .assert_messages_skip_routes(&[
             ExpectedBmpMessage::PeerUp(ExpectedPeerUp {
-                local_addr: server1.address,
-                peer_addr: server2.address,
+                local_addr: server1.addr,
+                peer_addr: server2.addr,
                 peer_as: server2.asn,
                 peer_bgp_id: u32::from(server2.client.router_id),
                 peer_port: None,
             }),
             ExpectedBmpMessage::PeerDown(ExpectedPeerDown {
-                peer_addr: server2.address,
+                peer_addr: server2.addr,
                 peer_as: server2.asn,
                 peer_bgp_id: u32::from(server2.client.router_id),
                 reason: PeerDownReason::LocalNotification(NotificationMessage::new(
