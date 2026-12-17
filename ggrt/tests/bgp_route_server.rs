@@ -648,3 +648,82 @@ async fn test_rs_well_known_communities_block_propagation() {
         );
     }
 }
+
+/// A route server client isn't sent its route again when the route stays the
+/// same: RFC 4271 Section 9.2.
+///
+/// FakePeer source(AS65001) --+
+/// FakePeer other(AS65003) ---+-- RS(AS65000) -- FakePeer sink(AS65002)
+#[tokio::test]
+async fn test_rs_client_skips_unchanged_routes() {
+    let rs = start_test_server(test_config(65000, 2)).await;
+    let mut source = connect_rs_client(&rs, "127.0.0.5", 65001).await;
+    let mut other = connect_rs_client(&rs, "127.0.0.6", 65003).await;
+    let mut sink = connect_rs_client(&rs, "127.0.0.7", 65002).await;
+
+    let announce = |as_path: Vec<u16>, third_octet: u8| {
+        build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_2byte(as_path),
+                &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+            ],
+            &[24, 10, 0, third_octet],
+            None,
+        )
+    };
+
+    source.send_raw(&announce(vec![65001], 0)).await;
+    expect_next(&mut sink, "10.0.0.0/24", "first announcement").await;
+
+    // Each step ends with a new prefix from the same peer as a marker.
+    source.send_raw(&announce(vec![65001], 0)).await;
+    source.send_raw(&announce(vec![65001], 1)).await;
+    expect_next(&mut sink, "10.0.1.0/24", "same route again").await;
+
+    other.send_raw(&announce(vec![65003, 65003], 0)).await;
+    other.send_raw(&announce(vec![65003], 2)).await;
+    expect_next(&mut sink, "10.0.2.0/24", "worse path added").await;
+
+    // A policy commit that changes none of the sink's routes.
+    apply_export_neighbor_reject_policy(&rs, "127.0.0.7", "reject-unused", "127.0.0.9").await;
+    source.send_raw(&announce(vec![65001], 3)).await;
+    expect_next(&mut sink, "10.0.3.0/24", "policy commit").await;
+
+    // A commit that does change one: the sink gets the other path.
+    apply_export_neighbor_reject_policy(&rs, "127.0.0.7", "reject-source", "127.0.0.5").await;
+    let update = sink.read_update().await;
+    assert_eq!(update.withdrawn_routes().len(), 2);
+    expect_next(&mut sink, "10.0.0.0/24", "policy commit, other path").await;
+}
+
+/// Connect a FakePeer at `addr` as an rs-client with accept-all policies.
+async fn connect_rs_client(rs: &TestServer, addr: &str, asn: u32) -> FakePeer {
+    rs.client
+        .add_peer(
+            addr.to_string(),
+            Some(SessionConfig {
+                rs_client: Some(true),
+                passive_mode: Some(true),
+                asn: Some(asn),
+                min_route_advertisement_interval_secs: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    apply_permit_all(rs, addr).await;
+    FakePeer::connect_and_handshake(Some(addr), rs, asn, addr.parse().unwrap(), None).await
+}
+
+/// The next UPDATE `sink` gets must announce `prefix` alone.
+async fn expect_next(sink: &mut FakePeer, prefix: &str, step: &str) {
+    let update = sink.read_update().await;
+    let prefixes: Vec<String> = update
+        .nlri_list()
+        .iter()
+        .map(|nlri| nlri.prefix.to_string())
+        .collect();
+    assert_eq!(prefixes, vec![prefix], "{step}");
+}

@@ -1079,16 +1079,16 @@ async fn test_addpath_send_skips_unchanged_paths() {
     source.send_raw(&changes.next().unwrap()).await;
     loop {
         let update = sink.read_update().await;
-        let nlri = update.nlri_list();
-        if nlri.iter().any(|n| n.prefix == marker) {
+        let nlri_list = update.nlri_list();
+        if nlri_list.iter().any(|nlri| nlri.prefix == marker) {
             break;
         }
-        for n in &nlri {
-            assert_eq!(n.prefix, prefix);
-            assert_ne!(n.path_id, Some(unchanged_id), "unchanged path re-sent");
-            assert_eq!(n.path_id, Some(changed_id));
+        for nlri in &nlri_list {
+            assert_eq!(nlri.prefix, prefix);
+            assert_ne!(nlri.path_id, Some(unchanged_id), "unchanged path re-sent");
+            assert_eq!(nlri.path_id, Some(changed_id));
         }
-        if nlri.is_empty() {
+        if nlri_list.is_empty() {
             continue;
         }
         assert_eq!(update.communities(), Some(vec![expected]));

@@ -321,7 +321,7 @@ async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: 
 }
 
 /// Rebuild the peers' policies, re-run import on their Adj-RIB-In and
-/// resend exports.
+/// send the exports that changed.
 async fn refresh_peers(server: &mut BgpServer, peer_ips: &[IpAddr]) {
     let mut delta = RouteDelta::new();
     for peer_ip in peer_ips {
@@ -340,7 +340,7 @@ async fn refresh_peers(server: &mut BgpServer, peer_ips: &[IpAddr]) {
             .map(|caps| caps.afi_safis())
             .unwrap_or_default();
         for family in families {
-            server.resend_routes_to_peer(*peer_ip, family.afi, family.safi);
+            server.export_routes_to_peer(*peer_ip, family.afi, family.safi, false);
         }
     }
     info!(
