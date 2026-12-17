@@ -322,7 +322,7 @@ async fn test_max_prefix_terminate_single_peer_down() {
     poll_peers(&server1, vec![]).await;
     server1
         .client
-        .remove_bmp_server(bmp_server.address())
+        .remove_bmp_server(bmp_server.addr())
         .await
         .unwrap();
 
@@ -330,14 +330,14 @@ async fn test_max_prefix_terminate_single_peer_down() {
     bmp_server
         .assert_messages_skip_routes(&[
             ExpectedBmpMessage::PeerUp(ExpectedPeerUp {
-                local_addr: server1.address,
-                peer_addr: server2.address,
+                local_addr: server1.addr,
+                peer_addr: server2.addr,
                 peer_as: server2.asn,
                 peer_bgp_id: peer_id,
                 peer_port: None,
             }),
             ExpectedBmpMessage::PeerDown(ExpectedPeerDown {
-                peer_addr: server2.address,
+                peer_addr: server2.addr,
                 peer_as: server2.asn,
                 peer_bgp_id: peer_id,
                 reason: PeerDownReason::LocalNotification(NotificationMessage::new(
