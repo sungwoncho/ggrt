@@ -1416,7 +1416,7 @@ async fn test_tcp_md5_key_file_rotation_passive() {
     std::fs::write(&key_a, b"new-key").unwrap();
     std::fs::write(&key_b, b"new-key").unwrap();
 
-    let server1_addr = server1.address.to_string();
+    let server1_addr = server1.addr.to_string();
     server2
         .client
         .disable_peer(server1_addr.clone())
