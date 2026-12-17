@@ -2448,7 +2448,7 @@ fn announce(afi: Afi, safi: Safi, prefix: &str, path_id: Option<u32>) -> Vec<u8>
 #[tokio::test]
 async fn test_update_unknown_afi_safi_discarded() {
     let (server, mut peer) = setup_addpath_fake_peer().await;
-    apply_import_accept_all(&server, &peer.address).await;
+    apply_import_accept_all(&server, &peer.addr).await;
 
     peer.send_raw(&announce(Afi::Ipv4, Safi::Unicast, "10.1.0.0/24", Some(1)))
         .await;
