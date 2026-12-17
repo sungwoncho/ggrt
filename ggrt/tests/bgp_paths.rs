@@ -2116,7 +2116,7 @@ async fn test_four_octet_asn_malformed_as4_path() {
 /// there is no AS4_AGGREGATOR
 #[tokio::test]
 async fn test_four_octet_asn_as4_path_with_2byte_aggregator() {
-    let mut config = BgpConfig::new(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
     for addr in ["127.0.0.1", "127.0.0.2"] {
         add_passive_peer(&mut config, addr);
     }
