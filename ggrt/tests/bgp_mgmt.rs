@@ -483,7 +483,7 @@ async fn test_get_peer_statistics_not_established() {
 
     for (name, disable_local, sent, received) in cases {
         let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
-        let peer_addr = server2.address.to_string();
+        let peer_addr = server2.addr.to_string();
         let before = server1
             .client
             .get_peer(peer_addr.clone())
@@ -502,7 +502,7 @@ async fn test_get_peer_statistics_not_established() {
         } else {
             server2
                 .client
-                .disable_peer(server1.address.to_string())
+                .disable_peer(server1.addr.to_string())
                 .await
                 .unwrap();
         }

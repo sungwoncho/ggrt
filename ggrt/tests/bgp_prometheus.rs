@@ -171,10 +171,10 @@ bgpgg_messages_sent_total{{peer=\"127.0.0.2\",message_type=\"route_refresh\"}} 0
     // The message counters stay exported after the session goes down.
     server2
         .client
-        .disable_peer(server1.address.to_string())
+        .disable_peer(server1.addr.to_string())
         .await
         .unwrap();
-    poll_peer_not_established(&server1, &server2.address.to_string()).await;
+    poll_peer_not_established(&server1, &server2.addr.to_string()).await;
     let notification_received =
         "bgpgg_messages_received_total{peer=\"127.0.0.2\",message_type=\"notification\"} 1";
     poll_until(
