@@ -684,7 +684,7 @@ fn compute_export_path(
     let peer_next_hop = NextHopAddr::from(ctx.peer_addr);
     if path.source().is_local()
         && attrs.next_hop.global_addr() == peer_next_hop
-        && NextHopAddr::from(ctx.local_next_hop) != peer_next_hop
+        && NextHopAddr::from(ctx.local_next_hop(ctx.is_ipv6_session(), false)) != peer_next_hop
     {
         return None;
     }
