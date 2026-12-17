@@ -759,7 +759,7 @@ async fn test_llgr_stale_kept_by_export_policy() {
         .unwrap();
     apply_policy_to_common_families(
         &server1,
-        &server2.address.to_string(),
+        &server2.addr.to_string(),
         "export",
         "strip-llgr-stale",
     )
