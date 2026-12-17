@@ -541,7 +541,7 @@ async fn test_bmp_statistics_after_initial_peer_up() {
     // must still come before any other message about that peer.
     server1
         .client
-        .add_bmp_server(bmp_server.address(), Some(10))
+        .add_bmp_server(bmp_server.addr(), Some(10))
         .await
         .unwrap();
     bmp_server.accept().await;
@@ -555,7 +555,7 @@ async fn test_bmp_statistics_after_initial_peer_up() {
     );
     bmp_server
         .assert_messages_skip_routes(&[ExpectedBmpMessage::Statistics(ExpectedStatistics {
-            peer_addr: server2.address,
+            peer_addr: server2.addr,
             peer_as: server2.asn,
             peer_bgp_id: u32::from(server2.client.router_id),
             stats: vec![(StatType::RoutesInAdjRibIn as u16, 0)],
