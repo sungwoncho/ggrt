@@ -417,8 +417,8 @@ async fn test_rpki_state_community_derived_without_local_data() {
             &client1,
             RouteParams::Ip(Box::new(IpRouteParams {
                 prefix: prefix.to_string(),
-                next_hop: client1.address.to_string(),
-                extended_communities: vec![from_rpki_state_community(state)],
+                next_hop: client1.addr.to_string(),
+                extended_communities: vec![from_rpki_state_comm(state)],
                 ..Default::default()
             })),
         )
@@ -429,8 +429,8 @@ async fn test_rpki_state_community_derived_without_local_data() {
         expected_route(
             prefix,
             PathParams {
-                next_hop: client1.address.to_string(),
-                peer_address: rr.address.to_string(),
+                next_hop: client1.addr.to_string(),
+                peer_addr: rr.addr.to_string(),
                 origin: Some(Origin::Igp),
                 local_pref: Some(100),
                 rpki_validation: match state {
@@ -440,7 +440,7 @@ async fn test_rpki_state_community_derived_without_local_data() {
                 } as i32,
                 originator_id: Some("1.1.1.1".to_string()),
                 cluster_list: vec!["2.2.2.2".to_string()],
-                extended_communities: vec![rpki_state_ext_community(state)],
+                extended_communities: vec![rpki_state_ext_comm(state)],
                 ..Default::default()
             },
         )
