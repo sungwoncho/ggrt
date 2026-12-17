@@ -1380,74 +1380,75 @@ async fn test_tcp_md5_mismatching_keys() {
     std::fs::remove_file(&key_b).ok();
 }
 
-// A configured md5-key-file that is missing or empty must keep the peer down
-// instead of running without TCP MD5. No CAP_NET_ADMIN needed: no key is
-// ever installed.
-async fn assert_md5_unusable_key_never_establishes(
-    suffix: &str,
-    key: Option<&[u8]>,
-    passive: bool,
-) {
-    let key_path = match key {
-        Some(k) => write_key_file(suffix, k),
-        None => {
-            let path = format!("/tmp/bgpgg-test-md5-{}-missing.key", suffix);
-            std::fs::remove_file(&path).ok();
-            path
+// Test that a peer without a usable MD5 key never runs an unsigned session.
+#[tokio::test]
+async fn test_tcp_md5_unusable_key() {
+    // (name, key file content, passive, file created after the peer is added)
+    let cases: [(&str, Option<&[u8]>, bool, bool); 4] = [
+        ("missing-active", None, false, false),
+        ("missing-passive", None, true, false),
+        ("empty", Some(b"\n"), false, false),
+        ("late", None, true, true),
+    ];
+
+    let mut pairs = Vec::new();
+    for (name, key, passive, create_late) in cases {
+        let key_path = write_key_file(name, key.unwrap_or_default());
+        if key.is_none() {
+            std::fs::remove_file(&key_path).unwrap();
         }
-    };
-
-    let server1 = start_test_server(test_config(65001, 1)).await;
-    let server2 = start_test_server(test_config(65002, 2)).await;
-
-    server1
-        .add_peer_with_config(
-            &server2,
-            SessionConfig {
-                md5_key_file: Some(key_path.clone()),
-                passive_mode: Some(passive),
-                ..Default::default()
+        let server1 = start_test_server(test_config(65001, 1)).await;
+        let server2 = start_test_server(test_config(65002, 2)).await;
+        server1
+            .add_peer_with_config(
+                &server2,
+                SessionConfig {
+                    md5_key_file: Some(key_path.clone()),
+                    passive_mode: Some(passive),
+                    ..Default::default()
+                },
+            )
+            .await;
+        poll_until(
+            || async {
+                server1
+                    .client
+                    .get_peers()
+                    .await
+                    .is_ok_and(|peers| !peers.is_empty())
             },
+            "server1 peer should be configured",
         )
         .await;
-    server2.add_peer(&server1).await;
+        if create_late {
+            write_key_file(name, b"late-key");
+        }
+        server2.add_peer(&server1).await;
+        pairs.push((name, server1, server2, key_path));
+    }
 
     poll_while(
         || async {
-            let up = |peers: Vec<_>| {
-                peers
+            for (name, server1, _, _) in &pairs {
+                let peers = server1.client.get_peers().await.unwrap();
+                if peers
                     .iter()
-                    .any(|p: &bgpgg::grpc::proto::Peer| p.state == BgpState::Established as i32)
-            };
-            match (
-                server1.client.get_peers().await,
-                server2.client.get_peers().await,
-            ) {
-                (Ok(a), Ok(b)) => !up(a) && !up(b),
-                _ => true,
+                    .any(|peer| peer.state == BgpState::Established as i32)
+                {
+                    eprintln!("{name}: session established");
+                    return false;
+                }
             }
+            true
         },
         Duration::from_secs(5),
-        "Session must not establish with an unusable MD5 key file",
+        "Session should not establish without a usable MD5 key",
     )
     .await;
 
-    std::fs::remove_file(&key_path).ok();
-}
-
-#[tokio::test]
-async fn test_tcp_md5_missing_key_file_active() {
-    assert_md5_unusable_key_never_establishes("missing-active", None, false).await;
-}
-
-#[tokio::test]
-async fn test_tcp_md5_missing_key_file_passive() {
-    assert_md5_unusable_key_never_establishes("missing-passive", None, true).await;
-}
-
-#[tokio::test]
-async fn test_tcp_md5_empty_key_file() {
-    assert_md5_unusable_key_never_establishes("empty", Some(b""), false).await;
+    for (_, _, _, key_path) in &pairs {
+        std::fs::remove_file(key_path).ok();
+    }
 }
 
 /// Build raw MP_REACH_NLRI attribute with 32-byte IPv6 next-hop (global + link-local).

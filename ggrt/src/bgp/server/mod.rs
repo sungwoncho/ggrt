@@ -584,6 +584,8 @@ pub struct BgpServer {
     pub(crate) vrp_table: VrpTable,
     /// Raw fd of the listener socket, stored for TCP MD5 setup on new peers
     pub(crate) listener_fd: Option<i32>,
+    /// Peers with a TCP MD5 key on the listener
+    listener_md5_peers: HashSet<IpAddr>,
     /// Path to ggrt.conf. Config changes write the `service bgp` block
     /// here. `None` when started from a `BgpConfig` value: changes stay in
     /// memory.
@@ -669,6 +671,7 @@ impl BgpServer {
             rpki_tx: None,
             vrp_table: VrpTable::new(),
             listener_fd: None,
+            listener_md5_peers: HashSet::new(),
             config_path: None,
             telemetry,
             prometheus_listener: None,
@@ -747,13 +750,27 @@ impl BgpServer {
     fn setup_listener_tcp_md5(&mut self, listener: &TcpListener) {
         let fd = listener.as_raw_fd();
         self.listener_fd = Some(fd);
-        for peer_cfg in &self.config.peers {
-            let Some(addr) = peer_cfg.socket_addr() else {
-                continue;
-            };
-            if let Some(key) = peer_cfg.read_md5_key() {
-                if let Err(e) = apply_tcp_md5(fd, addr.ip(), &key) {
-                    error!(peer = %addr, error = %e, "failed to set TCP MD5 on listener");
+        let keys: Vec<_> = self
+            .config
+            .peers
+            .iter()
+            .filter_map(|config| Some((config.socket_addr()?.ip(), config.read_md5_key()?)))
+            .collect();
+        for (peer_ip, key) in keys {
+            self.set_listener_md5(peer_ip, Some(key));
+        }
+    }
+
+    /// Set the peer's TCP MD5 key on the listener, if there is one.
+    fn set_listener_md5(&mut self, peer_ip: IpAddr, key: Option<Vec<u8>>) {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if let (Some(fd), Some(key)) = (self.listener_fd, key) {
+            match apply_tcp_md5(fd, peer_ip, &key) {
+                Ok(()) => {
+                    self.listener_md5_peers.insert(peer_ip);
+                }
+                Err(e) => {
+                    error!(peer = %peer_ip, error = %e, "failed to set TCP MD5 on listener");
                 }
             }
         }
@@ -1355,12 +1372,7 @@ impl BgpServer {
         self.peers
             .insert(peer_ip, PeerInfo::new(config.admin_down, peer_tx.clone()));
 
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if let (Some(fd), Some(key)) = (self.listener_fd, config.read_md5_key()) {
-            if let Err(e) = apply_tcp_md5(fd, peer_ip, &key) {
-                error!(peer = %peer_ip, error = %e, "failed to set TCP MD5 on listener for new peer");
-            }
-        }
+        self.set_listener_md5(peer_ip, config.read_md5_key());
 
         if !config.admin_down {
             if config.passive_mode {
@@ -1403,6 +1415,8 @@ impl BgpServer {
             }
         }
 
+        self.listener_md5_peers.remove(&peer_ip);
+
         let Some(mut peer_info) = self.peers.remove(&peer_ip) else {
             return;
         };
@@ -1439,15 +1453,17 @@ impl BgpServer {
             return;
         }
 
-        // Fail closed: the listener has no MD5 key for this peer, so the
-        // kernel would not have authenticated the segments.
-        if self
-            .config
-            .find_peer(peer_ip)
-            .is_some_and(|cfg| cfg.md5_key_unusable())
-        {
-            error!(%peer_ip, "MD5 key file unusable, dropping incoming connection");
-            return;
+        // Without a key on the listener the kernel didn't authenticate this
+        // connection. Try the key file again for the next one.
+        if !self.listener_md5_peers.contains(&peer_ip) {
+            if let Some(config) = self.config.find_peer(peer_ip) {
+                if config.md5_key_file.is_some() {
+                    error!(%peer_ip, "no TCP MD5 key on listener, dropping incoming connection");
+                    let key = config.read_md5_key();
+                    self.set_listener_md5(peer_ip, key);
+                    return;
+                }
+            }
         }
 
         self.accept_incoming_connection(stream, peer_ip);
