@@ -90,6 +90,7 @@ mod tests {
             ("198.18.0.1", false),
             ("198.51.100.1", true),
             ("203.0.113.1", true),
+            ("224.0.0.5", false),
             ("240.0.0.1", true),
             ("255.255.255.255", true),
             ("8.8.8.8", false),
@@ -107,6 +108,7 @@ mod tests {
             ("fc00::1", false),
             ("fe80::1", true),
             ("2600::1", false),
+            ("ff02::5", false),
         ];
         for (addr, want) in cases {
             let ip: IpAddr = addr.parse().unwrap();

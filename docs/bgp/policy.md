@@ -71,7 +71,7 @@ A `tunnel-set` is not matched against: it lists the tunnels that `set tunnel-enc
 | `label <N>` | all | MPLS label to push, may repeat, topmost first. |
 | `label-index <N>`, `srgb <first>-<last>` | all | Prefix-SID label index and SRGB ranges. `srgb` may repeat. |
 
-A line the tunnel type doesn't use is a config error. An endpoint in a special-purpose block that can't be a destination (RFC 6890, such as loopback or documentation addresses) is a config error. A `tunnel-set` can't be named `remove` or `remove-type`.
+A line the tunnel type doesn't use is a config error. An endpoint in a special-purpose block that can't be a destination or isn't forwarded (RFC 6890, such as loopback or documentation addresses) is a config error. Multicast addresses are accepted. A `tunnel-set` can't be named `remove` or `remove-type`.
 
 See [Tunnel Encapsulation](tunnel-encapsulation.md).
 
