@@ -154,8 +154,7 @@ async fn connect_flooder(
     (write, rr_rx)
 }
 
-/// A burst of ROUTE-REFRESH from one peer must not delay another peer's
-/// UPDATEs by one full resend per request.
+/// Resends to one peer must not hold up another peer's UPDATEs.
 #[tokio::test]
 async fn test_route_refresh_flood_latency() {
     tracing_subscriber::fmt()
@@ -203,9 +202,8 @@ async fn test_route_refresh_flood_latency() {
     let delay = start.elapsed();
 
     tracing::info!("one resend: {one_resend:?}, new route after {REQUESTS} requests: {delay:?}");
-    // One resend per request would take about REQUESTS * one_resend
     assert!(
-        delay < one_resend * 10,
+        delay < one_resend / 2,
         "new route took {delay:?}, one resend takes {one_resend:?}"
     );
 

@@ -38,6 +38,12 @@ Each TCP connection has its own read and write tasks. A NOTIFICATION drops
 the messages still waiting and goes out next. We keep trying to send it for
 10 seconds, even after the session is closed.
 
+Sending a peer the whole table (session up, route refresh, soft reset,
+policy change) takes long when the table is large. The server does it in
+steps of 1000 routes and handles other work in between. One resend runs at
+a time, the rest wait in a queue. Routes that change meanwhile are sent as
+usual.
+
 ## Routes
 
 ### Terms

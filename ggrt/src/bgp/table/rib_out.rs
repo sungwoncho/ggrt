@@ -156,6 +156,11 @@ impl AdjRibOut {
             .collect()
     }
 
+    /// Whether any path was sent at `key`.
+    pub fn contains_key(&self, key: &RouteKey) -> bool {
+        self.paths.contains_key(key)
+    }
+
     pub fn len(&self) -> usize {
         self.paths.len()
     }

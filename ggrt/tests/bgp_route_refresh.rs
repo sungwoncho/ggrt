@@ -20,7 +20,10 @@ pub use utils::*;
 use ggrt::bgp::grpc::proto::{ListRoutesRequest, ResetType};
 use ggrt::bgp::wire::msg::BgpMessage;
 use ggrt::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
+use ggrt::bgp::wire::msg_update::NextHopAddr;
+use ggrt::bgp::{PathAttrs, RouteKey};
 use ggrt::conf::bgp::PeerConfig as ConfPeerConfig;
+use ggrt::net::{IpNetwork, Ipv4Net};
 use std::net::Ipv4Addr;
 
 /// Create server with a passive peer and connect FakePeer with basic route refresh.
@@ -305,6 +308,63 @@ async fn test_sender_wraps_with_borr_eorr() {
         matches!(msg, BgpMessage::RouteRefresh(ref rr) if rr.subtype == RouteRefreshSubtype::EoRR),
         "Expected EoRR, got {:?}",
         msg
+    );
+}
+
+/// A large table is sent in several steps. Each resend still has every route
+/// once, before its End-of-RIB or between its BoRR and EoRR.
+#[tokio::test]
+async fn test_large_table_resend() {
+    const ROUTES: usize = 2500;
+    let mut config = test_config(65001, 1);
+    add_passive_peer(&mut config, "127.0.0.2");
+    let server = start_test_server(config).await;
+    let next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1));
+    let routes = (0..ROUTES as u32)
+        .map(|index| {
+            let prefix = IpNetwork::V4(Ipv4Net {
+                addr: Ipv4Addr::from(0x0a00_0000 + (index << 8)),
+                prefix_length: 24,
+            });
+            (RouteKey::Prefix(prefix), PathAttrs::local(next_hop))
+        })
+        .collect();
+    server.bgp.add_routes(routes).await.unwrap();
+
+    let mut fake = FakePeer::connect_and_handshake_enhanced_rr(
+        Some("127.0.0.2"),
+        &server,
+        65001,
+        Ipv4Addr::new(2, 2, 2, 2),
+    )
+    .await;
+    // The refresh waits for the initial table (RFC 7313 Section 4)
+    fake.send_raw(&build_raw_route_refresh(1, 0, 1)).await;
+
+    let mut sent: Vec<(&str, usize)> = vec![("initial", 0)];
+    loop {
+        match fake.read_message().await {
+            BgpMessage::RouteRefresh(rr) if rr.subtype == RouteRefreshSubtype::BoRR => {
+                sent.push(("refresh", 0));
+            }
+            BgpMessage::RouteRefresh(rr) if rr.subtype == RouteRefreshSubtype::EoRR => break,
+            BgpMessage::Update(update) => {
+                let count = update.nlri_list().len();
+                if count == 0 {
+                    sent.push(("after End-of-RIB", 0));
+                }
+                sent.last_mut().unwrap().1 += count;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        sent,
+        [
+            ("initial", ROUTES),
+            ("after End-of-RIB", 0),
+            ("refresh", ROUTES)
+        ]
     );
 }
 

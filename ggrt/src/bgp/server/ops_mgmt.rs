@@ -16,6 +16,7 @@ use super::config::{
     block_text, canonical_ls_nlri, change_config, commit_config, remove_originate, save_originates,
 };
 use super::metrics::STATS_TIMEOUT;
+use super::resend::ResendReason;
 use super::Error;
 use super::{
     bmp_route_format, AdminState, BgpServer, BmpOp, BmpPeerStats, ConfigSnapshot, GetPeerResponse,
@@ -658,7 +659,7 @@ impl BgpServer {
         response: oneshot::Sender<Result<(), Error>>,
     ) {
         for afi_safi in afi_safis {
-            self.resend_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
+            self.queue_resend(peer_ip, *afi_safi, ResendReason::SoftOut);
         }
         let _ = response.send(Ok(()));
     }
