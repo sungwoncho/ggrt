@@ -147,7 +147,6 @@ The `any` / `all` / `invert` modifier on set matches:
 | Clause | Description |
 |---|---|
 | `set local-pref <N>` | Set LOCAL_PREF. |
-| `set local-pref force <N>` | Set LOCAL_PREF unconditionally. |
 | `set med <N>` | Set MED. |
 | `set med remove` | Strip MED. |
 | `set community <add\|remove\|replace> <AA:NN>...` | Edit COMMUNITIES. |
