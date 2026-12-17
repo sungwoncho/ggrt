@@ -469,32 +469,29 @@ impl Path {
             Ordering::Equal => {}
         }
 
-        // RFC 4271 Section 9.1.2.2 (f) for eBGP routes. iBGP routes with the same
-        // ORIGINATOR_ID fall back to the peer's BGP Identifier. Then (g): prefer the
-        // lowest peer address, so ties never depend on arrival order.
+        // RFC 4271 Section 9.1.2.2 (f) for eBGP routes, then (g): prefer the lowest
+        // peer address. Comparisons are reversed for "prefer lower".
         match (&self.source(), &other.source()) {
             (
                 RouteSource::Ebgp {
-                    bgp_id: a,
-                    peer_ip: a_ip,
+                    bgp_id: self_bgp_id,
+                    peer_ip: self_ip,
                 },
                 RouteSource::Ebgp {
-                    bgp_id: b,
-                    peer_ip: b_ip,
+                    bgp_id: other_bgp_id,
+                    peer_ip: other_ip,
                 },
-            )
-            | (
+            ) => other_bgp_id
+                .cmp(self_bgp_id)
+                .then_with(|| other_ip.cmp(self_ip)),
+            (
                 RouteSource::Ibgp {
-                    bgp_id: a,
-                    peer_ip: a_ip,
-                    ..
+                    peer_ip: self_ip, ..
                 },
                 RouteSource::Ibgp {
-                    bgp_id: b,
-                    peer_ip: b_ip,
-                    ..
+                    peer_ip: other_ip, ..
                 },
-            ) => b.cmp(a).then_with(|| b_ip.cmp(a_ip)), // reverse for "prefer lower"
+            ) => other_ip.cmp(self_ip),
             _ => Ordering::Equal,
         }
     }
@@ -898,48 +895,57 @@ mod tests {
 
     #[test]
     fn test_route_reflector_tiebreakers() {
-        // (name, path1, path2 as (peer_bgp_id, originator_id, cluster_list_len), expected)
+        // (name, path1, path2 as (peer_ip, peer_bgp_id, originator_id, cluster_list_len),
+        // expected)
         let tests = [
             (
                 "lower ORIGINATOR_ID wins over lower peer BGP ID",
-                (10, Some(1), 0),
-                (1, Some(2), 0),
+                (10, 10, Some(1), 0),
+                (1, 1, Some(2), 0),
                 Ordering::Greater,
             ),
             (
                 "no ORIGINATOR_ID falls back to peer BGP ID",
-                (1, None, 0),
-                (2, None, 0),
+                (1, 1, None, 0),
+                (2, 2, None, 0),
                 Ordering::Greater,
             ),
             (
                 "shorter CLUSTER_LIST wins over lower peer BGP ID",
-                (2, Some(5), 1),
-                (1, Some(5), 2),
+                (2, 2, Some(5), 1),
+                (1, 1, Some(5), 2),
+                Ordering::Greater,
+            ),
+            (
+                "same ORIGINATOR_ID: lower peer address wins over lower peer BGP ID",
+                (1, 9, Some(5), 1),
+                (2, 1, Some(5), 1),
                 Ordering::Greater,
             ),
             (
                 "ORIGINATOR_ID compared before CLUSTER_LIST length",
-                (1, Some(1), 2),
-                (2, Some(9), 1),
+                (1, 1, Some(1), 2),
+                (2, 2, Some(9), 1),
                 Ordering::Greater,
             ),
         ];
 
         for (name, spec1, spec2, expected) in tests {
-            let [path1, path2] = [spec1, spec2].map(|(bgp_id, originator_id, cluster_len)| {
-                let mut path = make_base_path();
-                path.update_attrs(|attrs| {
-                    attrs.source = RouteSource::Ibgp {
-                        peer_ip: test_ip(bgp_id),
-                        bgp_id: test_bgp_id(bgp_id),
-                        rr_client: false,
-                    };
-                    attrs.originator_id = originator_id.map(test_bgp_id);
-                    attrs.cluster_list = (0..cluster_len).map(|i| test_bgp_id(100 + i)).collect();
+            let [path1, path2] =
+                [spec1, spec2].map(|(peer_ip, bgp_id, originator_id, cluster_len)| {
+                    let mut path = make_base_path();
+                    path.update_attrs(|attrs| {
+                        attrs.source = RouteSource::Ibgp {
+                            peer_ip: test_ip(peer_ip),
+                            bgp_id: test_bgp_id(bgp_id),
+                            rr_client: false,
+                        };
+                        attrs.originator_id = originator_id.map(test_bgp_id);
+                        attrs.cluster_list =
+                            (0..cluster_len).map(|i| test_bgp_id(100 + i)).collect();
+                    });
+                    path
                 });
-                path
-            });
             assert_eq!(path1.best_path_cmp(&path2), expected, "test case: {name}");
         }
     }
