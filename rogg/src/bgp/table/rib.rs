@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::bgp::peer::PendingRoute;
-use crate::bgp::table::rib_in::AdjRibIn;
+use crate::bgp::table::rib_in::{AdjRibIn, PrefixLimit};
 use crate::bgp::table::rib_loc::{LocRib, LocRibConfig, LocRibError, RouteDelta};
 use crate::bgp::table::rib_out::AdjRibOut;
 use crate::bgp::table::{Path, PathAttrs, Route, RouteKey, RoutePath};
@@ -95,7 +95,7 @@ impl Rib {
         &mut self,
         peer_ip: IpAddr,
         routes: &mut Vec<PendingRoute>,
-        limits: &HashMap<AfiSafi, usize>,
+        limits: &HashMap<AfiSafi, PrefixLimit>,
         check: impl FnOnce(&mut [PendingRoute]),
         import: impl Fn(&RouteKey, &mut Path) -> bool,
     ) -> (RouteDelta, HashSet<AfiSafi>) {
@@ -246,7 +246,11 @@ mod tests {
     }
 
     fn update(rib: &mut Rib, mut routes: Vec<PendingRoute>, accept: bool) -> HashSet<AfiSafi> {
-        let limits = HashMap::from([(v4(), 2)]);
+        let limit = PrefixLimit {
+            max: 2,
+            skip_stale: false,
+        };
+        let limits = HashMap::from([(v4(), limit)]);
         let (_, over_limit) =
             rib.apply_update(test_peer_ip(), &mut routes, &limits, |_| {}, |_, _| accept);
         over_limit

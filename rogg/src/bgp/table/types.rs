@@ -174,6 +174,13 @@ pub struct Route {
     pub paths: Vec<Arc<Path>>,
 }
 
+impl Route {
+    /// True if every path is stale.
+    pub(super) fn is_stale(&self) -> bool {
+        !self.paths.is_empty() && self.paths.iter().all(|path| path.stale)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

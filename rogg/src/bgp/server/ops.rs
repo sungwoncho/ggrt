@@ -19,6 +19,7 @@ use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rpki::vrp::{Vrp, VrpTable};
+use crate::bgp::table::rib_in::PrefixLimit;
 use crate::bgp::table::rib_loc::RouteDelta;
 use crate::bgp::table::{Path, PathAttrs, RouteKey, DEFAULT_LOCAL_PREF};
 use crate::bgp::types::PeerDownReason;
@@ -855,9 +856,17 @@ impl BgpServer {
             .into_iter()
             .filter_map(|af| peer_cfg.effective_max_prefix(&af).map(|s| (af, s)))
             .collect();
-        let limits: HashMap<AfiSafi, usize> = max_prefix_for_family
+        // Routes kept over a restart are the peer's previous table, so only
+        // what it has sent since counts (RFC 4724 Section 4.2).
+        let limits: HashMap<AfiSafi, PrefixLimit> = max_prefix_for_family
             .iter()
-            .map(|(family, setting)| (*family, setting.limit as usize))
+            .map(|(family, setting)| {
+                let limit = PrefixLimit {
+                    max: setting.limit as usize,
+                    skip_stale: peer.gr_stale_afi_safis.contains(family),
+                };
+                (*family, limit)
+            })
             .collect();
         // Treat-as-withdraw routes that fail a check, so they neither stay in
         // adj-rib-in nor count toward max-prefix

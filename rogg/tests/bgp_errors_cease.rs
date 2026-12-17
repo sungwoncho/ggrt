@@ -18,8 +18,8 @@ mod utils;
 pub use utils::*;
 
 use rogg::bgp::grpc::proto::{
-    remove_route_request, AdminState, BgpState, ListRoutesRequest, MaxPrefixAction,
-    MaxPrefixSetting, Peer, RemoveRouteRequest, SessionConfig,
+    remove_route_request, AdminState, AfiSafi, BgpState, ListRoutesRequest, LlgrConfig,
+    MaxPrefixAction, MaxPrefixSetting, Peer, RemoveRouteRequest, Route, SessionConfig,
 };
 use rogg::bgp::metrics;
 use rogg::bgp::wire::msg_notification::{BgpError, CeaseSubcode};
@@ -389,6 +389,176 @@ async fn test_max_prefix_ignores_withdrawn_routes() {
         "Timeout waiting for the 2 valid routes",
     )
     .await;
+}
+
+/// Routes still stale after a restart don't count toward max-prefix
+/// (RFC 4724 Section 4.2): only what the peer sends again does.
+#[tokio::test]
+async fn test_max_prefix_ignores_gr_stale_routes() {
+    const LLGR_STALE: u32 = 0xFFFF0006;
+
+    // Limit 2. 10.0.1.0/24 and 10.0.2.0/24 are stale when the peer returns.
+    // (name, action, restart time, octets sent after the restart, routes left
+    // after End-of-RIB or None if the session is torn down)
+    type Case = (
+        &'static str,
+        MaxPrefixAction,
+        u16,
+        Vec<u8>,
+        Option<Vec<&'static str>>,
+    );
+    let test_cases: Vec<Case> = vec![
+        (
+            "terminate, changed table",
+            MaxPrefixAction::Terminate,
+            120,
+            vec![3, 2],
+            Some(vec!["10.0.2.0/24", "10.0.3.0/24"]),
+        ),
+        (
+            "discard, changed table",
+            MaxPrefixAction::Discard,
+            120,
+            vec![3, 4],
+            Some(vec!["10.0.3.0/24", "10.0.4.0/24"]),
+        ),
+        (
+            "terminate, changed table in the LLGR phase",
+            MaxPrefixAction::Terminate,
+            1,
+            vec![3, 2],
+            Some(vec!["10.0.2.0/24", "10.0.3.0/24"]),
+        ),
+        (
+            "terminate, over the limit",
+            MaxPrefixAction::Terminate,
+            120,
+            vec![3, 4, 1],
+            None,
+        ),
+        (
+            "discard, over the limit",
+            MaxPrefixAction::Discard,
+            120,
+            vec![3, 4, 1],
+            Some(vec!["10.0.3.0/24", "10.0.4.0/24"]),
+        ),
+    ];
+
+    for (name, action, restart_time, resent, expected) in test_cases {
+        let server = start_test_server(test_config(65001, 1)).await;
+        server
+            .client
+            .add_peer(
+                "127.0.0.2".to_string(),
+                Some(SessionConfig {
+                    passive_mode: Some(true),
+                    idle_hold_time_secs: Some(0),
+                    max_prefix: Some(MaxPrefixSetting {
+                        limit: 2,
+                        action: action as i32,
+                    }),
+                    llgr: Some(LlgrConfig {
+                        enabled: Some(true),
+                        stale_time_secs: Some(3600),
+                        afi_safis: vec![AfiSafi { afi: 1, safi: 1 }],
+                    }),
+                    ..session_config_with_gr_timer(120)
+                }),
+            )
+            .await
+            .unwrap();
+        apply_import_accept_all(&server, "127.0.0.2").await;
+        let routes = || async {
+            let mut routes = server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .unwrap();
+            routes.sort_by_key(|route| format!("{:?}", route.key));
+            routes
+        };
+        let has_prefixes = |routes: &[Route], prefixes: &[&str]| {
+            routes.len() == prefixes.len()
+                && routes
+                    .iter()
+                    .zip(prefixes)
+                    .all(|(route, prefix)| route_has_prefix(route, prefix))
+        };
+        let connect = || {
+            FakePeer::connect_and_handshake(
+                Some("127.0.0.2"),
+                &server,
+                65002,
+                Ipv4Addr::new(2, 2, 2, 2),
+                Some(vec![
+                    build_multiprotocol_capability_ipv4_unicast(),
+                    build_gr_capability(restart_time, true),
+                    build_llgr_capability(true, 3600),
+                ]),
+            )
+        };
+        let announce = |octet: u8| {
+            build_raw_update(
+                &[],
+                &[
+                    &attr_origin_igp(),
+                    &attr_as_path_2byte(vec![65002]),
+                    &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+                ],
+                &[24, 10, 0, octet],
+                None,
+            )
+        };
+
+        let mut peer = connect().await;
+        for octet in [1, 2] {
+            peer.send_raw(&announce(octet)).await;
+        }
+        poll_until(
+            || async { has_prefixes(&routes().await, &["10.0.1.0/24", "10.0.2.0/24"]) },
+            &format!("{name}: first table not installed"),
+        )
+        .await;
+
+        drop(peer);
+        poll_peer_not_established(&server, "127.0.0.2").await;
+        if restart_time == 1 {
+            poll_until(
+                || async {
+                    routes().await.iter().all(|route| {
+                        route
+                            .paths
+                            .iter()
+                            .all(|path| path.communities.contains(&LLGR_STALE))
+                    })
+                },
+                &format!("{name}: LLGR phase not started"),
+            )
+            .await;
+        }
+
+        let mut peer = connect().await;
+        for octet in resent {
+            peer.send_raw(&announce(octet)).await;
+        }
+        let Some(expected) = expected else {
+            let notification = peer.read_notification().await;
+            assert_eq!(
+                notification.error(),
+                &BgpError::Cease(CeaseSubcode::MaxPrefixesReached),
+                "{name}"
+            );
+            continue;
+        };
+        peer.send_raw(&build_raw_update(&[], &[], &[], None)).await; // End-of-RIB
+        poll_until(
+            || async { has_prefixes(&routes().await, &expected) },
+            &format!("{name}: wrong routes after End-of-RIB"),
+        )
+        .await;
+        poll_peer_established(&server, "127.0.0.2").await;
+    }
 }
 
 /// RemovePeer sends Cease/PeerDeconfigured and closes the connection. During

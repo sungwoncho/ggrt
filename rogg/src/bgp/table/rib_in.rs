@@ -14,7 +14,7 @@
 
 use crate::bgp::table::stale::transition_to_llgr;
 use crate::bgp::table::types::RouteKey;
-use crate::bgp::table::{AdjKind, RouteTable, TableKind};
+use crate::bgp::table::{AdjKind, Family, RouteTable, TableKind};
 use crate::bgp::table::{Path, PeerPaths, Route};
 use crate::bgp::wire::multiprotocol::AfiSafi;
 use crate::net::{Ipv4Net, Ipv6Net};
@@ -27,7 +27,10 @@ pub type AdjRibIn = RouteTable<AdjIn>;
 
 /// The Adj-RIB-In kind of route table.
 #[derive(Default)]
-pub struct AdjIn;
+pub struct AdjIn {
+    /// Routes per family with only stale paths.
+    stale_routes: HashMap<Family, usize>,
+}
 
 impl TableKind for AdjIn {
     type V4Map = HashMap<Ipv4Net, Route>;
@@ -38,6 +41,29 @@ impl AdjKind for AdjIn {
     fn path_id(path: &Path) -> Option<u32> {
         path.remote_path_id
     }
+
+    fn stale_changed(&mut self, key: &RouteKey, was_stale: bool, is_stale: bool) {
+        if was_stale == is_stale {
+            return;
+        }
+        let Some(family) = Family::of(key.afi_safi()) else {
+            return;
+        };
+        let count = self.stale_routes.entry(family).or_default();
+        *count = if is_stale {
+            *count + 1
+        } else {
+            count.saturating_sub(1)
+        };
+    }
+}
+
+/// A max-prefix limit to check new routes against.
+#[derive(Debug, Clone, Copy)]
+pub struct PrefixLimit {
+    pub max: usize,
+    /// Don't count routes with only stale paths.
+    pub skip_stale: bool,
 }
 
 impl AdjRibIn {
@@ -49,10 +75,46 @@ impl AdjRibIn {
         self.routes(afi_safi).cloned().collect()
     }
 
-    /// True if adding `key` would take its family over `limit` prefixes.
-    /// Replacing a prefix already stored never does.
-    pub fn exceeds_limit(&self, key: &RouteKey, limit: usize) -> bool {
-        self.get(key).is_none() && self.family_count(&key.afi_safi()) >= limit
+    /// True if adding `key` would take its family over `limit`. Replacing a
+    /// prefix already counted never does.
+    pub fn exceeds_limit(&self, key: &RouteKey, limit: PrefixLimit) -> bool {
+        let afi_safi = key.afi_safi();
+        let skipped = if limit.skip_stale {
+            self.stale_count(afi_safi)
+        } else {
+            0
+        };
+        let counted = self
+            .get(key)
+            .is_some_and(|route| !(limit.skip_stale && route.is_stale()));
+        !counted && self.family_count(&afi_safi).saturating_sub(skipped) >= limit.max
+    }
+
+    /// Count of the family's routes with only stale paths.
+    fn stale_count(&self, afi_safi: AfiSafi) -> usize {
+        Family::of(afi_safi)
+            .and_then(|family| self.kind.stale_routes.get(&family))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn set_stale_count(&mut self, afi_safi: AfiSafi, count: usize) {
+        if let Some(family) = Family::of(afi_safi) {
+            self.kind.stale_routes.insert(family, count);
+        }
+    }
+
+    /// Clear one family. Returns how many routes were removed.
+    pub(super) fn clear_family(&mut self, afi_safi: AfiSafi) -> usize {
+        let count = self.family_count(&afi_safi);
+        match Family::of(afi_safi) {
+            Some(Family::Ipv4Unicast) => self.ipv4_unicast.clear(),
+            Some(Family::Ipv6Unicast) => self.ipv6_unicast.clear(),
+            Some(Family::LinkState) => self.link_state.clear(),
+            None => {}
+        }
+        self.set_stale_count(afi_safi, 0);
+        count
     }
 
     /// Mark every path of the family stale. Returns the count of paths marked.
@@ -64,6 +126,7 @@ impl AdjRibIn {
                 count += 1;
             }
         }
+        self.set_stale_count(afi_safi, self.family_count(&afi_safi));
         count
     }
 
@@ -95,6 +158,7 @@ impl AdjRibIn {
     ) -> Vec<PeerPaths> {
         let mut visited = Vec::new();
         for afi_safi in afi_safis {
+            let mut stale_count = 0;
             self.retain_family(*afi_safi, |route| {
                 let mut remote_path_ids = Vec::new();
                 route.paths.retain_mut(|path| {
@@ -107,8 +171,12 @@ impl AdjRibIn {
                 if !remote_path_ids.is_empty() {
                     visited.push((route.key.clone(), remote_path_ids));
                 }
+                if route.is_stale() {
+                    stale_count += 1;
+                }
                 !route.paths.is_empty()
             });
+            self.set_stale_count(*afi_safi, stale_count);
         }
         visited
     }
@@ -276,8 +344,103 @@ mod tests {
             ("other family at limit", ipv6, 2, false),
             ("new prefix with zero limit", ipv4(2), 0, true),
         ];
-        for (name, key, limit, expected) in test_cases {
+        for (name, key, max, expected) in test_cases {
+            let limit = PrefixLimit {
+                max,
+                skip_stale: false,
+            };
             assert_eq!(rib_in.exceeds_limit(&key, limit), expected, "{}", name);
+        }
+    }
+
+    fn ipv4_unicast() -> AfiSafi {
+        AfiSafi::new(Afi::Ipv4, Safi::Unicast)
+    }
+
+    fn key(octet: u8) -> RouteKey {
+        prefix_key(IpNetwork::V4(Ipv4Net {
+            addr: Ipv4Addr::new(10, 0, octet, 0),
+            prefix_length: 24,
+        }))
+    }
+
+    fn insert(rib_in: &mut AdjRibIn, octet: u8, path_id: u32) {
+        let path = create_test_path_with(test_peer_ip(), test_bgp_id(), |p| {
+            p.remote_path_id = Some(path_id);
+        });
+        rib_in.insert_path(key(octet), path);
+    }
+
+    #[test]
+    fn test_stale_count() {
+        // Start: 10.0.1.0/24 with path IDs 1 and 2, 10.0.2.0/24 with 1, all
+        // stale.
+        // (name, op, routes with only stale paths after, all routes after)
+        type Op = fn(&mut AdjRibIn);
+        let test_cases: Vec<(&str, Op, usize, usize)> = vec![
+            ("marked", |_| {}, 2, 2),
+            ("new route", |rib_in| insert(rib_in, 3, 1), 2, 3),
+            ("path re-sent", |rib_in| insert(rib_in, 1, 1), 1, 2),
+            (
+                "both paths re-sent",
+                |rib_in| {
+                    insert(rib_in, 1, 1);
+                    insert(rib_in, 1, 2);
+                },
+                1,
+                2,
+            ),
+            (
+                "fresh path withdrawn, stale one left",
+                |rib_in| {
+                    insert(rib_in, 1, 1);
+                    rib_in.remove_path(&key(1), Some(1));
+                },
+                2,
+                2,
+            ),
+            (
+                "stale route withdrawn",
+                |rib_in| rib_in.remove_path(&key(2), Some(1)),
+                1,
+                1,
+            ),
+            (
+                "swept",
+                |rib_in| {
+                    insert(rib_in, 1, 1);
+                    rib_in.sweep_stale(&[ipv4_unicast()]);
+                },
+                0,
+                1,
+            ),
+            (
+                "moved to LLGR",
+                |rib_in| {
+                    insert(rib_in, 1, 1);
+                    rib_in.apply_llgr(&[ipv4_unicast()]);
+                },
+                1,
+                2,
+            ),
+            (
+                "cleared",
+                |rib_in| {
+                    rib_in.clear_family(ipv4_unicast());
+                },
+                0,
+                0,
+            ),
+        ];
+        for (name, op, stale, total) in test_cases {
+            let mut rib_in = AdjRibIn::new();
+            insert(&mut rib_in, 1, 1);
+            insert(&mut rib_in, 1, 2);
+            insert(&mut rib_in, 2, 1);
+            rib_in.mark_stale(ipv4_unicast());
+            op(&mut rib_in);
+            assert_eq!(rib_in.stale_count(ipv4_unicast()), stale, "{name}");
+            assert_eq!(rib_in.family_count(&ipv4_unicast()), total, "{name}");
         }
     }
 

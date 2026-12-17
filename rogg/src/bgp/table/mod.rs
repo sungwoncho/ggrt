@@ -161,6 +161,10 @@ pub trait TableKind {
 pub trait AdjKind: TableKind {
     /// The ID of `path` in this table.
     fn path_id(path: &Path) -> Option<u32>;
+
+    /// Record a change to the route at `key`: whether every path was stale
+    /// before, and is now.
+    fn stale_changed(&mut self, _key: &RouteKey, _was_stale: bool, _is_stale: bool) {}
 }
 
 /// Routes by key, one map per family.
@@ -172,7 +176,7 @@ pub struct RouteTable<K: TableKind> {
 }
 
 /// The family maps of an AfiSafi we hold routes for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Family {
     Ipv4Unicast,
     Ipv6Unicast,
@@ -218,11 +222,6 @@ impl<K: TableKind> RouteTable<K> {
 
     pub fn contains_key(&self, key: &RouteKey) -> bool {
         self.get(key).is_some()
-    }
-
-    /// The route at `key`, added with no paths if missing.
-    fn entry(&mut self, key: &RouteKey) -> &mut Route {
-        self.entry_and_kind(key).0
     }
 
     /// The route at `key`, added with no paths if missing, and the kind's
@@ -277,20 +276,6 @@ impl<K: TableKind> RouteTable<K> {
             self.remove(key);
         }
         removed
-    }
-
-    /// Clear one family. Returns how many routes were removed.
-    fn clear_family(&mut self, family: AfiSafi) -> usize {
-        let Some(family) = Family::of(family) else {
-            return 0;
-        };
-        let count = self.len_of(family);
-        match family {
-            Family::Ipv4Unicast => self.ipv4_unicast.clear(),
-            Family::Ipv6Unicast => self.ipv6_unicast.clear(),
-            Family::LinkState => self.link_state.clear(),
-        }
-        count
     }
 
     fn len_of(&self, family: Family) -> usize {
@@ -404,7 +389,8 @@ impl<K: AdjKind> RouteTable<K> {
     /// Add `path` at `key`, in place of the path with the same ID.
     pub fn insert_path(&mut self, key: RouteKey, path: Arc<Path>) {
         let path_id = K::path_id(&path);
-        let route = self.entry(&key);
+        let (route, kind) = self.entry_and_kind(&key);
+        let was_stale = route.is_stale();
         match route
             .paths
             .iter_mut()
@@ -413,12 +399,16 @@ impl<K: AdjKind> RouteTable<K> {
             Some(existing) => *existing = path,
             None => route.paths.push(path),
         }
+        kind.stale_changed(&key, was_stale, route.is_stale());
     }
 
     /// Remove the path with `path_id` at `key`, and the route if no path is
     /// left.
     pub fn remove_path(&mut self, key: &RouteKey, path_id: Option<u32>) {
+        let was_stale = self.get(key).is_some_and(Route::is_stale);
         self.remove_paths(key, |path| K::path_id(path) == path_id);
+        let is_stale = self.get(key).is_some_and(Route::is_stale);
+        self.kind.stale_changed(key, was_stale, is_stale);
     }
 }
 
