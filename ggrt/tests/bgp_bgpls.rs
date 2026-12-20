@@ -20,9 +20,10 @@ pub use utils::*;
 use std::net::Ipv4Addr;
 
 use ggrt::bgp::grpc::proto::{
-    remove_route_request, AfiSafiConfig, BgpState, ListRoutesRequest, LsAttribute, LsLinkAttribute,
-    LsLinkDescriptor, LsNlri, LsNlriType, LsNodeAttribute, LsNodeDescriptor, LsPrefixAttribute,
-    LsPrefixDescriptor, LsProtocolId, LsTlv, RemoveRouteRequest, Route, SessionConfig,
+    remove_route_request, route, AfiSafiConfig, BgpState, ListRoutesRequest, LsAttribute,
+    LsLinkAttribute, LsLinkDescriptor, LsNlri, LsNlriType, LsNodeAttribute, LsNodeDescriptor,
+    LsPrefixAttribute, LsPrefixDescriptor, LsProtocolId, LsTlv, RemoveRouteRequest, Route,
+    SessionConfig,
 };
 
 fn ls_peer_config() -> PeerConfig {
@@ -547,4 +548,144 @@ async fn test_ls_attribute_non_transitive_accepted() {
         )
         .await;
     }
+}
+
+fn raw_ls_tlv(tlv_type: u16, value: &[u8]) -> Vec<u8> {
+    let mut buf = tlv_type.to_be_bytes().to_vec();
+    buf.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    buf.extend_from_slice(value);
+    buf
+}
+
+/// Wire Node Descriptor TLV (256 local, 257 remote) holding the given sub-TLVs.
+fn raw_ls_node_descriptor(tlv_type: u16, sub_tlvs: &[(u16, &[u8])]) -> Vec<u8> {
+    let inner: Vec<u8> = sub_tlvs
+        .iter()
+        .flat_map(|(sub_type, value)| raw_ls_tlv(*sub_type, value))
+        .collect();
+    raw_ls_tlv(tlv_type, &inner)
+}
+
+/// Wire BGP-LS NLRI: type, length, Protocol-ID Direct, identifier, then the given TLV bytes.
+fn raw_ls_nlri(nlri_type: u16, identifier: u64, tlvs: &[u8]) -> Vec<u8> {
+    // Protocol-ID 4: Direct (RFC 9552 Section 5.2).
+    let mut body = vec![4];
+    body.extend_from_slice(&identifier.to_be_bytes());
+    body.extend_from_slice(tlvs);
+    let mut nlri = nlri_type.to_be_bytes().to_vec();
+    nlri.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    nlri.extend_from_slice(&body);
+    nlri
+}
+
+/// RFC 9552 Section 8.2.2: an NLRI that fails a syntactic check (TLV order,
+/// a repeated or out-of-order Node Descriptor sub-TLV, TLV lengths that
+/// don't add up) is handled as "NLRI discard": it is not installed or
+/// propagated, and the session stays up. A semantic error (a known sub-TLV
+/// of the wrong length) does not make the NLRI malformed, so it is kept.
+#[tokio::test]
+async fn test_ls_syntactically_malformed_nlri_discarded() {
+    const AS: u16 = 512;
+    const IGP_ROUTER_ID: u16 = 515;
+    let asn = 65010u32.to_be_bytes();
+    let local = |sub_tlvs: &[(u16, &[u8])]| raw_ls_node_descriptor(256, sub_tlvs);
+    let remote = |sub_tlvs: &[(u16, &[u8])]| raw_ls_node_descriptor(257, sub_tlvs);
+    let valid = [(AS, &asn[..]), (IGP_ROUTER_ID, &[1, 1, 1, 1][..])];
+
+    let overrun = {
+        let mut tlvs = local(&valid);
+        let len = u16::from_be_bytes([tlvs[2], tlvs[3]]) + 8;
+        tlvs[2..4].copy_from_slice(&len.to_be_bytes());
+        tlvs
+    };
+
+    // (name, NLRI). Identifier 5 is kept as opaque, 6 is the valid one, sent last.
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "remote node descriptor before local",
+            raw_ls_nlri(2, 1, &[remote(&valid), local(&valid)].concat()),
+        ),
+        (
+            "node descriptor sub-TLVs out of order",
+            raw_ls_nlri(1, 2, &local(&[(IGP_ROUTER_ID, &[1, 1, 1, 2]), (AS, &asn)])),
+        ),
+        (
+            "node descriptor sub-TLV repeated",
+            raw_ls_nlri(
+                1,
+                3,
+                &local(&[(AS, &asn), (IGP_ROUTER_ID, &[1, 1, 1, 3]), (AS, &asn)]),
+            ),
+        ),
+        ("TLV length overruns the NLRI", raw_ls_nlri(1, 4, &overrun)),
+        (
+            "AS sub-TLV of 3 bytes",
+            raw_ls_nlri(1, 5, &local(&[(AS, &[0, 0xfd, 0xf2])])),
+        ),
+        ("valid node", raw_ls_nlri(1, 6, &local(&valid))),
+    ];
+
+    let server = start_test_server(bgp_config(
+        65000,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        300,
+    ))
+    .await;
+    let config = SessionConfig {
+        passive_mode: Some(true),
+        ..ls_session_config()
+    };
+    server
+        .client
+        .add_peer("127.0.0.1".to_string(), Some(config))
+        .await
+        .unwrap();
+    let mut peer = FakePeer::connect_and_handshake(
+        None,
+        &server,
+        65000,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            vec![1, 4, 0x40, 0x04, 0, 71],
+            build_capability_4byte_asn(65000),
+        ]),
+    )
+    .await;
+
+    for (name, nlri) in &cases {
+        let mut mp_reach = vec![0x40, 0x04, 71, 4, 127, 0, 0, 2, 0];
+        mp_reach.extend_from_slice(nlri);
+        assert!(mp_reach.len() < 256, "{name}: MP_REACH too long");
+        peer.send_raw(&build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_empty(),
+                &build_attr_bytes(0x80, 14, mp_reach.len() as u8, &mp_reach),
+            ],
+            &[],
+            None,
+        ))
+        .await;
+    }
+
+    let has_valid = |routes: &[Route]| {
+        routes.iter().any(
+            |entry| matches!(&entry.key, Some(route::Key::LsNlri(nlri)) if nlri.identifier == 6),
+        )
+    };
+    poll_until(
+        || async { has_valid(&get_ls_routes(&server).await) },
+        "valid LS route not installed",
+    )
+    .await;
+    // UPDATEs are processed in order, so the malformed ones are done too.
+    let routes = get_ls_routes(&server).await;
+    assert_eq!(
+        routes.len(),
+        2,
+        "only the valid and the opaque NLRI kept: {routes:?}"
+    );
+    poll_peer_established(&server, "127.0.0.1").await;
 }
