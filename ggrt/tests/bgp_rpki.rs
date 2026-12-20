@@ -1407,3 +1407,116 @@ async fn test_rpki_reevaluation_keeps_route_stale() {
     .await;
     assert!(has_route(&server, "10.0.2.0/24").await);
 }
+
+/// A VRP change covering a prefix that several peers announce sends the
+/// prefix once to a route server client, not once per announcing peer
+/// (RFC 4271 Section 9.2).
+#[tokio::test]
+async fn test_rpki_vrp_update_sends_prefix_once() {
+    let mut cache = FakeTcpCache::listen().await;
+    let rs = start_test_server(BgpConfig {
+        asn: 65000,
+        listen_addr: "127.0.0.1:0".to_string(),
+        router_id: Ipv4Addr::new(1, 1, 1, 1),
+        rpki_caches: vec![RpkiCacheConfig {
+            addr: cache.addr(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+    .await;
+    cache.accept().await;
+    cache.read_reset_query().await;
+    cache.send_vrps(&[]).await;
+
+    let mut sources = Vec::new();
+    for (asn, addr, id) in [(65001, "127.0.0.2:0", 2), (65002, "127.0.0.3:0", 3)] {
+        let source =
+            start_test_server(bgp_config(asn, addr, Ipv4Addr::new(id, id, id, id), 90)).await;
+        peer_servers(&rs, &source).await;
+        sources.push(source);
+    }
+
+    let mut client = FakePeer::new("127.0.0.4:0", 65004).await;
+    rs.client
+        .add_peer(
+            client.addr.clone(),
+            Some(SessionConfig {
+                port: Some(client.port() as u32),
+                rs_client: Some(true),
+                afi_safis: vec![afi_safi_ipv4_unicast()],
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    apply_export_accept_all(&rs, &client.addr).await;
+    client
+        .accept_and_handshake(
+            65004,
+            Ipv4Addr::new(4, 4, 4, 4),
+            Some(vec![
+                build_multiprotocol_capability_ipv4_unicast(),
+                build_capability_4byte_asn(65004),
+            ]),
+        )
+        .await;
+
+    async fn announce(source: &TestServer, prefix: &str) {
+        announce_route(
+            source,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: source.addr.to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+    let target: IpNetwork = "10.0.0.0/24".parse().unwrap();
+    /// Copies of `target` the client gets until `marker` arrives.
+    async fn copies_until(client: &mut FakePeer, target: IpNetwork, marker: &str) -> usize {
+        let marker: IpNetwork = marker.parse().unwrap();
+        let mut copies = 0;
+        loop {
+            let prefixes = client.read_update().await.nlri_prefixes();
+            copies += prefixes.iter().filter(|prefix| **prefix == target).count();
+            if prefixes.contains(&marker) {
+                return copies;
+            }
+        }
+    }
+
+    for source in &sources {
+        announce(source, "10.0.0.0/24").await;
+    }
+    poll_until(
+        || async {
+            let routes = rs.client.list_routes(ListRoutesRequest::default()).await;
+            routes.is_ok_and(|routes| routes.iter().any(|route| route.paths.len() == 2))
+        },
+        "both sources' paths in the route server's RIB",
+    )
+    .await;
+    announce(&sources[0], "10.9.1.0/24").await;
+    assert!(copies_until(&mut client, target, "10.9.1.0/24").await >= 1);
+
+    cache.send_notify().await;
+    cache.read_serial_query().await;
+    cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65001)]).await;
+    poll_until(
+        || async {
+            let routes = rs.client.list_routes(ListRoutesRequest::default()).await;
+            routes.is_ok_and(|routes| {
+                routes
+                    .iter()
+                    .flat_map(|route| &route.paths)
+                    .any(|path| path.rpki_validation == RpkiValidation::RpkiValid as i32)
+            })
+        },
+        "VRP applied",
+    )
+    .await;
+    announce(&sources[0], "10.9.2.0/24").await;
+    assert_eq!(copies_until(&mut client, target, "10.9.2.0/24").await, 1);
+}
