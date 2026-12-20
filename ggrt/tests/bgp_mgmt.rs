@@ -1473,6 +1473,61 @@ async fn test_rpki_add_ssh_missing_fields() {
     assert!(result.is_err());
 }
 
+/// gRPC: AddRpkiCache refuses intervals outside the RFC 8210 Section 6
+/// ranges, and the caches already running keep running.
+#[tokio::test]
+async fn test_rpki_add_interval_out_of_range() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    server
+        .client
+        .add_rpki_cache(AddRpkiCacheRequest {
+            addr: "10.0.0.2:323".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let cases = [
+        AddRpkiCacheRequest {
+            refresh_interval: Some(u64::MAX),
+            ..Default::default()
+        },
+        AddRpkiCacheRequest {
+            refresh_interval: Some(0),
+            ..Default::default()
+        },
+        AddRpkiCacheRequest {
+            retry_interval: Some(7201),
+            ..Default::default()
+        },
+        AddRpkiCacheRequest {
+            expire_interval: Some(0),
+            ..Default::default()
+        },
+        AddRpkiCacheRequest {
+            expire_interval: Some(u64::MAX),
+            ..Default::default()
+        },
+    ];
+    for request in cases {
+        let request = AddRpkiCacheRequest {
+            addr: "10.0.0.3:323".to_string(),
+            ..request
+        };
+        let err = server
+            .client
+            .add_rpki_cache(request.clone())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("RFC 8210"), "{request:?}: {err}");
+    }
+
+    let resp = server.client.list_rpki_caches().await.unwrap();
+    assert_eq!(resp.caches.len(), 1);
+    assert_eq!(resp.caches[0].addr, "10.0.0.2:323");
+    assert!(resp.caches[0].session_active);
+}
+
 fn make_ls_node_nlri(as_number: u32, router_id: &[u8]) -> LsNlri {
     LsNlri {
         nlri_type: LsNlriType::LsNode as i32,

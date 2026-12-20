@@ -34,6 +34,7 @@ use std::fmt;
 use std::fs;
 use std::iter;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -309,6 +310,45 @@ const MAX_GR_RESTART_TIME: u16 = 4095;
 
 /// Largest Long-lived Stale Time, 24 bits (RFC 9494).
 const MAX_LLGR_STALE_TIME: u32 = 0xFFFFFF;
+
+/// Largest idle hold time and MinRouteAdvertisementInterval, in seconds:
+/// the largest Hold Time an OPEN can carry (RFC 4271 Section 4.2).
+const MAX_PEER_TIMER_SECS: u64 = 65535;
+
+/// Allowed RTR Refresh, Retry and Expire Intervals, in seconds (RFC 8210
+/// Section 6), with an Expire Interval down to 1 second.
+const RTR_REFRESH_INTERVAL: RangeInclusive<u64> = 1..=86400;
+const RTR_RETRY_INTERVAL: RangeInclusive<u64> = 1..=7200;
+const RTR_EXPIRE_INTERVAL: RangeInclusive<u64> = 1..=172800;
+
+/// Fail when a peer timer is set above `MAX_PEER_TIMER_SECS`.
+fn validate_peer_timer(name: &str, secs: Option<u64>) -> Result<(), String> {
+    match secs {
+        Some(secs) if secs > MAX_PEER_TIMER_SECS => Err(format!(
+            "{} {} exceeds maximum ({})",
+            name, secs, MAX_PEER_TIMER_SECS
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Fail when an RTR interval is set outside `range`.
+fn validate_rtr_interval(
+    name: &str,
+    secs: Option<u64>,
+    range: RangeInclusive<u64>,
+) -> Result<(), String> {
+    match secs {
+        Some(secs) if !range.contains(&secs) => Err(format!(
+            "{} {} is outside {}..{} (RFC 8210 Section 6)",
+            name,
+            secs,
+            range.start(),
+            range.end()
+        )),
+        _ => Ok(()),
+    }
+}
 
 /// Fail when an LLGR stale time doesn't fit in 24 bits.
 fn validate_llgr_stale_time(llgr: &LlgrConfig) -> Result<(), String> {
@@ -742,6 +782,11 @@ impl PeerConfig {
                 self.graceful_restart.restart_time, MAX_GR_RESTART_TIME
             ));
         }
+        validate_peer_timer("idle-hold-time-secs", self.idle_hold_time_secs)?;
+        validate_peer_timer(
+            "min-route-advertisement-interval-secs",
+            self.min_route_advertisement_interval_secs,
+        )?;
         if let Some(llgr) = &self.llgr {
             validate_llgr_stale_time(llgr)?;
             if llgr.enabled && !self.graceful_restart.enabled {
@@ -879,6 +924,19 @@ pub struct RpkiCacheConfig {
     /// Override cache-provided expire interval (seconds).
     #[serde(default)]
     pub expire_interval: Option<u64>,
+}
+
+impl RpkiCacheConfig {
+    /// Fail when an interval override is outside its RFC 8210 range.
+    fn validate_intervals(&self) -> Result<(), String> {
+        validate_rtr_interval(
+            "refresh-interval",
+            self.refresh_interval,
+            RTR_REFRESH_INTERVAL,
+        )?;
+        validate_rtr_interval("retry-interval", self.retry_interval, RTR_RETRY_INTERVAL)?;
+        validate_rtr_interval("expire-interval", self.expire_interval, RTR_EXPIRE_INTERVAL)
+    }
 }
 
 /// Container for all defined sets used in policy matching (YAML representation)
@@ -1521,6 +1579,9 @@ impl BgpConfig {
                 .addr
                 .parse::<SocketAddr>()
                 .map_err(|e| format!("invalid RPKI cache address '{}': {}", cache.addr, e))?;
+            cache
+                .validate_intervals()
+                .map_err(|e| format!("rpki-cache {}: {}", cache.addr, e))?;
         }
         if let Some(prometheus) = self
             .telemetry
@@ -4129,6 +4190,102 @@ service bgp {
                     ..base()
                 },
                 Some("invalid RPKI cache address 'nope'"),
+            ),
+            (
+                "RPKI refresh interval 0",
+                BgpConfig {
+                    rpki_caches: vec![RpkiCacheConfig {
+                        addr: "192.0.2.2:323".to_string(),
+                        refresh_interval: Some(0),
+                        ..Default::default()
+                    }],
+                    ..base()
+                },
+                Some("rpki-cache 192.0.2.2:323: refresh-interval 0 is outside 1..86400"),
+            ),
+            (
+                "RPKI retry interval too large",
+                BgpConfig {
+                    rpki_caches: vec![RpkiCacheConfig {
+                        addr: "192.0.2.2:323".to_string(),
+                        retry_interval: Some(7201),
+                        ..Default::default()
+                    }],
+                    ..base()
+                },
+                Some("retry-interval 7201 is outside 1..7200"),
+            ),
+            (
+                "RPKI expire interval 0",
+                BgpConfig {
+                    rpki_caches: vec![RpkiCacheConfig {
+                        addr: "192.0.2.2:323".to_string(),
+                        expire_interval: Some(0),
+                        ..Default::default()
+                    }],
+                    ..base()
+                },
+                Some("expire-interval 0 is outside 1..172800"),
+            ),
+            (
+                "RPKI intervals at the edges",
+                BgpConfig {
+                    rpki_caches: vec![
+                        RpkiCacheConfig {
+                            addr: "192.0.2.2:323".to_string(),
+                            refresh_interval: Some(86400),
+                            retry_interval: Some(1),
+                            expire_interval: Some(172800),
+                            ..Default::default()
+                        },
+                        RpkiCacheConfig {
+                            addr: "192.0.2.3:323".to_string(),
+                            refresh_interval: Some(1),
+                            retry_interval: Some(7200),
+                            expire_interval: Some(1),
+                            ..Default::default()
+                        },
+                    ],
+                    ..base()
+                },
+                None,
+            ),
+            (
+                "idle hold time too large",
+                BgpConfig {
+                    peers: vec![PeerConfig {
+                        addr: Some(Ipv4Addr::new(192, 0, 2, 1).into()),
+                        idle_hold_time_secs: Some(u64::MAX),
+                        ..Default::default()
+                    }],
+                    ..base()
+                },
+                Some("idle-hold-time-secs 18446744073709551615 exceeds maximum (65535)"),
+            ),
+            (
+                "MRAI too large",
+                BgpConfig {
+                    peers: vec![PeerConfig {
+                        addr: Some(Ipv4Addr::new(192, 0, 2, 1).into()),
+                        min_route_advertisement_interval_secs: Some(65536),
+                        ..Default::default()
+                    }],
+                    ..base()
+                },
+                Some("min-route-advertisement-interval-secs 65536 exceeds maximum"),
+            ),
+            (
+                "peer timers at the maximum",
+                BgpConfig {
+                    peers: vec![PeerConfig {
+                        addr: Some(Ipv4Addr::new(192, 0, 2, 1).into()),
+                        idle_hold_time_secs: Some(65535),
+                        min_route_advertisement_interval_secs: Some(65535),
+                        ..Default::default()
+                    }],
+                    ..base()
+                },
+                None,
             ),
             (
                 "bad prometheus address",
