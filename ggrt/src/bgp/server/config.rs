@@ -1309,14 +1309,17 @@ mod tests {
             assert!(OriginateLsRoute::from_route(nlri, attrs).is_err());
         }
 
-        // A known TLV with a bad length doesn't make a valid attribute.
-        let bad = OriginateLsRoute {
-            attribute: Some(vec![LsAttrItem::Tlv(LsTlvEntry {
-                tlv_type: LsAttrTlvType::IgpMetric as u16,
-                value: vec![0; 4],
-            })]),
+        // A known TLV with an unexpected length is sent as given, raw.
+        let odd = LsTlvEntry {
+            tlv_type: LsAttrTlvType::IgpMetric as u16,
+            value: vec![0; 4],
+        };
+        let entry = OriginateLsRoute {
+            attribute: Some(vec![LsAttrItem::Tlv(odd.clone())]),
             ..config.originate_ls[1].clone()
         };
-        assert!(bad.to_route(0).is_err());
+        let attrs = entry.to_route(0).unwrap().1;
+        let entry = OriginateLsRoute::from_route(&link_nlri, &attrs).unwrap();
+        assert_eq!(entry.attribute, Some(vec![LsAttrItem::Tlv(odd)]));
     }
 }
