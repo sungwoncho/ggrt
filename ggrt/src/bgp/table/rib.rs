@@ -607,9 +607,11 @@ impl<A: PathIdAllocator> Rib<A> {
             }
         }
 
+        // A refused key is unchanged unless an earlier withdraw in the batch
+        // removed its path (RFC 4271 Section 9.1.3).
         let changed: Vec<RouteKey> = affected
             .into_iter()
-            .filter(|key| !rejected.contains(key))
+            .filter(|key| !rejected.contains(key) || old_best.contains_key(key))
             .collect();
         let loc_rib = self.loc();
         let best_changed = changed
