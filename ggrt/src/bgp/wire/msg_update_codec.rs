@@ -15,6 +15,7 @@
 use super::bgpls_attr::parse_ls_attr;
 use super::bgpls_nlri::{parse_ls_nlri_list, write_ls_nlri_list, RD_LEN};
 use super::byte_reader::{exact, ByteReader, Truncated, WrongLength};
+use super::evpn_nlri::{parse_evpn_nlri_list, write_evpn_nlri_list, EvpnNlri};
 use super::msg::MessageFormat;
 use super::msg_notification::{BgpError, UpdateMessageError};
 use super::msg_update_types::{
@@ -230,7 +231,7 @@ fn validate_mp_next_hop_len(
         (Afi::LinkState, Safi::LinkStateVpn) => {
             next_hop_len == RD_LEN + 4 || next_hop_len == RD_LEN + 16
         }
-        (Afi::LinkState, Safi::LinkState) => {
+        (Afi::LinkState, Safi::LinkState) | (Afi::L2vpn, Safi::Evpn) => {
             next_hop_len == 4 || next_hop_len == 16 || next_hop_len == 32
         }
         _ => false,
@@ -248,6 +249,10 @@ fn parse_mp_next_hop(next_hop: &[u8], afi: Afi) -> Result<NextHopAddr, ParserErr
         // the negotiated capability.
         Afi::Ipv4 if next_hop.len() != 4 => parse_ipv6_next_hop(next_hop),
         Afi::Ipv4 => exact::<4>(next_hop)
+            .map(|octets| NextHopAddr::Ipv4(octets.into()))
+            .map_err(|_| invalid_next_hop()),
+        Afi::Ipv6 | Afi::L2vpn if next_hop.len() != 4 => parse_ipv6_next_hop(next_hop),
+        Afi::L2vpn => exact::<4>(next_hop)
             .map(|octets| NextHopAddr::Ipv4(octets.into()))
             .map_err(|_| invalid_next_hop()),
         Afi::Ipv6 => parse_ipv6_next_hop(next_hop),
@@ -635,10 +640,11 @@ pub(super) fn read_attr_mp_reach_nlri(
     let next_hop = parse_mp_next_hop(next_hop, afi)?;
     let nlri_bytes = reader.rest();
 
-    let (nlri, ls_nlri) = match afi {
-        Afi::Ipv4 => (parse_nlri_list(nlri_bytes, add_path)?, vec![]),
-        Afi::Ipv6 => (parse_nlri_v6_list(nlri_bytes, add_path)?, vec![]),
-        Afi::LinkState => (vec![], parse_ls_nlri_list(nlri_bytes, safi)?),
+    let (nlri, ls_nlri, evpn_nlri) = match afi {
+        Afi::Ipv4 => (parse_nlri_list(nlri_bytes, add_path)?, vec![], vec![]),
+        Afi::Ipv6 => (parse_nlri_v6_list(nlri_bytes, add_path)?, vec![], vec![]),
+        Afi::L2vpn => (vec![], vec![], read_evpn_nlri(nlri_bytes)?),
+        Afi::LinkState => (vec![], parse_ls_nlri_list(nlri_bytes, safi)?, vec![]),
     };
 
     Ok(MpReachNlri {
@@ -647,6 +653,7 @@ pub(super) fn read_attr_mp_reach_nlri(
         next_hop,
         nlri,
         ls_nlri,
+        evpn_nlri,
     })
 }
 
@@ -666,10 +673,11 @@ pub(super) fn read_attr_mp_unreach_nlri(
     let add_path = format.add_path.contains(&AfiSafi::new(afi, safi));
 
     let nlri_bytes = reader.rest();
-    let (withdrawn_routes, ls_withdrawn) = match afi {
-        Afi::Ipv4 => (parse_nlri_list(nlri_bytes, add_path)?, vec![]),
-        Afi::Ipv6 => (parse_nlri_v6_list(nlri_bytes, add_path)?, vec![]),
-        Afi::LinkState => (vec![], parse_ls_nlri_list(nlri_bytes, safi)?),
+    let (withdrawn_routes, ls_withdrawn, evpn_withdrawn) = match afi {
+        Afi::Ipv4 => (parse_nlri_list(nlri_bytes, add_path)?, vec![], vec![]),
+        Afi::Ipv6 => (parse_nlri_v6_list(nlri_bytes, add_path)?, vec![], vec![]),
+        Afi::L2vpn => (vec![], vec![], read_evpn_nlri(nlri_bytes)?),
+        Afi::LinkState => (vec![], parse_ls_nlri_list(nlri_bytes, safi)?, vec![]),
     };
 
     Ok(MpUnreachNlri {
@@ -677,6 +685,16 @@ pub(super) fn read_attr_mp_unreach_nlri(
         safi,
         withdrawn_routes,
         ls_withdrawn,
+        evpn_withdrawn,
+    })
+}
+
+/// EVPN NLRI of MP_REACH_NLRI or MP_UNREACH_NLRI. An error makes the
+/// attribute malformed (RFC 7606 Section 5.3).
+fn read_evpn_nlri(bytes: &[u8]) -> Result<Vec<EvpnNlri>, ParserError> {
+    parse_evpn_nlri_list(bytes).map_err(|err| {
+        warn!(error = %err, "malformed EVPN NLRI");
+        optional_attribute_error(&[])
     })
 }
 
@@ -727,11 +745,11 @@ pub(super) fn write_attr_mp_reach_nlri(mp_reach: &MpReachNlri) -> Vec<u8> {
     // Reserved (1 byte)
     bytes.push(0);
 
-    // NLRI - IP prefixes or BGP-LS NLRIs
-    if mp_reach.afi == Afi::LinkState {
-        bytes.extend_from_slice(&write_ls_nlri_list(&mp_reach.ls_nlri));
-    } else {
-        bytes.extend_from_slice(&write_nlri_list(&mp_reach.nlri));
+    // NLRI
+    match mp_reach.afi {
+        Afi::LinkState => bytes.extend_from_slice(&write_ls_nlri_list(&mp_reach.ls_nlri)),
+        Afi::L2vpn => bytes.extend_from_slice(&write_evpn_nlri_list(&mp_reach.evpn_nlri)),
+        Afi::Ipv4 | Afi::Ipv6 => bytes.extend_from_slice(&write_nlri_list(&mp_reach.nlri)),
     }
 
     bytes
@@ -746,10 +764,12 @@ pub(super) fn write_attr_mp_unreach_nlri(mp_unreach: &MpUnreachNlri) -> Vec<u8> 
     // SAFI (1 byte)
     bytes.push(mp_unreach.safi as u8);
 
-    if mp_unreach.afi == Afi::LinkState {
-        bytes.extend_from_slice(&write_ls_nlri_list(&mp_unreach.ls_withdrawn));
-    } else {
-        bytes.extend_from_slice(&write_nlri_list(&mp_unreach.withdrawn_routes));
+    match mp_unreach.afi {
+        Afi::LinkState => bytes.extend_from_slice(&write_ls_nlri_list(&mp_unreach.ls_withdrawn)),
+        Afi::L2vpn => bytes.extend_from_slice(&write_evpn_nlri_list(&mp_unreach.evpn_withdrawn)),
+        Afi::Ipv4 | Afi::Ipv6 => {
+            bytes.extend_from_slice(&write_nlri_list(&mp_unreach.withdrawn_routes))
+        }
     }
 
     bytes
@@ -1408,10 +1428,12 @@ mod tests {
     use crate::bgp::wire::bgpls_nlri::{
         build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
     };
+    use crate::bgp::wire::evpn_nlri::EvpnRoute;
     use crate::bgp::wire::msg::AfiSafiMask;
     use crate::bgp::wire::msg_notification::{BgpError, UpdateMessageError};
     use crate::bgp::wire::msg_update_types::AttrType;
     use crate::bgp::wire::msg_update_types::PathId;
+    use crate::bgp::wire::route_distinguisher::RouteDistinguisher;
     use crate::bgp::wire::{
         nlri_v4, ADDPATH_FORMAT, DEFAULT_FORMAT, PATH_ATTR_COMMUNITIES_TWO,
         PATH_ATTR_EXTENDED_COMMUNITIES_TWO,
@@ -2285,6 +2307,7 @@ mod tests {
                 nlri_v4(172, 16, 0, 0, 16, Some(PathId::from(2))),
             ],
             ls_nlri: vec![],
+            evpn_nlri: vec![],
         };
 
         let bytes = write_attr_mp_reach_nlri(&mp_reach);
@@ -2312,6 +2335,7 @@ mod tests {
                 path_id: None,
             }],
             ls_nlri: vec![],
+            evpn_nlri: vec![],
         };
 
         let bytes = write_attr_mp_reach_nlri(&mp_reach);
@@ -2364,6 +2388,7 @@ mod tests {
             next_hop,
             nlri: vec![nlri_v4(10, 0, 0, 0, 8, None)],
             ls_nlri: vec![],
+            evpn_nlri: vec![],
         };
         let ipv4_unicast = |next_hop| MpReachNlri {
             safi: Safi::Unicast,
@@ -2421,21 +2446,60 @@ mod tests {
 
     #[test]
     fn test_mp_reach_bad_next_hop_len() {
-        // (name, AFI, next hop length)
-        let cases: [(&str, u16, u8); 4] = [
-            ("ipv4 empty", 1, 0),
-            ("ipv4 short", 1, 3),
-            ("ipv6 empty", 2, 0),
-            ("ipv6 ipv4-sized", 2, 4),
+        // (name, AFI, SAFI, next hop length)
+        let cases: [(&str, u16, u8, u8); 6] = [
+            ("ipv4 empty", 1, 1, 0),
+            ("ipv4 short", 1, 1, 3),
+            ("ipv6 empty", 2, 1, 0),
+            ("ipv6 ipv4-sized", 2, 1, 4),
+            ("evpn empty", 25, 70, 0),
+            ("evpn short", 25, 70, 3),
         ];
-        for (name, afi, next_hop_len) in cases {
+        for (name, afi, safi, next_hop_len) in cases {
             let mut bytes = afi.to_be_bytes().to_vec();
-            bytes.extend([1, next_hop_len]); // SAFI unicast, next hop length
+            bytes.extend([safi, next_hop_len]);
             bytes.extend(vec![0; usize::from(next_hop_len)]);
             bytes.push(0); // Reserved
             let err = read_attr_mp_reach_nlri(&bytes, DEFAULT_FORMAT).unwrap_err();
             assert_eq!(err, attribute_length_error(), "{name}");
         }
+    }
+
+    #[test]
+    fn test_mp_reach_evpn() {
+        let route = EvpnNlri {
+            rd: RouteDistinguisher([0, 0, 0xfd, 0xe9, 0, 0, 0, 1]),
+            route: EvpnRoute::InclusiveMulticast {
+                ethernet_tag: 0,
+                originator: "192.0.2.1".parse().unwrap(),
+            },
+        };
+        let next_hops = [
+            NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
+            NextHopAddr::Ipv6("2001:db8::1".parse().unwrap()),
+        ];
+        for next_hop in next_hops {
+            let mp_reach = MpReachNlri {
+                afi: Afi::L2vpn,
+                safi: Safi::Evpn,
+                next_hop,
+                nlri: vec![],
+                ls_nlri: vec![],
+                evpn_nlri: vec![route.clone()],
+            };
+            let bytes = write_attr_mp_reach_nlri(&mp_reach);
+            assert_eq!(
+                read_attr_mp_reach_nlri(&bytes, DEFAULT_FORMAT).unwrap(),
+                mp_reach
+            );
+        }
+
+        // A type 3 route one octet short is malformed (RFC 7606 Section 5.3).
+        let short_route = [&[3, 16][..], &[0; 16]].concat();
+        let reach = [&[0, 25, 70, 4, 192, 0, 2, 1, 0][..], &short_route].concat();
+        let unreach = [&[0, 25, 70][..], &short_route].concat();
+        assert!(read_attr_mp_reach_nlri(&reach, DEFAULT_FORMAT).is_err());
+        assert!(read_attr_mp_unreach_nlri(&unreach, DEFAULT_FORMAT).is_err());
     }
 
     #[test]
@@ -2461,6 +2525,8 @@ mod tests {
             (Afi::Ipv6, v6_ll("::", "2001:db8::2"), false),
             (Afi::Ipv6, v6_ll("ff02::5", "fe80::1"), false),
             (Afi::LinkState, v4("0.0.0.0"), true),
+            (Afi::L2vpn, v4("10.0.0.1"), true),
+            (Afi::L2vpn, v4("0.0.0.0"), false),
         ];
         for (afi, next_hop, valid) in cases {
             let mp_reach = MpReachNlri {
@@ -2469,6 +2535,7 @@ mod tests {
                 next_hop,
                 nlri: vec![],
                 ls_nlri: vec![],
+                evpn_nlri: vec![],
             };
             assert_eq!(valid_mp_next_hop(&mp_reach), valid, "{afi:?} {next_hop:?}");
         }
@@ -2496,6 +2563,7 @@ mod tests {
             next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
             nlri: vec![],
             ls_nlri: ls_entries,
+            evpn_nlri: vec![],
         };
 
         let reach_bytes = write_attr_mp_reach_nlri(&mp_reach);
@@ -2534,6 +2602,7 @@ mod tests {
             safi: Safi::LinkState,
             withdrawn_routes: vec![],
             ls_withdrawn: ls_entries,
+            evpn_withdrawn: vec![],
         };
 
         let unreach_bytes = write_attr_mp_unreach_nlri(&mp_unreach);

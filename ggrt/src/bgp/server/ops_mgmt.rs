@@ -672,6 +672,11 @@ impl BgpServer {
                     let (nlri, _) = entry.to_route(identifier).map_err(Error::InvalidArgument)?;
                     ls_entries.push((nlri, entry));
                 }
+                RouteKey::Evpn(_) => {
+                    return Err(Error::InvalidArgument(
+                        "EVPN routes can't be originated".to_string(),
+                    ));
+                }
             }
         }
         save_originates(self, ip_entries, ls_entries).await

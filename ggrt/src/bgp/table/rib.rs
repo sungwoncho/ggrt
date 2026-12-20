@@ -238,6 +238,7 @@ impl PeerKeys {
             ipv4_unicast: self.ipv4_unicast.len(),
             ipv6_unicast: self.ipv6_unicast.len(),
             link_state: self.link_state.len(),
+            l2vpn_evpn: self.l2vpn_evpn.len(),
         }
     }
 }

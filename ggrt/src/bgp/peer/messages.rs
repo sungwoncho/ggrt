@@ -813,6 +813,7 @@ mod tests {
             cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
+            evpn: None,
             partial_attrs: ThinVec::new(),
         })
     }
@@ -916,11 +917,13 @@ mod tests {
             let config = PeerConfig {
                 add_path_send: send,
                 add_path_receive: receive,
+                // BGP-LS and EVPN get no ADD-PATH
                 afi_safis: vec![
                     AfiSafiConfig::new(Afi::Ipv4, Safi::Unicast),
                     AfiSafiConfig::new(Afi::Ipv6, Safi::Unicast),
                     AfiSafiConfig::new(Afi::LinkState, Safi::LinkState),
                     AfiSafiConfig::new(Afi::LinkState, Safi::LinkStateVpn),
+                    AfiSafiConfig::new(Afi::L2vpn, Safi::Evpn),
                 ],
                 ..PeerConfig::default()
             };
@@ -1218,12 +1221,16 @@ mod tests {
                 AfiSafiConfig::new(Afi::Ipv4, Safi::Unicast),
                 AfiSafiConfig::new(Afi::Ipv6, Safi::Unicast),
                 AfiSafiConfig::new(Afi::LinkState, Safi::LinkState),
+                AfiSafiConfig::new(Afi::L2vpn, Safi::Evpn),
             ],
             ..PeerConfig::default()
         };
         let open_msg = open_message(65001, &config, &None);
         let caps = extract_capabilities(&open_msg);
-        assert_eq!(caps.multiprotocol.len(), 3);
+        assert_eq!(caps.multiprotocol.len(), 4);
+        assert!(caps
+            .multiprotocol
+            .contains(&AfiSafi::new(Afi::L2vpn, Safi::Evpn)));
         assert!(caps.multiprotocol.contains(&ipv4_unicast));
         assert!(caps.multiprotocol.contains(&ipv6_unicast));
         assert!(caps.multiprotocol.contains(&ls));

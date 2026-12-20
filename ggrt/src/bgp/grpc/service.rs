@@ -138,6 +138,7 @@ fn route_to_proto(route: Route) -> ProtoRoute {
         RouteKey::LinkState(nlri) => Some(proto::route::Key::LsNlri(Box::new(
             proto_ls::ls_nlri_to_proto(nlri),
         ))),
+        RouteKey::Evpn(_) => None,
     };
 
     let proto_paths: Vec<ProtoPath> = route
@@ -652,6 +653,7 @@ fn ip_route_from_proto(ip: proto::AddIpRouteRequest) -> Result<(RouteKey, PathAt
         cluster_list: cluster_list.into(),
         ls_attr: None,
         tunnel_encap: None,
+        evpn: None,
         partial_attrs: ThinVec::new(),
     };
     Ok((RouteKey::Prefix(prefix), attrs))
@@ -690,6 +692,7 @@ fn ls_route_from_proto(ls: proto::AddLsRouteRequest) -> Result<(RouteKey, PathAt
         cluster_list: ThinVec::new(),
         ls_attr: ls_attr.map(Box::new),
         tunnel_encap: None,
+        evpn: None,
         partial_attrs: ThinVec::new(),
     };
     Ok((RouteKey::LinkState(Box::new(nlri)), attrs))
@@ -699,6 +702,7 @@ fn ls_description(key: &RouteKey) -> String {
     match key {
         RouteKey::LinkState(nlri) => format!("LS {:?}", nlri.nlri_type),
         RouteKey::Prefix(prefix) => prefix.to_string(),
+        RouteKey::Evpn(nlri) => nlri.to_string(),
     }
 }
 

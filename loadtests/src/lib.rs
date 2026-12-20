@@ -189,6 +189,7 @@ pub fn create_update_message(
         cluster_list: ThinVec::new(),
         ls_attr: None,
         tunnel_encap: None,
+        evpn: None,
         partial_attrs: ThinVec::new(),
     });
 
@@ -327,6 +328,7 @@ pub fn proto_path_to_rib_path(proto_path: &ggrt::bgp::grpc::proto::Path) -> Resu
         cluster_list: ThinVec::new(),
         ls_attr: None,
         tunnel_encap: None,
+        evpn: None,
         partial_attrs: ThinVec::new(),
     }))
 }

@@ -14,6 +14,7 @@
 
 use super::bgpls_attr::LsAttr;
 use super::bgpls_nlri::LsNlri;
+use super::evpn_nlri::EvpnNlri;
 use super::msg_notification::{BgpError, UpdateMessageError};
 use super::multiprotocol::{Afi, Safi};
 use super::tunnel_encap::TunnelEncap;
@@ -215,6 +216,7 @@ pub struct MpReachNlri {
     pub next_hop: NextHopAddr,
     pub nlri: Vec<Nlri>,
     pub ls_nlri: Vec<LsNlri>,
+    pub evpn_nlri: Vec<EvpnNlri>,
 }
 
 #[derive(Debug, PartialEq, Clone, Eq, Hash)]
@@ -223,6 +225,7 @@ pub struct MpUnreachNlri {
     pub safi: Safi,
     pub withdrawn_routes: Vec<Nlri>,
     pub ls_withdrawn: Vec<LsNlri>,
+    pub evpn_withdrawn: Vec<EvpnNlri>,
 }
 
 #[derive(Debug, PartialEq, Clone, Eq, Hash)]

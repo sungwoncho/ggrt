@@ -423,6 +423,7 @@ pub(crate) async fn remove_originate(
             RouteKey::LinkState(nlri) => {
                 ls_stmt_key(stmt, identifier).as_ref() == Some(nlri.as_ref())
             }
+            RouteKey::Evpn(_) => false,
         });
     };
     change_config(server, edit).await?;

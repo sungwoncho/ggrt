@@ -618,7 +618,7 @@ impl Condition {
         match self {
             Condition::Prefix(p) => match route_key {
                 RouteKey::Prefix(prefix) => prefix == p,
-                RouteKey::LinkState(_) => false,
+                RouteKey::LinkState(_) | RouteKey::Evpn(_) => false,
             },
             Condition::PrefixSet(set, match_opt) => match route_key {
                 RouteKey::Prefix(prefix) => match match_opt {
@@ -626,7 +626,7 @@ impl Condition {
                     MatchOptionConfig::All => set.prefixes.iter().all(|pm| pm.contains(prefix)),
                     MatchOptionConfig::Invert => !set.prefixes.iter().any(|pm| pm.contains(prefix)),
                 },
-                RouteKey::LinkState(_) => false,
+                RouteKey::LinkState(_) | RouteKey::Evpn(_) => false,
             },
             Condition::Neighbor(neighbor) => path
                 .source()

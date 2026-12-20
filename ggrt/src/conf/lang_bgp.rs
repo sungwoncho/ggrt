@@ -4339,7 +4339,7 @@ impl ValueKind {
             ValueKind::PeerAddr => token.parse::<PeerAddr>().is_ok(),
             ValueKind::AddrPort => token.parse::<std::net::SocketAddr>().is_ok(),
             ValueKind::Prefix => token.contains('/'),
-            ValueKind::Afi => matches!(token, "ipv4" | "ipv6" | "ls"),
+            ValueKind::Afi => matches!(token, "ipv4" | "ipv6" | "l2vpn" | "ls"),
             ValueKind::Safi => matches!(token, "unicast" | "multicast"),
             ValueKind::LogLevel
             | ValueKind::String
