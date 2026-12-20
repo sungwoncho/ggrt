@@ -461,6 +461,94 @@ async fn test_add_policy_missing_defined_set() {
 }
 
 #[tokio::test]
+async fn test_add_policy_unknown_values() {
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+    server
+        .client
+        .add_defined_set(
+            prefix_set_config("bogons", vec![("10.0.0.0/8", Some("8..32"))]),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let rpki_match = |state: i32| StatementConfig {
+        conditions: Some(ConditionsConfig {
+            rpki_validation: Some(state),
+            ..Default::default()
+        }),
+        actions: Some(ActionsConfig {
+            accept: Some(true),
+            ..Default::default()
+        }),
+    };
+    let rpki_set = |state: i32| StatementConfig {
+        conditions: None,
+        actions: Some(ActionsConfig {
+            set_rpki_state: Some(state),
+            accept: Some(true),
+            ..Default::default()
+        }),
+    };
+
+    // (statement, expected in the error)
+    let test_cases = vec![
+        (
+            statement_with_prefix_set("bogons", "INVERT", true, None),
+            "INVERT",
+        ),
+        (
+            statement_with_prefix_set("bogons", "not", true, None),
+            "not",
+        ),
+        (rpki_match(99), "99"),
+        (rpki_set(99), "99"),
+    ];
+
+    for (statement, expected) in test_cases {
+        let err = server
+            .client
+            .add_policy("bogon-filter".to_string(), vec![statement.clone()])
+            .await
+            .unwrap_err();
+        assert!(
+            err.message().contains(expected),
+            "{statement:?}: {}",
+            err.message()
+        );
+        let policies = server.client.list_policies().await.unwrap();
+        assert!(
+            policies.iter().all(|p| p.name != "bogon-filter"),
+            "{statement:?} was added"
+        );
+    }
+
+    // An empty match option is the proto default: any.
+    server
+        .client
+        .add_policy(
+            "bogon-filter".to_string(),
+            vec![statement_with_prefix_set("bogons", "", true, None)],
+        )
+        .await
+        .unwrap();
+    let policies = server.client.list_policies().await.unwrap();
+    let policy = policies.iter().find(|p| p.name == "bogon-filter").unwrap();
+    assert_eq!(
+        policy.statements,
+        vec![expected_statement_with_prefix_set(
+            "bogons", "any", true, None
+        )]
+    );
+}
+
+#[tokio::test]
 async fn test_list_policies() {
     let server = start_test_server(bgp_config(
         65001,
