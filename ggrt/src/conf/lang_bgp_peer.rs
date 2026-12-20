@@ -567,6 +567,7 @@ pub enum PeerKey {
     TunnelEncapAccept,
     TunnelEncapSend,
     Multihop,
+    TunnelEndpointCheck,
     AdminDown,
     AddPathReceive,
 }
@@ -608,6 +609,10 @@ impl PeerKey {
                 | (PeerKey::TunnelEncapAccept, Setting::TunnelEncapAccept(_))
                 | (PeerKey::TunnelEncapSend, Setting::TunnelEncapSend(_))
                 | (PeerKey::Multihop, Setting::Multihop(_))
+                | (
+                    PeerKey::TunnelEndpointCheck,
+                    Setting::TunnelEndpointCheck(_)
+                )
                 | (PeerKey::AdminDown, Setting::AdminDown(_))
                 | (PeerKey::AddPathReceive, Setting::AddPathReceive(_))
         )
@@ -638,6 +643,7 @@ impl PeerKey {
             PeerKey::TunnelEncapAccept,
             PeerKey::TunnelEncapSend,
             PeerKey::Multihop,
+            PeerKey::TunnelEndpointCheck,
             PeerKey::AdminDown,
             PeerKey::AddPathReceive,
         ]
@@ -668,6 +674,7 @@ impl PeerKey {
             PeerKey::TunnelEncapAccept => "tunnel-encap-accept",
             PeerKey::TunnelEncapSend => "tunnel-encap-send",
             PeerKey::Multihop => "multihop",
+            PeerKey::TunnelEndpointCheck => "tunnel-endpoint-check",
             PeerKey::AdminDown => "admin-down",
             PeerKey::AddPathReceive => "add-path-receive",
         }
@@ -698,6 +705,7 @@ impl PeerKey {
             PeerKey::TunnelEncapAccept => ValueKind::Bool,
             PeerKey::TunnelEncapSend => ValueKind::Bool,
             PeerKey::Multihop => ValueKind::Bool,
+            PeerKey::TunnelEndpointCheck => ValueKind::BoolOrAsns,
             PeerKey::AdminDown => ValueKind::Bool,
             PeerKey::AddPathReceive => ValueKind::Bool,
         }
@@ -728,6 +736,9 @@ impl PeerKey {
             PeerKey::TunnelEncapAccept => "Keep tunnel encapsulation on received routes (RFC 9012)",
             PeerKey::TunnelEncapSend => "Keep tunnel encapsulation on sent routes (RFC 9012)",
             PeerKey::Multihop => "Allow the peer to be several hops away",
+            PeerKey::TunnelEndpointCheck => {
+                "Check tunnel endpoints against the route's origin AS (RFC 9012 Section 3.1.1)"
+            }
             PeerKey::AdminDown => "Administratively disable the peer",
             PeerKey::AddPathReceive => "Accept multiple paths per prefix (RFC 7911)",
         }

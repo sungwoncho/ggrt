@@ -17,7 +17,7 @@ use ggrt::bgp::grpc::proto::tunnel_encap_sub_tlv::SubTlv;
 use ggrt::bgp::grpc::proto::{
     extended_community, route, AddPathSendMode, AdminState, AsPathSegment, AsPathSegmentType,
     BgpState, ExtendedCommunity, LargeCommunity, ListRoutesRequest, LsNlri, LsNlriType,
-    LsProtocolId, Path, RibType, Route, TunnelEncapSubTlv, TunnelEncapTlv,
+    LsProtocolId, Path, RibType, Route, TunnelEncapSubTlv, TunnelEncapTlv, TunnelEndpointCheckMode,
 };
 use ggrt::bgp::grpc::BgpClient;
 use ggrt::bgp::wire::tunnel::TunnelType;
@@ -246,6 +246,19 @@ pub async fn show_peer(client: &BgpClient, peer: &str) -> Result<(), Box<dyn std
                         "filter out"
                     }
                 );
+                if let Some(check) = &config.tunnel_endpoint_check {
+                    match check.mode() {
+                        TunnelEndpointCheckMode::TunnelEndpointCheckOff => {}
+                        TunnelEndpointCheckMode::TunnelEndpointCheckOriginAs => {
+                            println!("  Endpoint Check: origin AS")
+                        }
+                        TunnelEndpointCheckMode::TunnelEndpointCheckPermittedAs => {
+                            let asns: Vec<String> =
+                                check.permitted_asns.iter().map(u32::to_string).collect();
+                            println!("  Endpoint Check: AS {}", asns.join(","))
+                        }
+                    }
+                }
                 if !config.afi_safis.is_empty() {
                     let families: Vec<String> = config
                         .afi_safis

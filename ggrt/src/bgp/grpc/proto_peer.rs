@@ -23,6 +23,7 @@ use crate::bgp::server::{AdminState, GetPeersResponse};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
     AddPathSend, AfiSafiConfig, Asn, LlgrConfig, MaxPrefixAction, MaxPrefixSetting, PeerConfig,
+    TunnelEndpointCheck,
 };
 use crate::conf::bgp::{RestartTime, StaleTime};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -130,9 +131,63 @@ pub(super) fn proto_to_peer_config(
             .unwrap_or(defaults.tunnel_encap_accept),
         tunnel_encap_send: cfg.tunnel_encap_send.unwrap_or(defaults.tunnel_encap_send),
         multihop: cfg.multihop.or(defaults.multihop),
+        tunnel_endpoint_check: match cfg.tunnel_endpoint_check {
+            Some(check) => proto_to_tunnel_endpoint_check(check)?,
+            None => defaults.tunnel_endpoint_check,
+        },
         afi_safis: proto_to_afi_safis(&cfg.afi_safis)?,
         admin_down: defaults.admin_down,
     })
+}
+
+fn proto_to_tunnel_endpoint_check(
+    proto: proto::TunnelEndpointCheck,
+) -> Result<TunnelEndpointCheck, String> {
+    let mode = proto::TunnelEndpointCheckMode::try_from(proto.mode)
+        .map_err(|_| format!("tunnel_endpoint_check: unknown mode {}", proto.mode))?;
+    let permitted = proto
+        .permitted_asns
+        .into_iter()
+        .map(Asn::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
+    match (mode, permitted.is_empty()) {
+        (proto::TunnelEndpointCheckMode::TunnelEndpointCheckOff, true) => {
+            Ok(TunnelEndpointCheck::Off)
+        }
+        (proto::TunnelEndpointCheckMode::TunnelEndpointCheckOriginAs, true) => {
+            Ok(TunnelEndpointCheck::OriginAs)
+        }
+        (proto::TunnelEndpointCheckMode::TunnelEndpointCheckPermittedAs, false) => {
+            Ok(TunnelEndpointCheck::PermittedAs(permitted))
+        }
+        (proto::TunnelEndpointCheckMode::TunnelEndpointCheckPermittedAs, true) => {
+            Err("tunnel_endpoint_check: permitted_asns is empty".to_string())
+        }
+        (_, false) => {
+            Err("tunnel_endpoint_check: permitted_asns needs the permitted AS mode".to_string())
+        }
+    }
+}
+
+fn tunnel_endpoint_check_to_proto(check: &TunnelEndpointCheck) -> proto::TunnelEndpointCheck {
+    let (mode, permitted) = match check {
+        TunnelEndpointCheck::Off => (
+            proto::TunnelEndpointCheckMode::TunnelEndpointCheckOff,
+            &[][..],
+        ),
+        TunnelEndpointCheck::OriginAs => (
+            proto::TunnelEndpointCheckMode::TunnelEndpointCheckOriginAs,
+            &[][..],
+        ),
+        TunnelEndpointCheck::PermittedAs(permitted) => (
+            proto::TunnelEndpointCheckMode::TunnelEndpointCheckPermittedAs,
+            permitted.as_slice(),
+        ),
+    };
+    proto::TunnelEndpointCheck {
+        mode: mode as i32,
+        permitted_asns: permitted.iter().map(|asn| asn.get()).collect(),
+    }
 }
 
 fn proto_to_llgr_config(proto: Option<proto::LlgrConfig>) -> Result<Option<LlgrConfig>, String> {
@@ -268,6 +323,9 @@ pub(super) fn peer_config_to_proto(config: &PeerConfig) -> ProtoSessionConfig {
         tunnel_encap_accept: Some(config.tunnel_encap_accept),
         tunnel_encap_send: Some(config.tunnel_encap_send),
         multihop: config.multihop,
+        tunnel_endpoint_check: Some(tunnel_endpoint_check_to_proto(
+            &config.tunnel_endpoint_check,
+        )),
         interface: config.interface().map(String::from),
         afi_safis: config
             .afi_safis
@@ -351,6 +409,49 @@ mod tests {
             .unwrap();
             assert_eq!(config.multihop, multihop);
             assert_eq!(peer_config_to_proto(&config).multihop, multihop);
+        }
+    }
+
+    #[test]
+    fn test_tunnel_endpoint_check_to_and_from_proto() {
+        let off = proto::TunnelEndpointCheckMode::TunnelEndpointCheckOff as i32;
+        let origin_as = proto::TunnelEndpointCheckMode::TunnelEndpointCheckOriginAs as i32;
+        let permitted_as = proto::TunnelEndpointCheckMode::TunnelEndpointCheckPermittedAs as i32;
+        let asn = |asn| Asn::new(asn).unwrap();
+        // (mode, permitted ASes, want). None: refused.
+        let cases = [
+            (off, vec![], Some(TunnelEndpointCheck::Off)),
+            (off, vec![65001], None),
+            (origin_as, vec![], Some(TunnelEndpointCheck::OriginAs)),
+            (origin_as, vec![65001], None),
+            (
+                permitted_as,
+                vec![65001, 65002],
+                Some(TunnelEndpointCheck::PermittedAs(vec![
+                    asn(65001),
+                    asn(65002),
+                ])),
+            ),
+            (permitted_as, vec![], None),
+            (permitted_as, vec![0], None),
+            (99, vec![], None),
+        ];
+        for (mode, permitted_asns, want) in cases {
+            let check = proto::TunnelEndpointCheck {
+                mode,
+                permitted_asns,
+            };
+            let config = proto_to_peer_config(Some(SessionConfig {
+                tunnel_endpoint_check: Some(check.clone()),
+                ..Default::default()
+            }))
+            .ok();
+            let got = config.as_ref().map(|config| &config.tunnel_endpoint_check);
+            assert_eq!(got, want.as_ref(), "{check:?}");
+            if let Some(config) = config {
+                let sent_back = peer_config_to_proto(&config).tunnel_endpoint_check;
+                assert_eq!(sent_back, Some(check));
+            }
         }
     }
 

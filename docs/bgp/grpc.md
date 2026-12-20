@@ -204,6 +204,7 @@ Every field is optional. Unset fields use the default. The settings are explaine
 | `send_rpki_community` | bool | `send-rpki-community` |
 | `tunnel_encap_accept` | bool | `tunnel-encap-accept` |
 | `tunnel_encap_send` | bool | `tunnel-encap-send` |
+| `tunnel_endpoint_check` | TunnelEndpointCheck | `tunnel-endpoint-check`: `mode` `TUNNEL_ENDPOINT_CHECK_OFF` (`false`), `TUNNEL_ENDPOINT_CHECK_ORIGIN_AS` (`true`) or `TUNNEL_ENDPOINT_CHECK_PERMITTED_AS`, which needs the AS list in `permitted_asns` |
 | `graceful_shutdown` | bool | `graceful-shutdown` |
 | `max_prefix` | MaxPrefixSetting | `max-prefix`: `limit`, and `action` `TERMINATE` or `DISCARD` |
 | `add_path_send` | AddPathSendMode | `add-path-send`: `ADD_PATH_SEND_ALL` or `ADD_PATH_SEND_DISABLED` |

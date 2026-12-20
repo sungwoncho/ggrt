@@ -87,7 +87,7 @@ Total routes: 1
 
 See [krib](../krib/configuration.md#show-routes-and-next-hops) for what the `show krib` commands show.
 
-`show bgp peers <peer>` shows `Tunnel Encap: accept in, send out` (or `filter in`, `filter out`) from the peer's settings.
+`show bgp peers <peer>` shows `Tunnel Encap: accept in, send out` (or `filter in`, `filter out`) from the peer's settings, and `Endpoint Check: origin AS` (or `AS <list>`) when `tunnel-endpoint-check` is on.
 
 ## Configure Mode
 
@@ -149,6 +149,7 @@ peer <name> send-rpki-community <bool>
 peer <name> extended-next-hop <bool>
 peer <name> tunnel-encap-accept <bool>
 peer <name> tunnel-encap-send <bool>
+peer <name> tunnel-endpoint-check <bool|as,...>
 peer <name> admin-down <bool>
 peer <name> add-path-receive <bool>
 peer <name> family <afi> <safi> import policy <policy>
@@ -243,7 +244,7 @@ A commit that changes a peer's settings applies them as follows:
 
 | Setting | Effect on the session |
 |---|---|
-| name, `admin-down`, `graceful-shutdown`, `next-hop-self`, `send-rpki-community`, `tunnel-encap-send`, a family's import or export policy | Applied without a reset |
+| name, `admin-down`, `graceful-shutdown`, `next-hop-self`, `send-rpki-community`, `tunnel-encap-send`, `tunnel-endpoint-check`, a family's import or export policy | Applied without a reset |
 | `tunnel-encap-accept`, `enforce-first-as` | Applied without a reset. ggrt asks the peer for its routes again with a ROUTE-REFRESH, and resets the session only if the peer doesn't support it |
 | Anything else | Session reset |
 

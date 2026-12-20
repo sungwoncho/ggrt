@@ -1021,6 +1021,31 @@ service bgp {
     }
 
     #[test]
+    fn test_tunnel_endpoint_check_parse() {
+        let permitted = |asns: &[u32]| {
+            let asns = asns.iter().map(|asn| Asn::new(*asn).unwrap()).collect();
+            TunnelEndpointCheck::PermittedAs(asns)
+        };
+        let cases = [
+            ("false", Some(TunnelEndpointCheck::Off)),
+            ("true", Some(TunnelEndpointCheck::OriginAs)),
+            ("65001", Some(permitted(&[65001]))),
+            ("65001,4200000000", Some(permitted(&[65001, 4200000000]))),
+            ("", None),
+            ("65001,", None),
+            ("65001,0", None),
+            ("yes", None),
+        ];
+        for (value, want) in cases {
+            let parsed = value.parse::<TunnelEndpointCheck>().ok();
+            assert_eq!(parsed, want, "{value}");
+            if let Some(check) = parsed {
+                assert_eq!(check.to_string(), value);
+            }
+        }
+    }
+
+    #[test]
     fn test_optional_settings_round_trip() {
         // Populate every optional scalar setting on BgpConfig and PeerConfig
         // (the ones the basic round-trip test doesn't exercise) and verify
@@ -1049,6 +1074,10 @@ service bgp {
                 tunnel_encap_accept: true,
                 tunnel_encap_send: true,
                 multihop: Some(true),
+                tunnel_endpoint_check: TunnelEndpointCheck::PermittedAs(vec![
+                    Asn::new(65001).unwrap(),
+                    Asn::new(65002).unwrap(),
+                ]),
                 ..Default::default()
             })
             .unwrap();
@@ -1090,6 +1119,7 @@ service bgp {
         assert_eq!(parsed.tunnel_encap_accept, original.tunnel_encap_accept);
         assert_eq!(parsed.tunnel_encap_send, original.tunnel_encap_send);
         assert_eq!(parsed.multihop, original.multihop);
+        assert_eq!(parsed.tunnel_endpoint_check, original.tunnel_endpoint_check);
     }
 
     #[test]

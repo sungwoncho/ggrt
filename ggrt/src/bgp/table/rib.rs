@@ -26,6 +26,7 @@ use crate::bgp::wire::mp::{Afi, AfiSafi};
 use crate::bgp::wire::msg_update_types::{NextHopAddr, PathId};
 use crate::net::IpNetwork;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -203,21 +204,34 @@ fn received_nhs(dest: &Destination, peer_ip: IpAddr) -> HashSet<(RouteSource, Ne
         .collect()
 }
 
-/// Move `key` from the next hops it had `before` to those it has `after`.
-fn index_nhs(
-    routes_by_nh: &mut RoutesByNextHop,
+/// The routes received with each tunnel endpoint, per source.
+pub type RoutesByEndpoint = HashMap<(RouteSource, IpAddr), HashSet<RouteKey>>;
+
+/// The sources and tunnel endpoints of the paths `peer_ip` sent at `dest`.
+fn received_endpoints(dest: &Destination, peer_ip: IpAddr) -> HashSet<(RouteSource, IpAddr)> {
+    dest.received_from(peer_ip)
+        .flat_map(|path| {
+            path.tunnel_endpoints()
+                .map(|endpoint| (path.source(), endpoint))
+        })
+        .collect()
+}
+
+/// Move `key` from the index entries it had `before` to those it has `after`.
+fn move_key<K: Copy + Eq + Hash>(
+    index: &mut HashMap<K, HashSet<RouteKey>>,
     key: &RouteKey,
-    before: &HashSet<(RouteSource, NextHopAddr)>,
-    after: &HashSet<(RouteSource, NextHopAddr)>,
+    before: &HashSet<K>,
+    after: &HashSet<K>,
 ) {
-    for nh in after.difference(before) {
-        routes_by_nh.entry(*nh).or_default().insert(key.clone());
+    for entry in after.difference(before) {
+        index.entry(*entry).or_default().insert(key.clone());
     }
-    for nh in before.difference(after) {
-        if let Some(keys) = routes_by_nh.get_mut(nh) {
+    for entry in before.difference(after) {
+        if let Some(keys) = index.get_mut(entry) {
             keys.remove(key);
             if keys.is_empty() {
-                routes_by_nh.remove(nh);
+                index.remove(entry);
             }
         }
     }
@@ -271,6 +285,7 @@ pub struct Rib<A: PathIdAllocator = BitmapPathIdAllocator> {
     /// Whether to keep `routes_by_nh`.
     track_nhs: bool,
     routes_by_nh: RoutesByNextHop,
+    routes_by_endpoint: RoutesByEndpoint,
     adj_rib_out: HashMap<IpAddr, AdjRibOut>,
 }
 
@@ -295,6 +310,7 @@ impl<A: PathIdAllocator> Rib<A> {
             peer_keys: HashMap::new(),
             track_nhs: false,
             routes_by_nh: HashMap::new(),
+            routes_by_endpoint: HashMap::new(),
             adj_rib_out: HashMap::new(),
         }
     }
@@ -307,6 +323,10 @@ impl<A: PathIdAllocator> Rib<A> {
     /// Empty unless next hops are tracked.
     pub fn routes_by_nh(&self) -> &RoutesByNextHop {
         &self.routes_by_nh
+    }
+
+    pub fn routes_by_endpoint(&self) -> &RoutesByEndpoint {
+        &self.routes_by_endpoint
     }
 
     pub fn loc(&self) -> LocRib<'_> {
@@ -364,10 +384,15 @@ impl<A: PathIdAllocator> Rib<A> {
         let nhs_before = peer_ip
             .filter(|_| self.track_nhs)
             .map(|peer_ip| received_nhs(dest, peer_ip));
+        let endpoints_before = peer_ip.map(|peer_ip| received_endpoints(dest, peer_ip));
         let result = edit(dest, &mut self.path_ids);
         if let Some((peer_ip, before)) = peer_ip.zip(nhs_before) {
             let after = received_nhs(dest, peer_ip);
-            index_nhs(&mut self.routes_by_nh, key, &before, &after);
+            move_key(&mut self.routes_by_nh, key, &before, &after);
+        }
+        if let Some((peer_ip, before)) = peer_ip.zip(endpoints_before) {
+            let after = received_endpoints(dest, peer_ip);
+            move_key(&mut self.routes_by_endpoint, key, &before, &after);
         }
         let empty = dest.is_empty();
         if let Some(peer_ip) = peer_ip {
@@ -502,6 +527,27 @@ impl<A: PathIdAllocator> Rib<A> {
         check(routes);
         let delta = self.import(peer_ip, routes, import);
         (delta, over_limit)
+    }
+
+    /// The paths the peer sent at `keys`, or all of them.
+    pub fn received(&self, peer_ip: IpAddr, keys: Option<&[RouteKey]>) -> Vec<RoutePath> {
+        let peer_keys;
+        let keys = match keys {
+            Some(keys) => keys,
+            None => {
+                peer_keys = self.peer_keys(peer_ip, None);
+                &peer_keys
+            }
+        };
+        keys.iter()
+            .filter_map(|key| self.routes.get(key))
+            .flat_map(|dest| {
+                dest.received_from(peer_ip).map(|path| RoutePath {
+                    key: dest.key.clone(),
+                    path: Arc::clone(path),
+                })
+            })
+            .collect()
     }
 
     /// Run `import` again on the paths `peer_ips` sent, at `keys` or at all of
@@ -707,6 +753,8 @@ impl<A: PathIdAllocator> Rib<A> {
         self.peer_keys.remove(&peer_ip);
         self.routes_by_nh
             .retain(|(source, _), _| source.peer_ip() != Some(peer_ip));
+        self.routes_by_endpoint
+            .retain(|(source, _), _| source.peer_ip() != Some(peer_ip));
         delta
     }
 
@@ -815,6 +863,7 @@ mod tests {
     use crate::bgp::test_helpers::*;
     use crate::bgp::wire::comm::{self, Community};
     use crate::bgp::wire::mp::Safi;
+    use crate::bgp::wire::tunnel::{Tunnel, TunnelEncap, TunnelEndpoint};
     use crate::net::{Ipv4Net, Ipv6Net};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -1021,6 +1070,70 @@ mod tests {
                     (ipv4(2), vec![key(2)]),
                     (NextHopAddr::Ipv6(link_local), vec![key(3)]),
                 ],
+            ),
+        ];
+        for (name, routes, expected) in steps {
+            update(&mut rib, routes, false);
+            check(&rib, name, expected);
+        }
+        rib.remove_peer(peer_ip);
+        check(&rib, "peer removed", vec![]);
+    }
+
+    #[test]
+    fn test_routes_by_endpoint() {
+        let peer_ip = test_peer_ip();
+        let bgp_id = Ipv4Addr::new(192, 0, 2, 1);
+        let endpoint = |last| IpAddr::V4(Ipv4Addr::new(198, 51, 100, last));
+        let tunnels_to = |octet, path_id: u32, endpoints: &[u8]| {
+            let tunnels = endpoints
+                .iter()
+                .map(|last| Tunnel::new_ip_in_ip(TunnelEndpoint::Addr(endpoint(*last))))
+                .collect();
+            PendingRoute::Announce(RoutePath {
+                key: key(octet),
+                path: create_test_path_with(peer_ip, bgp_id, |path| {
+                    path.remote_path_id = Some(PathId::from(path_id));
+                    path.update_attrs(|attrs| {
+                        attrs.tunnel_encap = Some(Arc::new(TunnelEncap { tunnels }))
+                    });
+                }),
+            })
+        };
+        let withdraw =
+            |octet, path_id: u32| PendingRoute::Withdraw((key(octet), Some(PathId::from(path_id))));
+
+        let mut rib = Rib::default();
+        let check = |rib: &Rib, name: &str, expected: Vec<(u8, Vec<RouteKey>)>| {
+            let source = ebgp_source(peer_ip, bgp_id);
+            let expected: RoutesByEndpoint = expected
+                .into_iter()
+                .map(|(last, keys)| ((source, endpoint(last)), keys.into_iter().collect()))
+                .collect();
+            assert_eq!(*rib.routes_by_endpoint(), expected, "{name}");
+        };
+        // (name, routes, prefixes per endpoint)
+        let steps = [
+            (
+                "two paths of a prefix share an endpoint",
+                vec![tunnels_to(1, 1, &[1, 2]), tunnels_to(1, 2, &[1])],
+                vec![(1, vec![key(1)]), (2, vec![key(1)])],
+            ),
+            (
+                "one of the two goes",
+                vec![withdraw(1, 1)],
+                vec![(1, vec![key(1)])],
+            ),
+            (
+                "the other gets a new endpoint",
+                vec![tunnels_to(1, 2, &[3])],
+                vec![(3, vec![key(1)])],
+            ),
+            ("it is withdrawn", vec![withdraw(1, 2)], vec![]),
+            (
+                "another prefix",
+                vec![tunnels_to(2, 1, &[1])],
+                vec![(1, vec![key(2)])],
             ),
         ];
         for (name, routes, expected) in steps {

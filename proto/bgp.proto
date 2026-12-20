@@ -74,6 +74,18 @@ enum AddPathSendMode {
     ADD_PATH_SEND_ALL = 1;
 }
 
+// RFC 9012 Section 3.1.1: how to check the endpoints of received tunnels
+enum TunnelEndpointCheckMode {
+    TUNNEL_ENDPOINT_CHECK_OFF = 0;
+    TUNNEL_ENDPOINT_CHECK_ORIGIN_AS = 1;     // The endpoint must be in the route's origin AS
+    TUNNEL_ENDPOINT_CHECK_PERMITTED_AS = 2;  // The endpoint must be in one of permitted_asns
+}
+
+message TunnelEndpointCheck {
+    TunnelEndpointCheckMode mode = 1;
+    repeated uint32 permitted_asns = 2;  // Only with TUNNEL_ENDPOINT_CHECK_PERMITTED_AS, at least one
+}
+
 // Graceful Restart configuration (RFC 4724)
 message GracefulRestartConfig {
     optional bool enabled = 1;
@@ -134,6 +146,7 @@ message SessionConfig {
     optional bool tunnel_encap_accept = 27;  // RFC 9012 Section 11: keep Tunnel Encapsulation on received routes (default: false)
     optional bool tunnel_encap_send = 28;  // RFC 9012 Section 11: keep Tunnel Encapsulation on sent routes (default: false)
     optional bool multihop = 29;  // The peer may be several hops away. Absent: false for eBGP, true for iBGP
+    optional TunnelEndpointCheck tunnel_endpoint_check = 30;  // RFC 9012 Section 3.1.1: check the endpoints of received tunnels (default: off)
 }
 
 // Add peer request/response

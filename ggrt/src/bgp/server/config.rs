@@ -216,6 +216,7 @@ pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffec
         tunnel_encap_send,
         tunnel_encap_accept,
         enforce_first_as,
+        tunnel_endpoint_check,
         // Families need a reset, their policies apply live
         afi_safis,
         // Need a session reset
@@ -276,6 +277,7 @@ pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffec
         || old.send_rpki_community != *send_rpki_community
         || old.tunnel_encap_send != *tunnel_encap_send
         || old.enforce_first_as != *enforce_first_as
+        || old.tunnel_endpoint_check != *tunnel_endpoint_check
         || old.afi_safis != *afi_safis;
     SessionEffect::Live {
         rerun_routes,
@@ -997,7 +999,7 @@ mod tests {
     use crate::bgp::wire::comm_large::LargeCommunity;
     use crate::bgp::wire::rd::RouteDistinguisher;
     use crate::bgp::wire::tunnel::{Tunnel, TunnelEndpoint, IP_IN_IP};
-    use crate::conf::bgp::{Asn, TelemetryConfig};
+    use crate::conf::bgp::{Asn, TelemetryConfig, TunnelEndpointCheck};
     use crate::conf::lang;
     use crate::conf::lang_bgp::ORIGINATE_LS_EXAMPLE;
     use std::net::Ipv4Addr;
@@ -1134,6 +1136,11 @@ mod tests {
             TestCase {
                 desc: "tunnel-encap-send",
                 change: |peer| peer.tunnel_encap_send = true,
+                want: RERUN,
+            },
+            TestCase {
+                desc: "tunnel-endpoint-check",
+                change: |peer| peer.tunnel_endpoint_check = TunnelEndpointCheck::OriginAs,
                 want: RERUN,
             },
             TestCase {

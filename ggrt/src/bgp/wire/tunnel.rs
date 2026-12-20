@@ -413,6 +413,14 @@ impl Tunnel {
         &self.sub_tlvs
     }
 
+    /// The endpoint address of a tunnel of a type we decode.
+    pub fn endpoint_addr(&self) -> Option<IpAddr> {
+        match self.info()?.endpoint? {
+            TunnelEndpoint::Addr(addr) => Some(addr),
+            _ => None,
+        }
+    }
+
     /// What counts in the tunnel (RFC 9012 Section 13); None for types we
     /// don't decode.
     pub fn info(&self) -> Option<TunnelInfo> {

@@ -15,6 +15,7 @@
 //! Routes received from a peer: checks, import policy and prefix limits.
 
 use super::krib::Krib;
+use super::tunnel_endpoint::EndpointCheck;
 use super::{AdminState, BgpServer, BmpOp, PeerInfo};
 use crate::bgp::log::{info, warn};
 use crate::bgp::peer::{BgpState, PeerDownReason, PeerOp};
@@ -22,7 +23,7 @@ use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rpki::vrp::{Vrp, VrpTable};
 use crate::bgp::table::{
     filter_and_mark_llgr_stale, ImportDecision, Interned, Path, PathAttrs, PendingRoute,
-    RouteDelta, RouteKey, SessionType, DEFAULT_LOCAL_PREF,
+    RouteDelta, RouteKey, RoutePath, SessionType, DEFAULT_LOCAL_PREF,
 };
 use crate::bgp::wire::comm;
 use crate::bgp::wire::comm_ext::is_rpki_state_comm;
@@ -184,15 +185,28 @@ fn has_route_reflector_loop(path: &Path, local_bgp_id: Ipv4Addr, cluster_id: Ipv
     path.cluster_list().contains(&cluster_id)
 }
 
-/// Shared import policy evaluation: stamp RPKI validation state, run the
-/// import policies for the route's AFI/SAFI, then set default LOCAL_PREF.
+/// The announcements among `routes`.
+fn announced(routes: &[PendingRoute]) -> impl Iterator<Item = &RoutePath> {
+    routes.iter().filter_map(|route| match route {
+        PendingRoute::Announce(route_path) => Some(route_path),
+        PendingRoute::Withdraw(_) => None,
+    })
+}
+
+/// Shared import policy evaluation: check tunnel endpoints, stamp RPKI
+/// validation state, run the import policies for the route's AFI/SAFI, then
+/// set default LOCAL_PREF.
 fn apply_import(
     vrp_table: &VrpTable,
     local_asn: Asn,
     import_policies: &AfiSafiPolicies,
+    endpoint_check: Option<&EndpointCheck>,
     route_key: &RouteKey,
     path: &mut Path,
 ) -> bool {
+    if endpoint_check.is_some_and(|check| !check.apply(route_key, path)) {
+        return false;
+    }
     if let RouteKey::Prefix(prefix) = route_key {
         let origin = path.origin_as().unwrap_or(local_asn.get());
         path.rpki_state = vrp_table.validate(*prefix, origin);
@@ -225,10 +239,18 @@ fn reimport_path(
     vrp_table: &VrpTable,
     krib: &Krib,
     local_asn: Asn,
+    endpoint_check: Option<&EndpointCheck>,
     route_key: &RouteKey,
     path: &mut Path,
 ) -> ImportDecision {
-    if !apply_import(vrp_table, local_asn, &peer.import_policies, route_key, path) {
+    if !apply_import(
+        vrp_table,
+        local_asn,
+        &peer.import_policies,
+        endpoint_check,
+        route_key,
+        path,
+    ) {
         return ImportDecision::Reject;
     }
     // RFC 9494 Section 4.2
@@ -410,6 +432,7 @@ impl BgpServer {
             .map(|(family, setting)| (*family, setting.limit as usize))
             .collect();
         self.track_announced(peer_ip, routes);
+        let endpoint_check = self.endpoint_check(peer_ip, announced(routes));
         let Some(peer) = self.peers.get(&peer_ip) else {
             return (RouteDelta::new(), HashSet::new());
         };
@@ -429,7 +452,14 @@ impl BgpServer {
                 }
             },
             |route_key, path| {
-                if !apply_import(vrp_table, local_asn, &peer.import_policies, route_key, path) {
+                if !apply_import(
+                    vrp_table,
+                    local_asn,
+                    &peer.import_policies,
+                    endpoint_check.as_ref(),
+                    route_key,
+                    path,
+                ) {
                     return ImportDecision::Reject;
                 }
                 krib.import_decision(iface, route_key, path)
@@ -483,6 +513,16 @@ impl BgpServer {
             .iter()
             .filter_map(|peer_ip| Some((*peer_ip, self.import_context(*peer_ip)?)))
             .collect();
+        let mut endpoint_checks: HashMap<IpAddr, EndpointCheck> = HashMap::new();
+        for peer_ip in contexts.keys() {
+            if !self.checks_tunnel_endpoints(*peer_ip) {
+                continue;
+            }
+            let received = self.rib.received(*peer_ip, keys);
+            if let Some(check) = self.endpoint_check(*peer_ip, received.iter()) {
+                endpoint_checks.insert(*peer_ip, check);
+            }
+        }
         let local_asn = self.config.asn;
         let peers = &self.peers;
         let vrp_table = &self.vrp_table;
@@ -502,6 +542,7 @@ impl BgpServer {
                     vrp_table,
                     krib,
                     local_asn,
+                    endpoint_checks.get(&peer_ip),
                     route_key,
                     Arc::make_mut(path),
                 )

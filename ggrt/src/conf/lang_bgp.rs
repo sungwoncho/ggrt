@@ -45,7 +45,7 @@ pub use crate::conf::lang_bgp_rpki::*;
 pub use crate::conf::lang_bgp_telemetry::*;
 pub use crate::conf::lang_bgp_tunnel::*;
 
-use crate::conf::bgp::PeerAddr;
+use crate::conf::bgp::{PeerAddr, TunnelEndpointCheck};
 use crate::conf::bgp_asn::Asn;
 use crate::conf::bgp_timer::HoldTime;
 use crate::conf::lang::{
@@ -321,6 +321,7 @@ pub enum Setting {
     TunnelEncapAccept(bool),
     TunnelEncapSend(bool),
     Multihop(bool),
+    TunnelEndpointCheck(TunnelEndpointCheck),
     AdminDown(bool),
     AddPathReceive(bool),
 }
@@ -475,6 +476,7 @@ impl fmt::Display for Setting {
             Setting::TunnelEncapAccept(v) => write!(f, "tunnel-encap-accept {}", v),
             Setting::TunnelEncapSend(v) => write!(f, "tunnel-encap-send {}", v),
             Setting::Multihop(v) => write!(f, "multihop {}", v),
+            Setting::TunnelEndpointCheck(v) => write!(f, "tunnel-endpoint-check {}", v),
             Setting::ExtendedNextHop(v) => write!(f, "extended-next-hop {}", v),
             Setting::AdminDown(v) => write!(f, "admin-down {}", v),
             Setting::AddPathReceive(v) => write!(f, "add-path-receive {}", v),
@@ -589,6 +591,7 @@ impl Setting {
             "tunnel-encap-accept" => Setting::TunnelEncapAccept(parse_value(key, value)?),
             "tunnel-encap-send" => Setting::TunnelEncapSend(parse_value(key, value)?),
             "multihop" => Setting::Multihop(parse_value(key, value)?),
+            "tunnel-endpoint-check" => Setting::TunnelEndpointCheck(parse_value(key, value)?),
             "extended-next-hop" => Setting::ExtendedNextHop(parse_value(key, value)?),
             "admin-down" => Setting::AdminDown(parse_value(key, value)?),
             "add-path-receive" => Setting::AddPathReceive(parse_value(key, value)?),
@@ -890,6 +893,8 @@ pub enum ValueKind {
     PolicyName,
     SetName,
     Action,
+    /// `true`, `false` or a comma-separated AS list.
+    BoolOrAsns,
 }
 
 impl ValueKind {
@@ -914,6 +919,7 @@ impl ValueKind {
             ValueKind::U32 => token.parse::<u32>().is_ok(),
             ValueKind::U64 => token.parse::<u64>().is_ok(),
             ValueKind::Transport => matches!(token, "tcp" | "ssh"),
+            ValueKind::BoolOrAsns => token.parse::<TunnelEndpointCheck>().is_ok(),
         }
     }
 }
@@ -1774,6 +1780,7 @@ service bgp {
             ValueKind::PolicyName => "mine-only",
             ValueKind::SetName => "my-prefixes",
             ValueKind::Action => "accept",
+            ValueKind::BoolOrAsns => "65001,65002",
         }
     }
 

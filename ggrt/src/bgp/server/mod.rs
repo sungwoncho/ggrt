@@ -41,6 +41,7 @@ mod ops_stale;
 mod ops_update;
 pub(crate) mod prometheus;
 pub(crate) mod propagate;
+mod tunnel_endpoint;
 
 use crate::bgp::log::{error, info, warn};
 use crate::bgp::peer::BgpState;

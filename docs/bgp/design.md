@@ -201,6 +201,7 @@ flowchart LR
   rpki["VRPs changed"] -->|"prefixes under the VRPs"| again["import again from the Adj-RIB-In"]
   nh["next hop changed"] -->|"prefixes with that next hop"| again
   policy["peer's import policy changed"] -->|"all of the peer's prefixes"| again
+  endpoint["route to a tunnel endpoint changed"] -->|"prefixes with that endpoint"| again
   again --> loc["Loc-RIB"]
   loc -->|only what changed| rest["krib and peers"]
 ```

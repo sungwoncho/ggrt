@@ -26,7 +26,7 @@ use crate::bgp::wire::msg_update::{
 };
 use crate::bgp::wire::msg_update_types::PathId;
 use crate::bgp::wire::msg_update_types::{AsPath, LargeCommunity};
-use crate::bgp::wire::tunnel::TunnelEncap;
+use crate::bgp::wire::tunnel::{Tunnel, TunnelEncap};
 use crate::conf::bgp::Asn;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -360,6 +360,14 @@ impl Path {
         }
         // Empty AS_PATH or no AS_SEQUENCE (locally originated or aggregated routes)
         None
+    }
+
+    /// The endpoint addresses of the path's tunnels.
+    pub fn tunnel_endpoints(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.attrs
+            .tunnel_encap
+            .iter()
+            .flat_map(|encap| encap.tunnels.iter().filter_map(Tunnel::endpoint_addr))
     }
 
     /// Extract origin AS from AS_PATH (RFC 6811 Section 2).

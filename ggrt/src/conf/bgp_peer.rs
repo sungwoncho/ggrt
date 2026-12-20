@@ -20,8 +20,9 @@ use crate::conf::bgp_timer::{RestartTime, StaleTime};
 use crate::conf::lang;
 use crate::conf::lang::lines;
 use crate::conf::lang_bgp::{
-    AddPathSendMode as LangAddPathSendMode, FamilyBlock, FamilyDirective, GracefulRestartBlock,
-    GracefulRestartStmt, LlgrBlock, LlgrStmt, MaxPrefixActionKind, PeerBlock, PeerStmt, Setting,
+    parse_list, to_strings, AddPathSendMode as LangAddPathSendMode, FamilyBlock, FamilyDirective,
+    GracefulRestartBlock, GracefulRestartStmt, LlgrBlock, LlgrStmt, MaxPrefixActionKind, PeerBlock,
+    PeerStmt, Setting,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -39,6 +40,43 @@ pub enum MaxPrefixAction {
     Terminate,
     /// Discard new prefixes but keep the session
     Discard,
+}
+
+/// Check of tunnel egress endpoints against the AS that originated the
+/// route (RFC 9012 Section 3.1.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TunnelEndpointCheck {
+    #[default]
+    Off,
+    /// The endpoint's origin AS must be the route's.
+    OriginAs,
+    /// The endpoint's origin AS must be one of these.
+    PermittedAs(Vec<Asn>),
+}
+
+impl FromStr for TunnelEndpointCheck {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "false" => Ok(TunnelEndpointCheck::Off),
+            "true" => Ok(TunnelEndpointCheck::OriginAs),
+            _ => parse_list(value, |asn| asn.parse().ok())
+                .map(TunnelEndpointCheck::PermittedAs)
+                .ok_or_else(|| "expected true, false or a comma-separated AS list".to_string()),
+        }
+    }
+}
+
+impl fmt::Display for TunnelEndpointCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TunnelEndpointCheck::Off => write!(f, "false"),
+            TunnelEndpointCheck::OriginAs => write!(f, "true"),
+            TunnelEndpointCheck::PermittedAs(asns) => write!(f, "{}", to_strings(asns).join(",")),
+        }
+    }
 }
 
 /// Max prefix limit configuration
@@ -281,6 +319,9 @@ pub struct PeerConfig {
     /// Whether the peer may be several hops away. None: by session type.
     #[serde(default)]
     pub multihop: Option<bool>,
+    /// RFC 9012 Section 3.1.1 check on received tunnels.
+    #[serde(default)]
+    pub tunnel_endpoint_check: TunnelEndpointCheck,
     /// Additional AFI/SAFIs beyond default IPv4/IPv6 unicast (e.g. BGP-LS).
     /// Each entry can optionally override peer-level settings for that family.
     #[serde(default)]
@@ -543,6 +584,7 @@ impl Default for PeerConfig {
             tunnel_encap_accept: false,
             tunnel_encap_send: false,
             multihop: None,
+            tunnel_endpoint_check: TunnelEndpointCheck::Off,
             afi_safis: Vec::new(),
             admin_down: false,
         }
@@ -654,6 +696,11 @@ fn peer_settings_from_config(peer: &PeerConfig) -> Vec<Setting> {
     }
     if let Some(multihop) = peer.multihop {
         out.push(Setting::Multihop(multihop));
+    }
+    if peer.tunnel_endpoint_check != TunnelEndpointCheck::Off {
+        out.push(Setting::TunnelEndpointCheck(
+            peer.tunnel_endpoint_check.clone(),
+        ));
     }
     if peer.admin_down {
         out.push(Setting::AdminDown(true));
@@ -785,6 +832,7 @@ pub(super) fn peer_config_from_block(peer: &PeerBlock) -> Result<PeerConfig, Str
             Setting::TunnelEncapAccept(val) => config.tunnel_encap_accept = *val,
             Setting::TunnelEncapSend(val) => config.tunnel_encap_send = *val,
             Setting::Multihop(val) => config.multihop = Some(*val),
+            Setting::TunnelEndpointCheck(val) => config.tunnel_endpoint_check = val.clone(),
             Setting::AdminDown(val) => config.admin_down = *val,
             Setting::AddPathReceive(val) => config.add_path_receive = *val,
             _ => {}
