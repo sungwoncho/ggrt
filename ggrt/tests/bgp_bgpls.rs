@@ -17,7 +17,7 @@
 mod utils;
 pub use utils::*;
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use ggrt::bgp::grpc::proto::{
     remove_route_request, AfiSafiConfig, BgpState, ListRoutesRequest, LsAttribute, LsLinkAttribute,
@@ -546,5 +546,114 @@ async fn test_ls_attribute_non_transitive_accepted() {
             &format!("{name}: LS route not installed"),
         )
         .await;
+    }
+}
+
+/// RFC 9552 Section 5.5: the next hop is 4, 16 or 32 bytes (IPv6 global +
+/// link-local), with an all-zero RD in front for SAFI 72.
+#[tokio::test]
+async fn test_ls_next_hop_lengths_accepted() {
+    // Node NLRI body: protocol Direct, identifier 1, AS 65002, IGP router ID 2.2.2.2
+    let node_body = [
+        4, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 16, 2, 0, 0, 4, 0, 0, 0xfd, 0xea, 2, 3, 0, 4, 2, 2, 2,
+        2,
+    ];
+    let rd = [0, 0, 0xfd, 0xe8, 0, 0, 0, 100];
+    let ipv4: &[u8] = &[127, 0, 0, 2];
+    let global: [u8; 16] = "fd00::1".parse::<Ipv6Addr>().unwrap().octets();
+    let link_local: [u8; 16] = "fe80::1".parse::<Ipv6Addr>().unwrap().octets();
+    let global_ll = [global, link_local].concat();
+
+    // (name, SAFI, next hop without RD)
+    let cases: [(&str, u8, &[u8]); 6] = [
+        ("ls ipv4", 71, ipv4),
+        ("ls ipv6", 71, &global),
+        ("ls ipv6 link-local", 71, &global_ll),
+        ("vpn ipv4", 72, ipv4),
+        ("vpn ipv6", 72, &global),
+        ("vpn ipv6 link-local", 72, &global_ll),
+    ];
+
+    for (name, safi, next_hop) in cases {
+        let server = start_test_server(bgp_config(
+            65001,
+            "127.0.0.1:0",
+            Ipv4Addr::new(1, 1, 1, 1),
+            300,
+        ))
+        .await;
+        let config = SessionConfig {
+            passive_mode: Some(true),
+            afi_safis: vec![AfiSafiConfig {
+                afi: 16388,
+                safi: u32::from(safi),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        server
+            .client
+            .add_peer("127.0.0.1".to_string(), Some(config))
+            .await
+            .unwrap();
+        let mut peer = FakePeer::connect_and_handshake(
+            None,
+            &server,
+            65001,
+            Ipv4Addr::new(2, 2, 2, 2),
+            Some(vec![
+                vec![1, 4, 0x40, 0x04, 0, safi],
+                build_capability_4byte_asn(65001),
+            ]),
+        )
+        .await;
+
+        // (RD before the next hop, RD in the NLRI)
+        let (next_hop_rd, nlri_rd): (&[u8], &[u8]) = if safi == 72 {
+            (&[0; 8], &rd)
+        } else {
+            (&[], &[])
+        };
+        let full_next_hop = [next_hop_rd, next_hop].concat();
+        let mut nlri = vec![0, 1];
+        nlri.extend_from_slice(&((nlri_rd.len() + node_body.len()) as u16).to_be_bytes());
+        nlri.extend_from_slice(nlri_rd);
+        nlri.extend_from_slice(&node_body);
+
+        let mut mp_reach = vec![0x40, 0x04, safi, full_next_hop.len() as u8];
+        mp_reach.extend_from_slice(&full_next_hop);
+        mp_reach.push(0); // Reserved
+        mp_reach.extend_from_slice(&nlri);
+
+        peer.send_raw(&build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_empty(),
+                &build_attr_bytes(0x80, 14, mp_reach.len() as u8, &mp_reach),
+            ],
+            &[],
+            None,
+        ))
+        .await;
+
+        poll_until(
+            || async {
+                let routes = server
+                    .client
+                    .list_routes(ListRoutesRequest {
+                        afi: Some(16388),
+                        safi: Some(u32::from(safi)),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                routes.len() == 1
+            },
+            &format!("{name}: LS route not installed"),
+        )
+        .await;
+        let peers = server.client.get_peers().await.unwrap();
+        assert_eq!(peers[0].state, BgpState::Established as i32, "{name}");
     }
 }

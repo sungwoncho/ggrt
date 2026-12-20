@@ -16,9 +16,9 @@
 // serialize to bytes that parse back to the same PDU.
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
 use ggrt::bgp::rpki::rtr::Message;
 use ggrt_fuzz::{check, hex};
+use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let Ok((msg, used)) = Message::from_bytes(data) else {

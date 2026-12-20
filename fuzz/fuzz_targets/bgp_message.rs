@@ -24,11 +24,11 @@
 // - a message that fit in 4096 bytes still does (RFC 8654).
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
 use ggrt::bgp::table::{Path, RouteSource};
 use ggrt::bgp::wire::msg::{BgpMessage, MessageFormat};
 use ggrt::bgp::wire::msg_update::{NlriField, UpdateMessage};
 use ggrt_fuzz::{check, decode_update, full, hex, prefix_set};
+use libfuzzer_sys::fuzz_target;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 

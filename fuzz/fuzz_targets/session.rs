@@ -29,7 +29,6 @@
 // - once the fuzzed peer is gone, none of its routes stay in the Loc-RIB.
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
 use ggrt::bgp::table::{PathAttrs, RouteKey};
 use ggrt::bgp::wire::msg::AfiSafiMask;
 use ggrt::bgp::wire::msg::{BgpMessage, MessageFormat};
@@ -38,6 +37,7 @@ use ggrt::bgp::{BgpState, Server, Table};
 use ggrt::conf::bgp::BgpConfig;
 use ggrt::net::{IpNetwork, Ipv4Net};
 use ggrt_fuzz::{check, full, hex};
+use libfuzzer_sys::fuzz_target;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
