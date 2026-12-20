@@ -41,6 +41,7 @@ use crate::krib::InterfaceInfo;
 use crate::net::IpNetwork;
 use crate::telemetry::{MetricRecord, Unit};
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
@@ -229,6 +230,9 @@ impl BgpServer {
             }
             ServerOp::GracefulRestartComplete { peer_ip, afi_safi } => {
                 info!(%peer_ip, %afi_safi, "Graceful Restart completed for AFI/SAFI");
+                if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
+                    peer_info.llst_expired_afi_safis.remove(&afi_safi);
+                }
                 self.clear_stale_afi_safi(peer_ip, afi_safi).await;
             }
             ServerOp::EndOfRib { peer_ip, afi_safi } => {
@@ -236,6 +240,12 @@ impl BgpServer {
             }
             ServerOp::LlgrTimerExpired { peer_ip, afi_safi } => {
                 info!(%peer_ip, %afi_safi, "LLGR stale timer expired");
+                // RFC 9494 Section 4.2: expired while the peer is resyncing.
+                if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
+                    if peer_info.established_conn().is_some() {
+                        peer_info.llst_expired_afi_safis.insert(afi_safi);
+                    }
+                }
                 self.clear_stale_afi_safi(peer_ip, afi_safi).await;
             }
             ServerOp::EnhancedRrStaleTimerExpired { peer_ip, afi_safi } => {
@@ -440,6 +450,13 @@ impl BgpServer {
         peer.conn.reset();
         self.rib.clear_adj_out(peer_ip);
         peer.rr_stale_timers.cancel_all();
+        // RFC 9494 Section 4.2: a reset before EoR after the LLST timer
+        // expired removes the family's remaining routes.
+        let llst_expired = mem::take(&mut peer.llst_expired_afi_safis);
+        let gr_afi_safis: Vec<AfiSafi> = gr_afi_safis
+            .into_iter()
+            .filter(|afi_safi| !llst_expired.contains(afi_safi))
+            .collect();
         info!(%peer_ip, ?gr_afi_safis, "peer session ended");
 
         // RFC 4724 Section 4.2: only families in the GR capability are retained
@@ -605,6 +622,7 @@ impl BgpServer {
         if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
             peer_info.llgr_timers.cancel_all();
             peer_info.gr_stale_afi_safis.clear();
+            peer_info.llst_expired_afi_safis.clear();
         }
         let delta = self.rib.remove_peer(peer_ip);
         self.apply_delta(delta).await;
@@ -659,8 +677,10 @@ impl BgpServer {
 
         if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
             for (afi_safi, llst) in llgr_map {
-                // RFC 9494 Section 4.2: a running LLST timer is not restarted.
-                if peer_info.llgr_timers.contains(&afi_safi) {
+                // Only families with stale routes. RFC 9494 Section 4.2: a
+                // running LLST timer is not restarted.
+                if !stale_afi_safis.contains(&afi_safi) || peer_info.llgr_timers.contains(&afi_safi)
+                {
                     continue;
                 }
                 peer_info.llgr_timers.run(
@@ -754,6 +774,7 @@ impl BgpServer {
         // Remove the peer's routes and propagate withdrawals
         if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
             peer_info.gr_stale_afi_safis.clear();
+            peer_info.llst_expired_afi_safis.clear();
         }
         let delta = self.rib.remove_peer(peer_ip);
         self.apply_delta(delta).await;

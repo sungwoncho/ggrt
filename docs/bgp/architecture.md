@@ -187,6 +187,9 @@ routes while it sends them again, then remove the ones it didn't resend.
   from a route refresh are kept.
 - **LLGR** keeps stale routes longer at low preference. When it starts,
   routes tagged NO_LLGR are dropped and the rest are tagged LLGR_STALE.
+  If the LLGR timer runs out after the peer is back but before its
+  End-of-RIB, and the session then drops again, the family's routes are
+  removed at once instead of being kept for another restart.
 - **Route refresh** marks when the peer sends a BoRR and sweeps on EoRR or
   when the stale timer expires.
 
