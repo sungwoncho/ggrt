@@ -311,7 +311,9 @@ A malformed attribute doesn't reset the session:
 
 Our own address comes from the session. For the other family, we use the
 first address of that family on the session's interface, skipping loopback,
-link-local and multicast addresses:
+link-local and multicast addresses. On Linux we also skip IPv6 addresses
+that are still tentative or failed duplicate address detection, and take a
+deprecated one only when there is no other:
 
 | | IPv4 session | IPv6 session |
 |---|---|---|
