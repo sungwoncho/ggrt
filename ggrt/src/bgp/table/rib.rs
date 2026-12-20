@@ -505,6 +505,27 @@ impl<A: PathIdAllocator> Rib<A> {
         (delta, over_limit)
     }
 
+    /// The paths the peer sent at `keys`, or all of them.
+    pub fn received(&self, peer_ip: IpAddr, keys: Option<&[RouteKey]>) -> Vec<RoutePath> {
+        let peer_keys;
+        let keys = match keys {
+            Some(keys) => keys,
+            None => {
+                peer_keys = self.peer_keys(peer_ip, None);
+                &peer_keys
+            }
+        };
+        keys.iter()
+            .filter_map(|key| self.routes.get(key))
+            .flat_map(|dest| {
+                dest.received_from(peer_ip).map(|path| RoutePath {
+                    key: dest.key.clone(),
+                    path: Arc::clone(path),
+                })
+            })
+            .collect()
+    }
+
     /// Run `check` and `import` again on the peer's paths at `keys`, or on
     /// all of them. The delta has only keys whose Loc-RIB paths changed.
     pub fn reimport(
@@ -514,19 +535,11 @@ impl<A: PathIdAllocator> Rib<A> {
         check: impl FnOnce(&mut [PendingRoute]),
         import: impl Fn(&RouteKey, &mut Path) -> ImportDecision,
     ) -> RouteDelta {
-        let mut routes: Vec<PendingRoute> = match keys {
-            Some(keys) => keys
-                .iter()
-                .filter_map(|key| self.routes.get(key))
-                .flat_map(|dest| announcements(dest, peer_ip))
-                .collect(),
-            None => self
-                .peer_keys(peer_ip, None)
-                .iter()
-                .filter_map(|key| self.routes.get(key))
-                .flat_map(|dest| announcements(dest, peer_ip))
-                .collect(),
-        };
+        let mut routes: Vec<PendingRoute> = self
+            .received(peer_ip, keys)
+            .into_iter()
+            .map(PendingRoute::Announce)
+            .collect();
         if routes.is_empty() {
             return RouteDelta::new();
         }
@@ -782,16 +795,6 @@ fn remove_peer_paths(
     if dest.remove_paths(path_ids, |path| path.is_from_peer(peer_ip)) {
         delta.record(dest, old_best.as_ref());
     }
-}
-
-/// The paths `peer_ip` sent at `dest`, as announcements.
-fn announcements(dest: &Destination, peer_ip: IpAddr) -> impl Iterator<Item = PendingRoute> + '_ {
-    dest.received_from(peer_ip).map(|path| {
-        PendingRoute::Announce(RoutePath {
-            key: dest.key.clone(),
-            path: Arc::clone(path),
-        })
-    })
 }
 
 #[cfg(test)]

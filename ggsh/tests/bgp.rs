@@ -38,6 +38,7 @@ const SEED_WITH_PEER: &str = "service bgp {
     remote-as 65043
     tunnel-encap-accept true
     multihop true
+    tunnel-endpoint-check 65042,65043
   }
 }
 ";
@@ -148,6 +149,7 @@ async fn show_bgp_peer() {
             "Uptime:         -",
             "Tunnel Encap:   accept in, filter out",
             "Multihop:       yes",
+            "Endpoint Check: AS 65042,65043",
         ],
     );
     assert_all_modes(&ggrt, "show bgp peers 192.0.2.1", &["Peer: edge1", "65043"]);

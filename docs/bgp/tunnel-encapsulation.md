@@ -42,8 +42,6 @@ Not supported:
 - Forwarding into tunnels. ggrt doesn't create tunnel interfaces or
   install tunnel routes in the kernel, and the attribute doesn't affect
   route selection (RFC 9012 Section 7.1 needs forwarding).
-- Checking that a tunnel endpoint belongs to the AS that originated the
-  route (RFC 9012 Section 3.1.1, optional).
 
 ## Tunnel Parameters
 
@@ -88,6 +86,40 @@ RFC 9012 Section 13:
 
 `ggsh show bgp routes` and the gRPC API show parameters as received, including
 ones that don't count.
+
+## Checking Tunnel Endpoints
+
+A peer can send a tunnel whose endpoint sits in another AS than the one
+the route comes from, and so pull traffic somewhere it wouldn't go
+without the tunnel. RFC 9012 Section 3.1.1 offers a check against this,
+off by default. Turn it on per peer:
+
+```
+peer partner {
+  address 192.0.2.2
+  remote-as 65002
+  tunnel-encap-accept true
+  tunnel-endpoint-check true          # endpoint in the route's origin AS
+  # tunnel-endpoint-check 65002,65003 # or in one of these ASes
+}
+```
+
+For each tunnel with an endpoint address, ggrt finds the route it would
+use to reach the endpoint: the longest match in its BGP table, other than
+the route that carries the tunnel. The origin AS of that route (the last
+AS in its AS_PATH) is the endpoint's AS. Without such a route, or with an
+empty AS_PATH, it is ggrt's own AS.
+
+- With `true`, a tunnel is kept if the endpoint's AS is the origin AS of
+  the route that carries it.
+- With a list of ASes, a tunnel is kept if the endpoint's AS is one of
+  them, whatever the route's origin. List the ASes of your network.
+
+Other tunnels are dropped from the route. If none are left, the route is
+treated as withdrawn. Tunnels to `next-hop` and tunnels of types ggrt
+doesn't decode are kept unchecked. ggrt keeps the route as received and
+checks it again whenever the route to an endpoint changes, so a tunnel
+can come back.
 
 ## Filtering
 

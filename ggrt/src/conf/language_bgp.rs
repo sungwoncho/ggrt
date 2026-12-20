@@ -39,7 +39,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
-use crate::conf::bgp::{Afi, PeerAddr, Safi, TransportType};
+use crate::conf::bgp::{Afi, PeerAddr, Safi, TransportType, TunnelEndpointCheck};
 use crate::conf::language::{
     expect_open_brace, expect_word, finish_statement, lines, parse_err, parse_items, peek_kind,
     push_block, remove_stmts, set_stmt, skip_newlines, stmts, stmts_mut, take_word, write_block,
@@ -301,6 +301,7 @@ pub enum Setting {
     TunnelEncapAccept(bool),
     TunnelEncapSend(bool),
     Multihop(bool),
+    TunnelEndpointCheck(TunnelEndpointCheck),
     AdminDown(bool),
     AddPathReceive(bool),
 }
@@ -2078,6 +2079,7 @@ impl fmt::Display for Setting {
             Setting::TunnelEncapAccept(v) => write!(f, "tunnel-encap-accept {}", v),
             Setting::TunnelEncapSend(v) => write!(f, "tunnel-encap-send {}", v),
             Setting::Multihop(v) => write!(f, "multihop {}", v),
+            Setting::TunnelEndpointCheck(v) => write!(f, "tunnel-endpoint-check {}", v),
             Setting::ExtendedNextHop(v) => write!(f, "extended-next-hop {}", v),
             Setting::AdminDown(v) => write!(f, "admin-down {}", v),
             Setting::AddPathReceive(v) => write!(f, "add-path-receive {}", v),
@@ -2769,6 +2771,7 @@ impl Setting {
             "tunnel-encap-accept" => Setting::TunnelEncapAccept(parse_value(key, value)?),
             "tunnel-encap-send" => Setting::TunnelEncapSend(parse_value(key, value)?),
             "multihop" => Setting::Multihop(parse_value(key, value)?),
+            "tunnel-endpoint-check" => Setting::TunnelEndpointCheck(parse_value(key, value)?),
             "extended-next-hop" => Setting::ExtendedNextHop(parse_value(key, value)?),
             "admin-down" => Setting::AdminDown(parse_value(key, value)?),
             "add-path-receive" => Setting::AddPathReceive(parse_value(key, value)?),
@@ -4327,6 +4330,8 @@ pub enum ValueKind {
     PolicyName,
     SetName,
     Action,
+    /// `true`, `false` or a comma-separated AS list.
+    BoolOrAsns,
 }
 
 impl ValueKind {
@@ -4350,6 +4355,7 @@ impl ValueKind {
             ValueKind::U16 => token.parse::<u16>().is_ok(),
             ValueKind::U64 => token.parse::<u64>().is_ok(),
             ValueKind::Transport => matches!(token, "tcp" | "ssh"),
+            ValueKind::BoolOrAsns => token.parse::<TunnelEndpointCheck>().is_ok(),
         }
     }
 }
@@ -4475,6 +4481,7 @@ pub enum PeerKey {
     TunnelEncapAccept,
     TunnelEncapSend,
     Multihop,
+    TunnelEndpointCheck,
     AdminDown,
     AddPathReceive,
 }
@@ -4516,6 +4523,10 @@ impl PeerKey {
                 | (PeerKey::TunnelEncapAccept, Setting::TunnelEncapAccept(_))
                 | (PeerKey::TunnelEncapSend, Setting::TunnelEncapSend(_))
                 | (PeerKey::Multihop, Setting::Multihop(_))
+                | (
+                    PeerKey::TunnelEndpointCheck,
+                    Setting::TunnelEndpointCheck(_)
+                )
                 | (PeerKey::AdminDown, Setting::AdminDown(_))
                 | (PeerKey::AddPathReceive, Setting::AddPathReceive(_))
         )
@@ -4546,6 +4557,7 @@ impl PeerKey {
             PeerKey::TunnelEncapAccept,
             PeerKey::TunnelEncapSend,
             PeerKey::Multihop,
+            PeerKey::TunnelEndpointCheck,
             PeerKey::AdminDown,
             PeerKey::AddPathReceive,
         ]
@@ -4576,6 +4588,7 @@ impl PeerKey {
             PeerKey::TunnelEncapAccept => "tunnel-encap-accept",
             PeerKey::TunnelEncapSend => "tunnel-encap-send",
             PeerKey::Multihop => "multihop",
+            PeerKey::TunnelEndpointCheck => "tunnel-endpoint-check",
             PeerKey::AdminDown => "admin-down",
             PeerKey::AddPathReceive => "add-path-receive",
         }
@@ -4606,6 +4619,7 @@ impl PeerKey {
             PeerKey::TunnelEncapAccept => ValueKind::Bool,
             PeerKey::TunnelEncapSend => ValueKind::Bool,
             PeerKey::Multihop => ValueKind::Bool,
+            PeerKey::TunnelEndpointCheck => ValueKind::BoolOrAsns,
             PeerKey::AdminDown => ValueKind::Bool,
             PeerKey::AddPathReceive => ValueKind::Bool,
         }
@@ -4636,6 +4650,9 @@ impl PeerKey {
             PeerKey::TunnelEncapAccept => "Keep tunnel encapsulation on received routes (RFC 9012)",
             PeerKey::TunnelEncapSend => "Keep tunnel encapsulation on sent routes (RFC 9012)",
             PeerKey::Multihop => "Allow the peer to be several hops away",
+            PeerKey::TunnelEndpointCheck => {
+                "Check tunnel endpoints against the route's origin AS (RFC 9012 Section 3.1.1)"
+            }
             PeerKey::AdminDown => "Administratively disable the peer",
             PeerKey::AddPathReceive => "Accept multiple paths per prefix (RFC 7911)",
         }
@@ -6296,6 +6313,7 @@ service bgp {
             ValueKind::PolicyName => "mine-only",
             ValueKind::SetName => "my-prefixes",
             ValueKind::Action => "accept",
+            ValueKind::BoolOrAsns => "65001,65002",
         }
     }
 

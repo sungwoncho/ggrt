@@ -59,6 +59,7 @@ peer upstream1 {
   send-rpki-community false
   tunnel-encap-accept false
   tunnel-encap-send false
+  tunnel-endpoint-check false
   admin-down false
   add-path-receive false
   max-prefix 5000
@@ -108,6 +109,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `extended-next-hop` | bool | Negotiate IPv4 routes with IPv6 next hops (RFC 8950). |
 | `tunnel-encap-accept` | bool | Keep the Tunnel Encapsulation attribute and Encapsulation extended community on received routes (default `false`). See [Tunnel Encapsulation](tunnel-encapsulation.md). |
 | `tunnel-encap-send` | bool | Keep them on sent routes (default `false`). |
+| `tunnel-endpoint-check` | bool or AS list | Keep a received tunnel only if its endpoint is in the route's origin AS (`true`) or in one of the listed ASes (`65001,65002`). Default `false`. See [Tunnel Encapsulation](tunnel-encapsulation.md#checking-tunnel-endpoints). |
 | `admin-down` | bool | Administratively disable the peer. |
 | `idle-hold-time-secs` | u64 | Idle hold time before retry. |
 | `delay-open-time-secs` | u64 | Delay before sending OPEN. |

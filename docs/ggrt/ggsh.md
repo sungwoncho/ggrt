@@ -79,7 +79,7 @@ Total routes: 1
 
 `encap:ip-in-ip(7)` is the Encapsulation extended community: a tunnel of that type to the next hop. Tunnels show their type by name and number, or `type <N>` (`encap:<N>`) for types ggrt doesn't decode. Tunnel parameters show as received, in order. Ones ggrt doesn't read, malformed ones and ones the tunnel type doesn't use show as `sub-tlv <code>`, and so do all parameters of tunnel types ggrt doesn't decode. See [Tunnel Encapsulation](../bgp/tunnel-encapsulation.md) for which parameters count.
 
-`show bgp peers <peer>` shows `Tunnel Encap: accept in, send out` (or `filter in`, `filter out`) from the peer's settings.
+`show bgp peers <peer>` shows `Tunnel Encap: accept in, send out` (or `filter in`, `filter out`) from the peer's settings, and `Endpoint Check: origin AS` (or `AS <list>`) when `tunnel-endpoint-check` is on.
 
 ## Configure Mode
 
@@ -141,6 +141,7 @@ peer <name> send-rpki-community <bool>
 peer <name> extended-next-hop <bool>
 peer <name> tunnel-encap-accept <bool>
 peer <name> tunnel-encap-send <bool>
+peer <name> tunnel-endpoint-check <bool|as,...>
 peer <name> admin-down <bool>
 peer <name> add-path-receive <bool>
 peer <name> family <afi> <safi> import policy <policy>

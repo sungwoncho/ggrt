@@ -14,6 +14,7 @@
 
 use crate::bgp::table::{Destination, Path, PerFamily, Route, RouteKey, RouteTable};
 use crate::bgp::wire::multiprotocol::AfiSafi;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -44,6 +45,15 @@ impl<'a> LocRib<'a> {
     /// The destination at `key`, if it has an accepted path.
     pub fn get(&self, key: &RouteKey) -> Option<&'a Destination> {
         self.table.get(key).filter(|dest| !dest.accepted.is_empty())
+    }
+
+    /// Destinations with an accepted path whose prefix contains `addr`,
+    /// shortest prefix first.
+    pub fn covering(&self, addr: IpAddr) -> impl Iterator<Item = &'a Destination> {
+        self.table
+            .covering(addr)
+            .into_iter()
+            .filter(|dest| !dest.accepted.is_empty())
     }
 
     pub fn contains_key(&self, key: &RouteKey) -> bool {

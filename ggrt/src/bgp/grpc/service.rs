@@ -381,6 +381,12 @@ fn proto_to_peer_config(proto: Option<ProtoSessionConfig>) -> Result<PeerConfig,
             .unwrap_or(defaults.tunnel_encap_accept),
         tunnel_encap_send: cfg.tunnel_encap_send.unwrap_or(defaults.tunnel_encap_send),
         multihop: cfg.multihop.or(defaults.multihop),
+        tunnel_endpoint_check: match cfg.tunnel_endpoint_check {
+            Some(check) => check
+                .parse()
+                .map_err(|err| format!("invalid tunnel_endpoint_check: {}", err))?,
+            None => defaults.tunnel_endpoint_check,
+        },
         afi_safis: proto_to_afi_safis(&cfg.afi_safis)?,
         admin_down: defaults.admin_down,
     })
@@ -514,6 +520,7 @@ fn peer_config_to_proto(config: &PeerConfig) -> ProtoSessionConfig {
         tunnel_encap_accept: Some(config.tunnel_encap_accept),
         tunnel_encap_send: Some(config.tunnel_encap_send),
         multihop: config.multihop,
+        tunnel_endpoint_check: Some(config.tunnel_endpoint_check.to_string()),
         interface: config.interface().map(String::from),
         afi_safis: config
             .afi_safis

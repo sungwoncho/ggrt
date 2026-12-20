@@ -46,7 +46,7 @@ use ggrt::bgp::wire::ext_community::*;
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use ggrt::bgp::wire::msg_update_types::LargeCommunity;
 use ggrt::bgp::wire::msg_update_types::AS_TRANS;
-use ggrt::conf::bgp::{Afi, AfiSafiConfig, Safi};
+use ggrt::conf::bgp::{Afi, AfiSafiConfig, Safi, TunnelEndpointCheck};
 use ggrt::net::IpNetwork;
 use std::net::Ipv4Addr;
 
@@ -1666,6 +1666,134 @@ async fn test_tunnel_encap_ipv6() {
                     }
                 },
                 &format!("{name}: {prefix} via {next_hop}"),
+            )
+            .await;
+        }
+    }
+}
+
+/// RFC 9012 Section 3.1.1: with tunnel-endpoint-check, a tunnel is kept only
+/// when its endpoint's origin AS (from the longest-match Loc-RIB route, our
+/// own AS without one) is the route's origin AS, or a permitted AS. A route
+/// with no tunnel left is treat-as-withdraw (Section 13). The check is
+/// repeated when the route to an endpoint comes and goes.
+#[tokio::test]
+async fn test_tunnel_endpoint_check() {
+    let ip_in_ip = |addr: [u8; 4]| [&[0, 7, 0, 12, 6, 10, 0, 0, 0, 0, 0, 1][..], &addr].concat();
+    // To 10.0.0.10, in the endpoint route 10.0.0.0/24, and to 10.0.1.10,
+    // which has no route.
+    let tunnels = [ip_in_ip([10, 0, 0, 10]), ip_in_ip([10, 0, 1, 10])].concat();
+    let both = Some(vec!["10.0.0.10", "10.0.1.10"]);
+
+    // Server is AS 65001, the tunnel route's origin AS 65010.
+    // (name, check, endpoint route's origin AS, tunnels kept without the
+    //  endpoint route, with it; None = treat-as-withdraw)
+    let cases = [
+        (
+            "off",
+            TunnelEndpointCheck::Off,
+            65020,
+            both.clone(),
+            both.clone(),
+        ),
+        (
+            "origin AS",
+            TunnelEndpointCheck::OriginAs,
+            65010,
+            None,
+            Some(vec!["10.0.0.10"]),
+        ),
+        ("other AS", TunnelEndpointCheck::OriginAs, 65020, None, None),
+        (
+            "permitted local AS",
+            TunnelEndpointCheck::PermittedAs(vec![65001]),
+            65020,
+            both.clone(),
+            Some(vec!["10.0.1.10"]),
+        ),
+    ];
+
+    for (name, check, endpoint_as, without, with) in cases {
+        let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+        add_passive_peer(&mut config, "127.0.0.2");
+        config.peers[0].tunnel_encap_accept = true;
+        config.peers[0].tunnel_endpoint_check = check;
+        let server = start_test_server(config).await;
+        apply_permit_all(&server, "127.0.0.2").await;
+        let mut peer = FakePeer::connect_and_handshake(
+            Some("127.0.0.2"),
+            &server,
+            65002,
+            Ipv4Addr::new(2, 2, 2, 2),
+            None,
+        )
+        .await;
+
+        let tunnel_route = build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_2byte(vec![65002, 65010]),
+                &attr_next_hop(Ipv4Addr::new(10, 0, 0, 2)),
+                &build_attr_bytes(
+                    attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+                    attr_type_code::TUNNEL_ENCAPSULATION,
+                    tunnels.len() as u8,
+                    &tunnels,
+                ),
+            ],
+            &[24, 192, 168, 1],
+            None,
+        );
+        let endpoint_route = build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_2byte(vec![65002, endpoint_as]),
+                &attr_next_hop(Ipv4Addr::new(10, 0, 0, 2)),
+            ],
+            &[24, 10, 0, 0],
+            None,
+        );
+        let endpoint_withdraw = build_raw_update(&[24, 10, 0, 0], &[], &[], None);
+
+        for (step, update, want) in [
+            ("tunnel route", tunnel_route, &without),
+            ("endpoint route", endpoint_route, &with),
+            ("endpoint withdrawn", endpoint_withdraw, &without),
+        ] {
+            peer.send_raw(&update).await;
+            poll_until(
+                || async {
+                    let Ok(routes) = server
+                        .client
+                        .list_routes(ListRoutesRequest::default())
+                        .await
+                    else {
+                        return false;
+                    };
+                    let endpoints = routes
+                        .iter()
+                        .find(|route| {
+                            route.key
+                                == Some(proto::route::Key::Prefix("192.168.1.0/24".to_string()))
+                        })
+                        .and_then(|route| route.paths.first())
+                        .map(|path| {
+                            path.tunnel_encap
+                                .iter()
+                                .flat_map(|tlv| &tlv.sub_tlvs)
+                                .filter_map(|sub_tlv| match &sub_tlv.sub_tlv {
+                                    Some(SubTlv::TunnelEgressEndpoint(endpoint)) => {
+                                        Some(endpoint.address.as_str())
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                    endpoints == *want
+                },
+                &format!("{name}: {step}"),
             )
             .await;
         }
