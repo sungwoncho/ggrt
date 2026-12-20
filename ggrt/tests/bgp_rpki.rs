@@ -29,6 +29,7 @@ use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::future::pending;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::timeout;
 use utils::rtr::{FakeCache, FakeSshCache, FakeTcpCache};
 
 fn vrp4(a: u8, b: u8, c: u8, d: u8, prefix_length: u8, max_length: u8, origin_as: u32) -> Vrp {
@@ -843,6 +844,59 @@ async fn test_rpki_cache_failover() {
     .await;
 }
 
+/// A committed change to a running cache's settings restarts its session
+/// with the new settings. Its VRPs stay in use until the new session syncs.
+#[tokio::test]
+async fn test_rpki_cache_settings_change() {
+    let mut cache = FakeTcpCache::listen().await;
+    let (server1, server2) = setup_rpki_peer(
+        vec![RpkiCacheConfig {
+            addr: cache.addr(),
+            ..Default::default()
+        }],
+        65002,
+    )
+    .await;
+
+    let vrp = vrp4(10, 0, 0, 0, 8, 24, 65002);
+    cache.accept().await;
+    cache.read_reset_query().await;
+    cache.send_vrps(std::slice::from_ref(&vrp)).await;
+    announce_and_verify_rpki(&server2, &server1, "10.0.0.0/24", RpkiValidation::RpkiValid).await;
+
+    let mut conf = server1.read_conf();
+    conf.rpki_caches[0].refresh_interval = Some(1);
+    server1
+        .apply_config(conf.to_conf_str().unwrap())
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(10), cache.accept())
+        .await
+        .expect("no new session after the settings change");
+    cache.read_reset_query().await;
+    let valid = || async {
+        let resp = server1
+            .client
+            .get_rpki_validation("10.0.0.0/24".to_string(), 65002)
+            .await
+            .unwrap();
+        resp.validation == RpkiValidation::RpkiValid as i32
+    };
+    poll_while(
+        valid,
+        Duration::from_millis(500),
+        "VRPs dropped before resync",
+    )
+    .await;
+
+    // The new refresh interval is in use.
+    cache.send_vrps(&[vrp]).await;
+    timeout(Duration::from_secs(10), cache.read_serial_query())
+        .await
+        .expect("new refresh interval not used");
+}
+
 /// Preference tiers: which caches end up with VRPs in use. Caches that send
 /// VRPs keep the session open and must not be used unless listed in `want`.
 #[tokio::test]
@@ -866,6 +920,9 @@ async fn test_rpki_cache_tiers() {
         caches: Vec<(u8, Mode)>,
         /// Index of a cache to remove once it has synced.
         remove: Option<usize>,
+        /// Index of a cache to give a new preference by ApplyConfig once
+        /// cache 0 has synced.
+        reprefer: Option<(usize, u8)>,
         /// Indexes of the caches whose VRPs must be in use.
         want: Vec<usize>,
     }
@@ -874,55 +931,78 @@ async fn test_rpki_cache_tiers() {
             name: "preferred up: fallback not used",
             caches: vec![(0, Mode::Up), (1, Mode::Up)],
             remove: None,
+            reprefer: None,
             want: vec![0],
         },
         Case {
             name: "preferred down",
             caches: vec![(0, Mode::Down), (1, Mode::Up)],
             remove: None,
+            reprefer: None,
             want: vec![1],
         },
         Case {
             name: "both preferred down",
             caches: vec![(0, Mode::Down), (0, Mode::Down), (1, Mode::Up)],
             remove: None,
+            reprefer: None,
             want: vec![2],
         },
         Case {
             name: "one preferred up: fallback not used",
             caches: vec![(0, Mode::Down), (0, Mode::Up), (1, Mode::Up)],
             remove: None,
+            reprefer: None,
             want: vec![1],
         },
         Case {
             name: "fallback cascades through dead tiers",
             caches: vec![(0, Mode::Down), (1, Mode::Down), (2, Mode::Up)],
             remove: None,
+            reprefer: None,
             want: vec![2],
         },
         Case {
             name: "preferred removed",
             caches: vec![(0, Mode::Up), (1, Mode::Up)],
             remove: Some(0),
+            reprefer: None,
             want: vec![1],
         },
         Case {
             name: "preferred connected, never answers",
             caches: vec![(0, Mode::Silent), (1, Mode::Up)],
             remove: None,
+            reprefer: None,
             want: vec![1],
         },
         Case {
             name: "preferred has no data",
             caches: vec![(0, Mode::NoData), (1, Mode::Up)],
             remove: None,
+            reprefer: None,
             want: vec![1],
         },
         Case {
             name: "preferred data expired",
             caches: vec![(0, Mode::Expires), (1, Mode::Up)],
             remove: None,
+            reprefer: None,
             want: vec![1],
+        },
+        Case {
+            name: "preferred moved below fallback",
+            caches: vec![(0, Mode::Up), (1, Mode::Up)],
+            remove: None,
+            reprefer: Some((0, 5)),
+            want: vec![1],
+        },
+        Case {
+            name: "fallback moved above preferred",
+            caches: vec![(0, Mode::Up), (1, Mode::Up)],
+            remove: None,
+            reprefer: Some((1, 0)),
+            want: vec![0, 1],
         },
     ];
 
@@ -993,6 +1073,16 @@ async fn test_rpki_cache_tiers() {
             if *mode == Mode::Expires {
                 poll_until(|| has_vrps(idx), case.name).await;
             }
+        }
+
+        if let Some((idx, preference)) = case.reprefer {
+            poll_until(|| has_vrps(0), case.name).await;
+            let mut conf = server.read_conf();
+            conf.rpki_caches[idx].preference = preference;
+            server
+                .apply_config(conf.to_conf_str().unwrap())
+                .await
+                .unwrap();
         }
 
         for idx in &case.want {

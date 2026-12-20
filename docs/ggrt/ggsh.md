@@ -247,6 +247,8 @@ A commit that changes a peer's settings applies them as follows:
 | `tunnel-encap-accept`, `enforce-first-as` | Applied without a reset. ggrt asks the peer for its routes again with a ROUTE-REFRESH, and resets the session only if the peer doesn't support it |
 | Anything else | Session reset |
 
+A commit that changes an RPKI cache's transport or intervals reconnects to that cache, and its VRPs stay in use until it has sent them again. A new preference applies without a reconnect.
+
 ## Scripting
 
 ggsh accepts commands as positional arguments or on stdin and exits with a non-zero status on parse or execution errors:
