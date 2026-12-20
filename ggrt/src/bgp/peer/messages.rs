@@ -77,12 +77,21 @@ fn build_optional_params(
     // Enhanced Route Refresh (RFC 7313)
     caps.push(Capability::new_enhanced_route_refresh());
 
-    // Graceful Restart (RFC 4724) if enabled
+    // RFC 9494: LLGR from resolved config
+    let llgr_entries = llgr.as_ref().map(llgr_to_entries).unwrap_or_default();
+
+    // Graceful Restart (RFC 4724) if enabled. We can't preserve forwarding
+    // state, so we list no AFI/SAFI and peers drop our routes at once
+    // (RFC 4724 Section 3, Section 4). Families with LLGR stay listed with
+    // F=0 so their GR phase runs before LLGR.
     if config.graceful_restart.enabled {
-        // Receiving Speaker mode: R bit = false (we don't preserve forwarding state)
-        // F bit = false for all AFI/SAFIs (no forwarding state preservation)
         let afi_safi_list: Vec<_> = afi_safis
             .iter()
+            .filter(|afi_safi| {
+                llgr_entries
+                    .iter()
+                    .any(|entry| entry.afi_safi == **afi_safi && entry.stale_time > 0)
+            })
             .map(|afi_safi| (*afi_safi, false))
             .collect();
         caps.push(Capability::new_graceful_restart(
@@ -95,8 +104,6 @@ fn build_optional_params(
     // Four-Octet ASN (RFC 6793) - always advertised
     caps.push(Capability::new_four_octet_asn(asn));
 
-    // RFC 9494: LLGR from resolved config
-    let llgr_entries = llgr.as_ref().map(llgr_to_entries).unwrap_or_default();
     if !llgr_entries.is_empty() {
         caps.push(Capability::new_llgr(&llgr_entries));
     }
@@ -992,6 +999,41 @@ mod tests {
         assert_eq!(llgr.entries[0].afi_safi, ipv4_unicast);
         assert!(!llgr.entries[0].forwarding_preserved);
         assert_eq!(llgr.entries[0].stale_time, 3600);
+    }
+
+    #[test]
+    fn test_graceful_restart_capability_families() {
+        let ipv4_unicast = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
+        let llgr = |stale_time| {
+            Some(LlgrConfig {
+                enabled: true,
+                stale_time: Some(stale_time),
+                afi_safis: Some(vec![ipv4_unicast]),
+            })
+        };
+
+        // (name, llgr, expected GR families)
+        let cases = vec![
+            ("no llgr", None, vec![]),
+            ("llgr ipv4", llgr(3600), vec![(ipv4_unicast, false)]),
+            ("llgr stale time 0", llgr(0), vec![]),
+        ];
+
+        let config = PeerConfig {
+            afi_safis: vec![
+                AfiSafiConfig::new(Afi::Ipv4, Safi::Unicast),
+                AfiSafiConfig::new(Afi::Ipv6, Safi::Unicast),
+            ],
+            ..PeerConfig::default()
+        };
+        for (name, llgr, expected) in cases {
+            let open_msg =
+                create_open_message(65001, 180, Ipv4Addr::new(1, 1, 1, 1), &config, &llgr);
+            let caps = extract_capabilities(&open_msg);
+            let gr = caps.graceful_restart.expect("should have GR capability");
+            assert!(!gr.restart_state, "{name}");
+            assert_eq!(gr.afi_safi_list, expected, "{name}");
+        }
     }
 
     /// OPEN message roundtrip: encode -> decode -> extract_capabilities.

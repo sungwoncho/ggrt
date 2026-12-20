@@ -1441,29 +1441,29 @@ async fn test_hard_reset_peer_not_found() {
     );
 }
 
+/// A killed server's routes are dropped at once by its peer, with or without
+/// GR: we can't preserve forwarding state, so our GR capability lists no
+/// AFI/SAFI (RFC 4724 Section 4).
 #[tokio::test]
 async fn test_graceful_restart() {
     struct TestCase {
         name: &'static str,
         gr_enabled: bool,
-        expect_routes_retained: bool,
     }
 
     let test_cases = vec![
         TestCase {
             name: "configured peer with GR",
             gr_enabled: true,
-            expect_routes_retained: true,
         },
         TestCase {
             name: "configured peer without GR",
             gr_enabled: false,
-            expect_routes_retained: false,
         },
     ];
 
     for tc in test_cases {
-        let gr_restart_time_secs = 3;
+        let gr_restart_time_secs = 60;
 
         // Create two servers with short hold timer for faster disconnect detection
         let mut server1 = start_test_server(bgp_config(
@@ -1560,62 +1560,24 @@ async fn test_graceful_restart() {
         // Kill server1
         server1.kill();
 
-        if tc.expect_routes_retained {
-            // For GR: peer goes to Idle but stays in HashMap
-            poll_peers(&server2, vec![server1.to_peer(BgpState::Idle)]).await;
+        poll_peers(&server2, vec![server1.to_peer(BgpState::Idle)]).await;
 
-            // Routes should be retained during GR timer
-            poll_while(
-                || async {
-                    let Ok(routes) = server2
-                        .client
-                        .list_routes(ListRoutesRequest::default())
-                        .await
-                    else {
-                        return false;
-                    };
-                    routes.len() == 1
-                },
-                std::time::Duration::from_secs(1),
-                &format!("{}: routes should be retained during GR timer", tc.name),
-            )
-            .await;
-
-            // After GR timer, routes withdrawn
-            poll_until_with_timeout(
-                || async {
-                    let Ok(routes) = server2
-                        .client
-                        .list_routes(ListRoutesRequest::default())
-                        .await
-                    else {
-                        return false;
-                    };
-                    routes.is_empty()
-                },
-                &format!(
-                    "{}: timeout waiting for route withdrawal after GR timer",
-                    tc.name
-                ),
-                Duration::from_secs(5), // 3s GR timer + 2s buffer
-            )
-            .await;
-
-            // Peer should still exist in Idle state (configured peers stay)
-            poll_peers(&server2, vec![server1.to_peer(BgpState::Idle)]).await;
-        } else {
-            // No GR: Wait for peer to detect disconnect and routes to be withdrawn
-            // Configured peer goes to Idle
-            poll_peers_with_timeout(
-                &server2,
-                vec![server1.to_peer(BgpState::Idle)],
-                Duration::from_secs(4),
-            )
-            .await;
-
-            // Routes should be withdrawn immediately
-            poll_route_withdrawal(&[&server2]).await;
-        }
+        // Withdrawn well before the 60 s Restart Time
+        poll_until_with_timeout(
+            || async {
+                let Ok(routes) = server2
+                    .client
+                    .list_routes(ListRoutesRequest::default())
+                    .await
+                else {
+                    return false;
+                };
+                routes.is_empty()
+            },
+            &format!("{}: routes not withdrawn", tc.name),
+            Duration::from_secs(10),
+        )
+        .await;
 
         server2.kill();
     }
