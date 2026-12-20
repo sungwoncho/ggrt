@@ -24,7 +24,7 @@ use crate::bgp::table::{
     RouteTable, DEFAULT_LOCAL_PREF,
 };
 use crate::bgp::wire::msg_update_types::{NextHopAddr, PathId};
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi};
+use crate::bgp::wire::multiprotocol::AfiSafi;
 use crate::net::IpNetwork;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -267,6 +267,8 @@ pub struct Rib<A: PathIdAllocator = BitmapPathIdAllocator> {
     /// ADD-PATH local path IDs of Loc-RIB paths (RFC 7911).
     pub(super) path_ids: A,
     config: LocRibConfig,
+    /// Destinations with an accepted path, per family.
+    loc_counts: PerFamily<usize>,
     /// The keys each peer sent paths for.
     peer_keys: HashMap<IpAddr, PeerKeys>,
     /// Whether to keep `routes_by_nh`.
@@ -293,6 +295,7 @@ impl<A: PathIdAllocator> Rib<A> {
             routes: RouteTable::new(),
             path_ids,
             config,
+            loc_counts: PerFamily::default(),
             peer_keys: HashMap::new(),
             track_nhs: false,
             routes_by_nh: HashMap::new(),
@@ -311,7 +314,7 @@ impl<A: PathIdAllocator> Rib<A> {
     }
 
     pub fn loc(&self) -> LocRib<'_> {
-        LocRib::new(&self.routes)
+        LocRib::new(&self.routes, &self.loc_counts)
     }
 
     /// The paths the peer sent us.
@@ -328,7 +331,7 @@ impl<A: PathIdAllocator> Rib<A> {
     /// what was sent.
     pub fn export_tables(&mut self, peer_ip: IpAddr) -> (LocRib<'_>, &mut AdjRibOut) {
         (
-            LocRib::new(&self.routes),
+            LocRib::new(&self.routes, &self.loc_counts),
             self.adj_rib_out.entry(peer_ip).or_default(),
         )
     }
@@ -362,10 +365,12 @@ impl<A: PathIdAllocator> Rib<A> {
         let Some(dest) = dest else {
             return R::default();
         };
+        let was_in_loc = !dest.accepted.is_empty();
         let nhs_before = peer_ip
             .filter(|_| self.track_nhs)
             .map(|peer_ip| received_nhs(dest, peer_ip));
         let result = edit(dest, &mut self.path_ids);
+        count_loc(&mut self.loc_counts, dest, was_in_loc);
         if let Some((peer_ip, before)) = peer_ip.zip(nhs_before) {
             let after = received_nhs(dest, peer_ip);
             index_nhs(&mut self.routes_by_nh, key, &before, &after);
@@ -626,13 +631,9 @@ impl<A: PathIdAllocator> Rib<A> {
     /// Insert or update an accepted path. Returns false if the Loc-RIB is at
     /// its BGP-LS limit.
     fn upsert_path(&mut self, key: &RouteKey, path: AcceptedPath) -> bool {
-        if let RouteKey::LinkState(nlri) = key {
+        if matches!(key, RouteKey::LinkState(_)) {
             let limit = self.config.max_ls_entries as usize;
-            let family = AfiSafi::new(Afi::LinkState, nlri.safi());
-            if limit > 0
-                && !self.loc().contains_key(key)
-                && self.loc().routes(Some(family)).count() >= limit
-            {
+            if limit > 0 && !self.loc().contains_key(key) && self.loc_counts.link_state >= limit {
                 return false;
             }
         }
@@ -674,10 +675,15 @@ impl<A: PathIdAllocator> Rib<A> {
     pub fn remove_peer(&mut self, peer_ip: IpAddr) -> RouteDelta {
         let mut delta = RouteDelta::new();
         let Rib {
-            routes, path_ids, ..
+            routes,
+            path_ids,
+            loc_counts,
+            ..
         } = self;
         routes.retain(None, |dest| {
+            let was_in_loc = !dest.accepted.is_empty();
             remove_peer_paths(dest, peer_ip, path_ids, &mut delta);
+            count_loc(loc_counts, dest, was_in_loc);
             !dest.is_empty()
         });
         self.peer_keys.remove(&peer_ip);
@@ -770,6 +776,16 @@ impl<A: PathIdAllocator> Rib<A> {
     }
 }
 
+/// Update the Loc-RIB counts after a change at `dest`.
+fn count_loc(loc_counts: &mut PerFamily<usize>, dest: &Destination, was_in_loc: bool) {
+    let count = loc_counts.of_key_mut(&dest.key);
+    match (was_in_loc, !dest.accepted.is_empty()) {
+        (false, true) => *count += 1,
+        (true, false) => *count = count.saturating_sub(1),
+        _ => {}
+    }
+}
+
 /// Remove the peer's paths at `dest`, received and accepted.
 fn remove_peer_paths(
     dest: &mut Destination,
@@ -800,7 +816,7 @@ mod tests {
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::test_helpers::*;
     use crate::bgp::wire::community;
-    use crate::bgp::wire::multiprotocol::Safi;
+    use crate::bgp::wire::multiprotocol::{Afi, Safi};
     use crate::net::{Ipv4Net, Ipv6Net};
     use std::net::{Ipv4Addr, Ipv6Addr};
 

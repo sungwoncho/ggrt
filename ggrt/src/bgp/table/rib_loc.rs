@@ -34,11 +34,13 @@ pub struct LocRibConfig {
 #[derive(Clone, Copy)]
 pub struct LocRib<'a> {
     table: &'a RouteTable,
+    /// Destinations with an accepted path, per family.
+    counts: &'a PerFamily<usize>,
 }
 
 impl<'a> LocRib<'a> {
-    pub(super) fn new(table: &'a RouteTable) -> Self {
-        Self { table }
+    pub(super) fn new(table: &'a RouteTable, counts: &'a PerFamily<usize>) -> Self {
+        Self { table, counts }
     }
 
     /// The destination at `key`, if it has an accepted path.
@@ -87,7 +89,7 @@ impl<'a> LocRib<'a> {
 
     /// Route count across all families.
     pub fn len(&self) -> usize {
-        self.routes(None).count()
+        self.counts.total()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -101,11 +103,7 @@ impl<'a> LocRib<'a> {
 
     /// Route count per family. Zero counts included.
     pub fn family_counts(&self) -> PerFamily<usize> {
-        let mut counts = PerFamily::default();
-        for dest in self.routes(None) {
-            *counts.of_key_mut(&dest.key) += 1;
-        }
-        counts
+        *self.counts
     }
 }
 
@@ -1218,6 +1216,65 @@ mod tests {
             create_test_path(test_peer_ip(), test_bgp_id()),
         ));
         assert!(loc_rib.loc().get_best_path(&prefix_key).is_some());
+    }
+
+    #[test]
+    fn test_max_ls_entries_counts_loc_rib() {
+        // Cap 2. Each case frees a slot, or not, then announces a third key.
+        type Op = fn(&mut Rib);
+        let peer_ip = test_peer_ip();
+        let cases: Vec<(&str, Op, bool)> = vec![
+            ("full", |_| {}, false),
+            (
+                "withdraw",
+                |rib| {
+                    let routes = [PendingRoute::Withdraw((ls_key(test_ls_nlri(1)), None))];
+                    rib.apply_peer_update(test_peer_ip(), &routes, |_, _| ACCEPT);
+                },
+                true,
+            ),
+            (
+                "import rejects",
+                |rib| {
+                    let routes = [PendingRoute::Announce(RoutePath {
+                        key: ls_key(test_ls_nlri(1)),
+                        path: create_test_path(test_peer_ip(), test_bgp_id()),
+                    })];
+                    rib.apply_peer_update(test_peer_ip(), &routes, |_, _| ImportDecision::Reject);
+                },
+                true,
+            ),
+            (
+                "remove local route",
+                |rib| {
+                    rib.remove_local_route(&ls_key(test_ls_nlri(2)));
+                },
+                true,
+            ),
+            (
+                "remove peer",
+                |rib| {
+                    rib.remove_peer(test_peer_ip());
+                },
+                true,
+            ),
+        ];
+        for (name, op, want_added) in cases {
+            let mut rib = Rib::new(LocRibConfig { max_ls_entries: 2 });
+            let path = create_test_path(peer_ip, test_bgp_id());
+            assert!(rib.announce_path(ls_key(test_ls_nlri(1)), path.clone()));
+            let attrs = PathAttrs::clone(&path.attrs);
+            assert!(rib.add_local_route(ls_key(test_ls_nlri(2)), attrs).is_ok());
+            op(&mut rib);
+            let path = create_test_path(test_peer_ip2(), test_bgp_id2());
+            let added = rib.announce_path(ls_key(test_ls_nlri(3)), path);
+            assert_eq!(added, want_added, "{name}");
+            let walked = rib
+                .loc()
+                .routes(Some(AfiSafi::new(Afi::LinkState, Safi::LinkState)))
+                .count();
+            assert_eq!(rib.loc().family_counts().link_state, walked, "{name}");
+        }
     }
 
     #[test]
