@@ -215,6 +215,14 @@ class Router:
     def has_bgp_route(self, prefix: str) -> bool:
         return prefix in self.ggsh("show bgp routes")
 
+    def has_bgp_route_via(self, prefix: str, nh: str) -> bool:
+        """Whether BGP has a route to `prefix` with next hop `nh`."""
+        lines = self.ggsh("show bgp routes").splitlines()
+        return any(
+            prefix in line and f"via {nh} " in " ".join(lines[idx : idx + 2]) + " "
+            for idx, line in enumerate(lines)
+        )
+
     def krib_shows(self, cmd: str, pattern: str) -> bool:
         """Whether a line of `show krib <cmd>` matches `pattern`."""
         return bool(re.search(pattern, self.ggsh(f"show krib {cmd}"), re.MULTILINE))
