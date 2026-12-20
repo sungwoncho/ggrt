@@ -17,14 +17,18 @@
 mod utils;
 pub use utils::*;
 
+use ggrt::bgp::grpc::proto::extended_community::{
+    Community as ProtoExtCommunity, TwoOctetAsSpecific, Unknown as ProtoUnknownExtCommunity,
+};
 use ggrt::bgp::grpc::proto::{
     add_route_request, remove_route_request, route, AddIpRouteRequest, AddLsRouteRequest,
     AddPathSendMode as ProtoAddPathSendMode, AddRouteRequest, AddRpkiCacheRequest, AdminState,
-    AfiSafi as ProtoAfiSafi, AsPathSegment, AsPathSegmentType, BgpState, GracefulRestartConfig,
-    LargeCommunity, ListRoutesRequest, LlgrConfig as ProtoLlgrConfig, LsAttribute, LsNlri,
-    LsNlriType, LsNodeAttribute, LsNodeDescriptor, LsProtocolId,
-    MaxPrefixAction as ProtoMaxPrefixAction, MaxPrefixSetting as ProtoMaxPrefixSetting, Origin,
-    RemoveRouteRequest, RibType, Route, SessionConfig,
+    AfiSafi as ProtoAfiSafi, AfiSafiConfig as ProtoAfiSafiConfig, AsPathSegment, AsPathSegmentType,
+    BgpState, ExtendedCommunity as ProtoExtendedCommunity, GracefulRestartConfig, LargeCommunity,
+    ListRoutesRequest, LlgrConfig as ProtoLlgrConfig, LsAttribute, LsNlri, LsNlriType,
+    LsNodeAttribute, LsNodeDescriptor, LsProtocolId, MaxPrefixAction as ProtoMaxPrefixAction,
+    MaxPrefixSetting as ProtoMaxPrefixSetting, Origin, RemoveRouteRequest, RibType, Route,
+    SessionConfig,
 };
 use ggrt::bgp::metrics;
 use ggrt::bgp::peer::BgpState as FsmState;
@@ -469,6 +473,151 @@ async fn test_get_peer_stalled_peer_does_not_block_server() {
 
     let (peer, _) = get_peer.await.unwrap().unwrap();
     assert_eq!(peer.unwrap().state, BgpState::Established as i32);
+}
+
+#[tokio::test]
+async fn test_grpc_refuses_out_of_range_numbers() {
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+
+    // Each value is out of range for its field; none may be narrowed or replaced.
+    let peer_cases = [
+        SessionConfig {
+            port: Some(65715),
+            ..Default::default()
+        },
+        SessionConfig {
+            afi_safis: vec![ProtoAfiSafiConfig {
+                afi: 65537,
+                safi: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        SessionConfig {
+            afi_safis: vec![ProtoAfiSafiConfig {
+                afi: 1,
+                safi: 257,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        SessionConfig {
+            afi_safis: vec![ProtoAfiSafiConfig {
+                afi: 1,
+                safi: 1,
+                add_path_send: Some(99),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        SessionConfig {
+            llgr: Some(ProtoLlgrConfig {
+                afi_safis: vec![ProtoAfiSafi {
+                    afi: 65538,
+                    safi: 1,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        SessionConfig {
+            max_prefix: Some(ProtoMaxPrefixSetting {
+                limit: 10,
+                action: 9,
+            }),
+            ..Default::default()
+        },
+        SessionConfig {
+            add_path_send: Some(99),
+            ..Default::default()
+        },
+    ];
+    for config in peer_cases {
+        let err = server
+            .client
+            .add_peer("127.0.0.2".to_string(), Some(config.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "{:?}", config);
+    }
+    assert!(server.client.get_peers().await.unwrap().is_empty());
+
+    let route_cases = [
+        AddIpRouteRequest {
+            as_path: vec![AsPathSegment {
+                segment_type: 7,
+                asns: vec![65001],
+            }],
+            ..Default::default()
+        },
+        AddIpRouteRequest {
+            extended_communities: vec![ProtoExtendedCommunity {
+                community: Some(ProtoExtCommunity::TwoOctetAs(TwoOctetAsSpecific {
+                    is_transitive: true,
+                    sub_type: 258,
+                    asn: 65001,
+                    local_admin: 100,
+                })),
+            }],
+            ..Default::default()
+        },
+        AddIpRouteRequest {
+            extended_communities: vec![ProtoExtendedCommunity {
+                community: Some(ProtoExtCommunity::Unknown(ProtoUnknownExtCommunity {
+                    type_code: 384,
+                    value: vec![0; 7],
+                })),
+            }],
+            ..Default::default()
+        },
+    ];
+    for ip in route_cases {
+        let request = AddRouteRequest {
+            route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
+                prefix: "10.0.0.0/24".to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                origin: Origin::Igp as i32,
+                ..ip
+            }))),
+        };
+        let err = server.client.add_route(request).await.unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "{}", err.message());
+    }
+
+    let err = server
+        .client
+        .list_routes(ListRoutesRequest {
+            rib_type: Some(7),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(server
+        .client
+        .list_routes(ListRoutesRequest::default())
+        .await
+        .unwrap()
+        .is_empty());
+
+    let err = server
+        .client
+        .add_rpki_cache(AddRpkiCacheRequest {
+            addr: "127.0.0.1:3323".to_string(),
+            preference: Some(256),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    let caches = server.client.list_rpki_caches().await.unwrap().caches;
+    assert!(caches.is_empty());
 }
 
 #[tokio::test]

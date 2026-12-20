@@ -264,17 +264,53 @@ fn parse_add_ip_route(
     let as_path: Vec<AsPathSegment> = req
         .as_path
         .iter()
-        .map(|seg| AsPathSegment {
-            segment_type: match seg.segment_type {
-                0 => AsPathSegmentType::AsSet,
-                1 => AsPathSegmentType::AsSequence,
-                _ => AsPathSegmentType::AsSequence,
-            },
-            asn_list: seg.asns.to_vec(),
+        .map(|seg| {
+            let segment_type = match proto::AsPathSegmentType::try_from(seg.segment_type) {
+                Ok(proto::AsPathSegmentType::AsSet) => AsPathSegmentType::AsSet,
+                Ok(proto::AsPathSegmentType::AsSequence) => AsPathSegmentType::AsSequence,
+                Err(_) => return Err(format!("unknown AS_PATH segment type {}", seg.segment_type)),
+            };
+            Ok(AsPathSegment {
+                segment_type,
+                asn_list: seg.asns.to_vec(),
+            })
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
 
     Ok((prefix, next_hop, origin, as_path))
+}
+
+/// Parse IANA AFI and SAFI codes.
+fn afi_safi_from_proto(afi: u32, safi: u32) -> Result<AfiSafi, String> {
+    let afi_code = u16::try_from(afi)
+        .ok()
+        .and_then(|code| Afi::try_from(code).ok())
+        .ok_or_else(|| format!("unknown AFI {}", afi))?;
+    let safi_code = u8::try_from(safi)
+        .ok()
+        .and_then(|code| Safi::try_from(code).ok())
+        .ok_or_else(|| format!("unknown SAFI {}", safi))?;
+    Ok(AfiSafi::new(afi_code, safi_code))
+}
+
+fn max_prefix_from_proto(setting: &proto::MaxPrefixSetting) -> Result<MaxPrefixSetting, String> {
+    let action = match proto::MaxPrefixAction::try_from(setting.action) {
+        Ok(proto::MaxPrefixAction::Terminate) => MaxPrefixAction::Terminate,
+        Ok(proto::MaxPrefixAction::Discard) => MaxPrefixAction::Discard,
+        Err(_) => return Err(format!("unknown max prefix action {}", setting.action)),
+    };
+    Ok(MaxPrefixSetting {
+        limit: setting.limit,
+        action,
+    })
+}
+
+fn add_path_send_from_proto(mode: i32) -> Result<AddPathSend, String> {
+    match proto::AddPathSendMode::try_from(mode) {
+        Ok(proto::AddPathSendMode::AddPathSendDisabled) => Ok(AddPathSend::Disabled),
+        Ok(proto::AddPathSendMode::AddPathSendAll) => Ok(AddPathSend::All),
+        Err(_) => Err(format!("unknown ADD-PATH send mode {}", mode)),
+    }
 }
 
 /// Convert internal BgpState to proto BgpState
@@ -305,13 +341,11 @@ fn proto_to_peer_config(proto: Option<ProtoSessionConfig>) -> Result<PeerConfig,
         return Ok(defaults);
     };
 
-    let max_prefix = cfg.max_prefix.map(|p| MaxPrefixSetting {
-        limit: p.limit,
-        action: match p.action {
-            1 => MaxPrefixAction::Discard,
-            _ => MaxPrefixAction::Terminate,
-        },
-    });
+    let max_prefix = cfg
+        .max_prefix
+        .as_ref()
+        .map(max_prefix_from_proto)
+        .transpose()?;
 
     let graceful_restart = if let Some(gr) = cfg.graceful_restart {
         crate::conf::bgp::GracefulRestartConfig {
@@ -329,7 +363,10 @@ fn proto_to_peer_config(proto: Option<ProtoSessionConfig>) -> Result<PeerConfig,
     Ok(PeerConfig {
         name: String::new(),
         addr: None,
-        port: cfg.port.map(|p| p as u16).unwrap_or(defaults.port),
+        port: match cfg.port {
+            Some(port) => u16::try_from(port).map_err(|_| format!("port {} is too large", port))?,
+            None => defaults.port,
+        },
         idle_hold_time_secs: cfg.idle_hold_time_secs.or(defaults.idle_hold_time_secs),
         damp_peer_oscillations: cfg
             .damp_peer_oscillations
@@ -349,8 +386,7 @@ fn proto_to_peer_config(proto: Option<ProtoSessionConfig>) -> Result<PeerConfig,
         rs_client: cfg.rs_client.unwrap_or(defaults.rs_client),
         enforce_first_as: cfg.enforce_first_as.unwrap_or(defaults.enforce_first_as),
         add_path_send: match cfg.add_path_send {
-            Some(v) if v == proto::AddPathSendMode::AddPathSendAll as i32 => AddPathSend::All,
-            Some(_) => AddPathSend::Disabled,
+            Some(mode) => add_path_send_from_proto(mode)?,
             None => defaults.add_path_send,
         },
         add_path_receive: cfg.add_path_receive.unwrap_or(defaults.add_path_receive),
@@ -389,14 +425,13 @@ fn proto_to_llgr_config(proto: Option<proto::LlgrConfig>) -> Result<Option<LlgrC
     let afi_safis = if llgr.afi_safis.is_empty() {
         None
     } else {
-        let mut parsed = Vec::new();
-        for entry in &llgr.afi_safis {
-            let afi = Afi::try_from(entry.afi as u16)
-                .map_err(|_| format!("LLGR: unknown AFI {}", entry.afi))?;
-            let safi = Safi::try_from(entry.safi as u8)
-                .map_err(|_| format!("LLGR: unknown SAFI {}", entry.safi))?;
-            parsed.push(AfiSafi::new(afi, safi));
-        }
+        let parsed = llgr
+            .afi_safis
+            .iter()
+            .map(|entry| {
+                afi_safi_from_proto(entry.afi, entry.safi).map_err(|err| format!("LLGR: {}", err))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         Some(parsed)
     };
 
@@ -410,28 +445,19 @@ fn proto_to_llgr_config(proto: Option<proto::LlgrConfig>) -> Result<Option<LlgrC
 fn proto_to_afi_safis(entries: &[proto::AfiSafiConfig]) -> Result<Vec<AfiSafiConfig>, String> {
     let mut result = Vec::new();
     for entry in entries {
-        let afi =
-            Afi::try_from(entry.afi as u16).map_err(|_| format!("unknown AFI {}", entry.afi))?;
-        let safi =
-            Safi::try_from(entry.safi as u8).map_err(|_| format!("unknown SAFI {}", entry.safi))?;
-        let max_prefix = entry.max_prefix.as_ref().map(|mp| MaxPrefixSetting {
-            limit: mp.limit,
-            action: match proto::MaxPrefixAction::try_from(mp.action) {
-                Ok(proto::MaxPrefixAction::Discard) => MaxPrefixAction::Discard,
-                _ => MaxPrefixAction::Terminate,
-            },
-        });
-        let add_path_send = entry.add_path_send.and_then(|v| {
-            proto::AddPathSendMode::try_from(v)
-                .ok()
-                .map(|mode| match mode {
-                    proto::AddPathSendMode::AddPathSendDisabled => AddPathSend::Disabled,
-                    proto::AddPathSendMode::AddPathSendAll => AddPathSend::All,
-                })
-        });
+        let family = afi_safi_from_proto(entry.afi, entry.safi)?;
+        let max_prefix = entry
+            .max_prefix
+            .as_ref()
+            .map(max_prefix_from_proto)
+            .transpose()?;
+        let add_path_send = entry
+            .add_path_send
+            .map(add_path_send_from_proto)
+            .transpose()?;
         result.push(AfiSafiConfig {
-            afi,
-            safi,
+            afi: family.afi,
+            safi: family.safi,
             max_prefix,
             add_path_send,
             import_policy: entry.import_policy.clone(),
@@ -573,9 +599,12 @@ fn parse_peer_addr(addr: &str) -> Result<IpAddr, String> {
 }
 
 fn rib_from_proto(rib_type: Option<i32>, peer_addr: Option<String>) -> Result<Table, String> {
-    let rib_type = rib_type
-        .and_then(|t| proto::RibType::try_from(t).ok())
-        .unwrap_or(proto::RibType::Global);
+    let rib_type = match rib_type {
+        Some(code) => {
+            proto::RibType::try_from(code).map_err(|_| format!("unknown rib_type {}", code))?
+        }
+        None => proto::RibType::Global,
+    };
     let peer = |name: &str| {
         let addr = peer_addr
             .as_deref()
@@ -794,16 +823,24 @@ impl BgpService for BgpGrpcService {
             Err(_) => return Err(Status::invalid_argument("invalid reset type")),
         };
 
-        let afi = req.afi.and_then(|a| match proto::Afi::try_from(a) {
-            Ok(proto::Afi::Ipv4) => Some(Afi::Ipv4),
-            Ok(proto::Afi::Ipv6) => Some(Afi::Ipv6),
-            Err(_) => None,
-        });
+        let afi = req
+            .afi
+            .map(|code| match proto::Afi::try_from(code) {
+                Ok(proto::Afi::Ipv4) => Ok(Afi::Ipv4),
+                Ok(proto::Afi::Ipv6) => Ok(Afi::Ipv6),
+                Err(_) => Err(format!("unknown afi {}", code)),
+            })
+            .transpose()
+            .map_err(Status::invalid_argument)?;
 
-        let safi = req.safi.and_then(|s| match proto::Safi::try_from(s) {
-            Ok(proto::Safi::Unicast) => Some(Safi::Unicast),
-            Err(_) => None,
-        });
+        let safi = req
+            .safi
+            .map(|code| match proto::Safi::try_from(code) {
+                Ok(proto::Safi::Unicast) => Ok(Safi::Unicast),
+                Err(_) => Err(format!("unknown safi {}", code)),
+            })
+            .transpose()
+            .map_err(Status::invalid_argument)?;
 
         self.server.reset_peer(addr, reset_type, afi, safi).await?;
         Ok(Response::new(ResetPeerResponse {}))
@@ -1109,7 +1146,12 @@ impl BgpService for BgpGrpcService {
 
         let config = RpkiCacheConfig {
             addr: addr.to_string(),
-            preference: inner.preference.map(|p| p as u8).unwrap_or(0),
+            preference: match inner.preference {
+                Some(pref) => u8::try_from(pref).map_err(|_| {
+                    Status::invalid_argument(format!("preference {} is too large", pref))
+                })?,
+                None => 0,
+            },
             transport,
             ssh_username: inner.ssh_username,
             ssh_private_key_file: inner.ssh_private_key_file,
@@ -1299,11 +1341,8 @@ impl BgpService for BgpGrpcService {
             }
         };
 
-        let afi = Afi::try_from(inner.afi as u16)
-            .map_err(|_| Status::invalid_argument(format!("unknown AFI {}", inner.afi)))?;
-        let safi = Safi::try_from(inner.safi as u8)
-            .map_err(|_| Status::invalid_argument(format!("unknown SAFI {}", inner.safi)))?;
-        let family = AfiSafi::new(afi, safi);
+        let family =
+            afi_safi_from_proto(inner.afi, inner.safi).map_err(Status::invalid_argument)?;
 
         let (success, message) = reply(
             self.server
