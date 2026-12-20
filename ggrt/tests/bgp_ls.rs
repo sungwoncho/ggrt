@@ -20,9 +20,10 @@ pub use utils::*;
 use std::net::Ipv4Addr;
 
 use ggrt::bgp::grpc::proto::{
-    remove_route_request, AfiSafiConfig, BgpState, ListRoutesRequest, LsAttribute, LsLinkAttribute,
-    LsLinkDescriptor, LsNlri, LsNlriType, LsNodeAttribute, LsNodeDescriptor, LsPrefixAttribute,
-    LsPrefixDescriptor, LsProtocolId, LsTlv, RemoveRouteRequest, Route, SessionConfig,
+    remove_route_request, route, AfiSafiConfig, BgpState, ListRoutesRequest, LsAttribute,
+    LsLinkAttribute, LsLinkDescriptor, LsNlri, LsNlriType, LsNodeAttribute, LsNodeDescriptor,
+    LsPrefixAttribute, LsPrefixDescriptor, LsProtocolId, LsTlv, RemoveRouteRequest, Route,
+    SessionConfig,
 };
 
 fn ls_peer_config() -> PeerConfig {
@@ -438,6 +439,120 @@ async fn test_ls_session_down_cleanup() {
         "Timeout waiting for LS route cleanup after peer removal",
     )
     .await;
+}
+
+/// RFC 4271 Section 9.1.3: at max-ls-entries, a batch that withdraws a route,
+/// fills its place with another and re-announces it (refused) still sends
+/// the withdraw.
+#[tokio::test]
+async fn test_ls_max_entries_withdraw_then_refused() {
+    let mut config = test_config(65001, 1);
+    config.bgp_ls.max_ls_entries = 1;
+    let hub = start_test_server(config).await;
+    let receiver = start_test_server(test_config(65002, 2)).await;
+    hub.add_peer_with_config(&receiver, ls_session_config())
+        .await;
+    receiver
+        .add_peer_with_config(&hub, ls_session_config())
+        .await;
+    apply_permit_all_routes(&hub, &receiver).await;
+    poll_peers(&receiver, vec![hub.to_peer(BgpState::Established)]).await;
+
+    hub.client
+        .add_peer(
+            "127.0.0.1".to_string(),
+            Some(SessionConfig {
+                passive_mode: Some(true),
+                ..ls_session_config()
+            }),
+        )
+        .await
+        .unwrap();
+    let mut peer = FakePeer::connect_and_handshake(
+        None,
+        &hub,
+        65001,
+        Ipv4Addr::new(3, 3, 3, 3),
+        Some(vec![
+            vec![1, 4, 0x40, 0x04, 0, 71],
+            build_capability_4byte_asn(65001),
+        ]),
+    )
+    .await;
+
+    // Node NLRI: AS 65002, IGP router ID 2.2.2.<id>
+    let node_nlri = |id: u8| -> Vec<u8> {
+        vec![
+            0, 1, 0, 29, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 16, 2, 0, 0, 4, 0, 0, 0xfd, 0xea, 2,
+            3, 0, 4, 2, 2, 2, id,
+        ]
+    };
+    let announce = |id: u8| -> Vec<u8> {
+        let mut mp_reach = vec![0x40, 0x04, 71, 4, 127, 0, 0, 3, 0];
+        mp_reach.extend_from_slice(&node_nlri(id));
+        build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_empty(),
+                &attr_local_pref(100),
+                &build_attr_bytes(0x80, 14, mp_reach.len() as u8, &mp_reach),
+            ],
+            &[],
+            None,
+        )
+    };
+    let withdraw = |id: u8| -> Vec<u8> {
+        let mut mp_unreach = vec![0x40, 0x04, 71];
+        mp_unreach.extend_from_slice(&node_nlri(id));
+        build_raw_update(
+            &[],
+            &[&build_attr_bytes(
+                0x80,
+                15,
+                mp_unreach.len() as u8,
+                &mp_unreach,
+            )],
+            &[],
+            None,
+        )
+    };
+    let has_node = |routes: &[Route], id: u8| {
+        routes.iter().any(|route| {
+            matches!(
+                &route.key,
+                Some(route::Key::LsNlri(nlri)) if nlri
+                    .local_node
+                    .as_ref()
+                    .is_some_and(|node| node.igp_router_id == [2, 2, 2, id])
+            )
+        })
+    };
+
+    peer.send_raw(&announce(1)).await;
+    poll_until(
+        || async { has_node(&get_ls_routes(&receiver).await, 1) },
+        "node 1 not advertised",
+    )
+    .await;
+
+    // A write is usually read as one batch, not always: repeat it.
+    let (mut old, mut new) = (1, 2);
+    for _ in 0..30 {
+        let mut batch = withdraw(old);
+        batch.extend(announce(new));
+        batch.extend(announce(old));
+        peer.send_raw(&batch).await;
+        poll_until(
+            || async {
+                let routes = get_ls_routes(&receiver).await;
+                routes.len() == 1 && has_node(&routes, new)
+            },
+            &format!("receiver should have only node {new}"),
+        )
+        .await;
+        (old, new) = (new, old);
+    }
 }
 
 /// RFC 9552 Section 8.2.2: LS NLRIs without BGP-LS Attribute (type 29) SHOULD
