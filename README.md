@@ -2,8 +2,9 @@
 
 A memory-safe, fast, observable routing stack written in Rust. It runs [AS4242423930](https://dn42.roggnet.com/) on dn42.
 
-* **ggbgpd** - BGP daemon
-* **ggsh** - shell for managing it
+* **ggrtd** - the router: the rib and every protocol in `ggrt.conf`, in one process
+* **ggbgpd** - just BGP and the rib, if BGP is all you run
+* **ggsh** - shell for managing them
 
 ## Get Started
 

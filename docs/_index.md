@@ -6,9 +6,10 @@ cascade:
 
 ggrt is a routing stack written in async Rust. BGP is the first protocol.
 
-- **ggbgpd** - BGP daemon. Reads `ggrt.conf`, listens for peers and gRPC, streams to BMP collectors.
-- **ggsh** - gg shell. Interactive and scripting client; speaks gRPC to `ggbgpd`, which owns and rewrites `ggrt.conf`.
-- **ggrt** - Rust library. Runs BGP inside your own program.
+- **ggrtd** - the router. Runs the rib and every protocol with a `service` block in `ggrt.conf`, in one process.
+- **ggbgpd** - BGP and the rib alone, if BGP is all you run. Same `ggrt.conf`, same ggsh. Reads `ggrt.conf`, listens for peers and gRPC, streams to BMP collectors.
+- **ggsh** - gg shell. Interactive and scripting client; speaks gRPC to the daemon, which owns and rewrites `ggrt.conf`.
+- **ggrt** - Rust library. Runs BGP and the rib inside your own program.
 
 ## Protocol Support
 

@@ -84,6 +84,7 @@ Emitted once per occurrence, at the event site.
 | `RouteRefreshProcessingMilliseconds` | Adj-rib-out resend elapsed | Milliseconds | Peer, AfiSafi | |
 | `ConfigReloadSuccessCount` | 1 | Count | | DurationMs |
 | `ConfigReloadFailureCount` | 1 | Count | | DurationMs |
+| `RibInstallFailureCount` | 1 | Count | Reason | |
 
 ## Periodic metrics
 
@@ -101,9 +102,13 @@ Sampled on the server timer every 60 seconds.
 | `AdjRibOutRouteCount` | Per-peer route count | Count | Peer |
 | `AdjRibOutAfiSafiRouteCount` | Per-family route count | Count | Peer, AfiSafi |
 | `AdjRibOutRouteTotalCount` | Routes advertised across all peers | Count | |
+| `RibRoutesInstalled` | Routes we have in the kernel | Count | |
 | `ProcessMemoryBytes` | Resident set size | Bytes | |
 | `MessagesReceivedTotal` | Cumulative messages received | Count | Peer, MessageType |
 | `MessagesSentTotal` | Cumulative messages sent | Count | Peer, MessageType |
+
+`RibInstallFailureCount` `Reason` values: `Unreachable` (the gateway is
+not on a connected subnet), `Exists` (another route is in the way).
 
 `MessageType` values: `Open`, `Keepalive`, `Update`, `Notification`,
 `RouteRefresh` (lowercase `open`, `keepalive`, ... as Prometheus label values).

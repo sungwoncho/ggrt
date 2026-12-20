@@ -36,6 +36,7 @@ crates:
 - `proto/bgp.proto` - the gRPC API, compiled by `ggrt/build.rs`.
 - `docker/` - Dockerfile and compose file.
 - `docs/` - user and developer docs, plain Markdown.
+- `design/` - designs for in-flight work, not published.
 - `systests/` - shell system tests against release binaries (`linux.sh`
   needs root).
 - `loadtests/` - load tests against a release `ggbgpd` (excluded from
@@ -47,22 +48,25 @@ no CLI flags. `ggsh` is the operator shell, e.g. `ggsh show bgp summary`.
 
 ## Direction
 
-- ggrt is a routing stack made of several protocol daemons in one repo.
-- BGP is the first daemon and the current focus.
-- More daemons will follow, e.g. a RIB manager, OSPF and BFD.
+- ggrt is a routing stack: several protocols and a rib in one repo.
+- BGP is the first protocol and the current focus.
+- More will follow: the rib (interfaces, selection, kernel installs),
+  OSPF, static and BFD.
 - `ggrt::conf`, `ggrt::net`, `ggrt::telemetry`, `ggsh` and `proto/` are
-  shared by all daemons.
+  shared by all protocols.
 - Each protocol is a module of the `ggrt` crate (`ggrt::bgp`, later
-  `ggrt::ospf`) and a daemon binary named `gg<protocol>d` (`ggbgpd`,
-  later `ggospfd`). There is no crate per protocol.
-- One release tarball and one Docker image (`roggnet/ggrt`) carry all
-  daemons. Once there is a second protocol, the image's entrypoint starts
-  the daemons for the `service` blocks in `ggrt.conf`.
+  `ggrt::ospf`). There is no crate per protocol.
+- One process: `ggrtd` runs the rib and every protocol with a `service`
+  block in `ggrt.conf`, as tasks. `ggbgpd` is BGP and the rib, for users
+  who run just BGP. See [design/rib.md](design/rib.md).
+- One release tarball and one Docker image (`roggnet/ggrt`) carry both
+  binaries.
 
 ## Docs
 
 - [docs/architecture.md](docs/architecture.md) - BGP internals: server and
-  peer tasks, FSM, collisions, RIB and ADD-PATH, BMP, telemetry.
+  peer tasks, FSM, collisions, RIB and ADD-PATH, BMP, telemetry, and the
+  rib.
 - [docs/testing.md](docs/testing.md) - how to write tests, test helpers,
   `FakePeer`.
 - [docs/contributing.md](docs/contributing.md) - dev setup, building and

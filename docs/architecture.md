@@ -1,14 +1,36 @@
 ---
-title: BGP Architecture
+title: Architecture
 weight: 13
 ---
 
-How the BGP daemon works inside. For the repository layout, see
+How ggrt works inside: BGP and the rib. For the repository layout, see
 [AGENTS.md](../AGENTS.md).
 
 ## The big picture
 
-The daemon is a set of tasks that send each other messages:
+A daemon is one process: a set of tasks that send each other messages
+over channels. `ggrtd` runs the rib and every protocol with a `service`
+block in `ggrt.conf`. `ggbgpd` runs BGP and the rib, for anyone running
+just BGP. Both read the same `ggrt.conf` and serve the same gRPC API to
+ggsh.
+
+```
+   ggsh / gRPC clients
+          |
+          v
+   +-----------+  best routes   +-----------+
+   |    BGP    |--------------->|    rib    |---> kernel
+   |   tasks   |<---------------|   task    |<--- kernel events
+   +-----------+  interfaces,   +-----------+
+                  next hops
+```
+
+- **BGP** runs sessions, applies policy and picks its best paths. It
+  never touches the kernel.
+- **The rib** follows the kernel's links and addresses, picks a route per
+  prefix across protocols, and installs it. See [The rib](#the-rib).
+
+Inside BGP:
 
 ```
    ggsh / gRPC clients
@@ -358,7 +380,10 @@ bgp.shutdown().await;
 - The server handle has one async method per operation, with typed errors.
   The gRPC service is a thin layer over the same handle, so the Rust API
   can't fall behind gRPC.
-- `ggbgpd` is a thin wrapper: it starts a server and serves gRPC on it.
+- `ggbgpd` and `ggrtd` are thin wrappers: they start the rib and the
+  protocols, connect them, and serve gRPC.
+- A program can start the rib and connect BGP's best route stream to it,
+  or run BGP with the rib's installs off.
 - Several servers can run in one process. The library never installs a
   logger or other global state.
 
@@ -370,14 +395,8 @@ together.
 - **Every protocol looks the same**: start it from its config, get a
   handle, call methods on it, shut it down. A shared trait covers what all
   protocols have in common (start, reload config, shut down).
-- **Each part stands alone.** BGP runs without anything else. A route
-  server or BMP collector needs only BGP.
-- **A RIB can be attached.** Each protocol publishes its best routes as a
-  stream. The RIB consumes the streams, picks across protocols and can
-  program the kernel. Protocols never talk to each other or to the RIB
-  directly: the program connects them.
-- **Same boundary in one process or many.** A stream is a Rust stream in
-  one process and a gRPC stream between daemons.
+- **Protocols never talk to each other**, only to the rib. If the rib
+  ever has to move to its own process, the same calls go over the wire.
 - **Policy hooks** in Rust may come later, run after config policies.
 
 Remaining steps, each when something needs it:
@@ -385,6 +404,36 @@ Remaining steps, each when something needs it:
 1. Move types every protocol shares (next hop, route source, address
    family) out of the BGP module, and add the shared protocol trait. With
    the second protocol.
-2. Add the RIB part, fed by BGP's best route stream. With the RIB
-   manager.
-3. Rust policy hooks, when someone needs them.
+2. Rust policy hooks, when someone needs them.
+
+## The rib
+
+The rib sits between the routing protocols and the kernel. Nothing else
+talks to the kernel.
+
+```
+   bgp      ospf      static
+     |  routes    ^  interfaces, next hops
+     v            |
+   rib: interfaces, selection, next hop resolution, installs
+     |
+   kernel (netlink on Linux, routing socket on FreeBSD)
+```
+
+- **Interfaces** are always on. The rib follows links and addresses from
+  kernel events and hands them to the protocols.
+- **Installs** are on with a `service rib { }` block. When several
+  protocols offer the same prefix, the lowest admin distance wins. The
+  winner goes into the kernel.
+- **Shared next hops.** Every route points to a next hop group, shared by
+  all routes with the same next hops. A changed next hop updates one
+  group, not every route.
+- **Our routes in the kernel** all use protocol 210 and one metric (20 by
+  default, configurable), in the main table. We never change or delete
+  routes others added.
+- **Restarts.** Our routes stay in the kernel when we stop, so forwarding
+  goes on. After a restart we keep them as stale until the protocols
+  converge, then remove what is left. BGP graceful restart then tells
+  peers to keep forwarding to us.
+- **Link down.** The kernel drops routes through a link that goes down.
+  We install them again when it comes back.

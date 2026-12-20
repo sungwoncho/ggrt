@@ -8,7 +8,7 @@ itself is in [roggnet/website-ggrt](https://github.com/roggnet/website-ggrt).
   [Rust library](library.md),
   [tunnel encapsulation](tunnel-encapsulation.md).
 - Developing ggrt: [contributing](contributing.md), [testing](testing.md),
-  [BGP architecture](architecture.md).
+  [architecture](architecture.md).
 
 Each page starts with front matter: `title` and `weight` (sidebar order).
 `using.md` and `developing.md` are sidebar headings, not pages. Link to
