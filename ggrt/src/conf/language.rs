@@ -31,7 +31,10 @@
 //! source text -> tokenize() -> Vec<Token> -> parse() -> Root (typed AST)
 //! ```
 
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::Hash;
 use std::ops::Range;
 
 use crate::conf::language_bgp::{self, BgpServiceBody};
@@ -153,6 +156,44 @@ pub fn set_stmt<T>(items: &mut Vec<Item<T>>, stmt: T, same: impl Fn(&T) -> bool)
         return;
     }
     push_stmt(items, stmt);
+}
+
+/// Set each of `new` as [`set_stmt`] would, in one pass over `items`.
+/// `key` gives the key of a statement in `items`; a statement of `new`
+/// replaces those with its key. A key listed twice in `new` keeps its last
+/// statement, in the place of its first.
+pub fn set_stmts<T, K: Eq + Hash>(
+    items: &mut Vec<Item<T>>,
+    new: impl IntoIterator<Item = (K, T)>,
+    key: impl Fn(&T) -> Option<K>,
+) {
+    let mut index = HashMap::new();
+    let mut slots = Vec::new();
+    for (stmt_key, stmt) in new {
+        match index.entry(stmt_key) {
+            Entry::Occupied(entry) => slots[*entry.get()] = Some(stmt),
+            Entry::Vacant(entry) => {
+                entry.insert(slots.len());
+                slots.push(Some(stmt));
+            }
+        }
+    }
+    if slots.is_empty() {
+        return;
+    }
+    let slot_of = |stmt: &T| key(stmt).and_then(|stmt_key| index.get(&stmt_key).copied());
+    let mut seen = HashSet::new();
+    remove_stmts(items, |stmt| {
+        slot_of(stmt).is_some_and(|slot| !seen.insert(slot))
+    });
+    for stmt in stmts_mut(items) {
+        if let Some(new_stmt) = slot_of(stmt).and_then(|slot| slots[slot].take()) {
+            *stmt = new_stmt;
+        }
+    }
+    for stmt in slots.into_iter().flatten() {
+        push_stmt(items, stmt);
+    }
 }
 
 /// End the last line of `items`, if it has one.
@@ -693,6 +734,8 @@ fn parse_root(tokens: &[Token], pos: &mut usize) -> Result<Root, ParseError> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::conf::language_bgp::{BgpLsBlock, BgpLsStmt, BodyStmt, Setting};
 
@@ -758,6 +801,58 @@ mod tests {
             );
             assert_eq!(body.to_string(), want, "input: {input}");
         }
+    }
+
+    #[test]
+    fn test_set_stmts() {
+        type Stmts = Vec<(u32, u32)>;
+        // (statements, (key, value) to set, want)
+        let cases: [(Stmts, Stmts, Stmts); 5] = [
+            // Replaced in place, new keys added last in order.
+            (
+                vec![(1, 0), (2, 0)],
+                vec![(3, 1), (2, 1), (4, 1)],
+                vec![(1, 0), (2, 1), (3, 1), (4, 1)],
+            ),
+            // Later statements with the same key are removed.
+            (
+                vec![(1, 0), (2, 0), (1, 0)],
+                vec![(1, 1)],
+                vec![(1, 1), (2, 0)],
+            ),
+            // A key set twice keeps its last value, in the place of its first.
+            (vec![], vec![(1, 1), (2, 1), (1, 2)], vec![(1, 2), (2, 1)]),
+            (vec![(1, 0)], vec![(1, 1), (1, 2)], vec![(1, 2)]),
+            // Nothing to set.
+            (vec![(1, 0)], vec![], vec![(1, 0)]),
+        ];
+        let stmt_key = |&(key, _): &(u32, u32)| Some(key);
+        for (existing, new, want) in cases {
+            let mut items = lines(existing.clone());
+            set_stmts(&mut items, new.iter().map(|&stmt| (stmt.0, stmt)), stmt_key);
+            assert_eq!(stmts(&items).copied().collect::<Vec<_>>(), want);
+            // The same as set_stmt for each in turn.
+            let mut one_by_one = lines(existing);
+            for (key, value) in new {
+                set_stmt(&mut one_by_one, (key, value), |stmt| stmt.0 == key);
+            }
+            assert_eq!(items, one_by_one);
+        }
+
+        // Each statement's key is read at most twice, however many are set.
+        let count = 2000;
+        let mut items = lines((0..count).map(|key| (key, 0)));
+        let calls = Cell::new(0);
+        set_stmts(
+            &mut items,
+            (0..2 * count).map(|key| (key, (key, 1))),
+            |stmt| {
+                calls.set(calls.get() + 1);
+                stmt_key(stmt)
+            },
+        );
+        assert_eq!(stmts(&items).count(), 2 * count as usize);
+        assert!(calls.get() <= 2 * count, "{} key reads", calls.get());
     }
 
     #[test]
