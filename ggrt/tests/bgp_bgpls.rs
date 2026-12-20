@@ -139,11 +139,16 @@ fn make_ls_prefix_attr(metric: u32) -> LsAttribute {
 }
 
 async fn get_ls_routes(server: &TestServer) -> Vec<Route> {
+    get_ls_safi_routes(server, 71).await
+}
+
+/// Loc-RIB routes of BGP-LS (SAFI 71) or BGP-LS-VPN (SAFI 72).
+async fn get_ls_safi_routes(server: &TestServer, safi: u32) -> Vec<Route> {
     server
         .client
         .list_routes(ListRoutesRequest {
             afi: Some(16388),
-            safi: Some(71),
+            safi: Some(safi),
             ..Default::default()
         })
         .await
@@ -546,5 +551,110 @@ async fn test_ls_attribute_non_transitive_accepted() {
             &format!("{name}: LS route not installed"),
         )
         .await;
+    }
+}
+
+/// RFC 7313 Section 4: BoRR and EoRR for one of BGP-LS (SAFI 71) and
+/// BGP-LS-VPN (SAFI 72) leave the other family's routes alone.
+#[tokio::test]
+async fn test_ls_enhanced_route_refresh_per_safi() {
+    // Node NLRI body: Direct, AS 65002, IGP router ID 2.2.2.2
+    let node_body = [
+        4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 16, 2, 0, 0, 4, 0, 0, 0xfd, 0xea, 2, 3, 0, 4, 2, 2, 2,
+        2,
+    ];
+    let next_hop = [127, 0, 0, 2];
+    let mut ls_reach = vec![0x40, 0x04, 71, 4];
+    ls_reach.extend_from_slice(&next_hop);
+    ls_reach.extend_from_slice(&[0, 0, 1, 0, node_body.len() as u8]);
+    ls_reach.extend_from_slice(&node_body);
+    // VPN next hop and NLRI start with an RD (RFC 9552 Section 5.5)
+    let rd = [0, 0, 0xfd, 0xea, 0, 0, 0, 1]; // 65002:1
+    let mut vpn_reach = vec![0x40, 0x04, 72, 12, 0, 0, 0, 0, 0, 0, 0, 0];
+    vpn_reach.extend_from_slice(&next_hop);
+    vpn_reach.extend_from_slice(&[0, 0, 1, 0, node_body.len() as u8 + 8]);
+    vpn_reach.extend_from_slice(&rd);
+    vpn_reach.extend_from_slice(&node_body);
+
+    // (refreshed SAFI, other SAFI)
+    for (refreshed, other) in [(71u8, 72u8), (72, 71)] {
+        let server = start_test_server(bgp_config(
+            65001,
+            "127.0.0.1:0",
+            Ipv4Addr::new(1, 1, 1, 1),
+            300,
+        ))
+        .await;
+        let family = |safi| AfiSafiConfig {
+            afi: 16388,
+            safi,
+            ..Default::default()
+        };
+        let config = SessionConfig {
+            passive_mode: Some(true),
+            afi_safis: vec![family(71), family(72)],
+            ..Default::default()
+        };
+        server
+            .client
+            .add_peer("127.0.0.1".to_string(), Some(config))
+            .await
+            .unwrap();
+        let mut peer = FakePeer::connect_and_handshake(
+            None,
+            &server,
+            65001,
+            Ipv4Addr::new(2, 2, 2, 2),
+            Some(vec![
+                vec![1, 4, 0x40, 0x04, 0, 71],
+                vec![1, 4, 0x40, 0x04, 0, 72],
+                vec![2, 0],
+                build_enhanced_route_refresh_capability(),
+                build_capability_4byte_asn(65001),
+            ]),
+        )
+        .await;
+
+        for mp_reach in [&ls_reach, &vpn_reach] {
+            peer.send_raw(&build_raw_update(
+                &[],
+                &[
+                    &attr_origin_igp(),
+                    &attr_as_path_empty(),
+                    &build_attr_bytes(0x80, 14, mp_reach.len() as u8, mp_reach),
+                ],
+                &[],
+                None,
+            ))
+            .await;
+        }
+        poll_until(
+            || async {
+                get_ls_safi_routes(&server, 71).await.len() == 1
+                    && get_ls_safi_routes(&server, 72).await.len() == 1
+            },
+            "LS and LS-VPN routes not installed",
+        )
+        .await;
+
+        peer.send_raw(&build_raw_route_refresh(16388, 1, refreshed))
+            .await;
+        peer.send_raw(&build_raw_route_refresh(16388, 2, refreshed))
+            .await;
+
+        poll_until(
+            || async {
+                get_ls_safi_routes(&server, refreshed as u32)
+                    .await
+                    .is_empty()
+            },
+            &format!("EoRR for SAFI {refreshed} did not purge its route"),
+        )
+        .await;
+        assert_eq!(
+            get_ls_safi_routes(&server, other as u32).await.len(),
+            1,
+            "EoRR for SAFI {refreshed} removed the SAFI {other} route"
+        );
     }
 }
