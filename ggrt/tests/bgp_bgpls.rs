@@ -138,6 +138,17 @@ fn make_ls_prefix_attr(metric: u32) -> LsAttribute {
     }
 }
 
+/// MP_REACH_NLRI value with one Node NLRI: AS 65002, IGP router ID 2.2.2.2.
+fn raw_ls_node_mp_reach() -> Vec<u8> {
+    let node_nlri = [
+        0, 1, 0, 29, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 16, 2, 0, 0, 4, 0, 0, 0xfd, 0xea, 2, 3, 0,
+        4, 2, 2, 2, 2,
+    ];
+    let mut mp_reach = vec![0x40, 0x04, 71, 4, 127, 0, 0, 2, 0];
+    mp_reach.extend_from_slice(&node_nlri);
+    mp_reach
+}
+
 async fn get_ls_routes(server: &TestServer) -> Vec<Route> {
     server
         .client
@@ -477,13 +488,7 @@ async fn test_ls_nlri_without_attribute_propagates() {
 /// RFC 9552 Section 5.3: the BGP-LS Attribute is optional non-transitive.
 #[tokio::test]
 async fn test_ls_attribute_non_transitive_accepted() {
-    // Node NLRI: AS 65002, IGP router ID 2.2.2.2
-    let node_nlri = [
-        0, 1, 0, 29, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 16, 2, 0, 0, 4, 0, 0, 0xfd, 0xea, 2, 3, 0,
-        4, 2, 2, 2, 2,
-    ];
-    let mut mp_reach = vec![0x40, 0x04, 71, 4, 127, 0, 0, 2, 0];
-    mp_reach.extend_from_slice(&node_nlri);
+    let mp_reach = raw_ls_node_mp_reach();
 
     // (name, attribute flags, extended length, value)
     let cases: [(&str, u8, bool, &[u8]); 3] = [
@@ -546,5 +551,96 @@ async fn test_ls_attribute_non_transitive_accepted() {
             &format!("{name}: LS route not installed"),
         )
         .await;
+    }
+}
+
+/// RFC 9552 Section 5.3: a BGP-LS route whose UPDATE grows past the maximum
+/// message size is sent without the BGP-LS Attribute, not withdrawn.
+#[tokio::test]
+async fn test_ls_attribute_discarded_when_update_too_large() {
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        300,
+    ))
+    .await;
+    let mut peers = Vec::new();
+    for (addr, asn, router_id) in [
+        ("127.0.0.2", 65002, Ipv4Addr::new(2, 2, 2, 2)),
+        ("127.0.0.3", 65003, Ipv4Addr::new(3, 3, 3, 3)),
+    ] {
+        let config = SessionConfig {
+            passive_mode: Some(true),
+            ..ls_session_config()
+        };
+        server
+            .client
+            .add_peer(addr.to_string(), Some(config))
+            .await
+            .unwrap();
+        apply_import_accept_all(&server, addr).await;
+        apply_export_accept_all(&server, addr).await;
+        // FakePeer reads reject messages over 4096 octets
+        peers.push(
+            FakePeer::connect_and_handshake(
+                Some(addr),
+                &server,
+                asn,
+                router_id,
+                Some(vec![
+                    vec![1, 4, 0x40, 0x04, 0, 71],
+                    build_capability_4byte_asn(asn),
+                ]),
+            )
+            .await,
+        );
+    }
+    let [mut upstream, mut downstream]: [FakePeer; 2] = peers.try_into().ok().unwrap();
+
+    let mp_reach = raw_ls_node_mp_reach();
+
+    // UPDATE whose BGP-LS Attribute holds an Opaque Node Attribute TLV
+    // (1025) of `len` octets
+    let update = |len: u16| {
+        let mut tlv = vec![0x04, 0x01];
+        tlv.extend_from_slice(&len.to_be_bytes());
+        tlv.resize(4 + len as usize, 0xab);
+        let mut ls_attr = vec![0x90, 29];
+        ls_attr.extend_from_slice(&(tlv.len() as u16).to_be_bytes());
+        ls_attr.extend_from_slice(&tlv);
+        build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_4byte(vec![65002]),
+                &build_attr_bytes(0x80, 14, mp_reach.len() as u8, &mp_reach),
+                &ls_attr,
+            ],
+            &[],
+            None,
+        )
+    };
+
+    // Measure on the wire how much our copy grows (AS prepend). 300 octets
+    // need extended length, like the large UPDATE.
+    let small = 300;
+    upstream.send_raw(&update(small)).await;
+    let sent = downstream.read_update_bytes().await.len();
+    let growth = sent - update(small).len();
+
+    // Largest TLV that fits from upstream; our copy then doesn't fit
+    let max_len = (1..)
+        .take_while(|&len| update(len).len() <= 4096)
+        .last()
+        .unwrap();
+    assert!(update(max_len).len() + growth > 4096);
+
+    // (TLV length, BGP-LS Attribute sent)
+    for (len, with_attr) in [(max_len, false), (small, true)] {
+        upstream.send_raw(&update(len)).await;
+        let received = downstream.read_update().await;
+        assert_eq!(received.ls_nlri_list().len(), 1, "TLV length {len}");
+        assert_eq!(received.ls_attr().is_some(), with_attr, "TLV length {len}");
     }
 }
