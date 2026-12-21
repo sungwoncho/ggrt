@@ -247,7 +247,7 @@ impl Shell {
             let _ = editor.load_history(&path);
         }
 
-        println!("ggshell {}\n", env!("CARGO_PKG_VERSION"));
+        outln!("ggshell {}\n", env!("CARGO_PKG_VERSION"));
 
         loop {
             let prompt = match self.levels.last() {
@@ -302,7 +302,7 @@ impl Shell {
             ParseResult::Execution { cmd, args } => match self.execute(cmd, &args).await {
                 Ok(Some(code)) => Some(code),
                 Ok(None) => {
-                    println!();
+                    outln!();
                     None
                 }
                 Err(err) => {
@@ -312,10 +312,10 @@ impl Shell {
             },
             ParseResult::Help { ref entries } => {
                 if entries.is_empty() {
-                    println!("  No further completions");
+                    outln!("  No further completions");
                 } else {
                     for entry in entries {
-                        println!("  {:<20} {}", entry.keyword, entry.description);
+                        outln!("  {:<20} {}", entry.keyword, entry.description);
                     }
                 }
                 None

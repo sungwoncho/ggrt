@@ -13,6 +13,6 @@
 // limitations under the License.
 
 pub async fn show_version() -> Result<(), Box<dyn std::error::Error>> {
-    println!("ggsh {}", env!("CARGO_PKG_VERSION"));
+    outln!("ggsh {}", env!("CARGO_PKG_VERSION"));
     Ok(())
 }

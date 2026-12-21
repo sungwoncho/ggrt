@@ -45,18 +45,23 @@ pub async fn show_summary(client: &BgpClient) -> Result<(), Box<dyn std::error::
         .filter(|p| p.state() == BgpState::Established)
         .count();
 
-    println!(
+    outln!(
         "BGP router listening on {}:{}",
-        info.listen_addr, info.listen_port
+        info.listen_addr,
+        info.listen_port
     );
-    println!("RIB entries {}, {} paths", info.num_routes, info.num_paths);
-    println!("Peers {}, {} established", peers.len(), established_peers);
+    outln!("RIB entries {}, {} paths", info.num_routes, info.num_paths);
+    outln!("Peers {}, {} established", peers.len(), established_peers);
 
     if !peers.is_empty() {
-        println!();
-        println!(
+        outln!();
+        outln!(
             "{:<20} {:<12} {:>8} {:>8}  {:<15}",
-            "Neighbor", "AS", "MsgRcvd", "MsgSent", "State/PfxRcd"
+            "Neighbor",
+            "AS",
+            "MsgRcvd",
+            "MsgSent",
+            "State/PfxRcd"
         );
         for peer in &peers {
             let asn_str = if peer.asn == 0 {
@@ -85,9 +90,13 @@ pub async fn show_summary(client: &BgpClient) -> Result<(), Box<dyn std::error::
                 format_state(peer.state()).to_string()
             };
 
-            println!(
+            outln!(
                 "{:<20} {:<12} {:>8} {:>8}  {}",
-                peer.name, asn_str, msg_rcvd, msg_sent, state_pfx,
+                peer.name,
+                asn_str,
+                msg_rcvd,
+                msg_sent,
+                state_pfx,
             );
         }
     }
@@ -103,10 +112,10 @@ pub async fn show_info(client: &BgpClient) -> Result<(), Box<dyn std::error::Err
         .filter(|p| p.state() == BgpState::Established)
         .count();
 
-    println!("BGP Daemon:");
-    println!("  Listen:       {}:{}", info.listen_addr, info.listen_port);
-    println!("  Routes:       {}", info.num_routes);
-    println!(
+    outln!("BGP Daemon:");
+    outln!("  Listen:       {}:{}", info.listen_addr, info.listen_port);
+    outln!("  Routes:       {}", info.num_routes);
+    outln!(
         "  Peers:        {} configured, {} established",
         peers.len(),
         established
@@ -118,20 +127,24 @@ pub async fn show_peers(client: &BgpClient) -> Result<(), Box<dyn std::error::Er
     let peers = client.get_peers().await?;
 
     if peers.is_empty() {
-        println!("No peers configured");
+        outln!("No peers configured");
     } else {
-        println!(
+        outln!(
             "{:<20} {:<30} {:<10} {:<15} {:<8}",
-            "Name", "Address", "ASN", "State", "Admin"
+            "Name",
+            "Address",
+            "ASN",
+            "State",
+            "Admin"
         );
-        println!("{}", "-".repeat(86));
+        outln!("{}", "-".repeat(86));
         for peer in &peers {
             let asn_str = if peer.asn == 0 {
                 "-".to_string()
             } else {
                 peer.asn.to_string()
             };
-            println!(
+            outln!(
                 "{:<20} {:<30} {:<10} {:<15} {:<8}",
                 peer.name,
                 peer.addr,
@@ -155,85 +168,85 @@ pub async fn show_peer(client: &BgpClient, peer: &str) -> Result<(), Box<dyn std
                 .session_config
                 .as_ref()
                 .and_then(|config| config.interface.as_ref());
-            println!("Peer: {}", peer.name);
+            outln!("Peer: {}", peer.name);
             match interface {
-                Some(interface) => println!("  Address:        {}%{}", addr, interface),
-                None => println!("  Address:        {}", addr),
+                Some(interface) => outln!("  Address:        {}%{}", addr, interface),
+                None => outln!("  Address:        {}", addr),
             }
-            println!("  ASN:            {}", peer.asn);
-            println!("  State:          {}", format_state(peer.state()));
-            println!(
+            outln!("  ASN:            {}", peer.asn);
+            outln!("  State:          {}", format_state(peer.state()));
+            outln!(
                 "  Admin State:    {}",
                 format_admin_state(peer.admin_state())
             );
-            println!(
+            outln!(
                 "  Uptime:         {}",
                 peer.established_at_ms
                     .map_or("-".to_string(), format_uptime)
             );
 
             if !peer.import_policies.is_empty() {
-                println!("  Import Policy:  {}", peer.import_policies.join(", "));
+                outln!("  Import Policy:  {}", peer.import_policies.join(", "));
             }
             if !peer.export_policies.is_empty() {
-                println!("  Export Policy:  {}", peer.export_policies.join(", "));
+                outln!("  Export Policy:  {}", peer.export_policies.join(", "));
             }
 
             if let Some(config) = &peer.session_config {
-                println!();
-                println!("Session Config:");
+                outln!();
+                outln!("Session Config:");
                 if let Some(passive) = config.passive_mode {
-                    println!("  Passive:        {}", if passive { "yes" } else { "no" });
+                    outln!("  Passive:        {}", if passive { "yes" } else { "no" });
                 }
                 if let Some(port) = config.port {
-                    println!("  Remote Port:    {}", port);
+                    outln!("  Remote Port:    {}", port);
                 }
                 if let Some(rr) = config.rr_client {
                     if rr {
-                        println!("  RR Client:      yes");
+                        outln!("  RR Client:      yes");
                     }
                 }
                 if let Some(rs) = config.rs_client {
                     if rs {
-                        println!("  RS Client:      yes");
+                        outln!("  RS Client:      yes");
                     }
                 }
                 if let Some(nhs) = config.next_hop_self {
                     if nhs {
-                        println!("  Next-Hop-Self:  yes");
+                        outln!("  Next-Hop-Self:  yes");
                     }
                 }
                 if let Some(mode) = config.add_path_send {
                     let mode = AddPathSendMode::try_from(mode);
                     if matches!(mode, Ok(AddPathSendMode::AddPathSendAll)) {
-                        println!("  Add-Path Send:  all");
+                        outln!("  Add-Path Send:  all");
                     }
                 }
                 if let Some(true) = config.add_path_receive {
-                    println!("  Add-Path Recv:  yes");
+                    outln!("  Add-Path Recv:  yes");
                 }
                 if let Some(true) = config.graceful_shutdown {
-                    println!("  Graceful Shutdown: yes");
+                    outln!("  Graceful Shutdown: yes");
                 }
                 if let Some(ttl) = config.ttl_min {
-                    println!("  GTSM TTL Min:  {}", ttl);
+                    outln!("  GTSM TTL Min:  {}", ttl);
                 }
                 if let Some(multihop) = config.multihop {
-                    println!("  Multihop:       {}", if multihop { "yes" } else { "no" });
+                    outln!("  Multihop:       {}", if multihop { "yes" } else { "no" });
                 }
                 if let Some(addr) = &config.local_addr {
-                    println!("  Local Address:  {}", addr);
+                    outln!("  Local Address:  {}", addr);
                 }
                 if config.md5_key_file.is_some() {
-                    println!("  TCP MD5:        enabled");
+                    outln!("  TCP MD5:        enabled");
                 }
                 if let Some(true) = config.send_rpki_community {
-                    println!("  RPKI Community: yes");
+                    outln!("  RPKI Community: yes");
                 }
                 if let Some(true) = config.extended_next_hop {
-                    println!("  Extended Next Hop: yes");
+                    outln!("  Extended Next Hop: yes");
                 }
-                println!(
+                outln!(
                     "  Tunnel Encap:   {}, {}",
                     if config.tunnel_encap_accept == Some(true) {
                         "accept in"
@@ -252,17 +265,20 @@ pub async fn show_peer(client: &BgpClient, peer: &str) -> Result<(), Box<dyn std
                         .iter()
                         .map(|af| format!("afi={} safi={}", af.afi, af.safi))
                         .collect();
-                    println!("  AFI/SAFI:       {}", families.join(", "));
+                    outln!("  AFI/SAFI:       {}", families.join(", "));
                 }
             }
 
-            println!();
-            println!("Message Statistics:");
-            println!(
+            outln!();
+            outln!("Message Statistics:");
+            outln!(
                 "  Sent:     OPEN={} KEEPALIVE={} UPDATE={} NOTIFICATION={}",
-                stats.open_sent, stats.keepalive_sent, stats.update_sent, stats.notification_sent
+                stats.open_sent,
+                stats.keepalive_sent,
+                stats.update_sent,
+                stats.notification_sent
             );
-            println!(
+            outln!(
                 "  Received: OPEN={} KEEPALIVE={} UPDATE={} NOTIFICATION={}",
                 stats.open_received,
                 stats.keepalive_received,
@@ -365,7 +381,7 @@ async fn show_route_filtered(
 
 fn print_routes(routes: &[Route]) {
     if routes.is_empty() {
-        println!("No routes");
+        outln!("No routes");
         return;
     }
 
@@ -377,7 +393,7 @@ fn print_routes(routes: &[Route]) {
         };
 
         let marker = if route.paths.len() > 1 { ">" } else { " " };
-        println!("{} {}", marker, prefix_str);
+        outln!("{} {}", marker, prefix_str);
 
         for (idx, path) in route.paths.iter().enumerate() {
             let best = if route.paths.len() > 1 && idx == 0 {
@@ -405,19 +421,19 @@ fn print_routes(routes: &[Route]) {
                 via_parts.push(format!("path {}", as_path_str));
             }
 
-            println!("    {}{}", via_parts.join("  "), best);
+            outln!("    {}{}", via_parts.join("  "), best);
 
             let communities = format_communities(path);
             if !communities.is_empty() {
-                println!("        communities: {}", communities);
+                outln!("        communities: {}", communities);
             }
             for tunnel in &path.tunnel_encap {
-                println!("        tunnel: {}", format_tunnel(tunnel));
+                outln!("        tunnel: {}", format_tunnel(tunnel));
             }
         }
     }
 
-    println!("\nTotal routes: {}", routes.len());
+    outln!("\nTotal routes: {}", routes.len());
 }
 
 /// Time since `established_at_ms`, as `[Nd ]hh:mm:ss`.

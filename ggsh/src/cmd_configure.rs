@@ -154,7 +154,7 @@ fn replay_edits(
 
 pub async fn show_running_config(shell: &mut Shell) -> Result<(), String> {
     let config = fetch_config(shell).await?;
-    print!("{}", config.text);
+    out!("{}", config.text);
     Ok(())
 }
 
@@ -163,7 +163,7 @@ pub fn show_candidate(shell: &mut Shell) -> Result<(), String> {
         .candidate
         .as_ref()
         .ok_or_else(|| "no candidate config".to_string())?;
-    print!("{}", candidate.config);
+    out!("{}", candidate.config);
     Ok(())
 }
 
@@ -179,10 +179,10 @@ pub async fn show_diff(shell: &mut Shell) -> Result<(), String> {
     let running_lines: BTreeSet<String> = flatten(&running).into_iter().collect();
 
     for line in running_lines.difference(&candidate_lines) {
-        println!("- {}", line);
+        outln!("- {}", line);
     }
     for line in candidate_lines.difference(&running_lines) {
-        println!("+ {}", line);
+        outln!("+ {}", line);
     }
     Ok(())
 }

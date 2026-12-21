@@ -19,16 +19,20 @@ pub async fn show_caches(client: &BgpClient) -> Result<(), Box<dyn std::error::E
     let resp = client.list_rpki_caches().await?;
 
     if resp.caches.is_empty() {
-        println!("No RPKI caches configured");
+        outln!("No RPKI caches configured");
     } else {
-        println!(
+        outln!(
             "{:<25} {:<5} {:<10} {:<8} {:<10}",
-            "Address", "Pref", "Transport", "Active", "VRPs"
+            "Address",
+            "Pref",
+            "Transport",
+            "Active",
+            "VRPs"
         );
-        println!("{}", "-".repeat(60));
+        outln!("{}", "-".repeat(60));
 
         for cache in &resp.caches {
-            println!(
+            outln!(
                 "{:<25} {:<5} {:<10} {:<8} {:<10}",
                 cache.addr,
                 cache.preference,
@@ -38,15 +42,15 @@ pub async fn show_caches(client: &BgpClient) -> Result<(), Box<dyn std::error::E
             );
         }
     }
-    println!("\nTotal VRPs in table: {}", resp.total_vrp_count);
+    outln!("\nTotal VRPs in table: {}", resp.total_vrp_count);
     Ok(())
 }
 
 pub async fn show_roa(client: &BgpClient) -> Result<(), Box<dyn std::error::Error>> {
     // ROA table is not yet exposed via gRPC -- show cache summary instead
     let resp = client.list_rpki_caches().await?;
-    println!("Total VRPs in table: {}", resp.total_vrp_count);
-    println!("(Per-VRP listing not yet available via gRPC)");
+    outln!("Total VRPs in table: {}", resp.total_vrp_count);
+    outln!("(Per-VRP listing not yet available via gRPC)");
     Ok(())
 }
 
@@ -66,18 +70,20 @@ pub async fn show_validate(
         _ => "Unknown",
     };
 
-    println!("Prefix:    {}", prefix);
-    println!("Origin AS: {}", origin_as);
-    println!("State:     {}", state_str);
+    outln!("Prefix:    {}", prefix);
+    outln!("Origin AS: {}", origin_as);
+    outln!("State:     {}", state_str);
 
     if !resp.covering_vrps.is_empty() {
-        println!("\nCovering VRPs:");
-        println!("{:<20} {:<12} {:<10}", "Prefix", "MaxLength", "Origin AS");
-        println!("{}", "-".repeat(45));
+        outln!("\nCovering VRPs:");
+        outln!("{:<20} {:<12} {:<10}", "Prefix", "MaxLength", "Origin AS");
+        outln!("{}", "-".repeat(45));
         for vrp in &resp.covering_vrps {
-            println!(
+            outln!(
                 "{:<20} {:<12} {:<10}",
-                vrp.prefix, vrp.max_length, vrp.origin_as
+                vrp.prefix,
+                vrp.max_length,
+                vrp.origin_as
             );
         }
     }

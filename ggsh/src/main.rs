@@ -12,6 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/// `print!` to stdout through `util::write_out`.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        $crate::util::write_out(format_args!($($arg)*))
+    };
+}
+
+/// `println!` to stdout through `util::write_out`.
+macro_rules! outln {
+    () => {
+        $crate::util::write_out(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::util::write_out(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
 mod cmd_bgp;
 mod cmd_configure;
 mod cmd_rpki;
