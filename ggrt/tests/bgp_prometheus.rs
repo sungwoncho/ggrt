@@ -215,6 +215,35 @@ async fn test_prometheus_reconfigure() {
     .await;
 }
 
+/// A commit that changes only a connection limit restarts the listener on
+/// the same port: it must serve after every commit.
+#[tokio::test]
+async fn test_prometheus_limit_change_keeps_serving() {
+    let port = free_port();
+    let config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 90)
+        .with_telemetry(prometheus_telemetry(port));
+    let server = start_test_server(config).await;
+
+    for max_connections in (0..1000).map(|i| 4 + i % 2) {
+        let mut new_config = server.read_conf();
+        let telemetry = new_config.telemetry.as_mut().expect("telemetry");
+        telemetry
+            .prometheus
+            .as_mut()
+            .expect("prometheus")
+            .max_connections = max_connections;
+        server
+            .apply_config(new_config.to_conf_str().unwrap())
+            .await
+            .expect("commit limit change");
+        poll_until(
+            || async { scrape(port, "/metrics").await.is_some() },
+            "Timeout waiting for listener after a limit change",
+        )
+        .await;
+    }
+}
+
 /// A listen address that can't be bound doesn't fail the commit. The next
 /// commit retries the bind.
 #[tokio::test]
