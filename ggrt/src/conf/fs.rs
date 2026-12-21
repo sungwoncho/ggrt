@@ -24,7 +24,9 @@ use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Write};
 use std::ops::Range;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{
+    self as unix_fs, DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -39,6 +41,8 @@ const WRITE_LOCK_RETRY: Duration = Duration::from_millis(10);
 /// Replace the `service <kind>` block of the file at `path` with `block`,
 /// or append it if the file has none. Keeps the previous file as
 /// `<path>.prev`. Each file is written to a temp file, synced and renamed.
+/// If `path` is a symlink, the file it points to is rewritten and the link
+/// stays. Both files get the mode and owner of the file they replace.
 /// Holds an exclusive lock on `<path>.lock` throughout, waiting up to
 /// `timeout` for it.
 pub fn write_service_block(
@@ -48,20 +52,47 @@ pub fn write_service_block(
     timeout: Duration,
 ) -> io::Result<()> {
     let _lock = lock_for_write(path, timeout)?;
-    let existing = match fs::read_to_string(path) {
-        Ok(text) => Some(text),
+    let target = resolve_symlink(path)?;
+    let existing = match fs::read_to_string(&target) {
+        Ok(text) => Some((text, fs::metadata(&target)?)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
     let new_text = match &existing {
-        Some(text) => splice_service_block(text, kind, block)
+        Some((text, _)) => splice_service_block(text, kind, block)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
         None => block.to_string(),
     };
-    if let Some(text) = &existing {
-        write_atomic(&prev_path_for(path), text)?;
+    let meta = existing.as_ref().map(|(_, meta)| meta);
+    if let Some((text, meta)) = &existing {
+        write_atomic(&prev_path_for(path), text, Some(meta))?;
     }
-    write_atomic(path, &new_text)
+    write_atomic(&target, &new_text, meta)
+}
+
+/// The file `path` names: the final target if it is a symlink, else `path`.
+/// A dangling symlink is followed to the file it would create.
+fn resolve_symlink(path: &Path) -> io::Result<PathBuf> {
+    let mut path = path.to_path_buf();
+    // Bounded like the kernel's own limit on nested links.
+    for _ in 0..40 {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = fs::read_link(&path)?;
+                path = match path.parent() {
+                    Some(dir) => dir.join(link),
+                    None => link,
+                };
+            }
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{}: too many levels of symbolic links", path.display()),
+    ))
 }
 
 /// The text of the `service <kind>` block in the file at `path`. `None`
@@ -149,16 +180,35 @@ fn find_service_block(text: &str, kind: &str) -> Result<Option<Range<usize>>, St
     Ok(Some(block.span.start..end))
 }
 
-/// Write `text` to a temp sibling, sync it and rename it over `path`.
-fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+/// Write `text` to a temp sibling, sync it and rename it over `path`. With
+/// `like`, the new file takes its mode and, where the daemon may set them,
+/// its owner and group; without, the defaults for a new file.
+fn write_atomic(path: &Path, text: &str, like: Option<&fs::Metadata>) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&tmp)?;
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    if like.is_some() {
+        // Readable by the owner only until the mode is copied below.
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    if let Some(meta) = like {
+        // Only root may give a file away: a daemon running as another user
+        // keeps its own owner, and the group too unless it is a member.
+        // The mode is still copied.
+        let denied = |e: &io::Error| e.kind() == io::ErrorKind::PermissionDenied;
+        match unix_fs::fchown(&file, Some(meta.uid()), Some(meta.gid())) {
+            Err(e) if denied(&e) => match unix_fs::fchown(&file, None, Some(meta.gid())) {
+                Err(e) if !denied(&e) => return Err(e),
+                _ => {}
+            },
+            result => result?,
+        }
+        // After the chown, which clears setuid and setgid bits.
+        file.set_permissions(Permissions::from_mode(meta.mode() & 0o7777))?;
+    }
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
     drop(file);
@@ -399,6 +449,65 @@ mod tests {
                 None => assert!(!dir.exists("ggrt.conf.prev"), "{}", name),
             }
         }
+    }
+
+    #[test]
+    fn test_write_service_block_keeps_mode() {
+        let block = "service bgp {\n  asn 65002\n}\n";
+        for mode in [0o600, 0o640, 0o664] {
+            let dir = TestDir::new();
+            dir.touch("ggrt.conf", "service bgp {\n}\n");
+            fs::set_permissions(dir.conf_path(), Permissions::from_mode(mode)).unwrap();
+            let owner = fs::metadata(dir.conf_path()).unwrap();
+
+            write_service_block(&dir.conf_path(), "bgp", block, WRITE_LOCK_TIMEOUT).unwrap();
+            assert_eq!(dir.read("ggrt.conf"), block);
+            for name in ["ggrt.conf", "ggrt.conf.prev"] {
+                let meta = fs::metadata(dir.0.path().join(name)).unwrap();
+                assert_eq!(meta.mode() & 0o7777, mode, "{} {:o}", name, mode);
+                assert_eq!((meta.uid(), meta.gid()), (owner.uid(), owner.gid()));
+            }
+        }
+    }
+
+    #[test]
+    fn test_write_service_block_follows_symlink() {
+        let block = "service bgp {\n  asn 65002\n}\n";
+        let dir = TestDir::new();
+        fs::create_dir(dir.0.path().join("repo")).unwrap();
+        dir.touch("repo/real.conf", "service bgp {\n}\n");
+        fs::set_permissions(
+            dir.0.path().join("repo/real.conf"),
+            Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        // A relative link to a relative link: each resolves from its own
+        // directory.
+        unix_fs::symlink("real.conf", dir.0.path().join("repo/link.conf")).unwrap();
+        unix_fs::symlink("repo/link.conf", dir.conf_path()).unwrap();
+
+        write_service_block(&dir.conf_path(), "bgp", block, WRITE_LOCK_TIMEOUT).unwrap();
+        for link in ["ggrt.conf", "repo/link.conf"] {
+            let meta = fs::symlink_metadata(dir.0.path().join(link)).unwrap();
+            assert!(meta.file_type().is_symlink(), "{} is still a link", link);
+        }
+        assert_eq!(dir.read("repo/real.conf"), block);
+        assert_eq!(dir.read("ggrt.conf.prev"), "service bgp {\n}\n");
+        assert!(!dir.exists("repo/real.conf.prev"));
+        let mode = fs::metadata(dir.0.path().join("repo/real.conf"))
+            .unwrap()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // A dangling link: the file it names is created.
+        let dir = TestDir::new();
+        unix_fs::symlink("new.conf", dir.conf_path()).unwrap();
+        write_service_block(&dir.conf_path(), "bgp", block, WRITE_LOCK_TIMEOUT).unwrap();
+        assert!(fs::symlink_metadata(dir.conf_path())
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(dir.read("new.conf"), block);
     }
 
     #[test]
