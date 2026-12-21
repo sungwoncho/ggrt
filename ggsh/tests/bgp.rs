@@ -16,7 +16,9 @@ mod common;
 
 use std::fs;
 use std::io::{Read, Write};
+use std::mem;
 use std::os::unix::fs::PermissionsExt;
+use std::process::Stdio;
 use std::time::Duration;
 
 use common::{poll_until_ok, Ggrt};
@@ -76,12 +78,42 @@ fn assert_all_modes(ggrt: &Ggrt, cmd: &str, expected: &[&str]) {
     }
 }
 
+/// Run `ggsh` with `args`, discard its output and return its peak RSS in
+/// KiB, read from its own rusage.
+// wait4 reaps the child: std's wait would drop its rusage.
+#[allow(clippy::zombie_processes)]
+fn ggsh_peak_rss_kib(ggrt: &Ggrt, args: &[&str]) -> i64 {
+    let child = ggrt
+        .ggsh_command()
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ggsh");
+    let mut status = 0;
+    // SAFETY: wait4 writes only into the zeroed rusage and status we own;
+    // the pid is our own unreaped child.
+    let mut usage: libc::rusage = unsafe { mem::zeroed() };
+    let pid = unsafe { libc::wait4(child.id() as libc::pid_t, &mut status, 0, &mut usage) };
+    assert_eq!(pid, child.id() as libc::pid_t, "wait4 ggsh");
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "ggsh {:?} exited with status {}",
+        args,
+        status
+    );
+    usage.ru_maxrss
+}
+
 /// Regression: show commands must work when the RIB is bigger than
-/// tonic's 4 MB unary decode limit.
+/// tonic's 4 MB unary decode limit, and `show bgp routes` must print routes
+/// as they arrive instead of holding the whole table (about 12 MB of large
+/// communities here) in ggsh.
 #[tokio::test]
 async fn show_bgp_large_table() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;
-    let num_routes: u32 = 4000;
+    let num_routes: u32 = 5000;
     let large_communities: Vec<LargeCommunity> = (0..200)
         .map(|i| LargeCommunity {
             global_admin: 65000,
@@ -89,19 +121,23 @@ async fn show_bgp_large_table() {
             local_data_2: i,
         })
         .collect();
-    let routes: Vec<AddRouteRequest> = (0..num_routes)
-        .map(|i| AddRouteRequest {
-            route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
-                prefix: format!("10.{}.{}.0/24", i / 256, i % 256),
-                next_hop: "192.0.2.1".to_string(),
-                origin: Origin::Igp as i32,
-                large_communities: large_communities.clone(),
-                ..Default::default()
-            }))),
-        })
-        .collect();
-    let added = ggrt.client.add_route_stream(routes).await.unwrap();
-    assert_eq!(added, num_routes as u64);
+    // In batches: a child's peak RSS starts from ours, so keep ours small.
+    for batch in (0..num_routes).collect::<Vec<_>>().chunks(500) {
+        let routes: Vec<AddRouteRequest> = batch
+            .iter()
+            .map(|i| AddRouteRequest {
+                route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
+                    prefix: format!("10.{}.{}.0/24", i / 256, i % 256),
+                    next_hop: "192.0.2.1".to_string(),
+                    origin: Origin::Igp as i32,
+                    large_communities: large_communities.clone(),
+                    ..Default::default()
+                }))),
+            })
+            .collect();
+        let added = ggrt.client.add_route_stream(routes).await.unwrap();
+        assert_eq!(added, batch.len() as u64);
+    }
 
     let summary = format!("RIB entries {}, {} paths", num_routes, num_routes);
     let cases: &[(&[&str], &str)] = &[
@@ -113,6 +149,19 @@ async fn show_bgp_large_table() {
         ),
         (&["show", "bgp", "routes", "ipv4"], "10.15.159.0/24"),
     ];
+    // Before reading any output: that raises our peak RSS, and so the child's.
+    let baseline = ggsh_peak_rss_kib(&ggrt, &["show", "version"]);
+    for (args, _) in &cases[1..] {
+        let peak = ggsh_peak_rss_kib(&ggrt, args);
+        assert!(
+            peak < baseline + 8 * 1024,
+            "ggsh {:?} peaked at {} KiB, {} KiB without routes",
+            args,
+            peak,
+            baseline
+        );
+    }
+
     for (args, expected) in cases {
         let out = ggrt.ggsh_cmd(args);
         assert!(out.contains(expected), "{:?} missing {:?}", args, expected);
