@@ -17,8 +17,9 @@ pub use utils::*;
 
 use ggrt::conf::bgp::Asn;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::process::Stdio;
 
 use ggrt::bgp::grpc::proto::{
     add_route_request, extended_community, AddIpRouteRequest, AddRouteRequest, ExtendedCommunity,
@@ -656,5 +657,39 @@ async fn configure_krib() {
 
         let running = ggrt.ggsh("configure\nshow running-config\n");
         assert!(running.contains(after), "{:?}: {}", commands, running);
+    }
+}
+
+/// Regression: output to a closed pipe (`ggsh ... | head -1`) exits
+/// quietly instead of panicking.
+#[tokio::test]
+async fn closed_stdout_exits_quietly() {
+    let ggrt = Ggrt::new(SEED_WITH_PEER).await;
+    let cases: [(&[&str], &str); 2] = [
+        (&["show", "bgp", "summary"], ""),
+        (&[], "show bgp summary\nshow bgp peers\n"),
+    ];
+    for (args, stdin) in cases {
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        let mut child = ggrt
+            .ggsh_command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // ggsh may exit before reading it all.
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stderr.is_empty(),
+            "{:?}: ggsh exited {}: {}",
+            args,
+            out.status,
+            stderr
+        );
     }
 }

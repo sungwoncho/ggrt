@@ -12,6 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fmt;
+use std::io::{self, Write};
+use std::process;
+
+/// Writes to stdout. Exits quietly once the reader is gone
+/// (`ggsh ... | head -1`), and with an error on other write errors.
+pub fn write_out(args: fmt::Arguments) {
+    let Err(err) = io::stdout().lock().write_fmt(args) else {
+        return;
+    };
+    if err.kind() == io::ErrorKind::BrokenPipe {
+        process::exit(0);
+    }
+    eprintln!("failed to write output: {}", err);
+    process::exit(1);
+}
+
 pub fn parse_afi(arg: Option<&String>) -> Option<u32> {
     arg.and_then(|s| match s.to_lowercase().as_str() {
         "ipv4" => Some(1),

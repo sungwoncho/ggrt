@@ -60,11 +60,11 @@ pub async fn show_routes(
         total += 1;
     }
     if total == 0 {
-        println!("No routes");
+        outln!("No routes");
         return Ok(());
     }
-    print!("{}", format_table(ROUTE_HEADER, &rows));
-    println!("\nTotal routes: {}", total);
+    out!("{}", format_table(ROUTE_HEADER, &rows));
+    outln!("\nTotal routes: {}", total);
     Ok(())
 }
 
@@ -80,11 +80,11 @@ pub async fn show_nhs(client: &mut KribServiceClient<Channel>) -> Result<(), Box
         total += 1;
     }
     if total == 0 {
-        println!("No next hops");
+        outln!("No next hops");
         return Ok(());
     }
-    print!("{}", format_table(NEXT_HOP_HEADER, &rows));
-    println!("\nTotal next hops: {}", total);
+    out!("{}", format_table(NEXT_HOP_HEADER, &rows));
+    outln!("\nTotal next hops: {}", total);
     Ok(())
 }
 
