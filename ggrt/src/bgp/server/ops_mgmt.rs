@@ -44,6 +44,7 @@ use crate::net::IpNetwork;
 use crate::conf::fs::config_hash;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Instant, SystemTime};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -211,6 +212,15 @@ pub enum MgmtOp {
 pub struct PolicyInfoResponse {
     pub name: String,
     pub statements: Vec<StatementConfig>,
+}
+
+/// Wall-clock time of `instant`: now minus its monotonic elapsed time, so
+/// a clock step doesn't change `now - result`.
+fn wall_time_of(instant: Instant) -> SystemTime {
+    let elapsed = instant.elapsed();
+    SystemTime::now()
+        .checked_sub(elapsed)
+        .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
 impl BgpServer {
@@ -706,7 +716,7 @@ impl BgpServer {
             admin_state: entry.admin_state,
             import_policies: cfg.map(|c| c.import_policy_names()).unwrap_or_default(),
             export_policies: cfg.map(|c| c.export_policy_names()).unwrap_or_default(),
-            established_at: entry.conn.established_at,
+            established_at: entry.conn.established_at.map(wall_time_of),
         }
     }
 
@@ -741,7 +751,7 @@ impl BgpServer {
             admin_state: entry.admin_state,
             import_policies: cfg.import_policy_names(),
             export_policies: cfg.export_policy_names(),
-            established_at: entry.conn.established_at,
+            established_at: entry.conn.established_at.map(wall_time_of),
             statistics: PeerStatistics::default(),
             config: cfg.clone(),
         };

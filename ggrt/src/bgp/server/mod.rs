@@ -282,8 +282,9 @@ pub struct ConnectionState {
     /// When this connection entered its current state. None until the first
     /// state change.
     pub state_changed_at: Option<Instant>,
-    /// Wall-clock time the session reached Established. None when it isn't.
-    pub established_at: Option<SystemTime>,
+    /// When the session reached Established, on the monotonic clock. None
+    /// when it isn't.
+    pub established_at: Option<Instant>,
     /// The peer task's session number.
     pub session_num: u64,
 }
@@ -1850,6 +1851,29 @@ mod tests {
                 ("update", 7),
                 ("loc-rib sent", 7)
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_peer_established_at_follows_monotonic_clock() {
+        // The session has been up 90 s on the monotonic clock. Whatever the
+        // wall clock did since, GetPeers reports it as now - 90 s, so the
+        // uptime ggsh shows is 90 s.
+        let (mut server, _dir) = make_server();
+        let peer_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let mut peer = peer_info();
+        peer.conn.state = BgpState::Established;
+        peer.conn.established_at = Some(Instant::now() - Duration::from_secs(90));
+        server.peers.insert(peer_ip, peer);
+
+        let (response, rx) = oneshot::channel();
+        server.handle_mgmt_op(MgmtOp::GetPeers { response }).await;
+        let peers = rx.await.unwrap().unwrap();
+        let established_at = peers[0].established_at.expect("established");
+        let uptime = SystemTime::now().duration_since(established_at).unwrap();
+        assert!(
+            (Duration::from_secs(90)..Duration::from_secs(95)).contains(&uptime),
+            "uptime {uptime:?}"
         );
     }
 

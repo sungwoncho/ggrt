@@ -43,7 +43,7 @@ use crate::telemetry::{MetricRecord, Unit};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
 
 // Server operations sent from peer tasks to the main server loop
@@ -278,7 +278,7 @@ impl BgpServer {
         peer.conn.state = state;
         peer.conn.session_num = session_num;
         peer.conn.state_changed_at = Some(Instant::now());
-        peer.conn.established_at = (state == BgpState::Established).then(SystemTime::now);
+        peer.conn.established_at = (state == BgpState::Established).then(Instant::now);
         if state == BgpState::Established {
             peer.last_session = peer.conn.asn.map(|asn| LastSession {
                 asn,
