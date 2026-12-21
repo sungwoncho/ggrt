@@ -29,7 +29,7 @@ use crate::bgp::table::{
 };
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::community;
-use crate::bgp::wire::ext_community::is_rpki_state_community;
+use crate::bgp::wire::ext_community::{is_encapsulation, is_rpki_state_community};
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::msg_open_types::StaleFilter;
@@ -1119,6 +1119,7 @@ impl BgpServer {
             local_bgp_id: self.config.router_id,
             cluster_id: self.config.cluster_id(),
             enforce_first_as: peer_cfg.enforce_first_as,
+            tunnel_encap_accept: peer_cfg.tunnel_encap_accept,
         })
     }
 }
@@ -1181,6 +1182,7 @@ struct IngressChecks {
     local_bgp_id: Ipv4Addr,
     cluster_id: Ipv4Addr,
     enforce_first_as: bool,
+    tunnel_encap_accept: bool,
 }
 
 impl IngressChecks {
@@ -1199,10 +1201,13 @@ impl IngressChecks {
         });
     }
 
-    /// eBGP attribute scrubbing.
+    /// Attribute scrubbing: eBGP, and filtered tunnel encapsulation.
     fn scrub(&self, routes: &mut [PendingRoute]) {
         if self.is_ebgp() {
             scrub_ebgp_pending_routes(routes);
+        }
+        if !self.tunnel_encap_accept {
+            strip_tunnel_encap(routes);
         }
     }
 }
@@ -1251,6 +1256,30 @@ fn scrub_ebgp_pending_routes(routes: &mut [PendingRoute]) {
                 if graceful_shutdown {
                     attrs.local_pref = Some(0);
                 }
+            });
+        }
+    }
+}
+
+/// RFC 9012 Section 11: drop a filtered Tunnel Encapsulation attribute and
+/// Encapsulation communities.
+fn strip_tunnel_encap(routes: &mut [PendingRoute]) {
+    for route in routes {
+        let PendingRoute::Announce(route_path) = route else {
+            continue;
+        };
+        let attrs = &route_path.path.attrs;
+        let has_encap = attrs.tunnel_encap.is_some()
+            || attrs
+                .extended_communities
+                .iter()
+                .any(|ec| is_encapsulation(*ec));
+        if has_encap {
+            Arc::make_mut(&mut route_path.path).update_attrs(|attrs| {
+                attrs.tunnel_encap = None;
+                attrs
+                    .extended_communities
+                    .retain(|ec| !is_encapsulation(*ec));
             });
         }
     }

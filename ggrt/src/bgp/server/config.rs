@@ -273,6 +273,7 @@ pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffec
         || old.send_rpki_community != *send_rpki_community
         || old.tunnel_encap_send != *tunnel_encap_send
         || old.enforce_first_as != *enforce_first_as
+        || (old.tunnel_encap_accept && !*tunnel_encap_accept)
         || old.afi_safis != *afi_safis;
     SessionEffect::Live {
         rerun_routes,
@@ -1079,6 +1080,19 @@ mod tests {
             (tc.change)(&mut new);
             assert_eq!(session_effect(&old, &new), tc.want, "{}", tc.desc);
         }
+
+        // Adj-RIB-In holds the encapsulation the peer can no longer send.
+        let mut accepting = old.clone();
+        accepting.tunnel_encap_accept = true;
+        let want = SessionEffect::Live {
+            rerun_routes: true,
+            route_refresh: true,
+        };
+        assert_eq!(
+            session_effect(&accepting, &old),
+            want,
+            "tunnel-encap-accept off"
+        );
     }
 
     fn seg(segment_type: AsPathSegmentType, asns: &[u32]) -> AsPathSegment {

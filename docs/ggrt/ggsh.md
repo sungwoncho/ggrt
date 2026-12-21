@@ -244,7 +244,7 @@ A commit that changes a peer's settings applies them as follows:
 | Setting | Effect on the session |
 |---|---|
 | name, `admin-down`, `graceful-shutdown`, `next-hop-self`, `send-rpki-community`, `tunnel-encap-send`, a family's import or export policy | Applied without a reset |
-| `tunnel-encap-accept`, `enforce-first-as` | Applied without a reset. ggrt asks the peer for its routes again with a ROUTE-REFRESH, and resets the session only if the peer doesn't support it |
+| `tunnel-encap-accept`, `enforce-first-as` | Applied without a reset. ggrt asks the peer for its routes again with a ROUTE-REFRESH, and resets the session only if the peer doesn't support it. Turning `enforce-first-as` on or `tunnel-encap-accept` off also applies it at once to the routes already received, including stale ones kept while the peer restarts |
 | Anything else | Session reset |
 
 ## Scripting
