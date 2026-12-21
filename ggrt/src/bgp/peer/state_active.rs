@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::fsm::{BgpState, FsmEvent};
+use super::fsm::{jitter, BgpState, FsmEvent};
 use super::{Peer, PeerError, PeerOp};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
@@ -34,7 +34,7 @@ impl Peer {
             // DelayOpen or transition to OpenSent
             self.connection_ready().await;
         } else {
-            let retry_time = Duration::from_secs(self.local_config.connect_retry_secs);
+            let retry_time = jitter(Duration::from_secs(self.local_config.connect_retry_secs));
 
             tokio::select! {
                 _ = tokio::time::sleep(retry_time) => {

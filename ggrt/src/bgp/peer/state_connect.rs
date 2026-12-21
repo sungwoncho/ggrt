@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::fsm::{BgpState, FsmEvent};
+use super::fsm::{jitter, BgpState, FsmEvent};
 use super::{outgoing_ttl, Peer, PeerConn, PeerError, PeerOp};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
@@ -80,7 +80,9 @@ impl Peer {
                 if_index,
             );
             tokio::pin!(dial);
-            let connect_retry = sleep(Duration::from_secs(self.local_config.connect_retry_secs));
+            let connect_retry = sleep(jitter(Duration::from_secs(
+                self.local_config.connect_retry_secs,
+            )));
             tokio::pin!(connect_retry);
             loop {
                 tokio::select! {

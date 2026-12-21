@@ -348,6 +348,8 @@ pub struct Peer {
     send_queue: Vec<QueuedMessage>,
     /// MinRouteAdvertisementIntervalTimer from config
     mrai_interval: Duration,
+    /// mrai_interval with jitter for the current wait
+    mrai_wait: Duration,
     /// OPEN message sent to peer (for BMP PeerUp)
     sent_open: Option<OpenMessage>,
     /// OPEN message received from peer (for BMP PeerUp)
@@ -395,6 +397,7 @@ impl Peer {
             mrai_interval: Duration::from_secs(
                 config.min_route_advertisement_interval_secs.unwrap_or(0),
             ),
+            mrai_wait: Duration::ZERO,
             last_update_sent: None,
             send_queue: Vec::new(),
             peer_rx,
@@ -790,6 +793,7 @@ pub mod test_helpers {
             established_at: None,
             session_num: 0,
             mrai_interval: Duration::from_secs(0),
+            mrai_wait: Duration::ZERO,
             last_update_sent: None,
             send_queue: Vec::new(),
             sent_open: None,

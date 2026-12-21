@@ -468,6 +468,7 @@ pub(super) mod tests {
             established_at: None,
             session_num: 0,
             mrai_interval: Duration::from_secs(0),
+            mrai_wait: Duration::ZERO,
             last_update_sent: None,
             send_queue: Vec::new(),
             sent_open: None,
