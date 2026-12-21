@@ -1319,7 +1319,12 @@ impl BgpServer {
     ) -> mpsc::UnboundedSender<PeerOp> {
         let (peer_tx, peer_rx) = mpsc::unbounded_channel();
 
-        let llgr = get_peer_llgr(&self.config.llgr, &config.llgr);
+        let mut llgr = get_peer_llgr(&self.config.llgr, &config.llgr);
+        // RFC 9494 Section 4.1: no LLGR without GR.
+        if llgr.is_some() && !config.graceful_restart.enabled {
+            warn!(peer = %addr.ip(), "LLGR needs graceful restart, which is disabled: not advertising LLGR");
+            llgr = None;
+        }
         let local_config = LocalConfig {
             asn: self.config.asn,
             bgp_id: Ipv4Addr::from(self.local_bgp_id.to_be_bytes()),

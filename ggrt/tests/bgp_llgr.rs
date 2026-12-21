@@ -23,7 +23,8 @@ use ggrt::bgp::grpc::proto::{
     StatementConfig,
 };
 use ggrt::bgp::rpki::vrp::Vrp;
-use ggrt::conf::bgp::RpkiCacheConfig;
+use ggrt::bgp::wire::msg::Message;
+use ggrt::conf::bgp::{LlgrConfig, RpkiCacheConfig};
 use ggrt::net::{IpNetwork, Ipv4Net};
 use std::net::Ipv4Addr;
 use std::time::Instant;
@@ -1130,5 +1131,64 @@ async fn test_import_policy_change_applies_to_stale_routes() {
             Duration::from_secs(5),
         )
         .await;
+    }
+}
+
+/// Capability codes in an OPEN message.
+fn open_capability_codes(open: &[u8]) -> Vec<u8> {
+    // Header (19) + version, ASN, hold time, BGP ID, params length (10)
+    let mut params = &open[29..];
+    let mut codes = Vec::new();
+    while let [_param_type, param_len, rest @ ..] = params {
+        let (mut caps, next) = rest.split_at(usize::from(*param_len));
+        while let [code, cap_len, cap_rest @ ..] = caps {
+            codes.push(*code);
+            caps = &cap_rest[usize::from(*cap_len)..];
+        }
+        params = next;
+    }
+    codes
+}
+
+/// RFC 9494 Section 4.1: LLGR is advertised only together with GR, so a
+/// peer with graceful restart disabled doesn't get the service's LLGR.
+#[tokio::test]
+async fn test_service_llgr_not_advertised_without_gr() {
+    for gr_enabled in [true, false] {
+        let mut config = test_config(65001, 1);
+        config.llgr = Some(LlgrConfig {
+            enabled: true,
+            stale_time: Some(600),
+            afi_safis: None,
+        });
+        let server = start_test_server(config).await;
+        server
+            .client
+            .add_peer(
+                "127.0.0.2".to_string(),
+                Some(SessionConfig {
+                    passive_mode: Some(true),
+                    graceful_restart: Some(GracefulRestartConfig {
+                        enabled: Some(gr_enabled),
+                        restart_time_secs: Some(120),
+                    }),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        let mut fake = FakePeer::connect(Some("127.0.0.2"), &server).await;
+        let codes = open_capability_codes(&fake.read_open().await.serialize());
+        assert_eq!(
+            codes.contains(&64),
+            gr_enabled,
+            "GR {gr_enabled}: GR capability"
+        );
+        assert_eq!(
+            codes.contains(&71),
+            gr_enabled,
+            "GR {gr_enabled}: LLGR capability"
+        );
     }
 }
