@@ -350,6 +350,65 @@ commit
     );
 }
 
+/// `originate <prefix> nexthop <addr> tunnel-encap <tunnel-set>` attaches the
+/// tunnel-set's tunnels to the route; an unknown tunnel-set is refused by name.
+#[tokio::test]
+async fn configure_originate_tunnel_encap() {
+    let ggrt = Ggrt::new(
+        "service bgp {
+  asn 65000
+  router-id 5.5.5.5
+  listen-addr 127.0.0.1:0
+  tunnel-set edge {
+    tunnel ip-in-ip {
+      endpoint 10.0.0.10
+    }
+  }
+}
+",
+    )
+    .await;
+
+    let out = ggrt.ggsh(
+        "configure
+service bgp
+originate 10.3.0.0/16 nexthop 192.0.2.1 tunnel-encap edge
+commit
+",
+    );
+    let cfg = ggrt.read_ggrt_conf();
+    let route = cfg
+        .originate
+        .iter()
+        .find(|route| route.prefix == "10.3.0.0/16")
+        .unwrap_or_else(|| panic!("route not in ggrt.conf: {}", out));
+    assert_eq!(route.tunnel_encap.as_deref(), Some("edge"));
+    assert_all_modes(
+        &ggrt,
+        "show bgp routes 10.3.0.0/16",
+        &["tunnel: ip-in-ip(7)  endpoint 10.0.0.10"],
+    );
+
+    let out = ggrt.ggsh(
+        "configure
+service bgp
+originate 10.4.0.0/16 nexthop 192.0.2.1 tunnel-encap missing
+commit
+exit
+exit
+",
+    );
+    assert!(out.contains("tunnel-set 'missing' not found"), "{}", out);
+    let cfg = ggrt.read_ggrt_conf();
+    assert!(
+        !cfg.originate
+            .iter()
+            .any(|route| route.prefix == "10.4.0.0/16"),
+        "{:?}",
+        cfg.originate
+    );
+}
+
 #[tokio::test]
 async fn configure_exit_discards() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;

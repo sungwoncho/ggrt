@@ -191,7 +191,9 @@ pub async fn show_diff(shell: &mut Shell) -> Result<(), String> {
 pub fn apply_edit(shell: &mut Shell, cmd: Command, args: &[String]) -> Result<(), String> {
     match cmd {
         Command::SetTop(key) => apply_set_top(shell, key, &args[0])?,
-        Command::SetTopOriginate => apply_set_top_originate(shell, &args[0], &args[1])?,
+        Command::SetTopOriginate => {
+            apply_set_top_originate(shell, &args[0], &args[1], args.get(2).map(String::as_str))?
+        }
         Command::SetPeer(key) => apply_set_peer(shell, key, &args[0], &args[1])?,
         Command::SetPeerFamily(directive) => {
             apply_set_peer_family(shell, directive, &args[0], &args[1], &args[2], &args[3])?
@@ -260,11 +262,13 @@ pub fn apply_set_top_originate(
     shell: &mut Shell,
     prefix: &str,
     nexthop: &str,
+    tunnel_encap: Option<&str>,
 ) -> Result<(), String> {
     let body = bgp_body_mut(shell)?;
     let route = OriginateRoute {
         prefix: prefix.to_string(),
         nexthop: nexthop.to_string(),
+        tunnel_encap: tunnel_encap.map(str::to_string),
         ..Default::default()
     };
     let stmt = BodyStmt::Setting(Setting::Originate(Box::new(route)));
@@ -1190,10 +1194,10 @@ mod tests {
     fn test_apply_set_top_originate_replaces_in_place() {
         let mut shell = setup_bgp();
 
-        apply_set_top_originate(&mut shell, "10.0.0.0/24", "192.168.1.1").unwrap();
-        apply_set_top_originate(&mut shell, "10.0.1.0/24", "192.168.1.1").unwrap();
+        apply_set_top_originate(&mut shell, "10.0.0.0/24", "192.168.1.1", None).unwrap();
+        apply_set_top_originate(&mut shell, "10.0.1.0/24", "192.168.1.1", None).unwrap();
         // Same prefix, different nexthop -- last write wins.
-        apply_set_top_originate(&mut shell, "10.0.0.0/24", "192.168.1.2").unwrap();
+        apply_set_top_originate(&mut shell, "10.0.0.0/24", "192.168.1.2", None).unwrap();
 
         let body = bgp_body_mut(&mut shell).unwrap();
         let originates: Vec<_> = body
