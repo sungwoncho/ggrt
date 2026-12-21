@@ -26,13 +26,14 @@ use crate::bgp::log::info;
 use crate::bgp::peer::{PeerOp, PeerStatistics};
 use crate::bgp::policy::DefinedSetType;
 use crate::bgp::table::{PathAttrs, Rib, Route, RouteKey};
+use crate::bgp::wire::ext_community::format_extended_community;
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
     bmp_block_from_config, peer_block_from_config, policy_definition_to_block,
     rpki_block_from_config, AsPathSetConfig, BmpConfig, CommunitySetConfig, DefinedSetConfig,
-    NeighborSetConfig, PeerConfig, PolicyDefinitionConfig, PrefixMatchConfig, PrefixSetConfig,
-    RpkiCacheConfig, StatementConfig,
+    ExtCommunitySetConfig, LargeCommunitySetConfig, NeighborSetConfig, PeerConfig,
+    PolicyDefinitionConfig, PrefixMatchConfig, PrefixSetConfig, RpkiCacheConfig, StatementConfig,
 };
 use crate::conf::lang::{parse, push_block, push_stmt, remove_stmts, set_stmt};
 use crate::conf::lang_bgp::{
@@ -1029,7 +1030,9 @@ impl BgpServer {
                     .iter()
                     .map(|pm| PrefixMatchConfig {
                         prefix: pm.network.to_string(),
-                        masklength_range: if pm.min_len == pm.max_len {
+                        masklength_range: if pm.min_len == pm.max_len
+                            && pm.min_len == pm.network.prefix_len()
+                        {
                             None
                         } else {
                             Some(format!("{}..{}", pm.min_len, pm.max_len))
@@ -1102,6 +1105,46 @@ impl BgpServer {
                     name: set_name.clone(),
                     communities,
                 }));
+            }
+        }
+
+        if set_type.is_none() || set_type == Some(DefinedSetType::ExtCommunitySet) {
+            for (set_name, ext_community_set) in &self.policy_ctx.defined_sets.ext_community_sets {
+                if name.is_some() && name.as_ref() != Some(set_name) {
+                    continue;
+                }
+                let ext_communities = ext_community_set
+                    .ext_communities
+                    .iter()
+                    .map(|extcomm| format_extended_community(*extcomm))
+                    .collect();
+
+                results.push(DefinedSetConfig::ExtCommunitySet(ExtCommunitySetConfig {
+                    name: set_name.clone(),
+                    ext_communities,
+                }));
+            }
+        }
+
+        if set_type.is_none() || set_type == Some(DefinedSetType::LargeCommunitySet) {
+            for (set_name, large_community_set) in
+                &self.policy_ctx.defined_sets.large_community_sets
+            {
+                if name.is_some() && name.as_ref() != Some(set_name) {
+                    continue;
+                }
+                let large_communities = large_community_set
+                    .large_communities
+                    .iter()
+                    .map(|lc| lc.to_string())
+                    .collect();
+
+                results.push(DefinedSetConfig::LargeCommunitySet(
+                    LargeCommunitySetConfig {
+                        name: set_name.clone(),
+                        large_communities,
+                    },
+                ));
             }
         }
 
