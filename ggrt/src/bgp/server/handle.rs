@@ -303,7 +303,17 @@ impl Server {
     ) -> Result<(), Error> {
         self.call(|response| MgmtOp::RemoveDefinedSet {
             set_type,
-            name,
+            name: Some(name),
+            response,
+        })
+        .await
+    }
+
+    /// Removes every defined set of the given type.
+    pub async fn remove_all_defined_sets(&self, set_type: DefinedSetType) -> Result<(), Error> {
+        self.call(|response| MgmtOp::RemoveDefinedSet {
+            set_type,
+            name: None,
             response,
         })
         .await

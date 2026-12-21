@@ -138,9 +138,10 @@ pub enum MgmtOp {
         set: DefinedSetConfig,
         response: oneshot::Sender<Result<(), Error>>,
     },
+    /// Removes the named set, or every set of the type when `name` is None.
     RemoveDefinedSet {
         set_type: DefinedSetType,
-        name: String,
+        name: Option<String>,
         response: oneshot::Sender<Result<(), Error>>,
     },
     ListDefinedSets {
@@ -977,17 +978,24 @@ impl BgpServer {
     async fn handle_remove_defined_set(
         &mut self,
         set_type: DefinedSetType,
-        name: String,
+        name: Option<String>,
         response: oneshot::Sender<Result<(), Error>>,
     ) {
+        let names = match name {
+            Some(name) => vec![name],
+            None => self.policy_ctx.defined_sets.names(set_type),
+        };
         for (policy_name, policy) in &self.policy_ctx.policies {
-            if self.policy_references_set(policy, set_type, &name) {
-                let _ = response.send(Err(Error::FailedPrecondition(format!(
-                    "cannot remove {}: referenced by policy '{}'",
-                    set_type.as_str(),
-                    policy_name
-                ))));
-                return;
+            for name in &names {
+                if self.policy_references_set(policy, set_type, name) {
+                    let _ = response.send(Err(Error::FailedPrecondition(format!(
+                        "cannot remove {} '{}': referenced by policy '{}'",
+                        set_type.as_str(),
+                        name,
+                        policy_name
+                    ))));
+                    return;
+                }
             }
         }
         // Idempotent: succeeds even if the set doesn't exist.
@@ -1004,7 +1012,7 @@ impl BgpServer {
                     }
                     _ => return false,
                 };
-                *set_name == name
+                names.contains(set_name)
             });
         };
         let _ = response.send(change_config(self, edit).await);

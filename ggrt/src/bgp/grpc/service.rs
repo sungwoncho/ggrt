@@ -1218,10 +1218,18 @@ impl BgpService for BgpGrpcService {
     ) -> Result<Response<RemoveDefinedSetResponse>, Status> {
         let inner = request.into_inner();
         let set_type = DefinedSetType::parse(&inner.set_type).map_err(Status::invalid_argument)?;
-        let (success, message) = reply(
-            self.server.remove_defined_set(set_type, inner.name).await,
-            || "defined set removed".to_string(),
-        );
+        let (result, ok_message) = if inner.all {
+            (
+                self.server.remove_all_defined_sets(set_type).await,
+                "defined sets removed",
+            )
+        } else {
+            (
+                self.server.remove_defined_set(set_type, inner.name).await,
+                "defined set removed",
+            )
+        };
+        let (success, message) = reply(result, || ok_message.to_string());
         Ok(Response::new(RemoveDefinedSetResponse { success, message }))
     }
 

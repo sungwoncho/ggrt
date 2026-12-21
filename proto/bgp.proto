@@ -692,7 +692,7 @@ message AddDefinedSetResponse {
 message RemoveDefinedSetRequest {
     string set_type = 1;  // "prefix-set", "as-path-set", "community-set", "neighbor-set"
     string name = 2;
-    bool all = 3;  // Remove all sets of this type
+    bool all = 3;  // Remove all sets of this type; name is ignored
 }
 
 message RemoveDefinedSetResponse {

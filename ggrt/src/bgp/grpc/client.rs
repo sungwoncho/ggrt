@@ -462,14 +462,32 @@ impl BgpClient {
         set_type: String,
         name: String,
     ) -> Result<String, tonic::Status> {
+        self.send_remove_defined_set(RemoveDefinedSetRequest {
+            set_type,
+            name,
+            all: false,
+        })
+        .await
+    }
+
+    /// Remove every defined set of a type
+    pub async fn remove_all_defined_sets(&self, set_type: String) -> Result<String, tonic::Status> {
+        self.send_remove_defined_set(RemoveDefinedSetRequest {
+            set_type,
+            name: String::new(),
+            all: true,
+        })
+        .await
+    }
+
+    async fn send_remove_defined_set(
+        &self,
+        request: RemoveDefinedSetRequest,
+    ) -> Result<String, tonic::Status> {
         let resp = self
             .inner
             .clone()
-            .remove_defined_set(RemoveDefinedSetRequest {
-                set_type,
-                name,
-                all: false,
-            })
+            .remove_defined_set(request)
             .await?
             .into_inner();
 
