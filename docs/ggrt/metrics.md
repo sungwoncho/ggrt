@@ -126,8 +126,8 @@ Sampled on the server timer every 60 seconds.
 | `SessionState` | FSM state code (1=Idle, 2=Connect, 3=Active, 4=OpenSent, 5=OpenConfirm, 6=Established) | Count | Peer |
 | `SessionUptimeSeconds` | Seconds since Established | Seconds | Peer |
 | `LocRibRouteCount` | Loc-rib route count | Count | AfiSafi |
-| `AdjRibInRouteCount` | Per-peer route count | Count | Peer |
-| `AdjRibInAfiSafiRouteCount` | Per-family route count | Count | Peer, AfiSafi |
+| `AdjRibInRouteCount` | Per-peer route count; each ADD-PATH path counts | Count | Peer |
+| `AdjRibInAfiSafiRouteCount` | Per-family route count; each ADD-PATH path counts | Count | Peer, AfiSafi |
 | `AdjRibInRouteTotalCount` | Routes received across all peers | Count | |
 | `AdjRibOutRouteCount` | Per-peer route count | Count | Peer |
 | `AdjRibOutAfiSafiRouteCount` | Per-family route count | Count | Peer, AfiSafi |

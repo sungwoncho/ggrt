@@ -1248,8 +1248,10 @@ impl BgpServer {
         let _ = response.send(result);
     }
 
+    /// Paths in the peer's Adj-RIB-In: with ADD-PATH, each path ID at a
+    /// prefix counts (RFC 7854 Section 4.8, stat type 7).
     fn adj_rib_in_count(&self, peer_ip: IpAddr) -> u64 {
-        self.rib.adj_in(peer_ip).len() as u64
+        self.rib.adj_in(peer_ip).paths_len() as u64
     }
 
     pub(super) fn get_established_peers(&self) -> Vec<(IpAddr, &PeerInfo)> {
