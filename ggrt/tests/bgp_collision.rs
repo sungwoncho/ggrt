@@ -390,6 +390,14 @@ async fn test_collision_resolution() {
             incoming_peer.read_open().await;
             incoming_peer.read_keepalive().await;
             incoming_peer.send_keepalive().await;
+            // The session now runs on the accepted connection.
+            assert_metric(
+                &server,
+                metrics::TCP_CONNECTION_COUNT,
+                &[("Peer", "127.0.0.3"), ("Direction", "Accepted")],
+                &[],
+            )
+            .await;
         }
 
         poll_peer_state(&server, BgpState::Established).await;

@@ -141,7 +141,7 @@ impl Peer {
                     self.hold_gr_restart(tcp_tx, tcp_rx);
                 } else {
                     info!(peer_ip = %self.addr, "rejecting connection: session established without GR");
-                    Self::reject_connection(tcp_tx, tcp_rx);
+                    self.reject_connection(tcp_tx, tcp_rx);
                 }
                 false
             }
@@ -385,6 +385,7 @@ impl Peer {
         self.conn = Some(conn);
         self.conn_dialed = false;
         if self.fsm.state() == BgpState::OpenSent {
+            self.tcp_connection_event();
             if let Err(e) = self.send_open() {
                 error!(peer_ip = %self.addr, error = %e, "failed to send OPEN on new connection");
                 self.disconnect(
@@ -418,10 +419,11 @@ impl Peer {
 
     /// Reject an accepted connection: send Cease/ConnectionRejected and close.
     /// Runs in a background task to avoid blocking the peer loop on the write.
-    pub(super) fn reject_connection(mut tcp_tx: OwnedWriteHalf, tcp_rx: OwnedReadHalf) {
+    fn reject_connection(&mut self, mut tcp_tx: OwnedWriteHalf, tcp_rx: OwnedReadHalf) {
+        let notif =
+            NotificationMessage::new(BgpError::Cease(CeaseSubcode::ConnectionRejected), vec![]);
+        self.notification_sent(&notif);
         tokio::spawn(async move {
-            let notif =
-                NotificationMessage::new(BgpError::Cease(CeaseSubcode::ConnectionRejected), vec![]);
             let _ = tcp_tx.write_all(&notif.serialize()).await;
             drop(tcp_rx);
         });
