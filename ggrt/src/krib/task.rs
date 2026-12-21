@@ -569,6 +569,7 @@ mod tests {
                 gateway: Some(gateway.parse().unwrap()),
                 ifindex: None,
                 weight: 1,
+                onlink: false,
             }],
         }
     }
@@ -928,9 +929,13 @@ mod tests {
             gateway: Some("192.0.2.9".parse().unwrap()),
             ifindex: None,
             weight: 1,
+            onlink: false,
         });
         let mut other_weight = ours(20, "192.0.2.1");
         other_weight.next_hops[0].weight = 2;
+        let mut onlink = ours(20, "192.0.2.1");
+        onlink.next_hops[0].ifindex = Some(9);
+        onlink.next_hops[0].onlink = true;
         let cases = [
             (
                 "echo of our own write",
@@ -945,6 +950,11 @@ mod tests {
             (
                 "our route with another next hop added",
                 KernelEvent::RouteAdded(extra_next_hop),
+                true,
+            ),
+            (
+                "our gateway moved to another interface with onlink",
+                KernelEvent::RouteAdded(onlink),
                 true,
             ),
             (

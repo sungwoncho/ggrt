@@ -51,6 +51,8 @@ const RTNH_LEN: usize = 8;
 
 /// Missing from libc for musl.
 const RTA_VIA: u16 = 18;
+/// Next hop flag: the gateway is on the link (`onlink`).
+const RTNH_F_ONLINK: u32 = 4;
 
 const RECV_BUF_LEN: usize = 64 * 1024;
 
@@ -392,10 +394,12 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
 
     let mut dst = None;
     let mut metric = 0;
+    // The flags of a single next hop are the route's.
     let mut next_hop = FibNextHop {
         gateway: None,
         ifindex: None,
         weight: 1,
+        onlink: flags & RTNH_F_ONLINK != 0,
     };
     let mut multipath = None;
     for (attr_type, data) in parse_rtattrs(&payload[RTMSG_LEN..]) {
@@ -461,6 +465,7 @@ fn decode_multipath(mut data: &[u8]) -> Vec<FibNextHop> {
             gateway: None,
             ifindex: (ifindex != 0).then_some(ifindex),
             weight: u16::from(data[3]) + 1,
+            onlink: u32::from(data[2]) & RTNH_F_ONLINK != 0,
         };
         for (attr_type, attr) in parse_rtattrs(&data[RTNH_LEN..len]) {
             decode_next_hop_attr(&mut next_hop, attr_type, attr);
@@ -620,6 +625,7 @@ mod tests {
             gateway: gateway.map(|gateway| gateway.parse().unwrap()),
             ifindex,
             weight: 1,
+            onlink: false,
         }
     }
 
@@ -747,11 +753,9 @@ mod tests {
         let gateway = |addr: &str| addr.parse::<Ipv4Addr>().unwrap().octets().to_vec();
         let mut via = (AF_INET6 as u16).to_ne_bytes().to_vec();
         via.extend_from_slice(&"fe80::1".parse::<Ipv6Addr>().unwrap().octets());
-        let multipath = [
-            rtnexthop(2, "192.0.2.1".parse().unwrap(), 1),
-            rtnexthop(3, "192.0.2.2".parse().unwrap(), 4),
-        ]
-        .concat();
+        let mut onlink_hop = rtnexthop(3, "192.0.2.2".parse().unwrap(), 4);
+        onlink_hop[2] = RTNH_F_ONLINK as u8;
+        let multipath = [rtnexthop(2, "192.0.2.1".parse().unwrap(), 1), onlink_hop].concat();
         let cases = [
             (
                 "gateway",
@@ -762,6 +766,25 @@ mod tests {
                     &[(RTA_GATEWAY, gateway("192.0.2.1"))],
                 ),
                 Some((Unicast, vec![next_hop(Some("192.0.2.1"), None)])),
+            ),
+            (
+                "gateway on the link",
+                other_route(
+                    "10.0.0.0/8",
+                    RTN_UNICAST,
+                    RTNH_F_ONLINK,
+                    &[
+                        (RTA_GATEWAY, gateway("192.0.2.1")),
+                        (RTA_OIF, 2u32.to_ne_bytes().to_vec()),
+                    ],
+                ),
+                Some((
+                    Unicast,
+                    vec![FibNextHop {
+                        onlink: true,
+                        ..next_hop(Some("192.0.2.1"), Some(2))
+                    }],
+                )),
             ),
             (
                 "connected",
@@ -787,6 +810,7 @@ mod tests {
                         next_hop(Some("192.0.2.1"), Some(2)),
                         FibNextHop {
                             weight: 4,
+                            onlink: true,
                             ..next_hop(Some("192.0.2.2"), Some(3))
                         },
                     ],

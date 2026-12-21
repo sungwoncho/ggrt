@@ -129,6 +129,7 @@ mod tests {
                 gateway: Some(gateway.parse().unwrap()),
                 ifindex: None,
                 weight: 1,
+                onlink: false,
             }],
         }
     }

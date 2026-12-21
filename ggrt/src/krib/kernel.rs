@@ -53,6 +53,9 @@ pub struct FibNextHop {
     pub ifindex: Option<u32>,
     /// Share of the route's traffic: 1 unless multipath.
     pub weight: u16,
+    /// The gateway is taken as on the interface's link, whatever its
+    /// subnets (`onlink`). We never write it.
+    pub onlink: bool,
 }
 
 /// What a route in the kernel's table does with traffic.
@@ -110,6 +113,7 @@ pub(super) fn fib_route(route: &KernelRoute, metric: u32) -> FibRoute {
                 gateway: Some(next_hop.gateway),
                 ifindex: next_hop.ifindex,
                 weight: next_hop.weight,
+                onlink: false,
             })
             .collect(),
     }

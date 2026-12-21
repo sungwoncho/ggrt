@@ -179,7 +179,8 @@ who gives BGP no krib gets one started for it, with installs off.
   has each route we installed. If another process deleted or changed
   one, krib writes ours again. A resync also retries the ones that
   failed. The kernel adds the interface to a route we wrote without one,
-  so the check ignores it.
+  so the check ignores it, but a next hop marked `onlink` isn't ours:
+  that's how another process moves our gateway to another interface.
 - Every route is a copy of what the kernel already holds, ours included,
   about 100 bytes each: about 100 MB for a full table.
 - Lookup: `fib_lookup(addr)`, longest match then lowest metric, never

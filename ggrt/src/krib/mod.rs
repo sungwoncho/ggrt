@@ -107,11 +107,13 @@ pub struct KernelNextHop {
 
 impl KernelNextHop {
     /// Whether the kernel's next hop is this one. The kernel adds the
-    /// interface to a next hop we wrote without one.
+    /// interface to a next hop we wrote without one. Only `onlink` lets
+    /// another process move our gateway to an interface without its subnet.
     fn matches(&self, in_kernel: &FibNextHop) -> bool {
         in_kernel.gateway == Some(self.gateway)
             && (self.ifindex.is_none() || in_kernel.ifindex == self.ifindex)
             && in_kernel.weight == self.weight
+            && !in_kernel.onlink
     }
 }
 
