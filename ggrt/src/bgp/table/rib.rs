@@ -726,7 +726,8 @@ impl<A: PathIdAllocator> Rib<A> {
     }
 
     /// Keep the peer's stale paths of the families for which `keep` returns
-    /// true, received and accepted alike.
+    /// true, received and accepted alike. A path dropped from the accepted
+    /// paths is dropped as received too.
     fn edit_stale(
         &mut self,
         peer_ip: IpAddr,
@@ -747,6 +748,7 @@ impl<A: PathIdAllocator> Rib<A> {
                 let old_best = dest.best().cloned();
                 let mut visited = false;
                 let mut freed = Vec::new();
+                let mut dropped = Vec::new();
                 dest.accepted.retain_mut(|AcceptedPath { path, .. }| {
                     if !path.is_from_peer(peer_ip) || !stale_ids.contains(&path.remote_path_id) {
                         return true;
@@ -756,11 +758,19 @@ impl<A: PathIdAllocator> Rib<A> {
                         return true;
                     }
                     freed.extend(path.local_path_id);
+                    dropped.push(path.remote_path_id);
                     false
                 });
                 if !visited {
                     return;
                 }
+                // RFC 9494 Section 4.2: NO_LLGR set by import policy removes
+                // the path as received too, or a re-import brings it back.
+                dest.received.retain(|path| {
+                    !path.stale
+                        || !path.is_from_peer(peer_ip)
+                        || !dropped.contains(&path.remote_path_id)
+                });
                 rank_paths(&mut dest.accepted);
                 path_ids.free_all(freed);
                 delta.record(dest, old_best.as_ref());
