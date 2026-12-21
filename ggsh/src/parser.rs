@@ -22,7 +22,7 @@ use rustyline::validate::Validator;
 use rustyline::Helper;
 
 use ggrt::conf::language_bgp::{
-    BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, RpkiCacheKey, TopKey,
+    BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, PrometheusLimitKey, RpkiCacheKey, TopKey,
 };
 
 use crate::grammar::Node;
@@ -75,6 +75,8 @@ pub enum Command {
     SetTelemetryCloudwatchEmf,         // args: [namespace]
     SetTelemetryPrometheus,            // args: []
     SetTelemetryPrometheusListen,      // args: [addr]
+    /// args: [value]
+    SetTelemetryPrometheusLimit(PrometheusLimitKey),
 
     UnsetTop(TopKey),                             // args: []
     UnsetTopOriginate,                            // args: [prefix]
@@ -96,6 +98,8 @@ pub enum Command {
     UnsetTelemetryCloudwatchEmf,                  // args: []
     UnsetTelemetryPrometheus,                     // args: []
     UnsetTelemetryPrometheusListen,               // args: []
+    /// args: []
+    UnsetTelemetryPrometheusLimit(PrometheusLimitKey),
 }
 
 pub struct HelpEntry {
@@ -480,6 +484,13 @@ mod tests {
         assert_eq!(cmd, Command::SetTelemetryPrometheusListen);
         assert_eq!(args, vec!["0.0.0.0:9273".to_string()]);
 
+        let (cmd, args) = parse_cfg_bgp("telemetry prometheus idle-timeout 30");
+        assert_eq!(
+            cmd,
+            Command::SetTelemetryPrometheusLimit(PrometheusLimitKey::IdleTimeout)
+        );
+        assert_eq!(args, vec!["30".to_string()]);
+
         let (cmd, args) = parse_cfg_bgp("unset telemetry");
         assert_eq!(cmd, Command::UnsetTelemetry);
         assert!(args.is_empty());
@@ -495,6 +506,12 @@ mod tests {
 
         let (cmd, _) = parse_cfg_bgp("unset telemetry prometheus listen");
         assert_eq!(cmd, Command::UnsetTelemetryPrometheusListen);
+
+        let (cmd, _) = parse_cfg_bgp("unset telemetry prometheus max-connections");
+        assert_eq!(
+            cmd,
+            Command::UnsetTelemetryPrometheusLimit(PrometheusLimitKey::MaxConnections)
+        );
     }
 
     #[test]
