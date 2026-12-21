@@ -1316,6 +1316,12 @@ pub fn default_prometheus_listen() -> String {
     "127.0.0.1:9273".to_string()
 }
 
+/// Largest Prometheus max-connections.
+const MAX_PROMETHEUS_CONNECTIONS: u64 = 65535;
+
+/// Largest Prometheus idle-timeout and max-connection-age: one year.
+const MAX_PROMETHEUS_SECONDS: u64 = 365 * 24 * 60 * 60;
+
 fn default_prometheus_max_connections() -> usize {
     32
 }
@@ -1533,13 +1539,28 @@ impl BgpConfig {
                     prometheus.listen, e
                 )
             })?;
-            for (name, value) in [
-                ("max-connections", prometheus.max_connections as u64),
-                ("idle-timeout", prometheus.idle_timeout),
-                ("max-connection-age", prometheus.max_connection_age),
+            for (name, value, max) in [
+                (
+                    "max-connections",
+                    prometheus.max_connections as u64,
+                    MAX_PROMETHEUS_CONNECTIONS,
+                ),
+                (
+                    "idle-timeout",
+                    prometheus.idle_timeout,
+                    MAX_PROMETHEUS_SECONDS,
+                ),
+                (
+                    "max-connection-age",
+                    prometheus.max_connection_age,
+                    MAX_PROMETHEUS_SECONDS,
+                ),
             ] {
                 if value == 0 {
                     return Err(format!("prometheus {} must be at least 1", name));
+                }
+                if value > max {
+                    return Err(format!("prometheus {} must be at most {}", name, max));
                 }
             }
         }
@@ -4094,6 +4115,13 @@ service bgp {
     #[test]
     fn test_bgp_config_validate() {
         let base = || BgpConfig::new(65001, Ipv4Addr::new(1, 1, 1, 1));
+        let prometheus = |prometheus: PrometheusConfig| BgpConfig {
+            telemetry: Some(TelemetryConfig {
+                sink: None,
+                prometheus: Some(prometheus),
+            }),
+            ..base()
+        };
         let cases: Vec<(&str, BgpConfig, Option<&str>)> = vec![
             ("default", base(), None),
             (
@@ -4157,6 +4185,46 @@ service bgp {
                     ..base()
                 },
                 Some("prometheus idle-timeout must be at least 1"),
+            ),
+            (
+                "max prometheus connections",
+                prometheus(PrometheusConfig {
+                    max_connections: 65535,
+                    ..Default::default()
+                }),
+                None,
+            ),
+            (
+                "huge prometheus max-connections",
+                prometheus(PrometheusConfig {
+                    max_connections: usize::MAX,
+                    ..Default::default()
+                }),
+                Some("prometheus max-connections must be at most 65535"),
+            ),
+            (
+                "max prometheus idle timeout",
+                prometheus(PrometheusConfig {
+                    idle_timeout: 31_536_000,
+                    ..Default::default()
+                }),
+                None,
+            ),
+            (
+                "huge prometheus idle timeout",
+                prometheus(PrometheusConfig {
+                    idle_timeout: i64::MAX as u64,
+                    ..Default::default()
+                }),
+                Some("prometheus idle-timeout must be at most 31536000"),
+            ),
+            (
+                "huge prometheus max-connection-age",
+                prometheus(PrometheusConfig {
+                    max_connection_age: u64::MAX,
+                    ..Default::default()
+                }),
+                Some("prometheus max-connection-age must be at most 31536000"),
             ),
             (
                 "restart time over 12 bits",
