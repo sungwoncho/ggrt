@@ -13,7 +13,7 @@ ggrtd --config /path/to/ggrt.conf
 
 `ggrtd` runs every `service` block in the file. If you only run BGP, `ggbgpd` takes the same file and runs `service bgp` and `service krib`; other services are an error.
 
-The daemon rewrites the file on every config change: a `ggsh` [configure mode](ggsh.md#configure-mode) commit, and gRPC calls that change config such as `AddPeer`, `DisablePeer` or `AddPolicy`. Each write keeps the file it replaced as `ggrt.conf.prev`.
+The daemon rewrites the file on every config change: a `ggsh` [configure mode](ggsh.md#configure-mode) commit, and gRPC calls that change config such as `AddPeer`, `DisablePeer` or `AddPolicy`. Each write keeps the file it replaced as `ggrt.conf.prev`. Both keep the mode and owner of the file they replace. If `ggrt.conf` is a symlink, the file it points to is rewritten and the link stays.
 
 All daemons share one `ggrt.conf`, one `service` block each. A daemon rewrites only its own block and leaves the rest of the file as it is. Edit the file by hand only while the daemon is stopped: the next config change overwrites the block.
 
