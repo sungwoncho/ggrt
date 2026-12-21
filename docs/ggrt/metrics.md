@@ -43,9 +43,9 @@ The `prometheus` block also limits scrape connections:
 
 | Directive | Default | Meaning |
 |---|---|---|
-| `max-connections` | 32 | Most connections open at once. New ones beyond that are closed. |
-| `idle-timeout` | 10 | Seconds a connection may wait for a request before it is closed. |
-| `max-connection-age` | 60 | Seconds after which a connection is closed, once its request is answered. |
+| `max-connections` | 32 | Most connections open at once, up to 65535. New ones beyond that are closed. |
+| `idle-timeout` | 10 | Seconds a connection may wait for a request before it is closed, up to 31536000 (a year). |
+| `max-connection-age` | 60 | Seconds after which a connection is closed, once its request is answered, up to 31536000. |
 
 ## Naming
 
