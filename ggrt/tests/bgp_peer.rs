@@ -898,14 +898,16 @@ async fn test_mrai_rate_limiting() {
 
         let elapsed = start_time.elapsed();
 
-        // Verify MRAI timing constraint
+        // Verify MRAI timing constraint: at least 75% of MRAI, which has
+        // jitter (RFC 4271 Section 10)
         if mrai_secs > 0 {
+            let min_wait = Duration::from_secs(mrai_secs) * 3 / 4;
             assert!(
-                elapsed.as_secs() >= mrai_secs,
-                "MRAI={}: routes propagated too early ({:?} < {}s)",
+                elapsed >= min_wait,
+                "MRAI={}: routes propagated too early ({:?} < {:?})",
                 mrai_secs,
                 elapsed,
-                mrai_secs
+                min_wait
             );
         }
 

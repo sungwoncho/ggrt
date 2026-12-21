@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::fsm::FsmEvent;
+use super::fsm::{jitter, FsmEvent};
 use super::{BgpOpenParams, PeerCapabilities, PendingRoute, QueuedMessage};
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
@@ -746,6 +746,7 @@ impl Peer {
                     conn.write(bytes)?;
                     self.statistics.update_sent += 1;
                     self.last_update_sent = Some(Instant::now());
+                    self.mrai_wait = jitter(self.mrai_interval);
                     // RFC 4271 Section 4.4: sending an UPDATE restarts the KeepaliveTimer
                     self.fsm.timers.reset_keepalive_timer();
                 }
