@@ -19,10 +19,12 @@ use super::ops_mgmt::PolicyInfoResponse;
 use super::Error;
 use super::{BgpServer, PolicyDirection};
 use crate::bgp::policy::{DefinedSetType, Policy};
+use crate::bgp::wire::comm_ext::format_ext_comm;
 use crate::bgp::wire::mp::AfiSafi;
 use crate::conf::bgp::{
     policy_definition_to_block, AsPathSetConfig, CommunitySetConfig, DefinedSetConfig,
-    NeighborSetConfig, PolicyDefinitionConfig, PrefixMatchConfig, PrefixSetConfig, StatementConfig,
+    ExtCommunitySetConfig, LargeCommunitySetConfig, NeighborSetConfig, PolicyDefinitionConfig,
+    PrefixMatchConfig, PrefixSetConfig, StatementConfig,
 };
 use crate::conf::lang::{push_block, push_stmt, remove_stmts, set_stmt};
 use crate::conf::lang_bgp::{BgpServiceBody, BgpStmt, FamilyDirective, FamilyDirectiveKey};
@@ -124,7 +126,9 @@ impl BgpServer {
                     .iter()
                     .map(|pm| PrefixMatchConfig {
                         prefix: pm.network.to_string(),
-                        masklength_range: if pm.min_len == pm.max_len {
+                        masklength_range: if pm.min_len == pm.max_len
+                            && pm.min_len == pm.network.prefix_len()
+                        {
                             None
                         } else {
                             Some(format!("{}..{}", pm.min_len, pm.max_len))
@@ -193,6 +197,48 @@ impl BgpServer {
                     name: set_name.clone(),
                     communities: comms,
                 }));
+            }
+        }
+
+        // Collect extended community sets
+        if set_type.is_none() || set_type == Some(DefinedSetType::ExtCommunitySet) {
+            for (set_name, ext_community_set) in &self.policy_ctx.defined_sets.ext_community_sets {
+                if name.is_some() && name.as_ref() != Some(set_name) {
+                    continue;
+                }
+                let ext_communities = ext_community_set
+                    .ext_communities
+                    .iter()
+                    .map(|extcomm| format_ext_comm(*extcomm))
+                    .collect();
+
+                results.push(DefinedSetConfig::ExtCommunitySet(ExtCommunitySetConfig {
+                    name: set_name.clone(),
+                    ext_communities,
+                }));
+            }
+        }
+
+        // Collect large community sets
+        if set_type.is_none() || set_type == Some(DefinedSetType::LargeCommunitySet) {
+            for (set_name, large_community_set) in
+                &self.policy_ctx.defined_sets.large_community_sets
+            {
+                if name.is_some() && name.as_ref() != Some(set_name) {
+                    continue;
+                }
+                let large_communities = large_community_set
+                    .large_communities
+                    .iter()
+                    .map(|lc| lc.to_string())
+                    .collect();
+
+                results.push(DefinedSetConfig::LargeCommunitySet(
+                    LargeCommunitySetConfig {
+                        name: set_name.clone(),
+                        large_communities,
+                    },
+                ));
             }
         }
 
