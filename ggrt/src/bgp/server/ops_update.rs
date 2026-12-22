@@ -21,7 +21,7 @@ use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rpki::vrp::{Vrp, VrpTable};
 use crate::bgp::table::{
     filter_and_mark_llgr_stale, ImportDecision, Interned, Path, PathAttrs, PendingRoute,
-    RouteDelta, RouteKey, SessionType, DEFAULT_LOCAL_PREF,
+    RouteDelta, RouteKey, RoutePath, SessionType, Withdrawal, DEFAULT_LOCAL_PREF,
 };
 use crate::bgp::wire::comm;
 use crate::bgp::wire::comm_ext::is_rpki_state_comm;
@@ -318,7 +318,8 @@ impl BgpServer {
         // adj-rib-in nor count toward max-prefix
         checks.withdraw_invalid(&mut routes);
 
-        let (delta, over_limit) = self.import_update(peer_ip, &mut routes, &checks, &max_prefix);
+        let (delta, over_limit, bmp_routes) =
+            self.import_update(peer_ip, &mut routes, &checks, &max_prefix);
         if self
             .enforce_max_prefix(peer_ip, &over_limit, &max_prefix)
             .await
@@ -329,9 +330,9 @@ impl BgpServer {
         info!(%peer_ip, "UPDATE processing complete");
         self.apply_delta(delta).await;
 
-        // BMP route monitoring (uses validated routes, not pre-validation snapshot)
+        // BMP route monitoring, pre-policy (RFC 7854 Section 5)
         if let (Some(asn), Some(bgp_id)) = bmp_peer {
-            let (bmp_announced, bmp_withdrawn) = PendingRoute::split(&routes);
+            let (bmp_announced, bmp_withdrawn) = bmp_routes;
             self.send_bmp_route_monitoring(peer_ip, asn, bgp_id, &bmp_withdrawn, &bmp_announced);
         }
     }
@@ -385,38 +386,49 @@ impl BgpServer {
     /// Store routes in adj-rib-in in arrival order (RFC 4271 Section 3.2:
     /// "unprocessed"), scrub eBGP attributes, then apply import policy and
     /// the next hop check. Routes that are rejected stay in adj-rib-in only.
-    /// Returns the delta and the families over their limit.
+    /// Returns the delta, the families over their limit, and the announced and
+    /// withdrawn routes as stored in adj-rib-in, for BMP.
     fn import_update(
         &mut self,
         peer_ip: IpAddr,
         routes: &mut Vec<PendingRoute>,
         checks: &IngressChecks,
         max_prefix: &HashMap<AfiSafi, MaxPrefixSetting>,
-    ) -> (RouteDelta, HashSet<AfiSafi>) {
+    ) -> (
+        RouteDelta,
+        HashSet<AfiSafi>,
+        (Vec<RoutePath>, Vec<Withdrawal>),
+    ) {
         let limits: HashMap<AfiSafi, usize> = max_prefix
             .iter()
             .map(|(family, setting)| (*family, setting.limit as usize))
             .collect();
         self.track_announced(peer_ip, routes);
         let Some(peer) = self.peers.get(&peer_ip) else {
-            return (RouteDelta::new(), HashSet::new());
+            return (RouteDelta::new(), HashSet::new(), Default::default());
         };
         let iface = self.session_iface(peer_ip);
         let local_asn = self.config.asn;
         let vrp_table = &self.vrp_table;
         let krib = &self.krib;
-        self.rib.apply_update(
+        let mut bmp_routes = (Vec::new(), Vec::new());
+        let (delta, over_limit) = self.rib.apply_update(
             peer_ip,
             routes,
             &limits,
-            |routes| checks.scrub(routes),
+            |routes| {
+                // As stored in adj-rib-in, like the BMP table dump
+                bmp_routes = PendingRoute::split(routes);
+                checks.scrub(routes);
+            },
             |route_key, path| {
                 if !apply_import(vrp_table, local_asn, &peer.import_policies, route_key, path) {
                     return ImportDecision::Reject;
                 }
                 krib.import_decision(iface, route_key, path)
             },
-        )
+        );
+        (delta, over_limit, bmp_routes)
     }
 
     /// Handle VRP table update from RtrManager. Apply diff to VrpTable and
