@@ -69,6 +69,16 @@ impl<'a> AdjRibIn<'a> {
         self.family_counts().get(family).copied().unwrap_or(0)
     }
 
+    /// Path count for one family. With ADD-PATH a route may have several.
+    pub fn path_count(&self, family: &AfiSafi) -> usize {
+        self.keys
+            .map(PeerKeys::path_counts)
+            .unwrap_or_default()
+            .get(family)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Route count per family. Zero counts included.
     pub fn family_counts(&self) -> PerFamily<usize> {
         self.keys.map(PeerKeys::counts).unwrap_or_default()
