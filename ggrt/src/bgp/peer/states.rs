@@ -399,8 +399,8 @@ pub(super) mod tests {
     use super::*;
     use crate::bgp::peer::BgpOpenParams;
     use crate::bgp::peer::{
-        BgpState, Fsm, LocalConfig, PeerCapabilities, PeerConn, PeerStatistics, SessionType,
-        ROUTE_FLUSH_WATERMARK, ROUTE_UPDATE_PERMITS,
+        BgpState, Fsm, LocalConfig, PeerCapabilities, PeerConn, PeerStatistics, PendingRoutes,
+        SessionType, ROUTE_FLUSH_WATERMARK, ROUTE_UPDATE_PERMITS,
     };
     use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, UpdateMessageError};
     use crate::conf::bgp::PeerConfig;
@@ -472,7 +472,7 @@ pub(super) mod tests {
             received_open: None,
             capabilities: PeerCapabilities::default(),
             gr_state: None,
-            pending_routes: Vec::new(),
+            pending_routes: PendingRoutes::default(),
             route_flush_watermark: ROUTE_FLUSH_WATERMARK,
             route_update_permits: Arc::new(Semaphore::new(ROUTE_UPDATE_PERMITS)),
         }
