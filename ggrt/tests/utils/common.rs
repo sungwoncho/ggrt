@@ -58,6 +58,8 @@ use ggrt::conf::testutil::TempDir;
 use ggrt::krib::{self, MemoryKernel, RouteInstall};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use ggrt::net::apply_gtsm;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use ggrt::net::set_outgoing_ttl;
 use ggrt::telemetry::CaptureSink;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -2072,6 +2074,34 @@ impl FakePeer {
         // Set IP_MINTTL before connect() — connect() fails if the listener
         // does not send SYN-ACK with TTL >= min_ttl.
         apply_gtsm(socket.as_raw_fd(), peer_addr.ip(), min_ttl).expect("apply_gtsm failed");
+
+        let stream = socket.connect(peer_addr).await.unwrap();
+        let addr = stream.local_addr().unwrap().ip().to_string();
+        FakePeer {
+            stream: Some(stream),
+            addr,
+            asn: 0,
+            listener: None,
+            supports_4byte_asn: false,
+            add_path: AfiSafiMask::NONE,
+            extended_next_hop: AfiSafiMask::NONE,
+        }
+    }
+
+    /// Connect with the given TTL on everything we send, the SYN included.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub async fn connect_with_ttl(local_ip: Option<&str>, peer: &TestServer, ttl: u8) -> Self {
+        use tokio::net::TcpSocket;
+
+        let (peer_addr, local_addr) = fake_peer_addrs(local_ip, peer);
+        let socket = if local_addr.is_ipv6() {
+            TcpSocket::new_v6().unwrap()
+        } else {
+            TcpSocket::new_v4().unwrap()
+        };
+        socket.set_reuseaddr(true).unwrap();
+        socket.bind(local_addr).unwrap();
+        set_outgoing_ttl(socket.as_raw_fd(), ttl).unwrap();
 
         let stream = socket.connect(peer_addr).await.unwrap();
         let addr = stream.local_addr().unwrap().ip().to_string();

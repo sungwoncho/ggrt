@@ -61,6 +61,8 @@ use crate::net::apply_gtsm;
 use crate::net::apply_tcp_md5;
 #[cfg(target_os = "freebsd")]
 use crate::net::remove_tcp_md5;
+#[cfg(target_os = "linux")]
+use crate::net::syn_ttl;
 use crate::net::{create_tcp_listener, IpNetwork};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::{set_outgoing_ttl, TTL_MAX};
@@ -1451,6 +1453,23 @@ impl BgpServer {
             error!(%peer_ip, "accept_incoming_connection: PeerInfo missing");
             return;
         };
+
+        // IP_MINTTL set after accept misses what arrived before it, often
+        // the peer's OPEN: drop the connection if its SYN was already below
+        // the minimum (RFC 5082 Section 3).
+        #[cfg(target_os = "linux")]
+        if let Some(min_ttl) = self.config.find_peer(peer_ip).and_then(|cfg| cfg.ttl_min) {
+            match syn_ttl(stream.as_raw_fd()) {
+                Ok(Some(ttl)) if ttl < min_ttl => {
+                    warn!(%peer_ip, ttl, min_ttl, "dropping incoming connection below ttl-min");
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(%peer_ip, error = %e, "failed to read SYN TTL of incoming connection")
+                }
+            }
+        }
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Some(cfg) = self.config.find_peer(peer_ip) {

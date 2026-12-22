@@ -17,6 +17,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 use std::os::unix::io::AsRawFd;
+#[cfg(target_os = "linux")]
+use tracing::warn;
 
 #[cfg(target_os = "freebsd")]
 mod bsd;
@@ -38,6 +40,9 @@ pub use linux::apply_tcp_md5;
 
 #[cfg(target_os = "freebsd")]
 pub use bsd::remove_tcp_md5;
+
+#[cfg(target_os = "linux")]
+pub use linux::syn_ttl;
 
 /// The highest IP TTL. GTSM (RFC 5082) sends with it.
 pub const TTL_MAX: u8 = 255;
@@ -284,6 +289,11 @@ pub fn create_tcp_listener(addr: SocketAddr) -> io::Result<TcpListener> {
         socket
     };
     socket.set_reuseaddr(true)?;
+    // For GTSM checks on accept; without it they rely on IP_MINTTL alone.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = linux::save_syn(socket.as_raw_fd()) {
+        warn!(error = %e, "failed to set TCP_SAVE_SYN on listener");
+    }
     socket.bind(addr)?;
     socket.listen(1024)
 }

@@ -1248,6 +1248,34 @@ async fn test_gtsm_incoming_connection() {
     poll_peers(&server, vec![fake_peer.to_peer(BgpState::Established)]).await;
 }
 
+// A peer that sends below ttl-min is dropped on accept, before IP_MINTTL
+// takes effect: the OPEN it sends right after the handshake must not reach
+// the FSM (RFC 5082 Section 3).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_gtsm_drops_low_ttl_open_sent_on_connect() {
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    config
+        .insert_peer(ConfPeerConfig {
+            addr: Some("127.0.0.1".parse().unwrap()),
+            passive_mode: true,
+            ttl_min: Some(255),
+            ..Default::default()
+        })
+        .unwrap();
+    let server = start_test_server(config).await;
+
+    let mut fake_peer = FakePeer::connect_with_ttl(None, &server, 1).await;
+    fake_peer
+        .send_open(65002, Ipv4Addr::new(2, 2, 2, 2), 300)
+        .await;
+    assert_conn_closed(fake_peer.stream.as_mut().unwrap()).await;
+
+    let peers = server.client.get_peers().await.unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].state, BgpState::Active as i32);
+}
+
 // ---- TCP MD5 authentication (RFC 2385) ----
 // Requires CAP_NET_ADMIN (root on Linux): make test-md5
 
