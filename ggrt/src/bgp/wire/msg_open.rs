@@ -232,21 +232,17 @@ impl OpenMessage {
             _ => read_optional_parameters(bytes[10..10 + optional_params_len as usize].to_vec())?,
         };
 
-        // RFC 6793: Extract real ASN from capability 65 if AS_TRANS is present
-        let asn = if asn_2byte == AS_TRANS {
-            // Must have capability 65 to use AS_TRANS
-            match OptionalParam::find_four_octet_asn(&optional_params) {
-                Some(asn) => asn,
-                None => {
-                    // AS_TRANS without capability 65 is an error - RFC 6793
-                    return Err(ParserError::BgpError {
-                        error: BgpError::OpenMessageError(OpenMessageError::BadPeerAs),
-                        data: AS_TRANS.to_be_bytes().to_vec(),
-                    });
-                }
+        // RFC 6793 Section 4.1: the four-octet AS capability replaces My AS.
+        let asn = match OptionalParam::find_four_octet_asn(&optional_params) {
+            Some(asn) => asn,
+            // RFC 4271 Section 6.2: AS_TRANS alone is not an acceptable AS.
+            None if asn_2byte == AS_TRANS => {
+                return Err(ParserError::BgpError {
+                    error: BgpError::OpenMessageError(OpenMessageError::BadPeerAs),
+                    data: AS_TRANS.to_be_bytes().to_vec(),
+                });
             }
-        } else {
-            asn_2byte as u32
+            None => asn_2byte as u32,
         };
 
         Ok(OpenMessage {
