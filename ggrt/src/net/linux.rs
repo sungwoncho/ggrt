@@ -97,7 +97,8 @@ pub fn apply_gtsm(fd: RawFd, addr: IpAddr, min_ttl: u8) -> io::Result<()> {
 }
 
 /// Set TCP MD5 signature key on a socket for the given peer address (RFC 2385).
-/// An IPv6 socket takes keys for IPv4 peers in v4-mapped form.
+/// An IPv6 socket takes keys for IPv4 peers in v4-mapped form. Fails with
+/// OutOfMemory when the socket's option memory (net.core.optmem_max) is full.
 pub fn apply_tcp_md5(fd: RawFd, peer_addr: IpAddr, key: &[u8]) -> io::Result<()> {
     if key.len() > libc::TCP_MD5SIG_MAXKEYLEN {
         return Err(io::Error::new(
@@ -110,7 +111,17 @@ pub fn apply_tcp_md5(fd: RawFd, peer_addr: IpAddr, key: &[u8]) -> io::Result<()>
         _ => peer_addr,
     };
     let sig = tcp_md5sig(peer_addr, key);
-    setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_MD5SIG, sig)
+    setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_MD5SIG, sig).map_err(|e| {
+        // Keys are charged to the socket's option memory (net.core.optmem_max).
+        if e.raw_os_error() == Some(libc::ENOMEM) {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "no room for another TCP MD5 key on the socket: raise net.core.optmem_max",
+            )
+        } else {
+            e
+        }
+    })
 }
 
 #[cfg(test)]
@@ -167,6 +178,25 @@ mod tests {
             let result = apply_tcp_md5(socket.as_raw_fd(), peer_addr, key);
             assert!(result.is_ok(), "apply_tcp_md5 failed: {:?}", result.err());
         }
+    }
+
+    #[test]
+    fn test_apply_tcp_md5_out_of_option_memory() {
+        // Each key takes ~136 bytes of the socket's option memory, which
+        // net.core.optmem_max caps (20 KB before Linux 6.8, 128 KB after).
+        let socket = TcpSocket::new_v4().unwrap();
+        let key = b"test-bgp-md5-key";
+        let err = (0..1u32 << 20)
+            .find_map(|n| {
+                let peer_addr = IpAddr::V4(Ipv4Addr::from(0x0a00_0000 | n));
+                apply_tcp_md5(socket.as_raw_fd(), peer_addr, key).err()
+            })
+            .expect("socket took 2^20 MD5 keys");
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert!(
+            err.to_string().contains("net.core.optmem_max"),
+            "error doesn't name the limit: {err}"
+        );
     }
 
     #[test]
