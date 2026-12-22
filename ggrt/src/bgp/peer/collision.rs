@@ -22,7 +22,7 @@
 //! | Idle, auto-restart off or manually stopped              | close it                                              |
 //! | Connect or Active, no connection yet                    | run the session on it                                 |
 //! | Connect, Active or OpenSent, on our outbound connection | wait: both sides connected, the peer's OPEN picks one |
-//! | OpenSent or OpenConfirm, on an inbound connection       | wait: the peer may have reconnected                   |
+//! | Connect to OpenConfirm, on an inbound connection        | wait: the peer may have reconnected                   |
 //! | Anything else before Established                        | close it                                              |
 //! | Established, no graceful restart                        | close it with a Cease                                 |
 //! | Established, graceful restart                           | send our OPEN, wait: the peer may have restarted      |
@@ -60,7 +60,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 pub(super) enum PendingConn {
     /// Accepted while `conn` is dialed and before OpenConfirm.
     Collision(PeerConn),
-    /// Accepted in OpenSent or OpenConfirm while `conn` is also inbound.
+    /// Accepted before Established while `conn` is also inbound.
     Reconnect(PeerConn),
     /// Accepted while Established with GR. `open` is the peer's OPEN on it.
     GrRestart {
@@ -123,7 +123,9 @@ impl Peer {
                 self.hold_collision(tcp_tx, tcp_rx);
                 false
             }
-            BgpState::OpenSent | BgpState::OpenConfirm if !self.conn_dialed => {
+            BgpState::Connect | BgpState::Active | BgpState::OpenSent | BgpState::OpenConfirm
+                if !self.conn_dialed =>
+            {
                 self.hold_reconnect(tcp_tx, tcp_rx);
                 false
             }
@@ -334,16 +336,17 @@ impl Peer {
             return;
         };
         info!(peer_ip = %self.addr, "peer reconnected: closing its earlier connection");
-        if self.conn.is_some() {
+        // With DelayOpen no OPEN went out on `conn`, so it closes silently.
+        if self.conn.is_some() && !self.fsm.timers.delay_open_timer_running() {
             let notif = NotificationMessage::new(
                 BgpError::Cease(CeaseSubcode::ConnectionCollisionResolution),
                 vec![],
             );
             let _ = self.send_notification(notif);
-            self.conn = None;
         }
-        // RFC 4271 Event 18 on the earlier connection: OpenSent -> Active,
-        // OpenConfirm -> Idle.
+        self.conn = None;
+        // RFC 4271 Event 18 on the earlier connection: Connect or OpenSent ->
+        // Active, Active or OpenConfirm -> Idle.
         self.try_process_event(&FsmEvent::TcpConnectionFails).await;
         if self.fsm.state() == BgpState::Idle {
             let event = if self.config.passive_mode {
