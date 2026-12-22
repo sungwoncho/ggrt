@@ -971,8 +971,9 @@ impl Peer {
     /// Disconnect TCP and transition FSM.
     fn disconnect(&mut self, apply_damping: bool, reason: PeerDownReason) {
         let had_connection = self.conn.is_some();
+        let was_established = self.established_at.is_some();
 
-        if self.established_at.is_some() {
+        if was_established {
             self.metric(
                 metrics::SESSION_DOWN_COUNT,
                 1,
@@ -1032,6 +1033,7 @@ impl Peer {
             let _ = self.server_tx.send(ServerOp::PeerDisconnected {
                 peer_ip: self.addr,
                 reason,
+                was_established,
                 gr_afi_safis,
             });
         }
