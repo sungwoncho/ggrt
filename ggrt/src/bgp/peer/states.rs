@@ -130,7 +130,7 @@ impl Peer {
                         return true;
                     };
                     match op {
-                        PeerOp::SendUpdate { .. } => {
+                        PeerOp::SendRoutes { .. } => {
                             // RFC violation: UPDATEs not allowed in OpenSent/OpenConfirm
                             // Drop silently
                         }

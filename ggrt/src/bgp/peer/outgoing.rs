@@ -16,12 +16,12 @@
 
 use super::outgoing_attrs::{build_export_attrs, set_export_defaults};
 use crate::bgp::log::{error, info};
+use crate::bgp::peer::out_queue::QueuedRoutes;
 use crate::bgp::peer::{PeerCapabilities, PeerOp, SessionNum, SessionType};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::table::rib_loc::LocRib;
 use crate::bgp::table::{
-    withdrawal_updates, AdjRibOut, Interned, Path, PathAttrs, RouteDelta, RouteKey, RoutePath,
-    Withdrawal,
+    AdjRibOut, Interned, Path, PathAttrs, PathKey, RouteDelta, RouteKey, RoutePath,
 };
 use crate::bgp::wire::comm::{self, Community};
 use crate::bgp::wire::evpn_nlri::EvpnNlri;
@@ -215,24 +215,20 @@ fn should_filter_by_comm(comms: &[Community], local_asn: Asn, peer_asn: Asn) -> 
     is_ebgp && (comms.contains(&NO_EXPORT) || comms.contains(&NO_EXPORT_SUBCONFED))
 }
 
-/// Send withdrawal messages to a peer, one or more UPDATEs per family.
-fn send_withdrawals(ctx: &PeerExportContext, withdrawn: Vec<Withdrawal>, format: MessageFormat) {
+/// Queue withdrawals for a peer.
+fn send_withdrawals(ctx: &PeerExportContext, withdrawn: Vec<PathKey>, format: MessageFormat) {
     let count = withdrawn.len();
-    let updates = withdrawal_updates(&withdrawn, format);
-    let mut sent = 0;
-    for update in updates {
-        if let Err(e) = ctx.peer_op_tx.send(PeerOp::SendUpdate {
-            session_num: ctx.session_num,
-            update: update.serialize(),
-        }) {
-            error!(peer_addr = %ctx.peer_addr, error = %e, "failed to send withdrawals to peer");
-            return;
-        }
-        sent += 1;
+    if count == 0 {
+        return;
     }
-    if sent > 0 {
-        info!(count, updates = sent, peer_addr = %ctx.peer_addr, "propagated withdrawals to peer");
+    if let Err(e) = ctx.peer_op_tx.send(PeerOp::SendRoutes {
+        session_num: ctx.session_num,
+        routes: QueuedRoutes::withdraw(withdrawn, format),
+    }) {
+        error!(peer_addr = %ctx.peer_addr, error = %e, "failed to send withdrawals to peer");
+        return;
     }
+    info!(count, peer_addr = %ctx.peer_addr, "propagated withdrawals to peer");
 }
 
 /// Batching key: AFI/SAFI + path attributes + the path ID sent on the wire.
@@ -331,15 +327,14 @@ fn evaluate_export_policy(
     false
 }
 
-/// UPDATEs encoded from a peer's announcements.
-struct EncodedUpdates {
-    /// Serialized UPDATEs, ready to send.
-    updates: Vec<Vec<u8>>,
-    /// Routes not encoded, as (route key, path ID or None without ADD-PATH).
-    skipped: HashSet<(RouteKey, Option<PathId>)>,
+/// Announcements split by whether they can be sent to the peer.
+struct SendableBatches {
+    batches: Vec<AnnouncementBatch>,
+    /// Routes that can't be sent.
+    skipped: HashSet<PathKey>,
 }
 
-impl EncodedUpdates {
+impl SendableBatches {
     fn skip(&mut self, batch: AnnouncementBatch, add_path: &AfiSafiMask) {
         let path_id = batch.path.path_id_for(add_path, &batch.afi_safi);
         self.skipped
@@ -357,17 +352,17 @@ fn nh_encodable(batch: &AnnouncementBatch, format: MessageFormat) -> bool {
     }
 }
 
-/// Batch announcements by shared path attributes and encode them into UPDATEs
-/// of at most MAX_MESSAGE_SIZE. Routes go in `skipped` instead if their
-/// attributes are too large for that (RFC 4271 Section 9.2) or their next hop
-/// can't be encoded for the peer.
-fn encode_announcements(
+/// Batch announcements by shared path attributes and check that each batch can
+/// be sent. Routes go in `skipped` instead if their attributes are too large for
+/// an UPDATE of MAX_MESSAGE_SIZE (RFC 4271 Section 9.2) or their next hop can't
+/// be encoded for the peer.
+fn sendable_batches(
     peer_addr: IpAddr,
     routes: &[RoutePath],
     format: MessageFormat,
-) -> EncodedUpdates {
-    let mut encoded = EncodedUpdates {
-        updates: Vec::new(),
+) -> SendableBatches {
+    let mut sendable = SendableBatches {
+        batches: Vec::new(),
         skipped: HashSet::new(),
     };
     for batch in batch_announcements(routes, &format.add_path) {
@@ -375,53 +370,50 @@ fn encode_announcements(
             error!(%peer_addr, count = batch.keys.len(),
                    next_hop = %batch.path.nh(),
                    "IPv6 next hop for IPv4 routes not negotiated, not advertising");
-            encoded.skip(batch, &format.add_path);
+            sendable.skip(batch, &format.add_path);
             continue;
         }
-        let updates: Vec<Vec<u8>> = batch
+        if batch
             .to_updates(format)
             .iter()
-            .map(UpdateMessage::serialize)
-            .collect();
-        if updates
-            .iter()
-            .any(|update| update.len() > MAX_MESSAGE_SIZE as usize)
+            .any(|update| update.serialize().len() > MAX_MESSAGE_SIZE as usize)
         {
             error!(%peer_addr, count = batch.keys.len(),
                    max_size = MAX_MESSAGE_SIZE,
                    "path attributes exceed maximum UPDATE size, not advertising");
-            encoded.skip(batch, &format.add_path);
+            sendable.skip(batch, &format.add_path);
             continue;
         }
-        encoded.updates.extend(updates);
+        sendable.batches.push(batch);
     }
-    encoded
+    sendable
 }
 
-/// Send encoded UPDATEs, which announce `count` routes.
-fn send_updates(
+/// Queue announcements of `count` routes for a peer.
+fn send_announcements(
     peer_addr: IpAddr,
     peer_op_tx: &mpsc::UnboundedSender<PeerOp>,
     session_num: SessionNum,
-    updates: Vec<Vec<u8>>,
+    batches: Vec<AnnouncementBatch>,
     count: usize,
+    format: MessageFormat,
 ) {
-    let sent = updates.len();
-    for update in updates {
-        if let Err(e) = peer_op_tx.send(PeerOp::SendUpdate {
+    if batches.is_empty() {
+        return;
+    }
+    for batch in batches {
+        if let Err(e) = peer_op_tx.send(PeerOp::SendRoutes {
             session_num,
-            update,
+            routes: QueuedRoutes::announce(batch, format),
         }) {
-            error!(%peer_addr, error = %e, "failed to send UPDATE to peer");
+            error!(%peer_addr, error = %e, "failed to send routes to peer");
             return;
         }
     }
-    if sent > 0 {
-        info!(count, updates = sent, %peer_addr, "propagated routes to peer");
-    }
+    info!(count, %peer_addr, "propagated routes to peer");
 }
 
-/// Encode routes into UPDATEs and send them.
+/// Queue announcements of `routes` for a peer.
 pub fn announce_routes(
     peer_addr: IpAddr,
     peer_op_tx: &mpsc::UnboundedSender<PeerOp>,
@@ -429,9 +421,16 @@ pub fn announce_routes(
     routes: &[RoutePath],
     format: MessageFormat,
 ) {
-    let encoded = encode_announcements(peer_addr, routes, format);
-    let count = routes.len() - encoded.skipped.len();
-    send_updates(peer_addr, peer_op_tx, session_num, encoded.updates, count);
+    let sendable = sendable_batches(peer_addr, routes, format);
+    let count = routes.len() - sendable.skipped.len();
+    send_announcements(
+        peer_addr,
+        peer_op_tx,
+        session_num,
+        sendable.batches,
+        count,
+        format,
+    );
 }
 
 /// Select paths for export to a peer, applying export policy.
@@ -481,7 +480,7 @@ fn build_withdrawals_for_route(
     withdrawn_path_ids: &[PathId],
     export_paths: &[RoutePath],
     send_add_path: bool,
-) -> Vec<Withdrawal> {
+) -> Vec<PathKey> {
     if send_add_path {
         withdrawn_path_ids
             .iter()
@@ -499,7 +498,7 @@ fn build_withdrawals_for_route(
 /// For each changed prefix, computes the desired export state and diffs against
 /// adj-rib-out. Withdrawals fall out naturally when a prefix has no exportable path
 /// (filtered, withdrawn, absent, or too large to send) but exists in adj-rib-out.
-/// Announcements are encoded before the diff, so a route that doesn't fit in an
+/// Announcements are checked before the diff, so a route that doesn't fit in an
 /// UPDATE is handled like a policy reject (RFC 4271 Sections 9.1.3 and 9.2).
 ///
 /// Unified for both ADD-PATH and non-ADD-PATH peers. The only difference is:
@@ -539,14 +538,14 @@ pub fn propagate_routes_to_peer(
             .filter(|route| !adj_rib_out.contains(route))
             .cloned()
             .collect();
-        let encoded = encode_announcements(ctx.peer_addr, &announcements, ctx.send_format);
+        let sendable = sendable_batches(ctx.peer_addr, &announcements, ctx.send_format);
 
-        let mut withdrawals: Vec<Withdrawal> = Vec::new();
+        let mut withdrawals: Vec<PathKey> = Vec::new();
         for (route_key, mut export_paths) in selected {
-            if !encoded.skipped.is_empty() {
+            if !sendable.skipped.is_empty() {
                 export_paths.retain(|route| {
                     let path_id = route.path.path_id_for(add_path, &afi_safi);
-                    !encoded.skipped.contains(&(route.key.clone(), path_id))
+                    !sendable.skipped.contains(&(route.key.clone(), path_id))
                 });
             }
             let withdrawn_path_ids = adj_rib_out.withdrawn_path_ids(route_key, &export_paths);
@@ -567,13 +566,14 @@ pub fn propagate_routes_to_peer(
         }
 
         send_withdrawals(ctx, withdrawals, ctx.send_format);
-        let count = announcements.len() - encoded.skipped.len();
-        send_updates(
+        let count = announcements.len() - sendable.skipped.len();
+        send_announcements(
             ctx.peer_addr,
             ctx.peer_op_tx,
             ctx.session_num,
-            encoded.updates,
+            sendable.batches,
             count,
+            ctx.send_format,
         );
     }
 }
@@ -753,7 +753,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_encode_announcements_too_large() {
+    fn test_sendable_batches_too_large() {
         // RFC 4271 Section 9.2: a route that doesn't fit is not advertised
         let (tx, _rx) = mpsc::unbounded_channel();
         let peer_addr = test_ip(1);
@@ -827,17 +827,17 @@ pub(crate) mod tests {
             tunnel_encap_send: false,
         };
         let filtered = compute_routes_for_peer(&routes, &ctx);
-        let encoded = encode_announcements(ctx.peer_addr, &filtered, ctx.send_format);
+        let sendable = sendable_batches(ctx.peer_addr, &filtered, ctx.send_format);
 
-        assert!(encoded.updates.is_empty());
+        assert!(sendable.batches.is_empty());
         assert_eq!(
-            encoded.skipped,
+            sendable.skipped,
             HashSet::from([(RouteKey::Prefix(prefix), None)])
         );
     }
 
     #[test]
-    fn test_encode_announcements_ipv6_nh() {
+    fn test_sendable_batches_ipv6_nh() {
         let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
         let ipv6_nh = NextHopAddr::Ipv6("2001:db8::1".parse().unwrap());
         let ipv4_nh = NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1));
@@ -849,7 +849,7 @@ pub(crate) mod tests {
             false,
         );
 
-        // (name, next hop, IPv6 next hop negotiated, encoded)
+        // (name, next hop, IPv6 next hop negotiated, sendable)
         let cases = vec![
             ("IPv4 next hop", ipv4_nh, false, true),
             ("IPv6 next hop negotiated", ipv6_nh, true, true),
@@ -869,9 +869,9 @@ pub(crate) mod tests {
                 },
                 ..ctx.send_format
             };
-            let encoded = encode_announcements(ctx.peer_addr, &routes, format);
-            assert_eq!(!encoded.updates.is_empty(), expected, "{name}");
-            assert_eq!(encoded.skipped.is_empty(), expected, "{name}");
+            let sendable = sendable_batches(ctx.peer_addr, &routes, format);
+            assert_eq!(!sendable.batches.is_empty(), expected, "{name}");
+            assert_eq!(sendable.skipped.is_empty(), expected, "{name}");
         }
     }
 

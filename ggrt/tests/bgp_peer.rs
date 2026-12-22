@@ -21,7 +21,7 @@ use ggrt::bgp::grpc::proto::{
     remove_route_request, AdminState, Afi, BgpState, GracefulRestartConfig, ListRoutesRequest,
     Origin, Peer, RemoveRouteRequest, ResetType, RibType, Safi, SessionConfig,
 };
-use ggrt::bgp::wire::comm;
+use ggrt::bgp::wire::comm::{self, Community};
 use ggrt::bgp::wire::mp::{self, AfiSafi};
 use ggrt::bgp::wire::msg::BgpMessage;
 use ggrt::bgp::wire::msg_notification::{BgpError, OpenMessageError};
@@ -35,7 +35,7 @@ use ggrt::krib::{
     Gateway, IfaceIndex, IntendedNh, IntendedNhs, IntendedRoute, Kernel, MemoryKernel, Weight,
 };
 use ggrt::net::IpNetwork;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::time::Instant;
@@ -3123,4 +3123,111 @@ async fn test_routes_before_disconnect_not_installed_after_reconnect() {
         "route from the dropped session must not be installed",
     )
     .await;
+}
+
+/// A peer that stops reading while routes churn gets the latest state of each
+/// route once it reads again, not every change queued while it was stalled.
+#[tokio::test]
+async fn test_stalled_peer_gets_latest_routes() {
+    let hub = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        300,
+    ))
+    .await;
+    let stalled = FakePeer::new_with_recv_buffer("127.0.0.2:0", 65002, 4096).await;
+    let mut stalled = handshake_fake_peer(&hub, stalled).await;
+    // iBGP, so the hub sends it nothing back to fill its socket too.
+    let mut sender = connect_fake_peer(&hub, "127.0.0.3", 65001).await;
+    let attrs = |extra: &[u8]| {
+        [
+            attr_origin_igp(),
+            attr_as_path_empty(),
+            attr_nh(Ipv4Addr::new(127, 0, 0, 3)),
+            attr_local_pref(100),
+            extra.to_vec(),
+        ]
+    };
+
+    // About 6 MB of UPDATEs, more than the stalled peer's socket holds: one
+    // prefix each, padded with large communities.
+    let padded = 1500u32;
+    for num in 0..padded {
+        let mut large = Vec::new();
+        for idx in 0..330u32 {
+            for word in [65001, num, idx] {
+                large.extend_from_slice(&word.to_be_bytes());
+            }
+        }
+        let mut attr_large = vec![
+            attr_flags::OPTIONAL | attr_flags::TRANSITIVE | attr_flags::EXTENDED_LENGTH,
+            attr_type_code::LARGE_COMMUNITIES,
+        ];
+        attr_large.extend_from_slice(&(large.len() as u16).to_be_bytes());
+        attr_large.extend_from_slice(&large);
+        let attrs = attrs(&attr_large);
+        let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
+        let nlri = [24, 10, (num >> 8) as u8, num as u8];
+        sender
+            .send_raw(&build_raw_update(&[], &attrs, &nlri, None))
+            .await;
+    }
+
+    // Then 20 changes of 200 more prefixes, queued behind the full socket.
+    let churned = 200u32;
+    let rounds = 20u32;
+    let churn_nlri: Vec<u8> = (0..churned)
+        .flat_map(|idx| [24, 10, 200, idx as u8])
+        .collect();
+    for round in 1..=rounds {
+        let attrs = attrs(&attr_comms(&[(65001 << 16) | round]));
+        let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
+        sender
+            .send_raw(&build_raw_update(&[], &attrs, &churn_nlri, None))
+            .await;
+    }
+    let attrs = attrs(&[]);
+    let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
+    sender
+        .send_raw(&build_raw_update(&[], &attrs, &[24, 192, 0, 2], None))
+        .await;
+    let total = u64::from(padded + churned + 1);
+    poll_until(
+        || async {
+            hub.client
+                .get_server_info()
+                .await
+                .is_ok_and(|info| info.num_routes == total)
+        },
+        "hub did not install the routes",
+    )
+    .await;
+
+    // Read until every churned prefix has its last change and the marker
+    // came, counting the churned prefixes' announcements.
+    let marker: IpNetwork = "192.0.2.0/24".parse().unwrap();
+    let last = Some(vec![Community((65001 << 16) | rounds)]);
+    let mut announced = 0;
+    let mut latest = HashMap::new();
+    let mut marker_seen = false;
+    while !marker_seen
+        || latest.len() < churned as usize
+        || latest.values().any(|comms| *comms != last)
+    {
+        let update = stalled.read_update().await;
+        for nlri in update.nlri_list() {
+            marker_seen |= nlri.prefix == marker;
+            if let IpNetwork::V4(net) = nlri.prefix {
+                if net.addr.octets()[1] == 200 {
+                    announced += 1;
+                    latest.insert(net.addr, update.comms());
+                }
+            }
+        }
+    }
+    assert!(
+        announced < 2 * churned,
+        "{announced} announcements for {churned} churned prefixes"
+    );
 }

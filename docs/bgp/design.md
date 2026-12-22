@@ -45,7 +45,8 @@ An `Op` is a request: "do this". An `Event` is a fact: "this happened".
 | `ConfigOp` | gRPC, library users | config task | Requests to read or change the config: show it, add a peer, originate a route, commit a config. At most 100 wait, then the sender waits. |
 | `PeerEvent` | peer tasks and their timers | server | Received routes, session changes, expired timers, and metrics. Has the ID of the peer task. |
 | `ServerOp` | config, BMP and Prometheus tasks | server | Config changes to apply, requests for statistics, and BMP metrics. |
-| `PeerOp` | server | one peer task | UPDATEs to send, start and stop, config changes, and accepted connections. |
+| `PeerOp` | server | one peer task | Routes to send, start and stop, config changes, and accepted connections. |
+| `WriteEvent` | a connection's write task | its peer task | An UPDATE was written to the socket. |
 | `KribOp` | server | krib | Best routes, and next hops to track. |
 | `KribEvent` | krib | server | New states of next hops, and interface changes. Only with `service krib`. |
 | `BmpOp` | server | every BMP task | Peer Up, Peer Down and received routes. |
@@ -98,8 +99,9 @@ flowchart LR
   read -->|"messages, at most 16 wait"| peer["peer task: FSM, timers"]
   peer -->|"messages to send"| write
   write --> socket
+  write -->|"WriteEvent: UPDATE written"| peer
   peer -->|"PeerEvent: routes, at most 4 updates"| server["server task"]
-  server -->|"PeerOp: UPDATEs"| peer
+  server -->|"PeerOp: routes"| peer
 ```
 
 - **A peer that sends too fast.** Each peer has 4 route update permits. Every
@@ -108,6 +110,16 @@ flowchart LR
   connection, so TCP flow control slows the peer down, and other peers' routes
   wait behind at most 4 of its updates. Keepalives and timers keep running, and
   messages left unread still count as received for the hold timer.
+- **A peer that reads too slowly.** Routes wait for the write task as routes, and
+  are encoded into UPDATEs when the socket takes them. A newer change to a
+  waiting route replaces it and goes to the back of the queue, so the peer isn't
+  sent the older states, but a route that keeps changing can wait until it
+  settles. Routes with the same attributes are encoded together. Once they are, a
+  newer change no longer replaces them but is sent after them. A change queued
+  before an End-of-RIB or ROUTE-REFRESH stays before it and isn't replaced. So
+  between two such messages a route waits at most twice, no matter how often it
+  changes: once encoded, and once as its latest change. An UPDATE counts as sent
+  in the peer's statistics once it is written, not when its routes are queued.
 - **A NOTIFICATION** drops the messages still waiting and goes out next. We keep
   trying to send it for 10 seconds, even after the session is closed.
 - **A failed write** only stops sending. We still read what the peer sent before

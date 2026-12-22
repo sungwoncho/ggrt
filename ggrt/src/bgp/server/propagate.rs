@@ -19,7 +19,7 @@ use crate::bgp::peer::outgoing::{
     announce_routes, batch_announcements, propagate_routes_to_peer, PeerExportContext,
 };
 use crate::bgp::table::{
-    withdrawal_updates, Path, Route, RouteDelta, RouteKey, RoutePath, Withdrawal,
+    withdrawal_updates, Path, PathKey, Route, RouteDelta, RouteKey, RoutePath,
 };
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{is_supported_family, Asn, PeerConfig};
@@ -270,7 +270,7 @@ impl BgpServer {
         peer_ip: IpAddr,
         peer_as: Asn,
         peer_bgp_id: u32,
-        withdrawn: &[Withdrawal],
+        withdrawn: &[PathKey],
         announced: &[RoutePath],
     ) {
         // Mirror the actual BGP session encoding

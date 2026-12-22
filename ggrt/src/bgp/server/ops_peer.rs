@@ -770,7 +770,7 @@ mod tests {
         let mut ops = Vec::new();
         while let Ok(op) = peer_op_rx.try_recv() {
             match op {
-                PeerOp::SendUpdate { session_num, .. } => ops.push(("update", session_num.0)),
+                PeerOp::SendRoutes { session_num, .. } => ops.push(("update", session_num.0)),
                 PeerOp::SendEndOfRib { session_num, .. } => ops.push(("end-of-rib", session_num.0)),
                 _ => {}
             }

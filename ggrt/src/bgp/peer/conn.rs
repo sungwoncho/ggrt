@@ -14,7 +14,9 @@
 
 //! A TCP connection to the peer, with its read and write tasks.
 
+use super::out_queue::{msg_type, OutEntry, OutQueue, QueuedRoutes};
 use crate::bgp::log::warn;
+use crate::bgp::wire::msg::MessageType;
 use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::utils::ParserError;
 use std::collections::VecDeque;
@@ -32,9 +34,15 @@ const NOTIFICATION_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A message for the write task.
 enum Outgoing {
-    Message(Vec<u8>),
+    Queued(OutEntry),
     /// Drops the messages still queued and is written last.
     Notification(Vec<u8>),
+}
+
+/// What the write task did.
+pub(super) enum WriteEvent {
+    /// An UPDATE was written to the socket, End-of-RIB included.
+    UpdateWritten,
 }
 
 /// A TCP connection to the peer. Its own tasks read and write the socket, so
@@ -44,6 +52,7 @@ pub(super) struct PeerConn {
     pub(super) msg_rx: mpsc::Receiver<Result<Vec<u8>, ParserError>>,
     /// Messages to the peer.
     msg_tx: mpsc::UnboundedSender<Outgoing>,
+    pub(super) write_event_rx: mpsc::UnboundedReceiver<WriteEvent>,
     pub(super) local_addr: Option<SocketAddr>,
     pub(super) remote_addr: Option<SocketAddr>,
     /// OPEN we sent on this connection.
@@ -94,11 +103,13 @@ impl PeerConn {
         let local_addr = tx.local_addr().ok();
         let remote_addr = tx.peer_addr().ok();
         let (msg_tx, outgoing) = mpsc::unbounded_channel();
-        let write_task = tokio::spawn(write_messages(tx, remote_addr, outgoing));
+        let (write_event_tx, write_event_rx) = mpsc::unbounded_channel();
+        let write_task = tokio::spawn(write_messages(tx, remote_addr, outgoing, write_event_tx));
 
         PeerConn {
             msg_rx,
             msg_tx,
+            write_event_rx,
             local_addr,
             remote_addr,
             sent_open: None,
@@ -110,7 +121,15 @@ impl PeerConn {
     /// Queue a message for the write task.
     pub(super) fn write(&self, bytes: Vec<u8>) -> Result<(), Error> {
         self.msg_tx
-            .send(Outgoing::Message(bytes))
+            .send(Outgoing::Queued(OutEntry::Message(bytes)))
+            .map_err(|_| Error::new(ErrorKind::BrokenPipe, "write task ended"))
+    }
+
+    /// Queue routes for the write task. A newer change to a queued route
+    /// replaces it.
+    pub(super) fn write_routes(&self, routes: QueuedRoutes) -> Result<(), Error> {
+        self.msg_tx
+            .send(Outgoing::Queued(OutEntry::Routes(routes)))
             .map_err(|_| Error::new(ErrorKind::BrokenPipe, "write task ended"))
     }
 
@@ -129,18 +148,30 @@ async fn write_messages(
     mut tx: OwnedWriteHalf,
     remote_addr: Option<SocketAddr>,
     mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
+    write_event_tx: mpsc::UnboundedSender<WriteEvent>,
 ) {
-    let mut queue = VecDeque::new();
+    let mut queue = OutQueue::default();
+    // Messages of the queue entry being written.
+    let mut encoded = VecDeque::new();
     loop {
-        let bytes = match queue.pop_front() {
+        let bytes = match encoded.pop_front() {
             Some(bytes) => bytes,
-            None => match outgoing.recv().await {
-                Some(Outgoing::Message(bytes)) => bytes,
-                Some(Outgoing::Notification(bytes)) => {
-                    let _ = timeout(NOTIFICATION_WRITE_TIMEOUT, tx.write_all(&bytes)).await;
-                    return;
+            None => match queue.pop() {
+                Some(messages) => {
+                    encoded = messages.into();
+                    continue;
                 }
-                None => return,
+                None => match outgoing.recv().await {
+                    Some(Outgoing::Queued(entry)) => {
+                        queue.push(entry);
+                        continue;
+                    }
+                    Some(Outgoing::Notification(bytes)) => {
+                        let _ = timeout(NOTIFICATION_WRITE_TIMEOUT, tx.write_all(&bytes)).await;
+                        return;
+                    }
+                    None => return,
+                },
             },
         };
 
@@ -154,10 +185,13 @@ async fn write_messages(
                         warn!(?remote_addr, error = %e, "failed to write to peer");
                         return;
                     }
+                    if msg_type(&bytes) == Some(MessageType::Update.as_u8()) {
+                        let _ = write_event_tx.send(WriteEvent::UpdateWritten);
+                    }
                     break None;
                 }
                 msg = outgoing.recv() => match msg {
-                    Some(Outgoing::Message(bytes)) => queue.push_back(bytes),
+                    Some(Outgoing::Queued(entry)) => queue.push(entry),
                     Some(Outgoing::Notification(bytes)) => break Some(bytes),
                     None => return,
                 },

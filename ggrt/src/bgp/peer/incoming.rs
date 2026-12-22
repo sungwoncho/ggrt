@@ -17,7 +17,7 @@ use crate::bgp::table::{Path, RouteKey, RoutePath, RouteSource};
 use crate::bgp::wire::msg_update::{NlriField, UpdateMessage};
 use std::sync::Arc;
 
-use super::{is_multihop, Peer, RouteChanges, SessionType, Withdrawal};
+use super::{is_multihop, PathKey, Peer, RouteChanges, SessionType};
 
 impl Peer {
     /// Parse a BGP UPDATE message into structured route changes.
@@ -47,7 +47,7 @@ impl Peer {
     }
 
     /// Extract withdrawn routes from an UPDATE message.
-    fn process_withdrawals(&self, update_msg: &UpdateMessage) -> Vec<Withdrawal> {
+    fn process_withdrawals(&self, update_msg: &UpdateMessage) -> Vec<PathKey> {
         let mut withdrawn = Vec::new();
         for entry in update_msg.withdrawn_routes() {
             info!(prefix = ?entry.prefix, peer_ip = %self.addr, "withdrawing route");

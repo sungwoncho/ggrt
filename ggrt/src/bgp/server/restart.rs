@@ -417,7 +417,7 @@ mod tests {
                 Ok(PeerOp::SetDeferredAfiSafis(AfiSafiMask::NONE))
             );
             assert_eq!(sent_deferred, selected, "{}", name);
-            let sent_route = matches!(peer_op_rx.try_recv(), Ok(PeerOp::SendUpdate { .. }));
+            let sent_route = matches!(peer_op_rx.try_recv(), Ok(PeerOp::SendRoutes { .. }));
             let sent_eor = matches!(peer_op_rx.try_recv(), Ok(PeerOp::SendEndOfRib { .. }));
             assert_eq!((sent_route, sent_eor), (selected, selected), "{}", name);
         }
