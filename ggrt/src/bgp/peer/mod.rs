@@ -370,21 +370,26 @@ impl PendingRoute {
     }
 }
 
-/// Route updates waiting for the server, the latest one per route.
+/// Route updates waiting for the server, the latest one per route, oldest
+/// first.
 #[derive(Debug, Default)]
 pub(crate) struct PendingRoutes {
-    routes: Vec<PendingRoute>,
-    index: HashMap<RouteKey, usize>,
+    routes: VecDeque<PendingRoute>,
+    /// Sequence number of each route's entry in `routes`.
+    index: HashMap<RouteKey, u64>,
+    /// Sequence number of the front of `routes`.
+    base: u64,
 }
 
 impl PendingRoutes {
     /// Add `route`, replacing an earlier update for the same route.
     fn push(&mut self, route: PendingRoute) {
+        let next = self.base + self.routes.len() as u64;
         match self.index.entry(route.route_key()) {
-            Entry::Occupied(slot) => self.routes[*slot.get()] = route,
+            Entry::Occupied(slot) => self.routes[(*slot.get() - self.base) as usize] = route,
             Entry::Vacant(slot) => {
-                slot.insert(self.routes.len());
-                self.routes.push(route);
+                slot.insert(next);
+                self.routes.push_back(route);
             }
         }
     }
@@ -397,9 +402,19 @@ impl PendingRoutes {
         self.routes.is_empty()
     }
 
+    /// The oldest `count` routes.
+    fn take_batch(&mut self, count: usize) -> Vec<PendingRoute> {
+        let count = count.min(self.routes.len());
+        let batch: Vec<PendingRoute> = self.routes.drain(..count).collect();
+        for route in &batch {
+            self.index.remove(&route.route_key());
+        }
+        self.base += count as u64;
+        batch
+    }
+
     fn take(&mut self) -> Vec<PendingRoute> {
-        self.index.clear();
-        mem::take(&mut self.routes)
+        self.take_batch(self.routes.len())
     }
 }
 
@@ -835,6 +850,15 @@ impl Peer {
         let _ = self.server_tx.send(ServerOp::PeerUpdate {
             peer_ip: self.addr,
             routes: self.pending_routes.take(),
+            permit: self.route_update_permits.clone().try_acquire_owned().ok(),
+        });
+    }
+
+    /// Send the server the oldest `route_flush_watermark` pending routes.
+    fn flush_pending_batch(&mut self) {
+        let _ = self.server_tx.send(ServerOp::PeerUpdate {
+            peer_ip: self.addr,
+            routes: self.pending_routes.take_batch(self.route_flush_watermark),
             permit: self.route_update_permits.clone().try_acquire_owned().ok(),
         });
     }

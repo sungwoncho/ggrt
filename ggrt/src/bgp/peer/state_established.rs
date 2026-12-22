@@ -178,7 +178,7 @@ impl Peer {
                                     if self.pending_route_count() >= self.route_flush_watermark
                                         && !self.no_route_update_permit()
                                     {
-                                        self.flush_pending_routes();
+                                        self.flush_pending_batch();
                                     }
                                 }
                                 Err(e) => {
@@ -350,7 +350,7 @@ impl Peer {
                 // The server processed one of our route updates
                 _ = route_update_permits.acquire(), if no_route_update_permit => {
                     if has_pending_routes {
-                        self.flush_pending_routes();
+                        self.flush_pending_batch();
                     }
                 }
 
@@ -379,7 +379,7 @@ impl Peer {
 
                 // Flush coalesced route updates to server
                 _ = flush_interval.tick(), if has_pending_routes && !no_route_update_permit => {
-                    self.flush_pending_routes();
+                    self.flush_pending_batch();
                 }
 
                 // MRAI timer - send the queue
