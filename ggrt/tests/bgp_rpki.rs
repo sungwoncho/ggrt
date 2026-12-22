@@ -859,6 +859,8 @@ async fn test_rpki_cache_tiers() {
         NoData,
         /// Sends one VRP with a 2 s expire interval, then goes silent.
         Expires,
+        /// Sends one VRP, then answers the next query with No Data Available.
+        SyncedThenNoData,
     }
     struct Case {
         name: &'static str,
@@ -924,6 +926,12 @@ async fn test_rpki_cache_tiers() {
             remove: None,
             want: vec![1],
         },
+        Case {
+            name: "preferred had data, then no data: fallback used too",
+            caches: vec![(0, Mode::SyncedThenNoData), (1, Mode::Up)],
+            remove: None,
+            want: vec![0, 1],
+        },
     ];
 
     for case in cases {
@@ -938,13 +946,19 @@ async fn test_rpki_cache_tiers() {
                     tokio::spawn(cache.serve_vrps(vec![vrp]));
                 }
                 Mode::Down => {}
-                Mode::Silent | Mode::NoData | Mode::Expires => {
+                Mode::Silent | Mode::NoData | Mode::Expires | Mode::SyncedThenNoData => {
                     tokio::spawn(async move {
                         cache.accept().await;
                         cache.read_reset_query().await;
                         match mode {
                             Mode::Expires => cache.send_vrps(&[vrp]).await,
                             Mode::NoData => cache.send_error(ErrorCode::NoDataAvailable).await,
+                            Mode::SyncedThenNoData => {
+                                cache.send_vrps(&[vrp]).await;
+                                cache.send_notify().await;
+                                cache.read_serial_query().await;
+                                cache.send_error(ErrorCode::NoDataAvailable).await;
+                            }
                             _ => {}
                         }
                         pending::<()>().await;
