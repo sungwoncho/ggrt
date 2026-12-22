@@ -28,7 +28,11 @@ use crate::bgp::rpki::vrp::Vrp;
 use crate::net::set_tcp_keepalive;
 use crate::net::IpNetwork;
 use russh::client::{self, AuthResult, Handle, Msg};
-use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
+use russh::keys::signature::{Signer, Verifier};
+use russh::keys::ssh_encoding::Decode;
+use russh::keys::ssh_key::private::{EcdsaKeypair, EcdsaPrivateKey, KeypairData};
+use russh::keys::ssh_key::Signature;
+use russh::keys::{load_secret_key, PrivateKey, PrivateKeyWithHashAlg};
 use russh::ChannelStream;
 use std::collections::HashSet;
 use std::future::pending;
@@ -235,7 +239,7 @@ impl CacheSession {
     async fn ssh_setup(addr: SocketAddr, ssh: &SshTransport) -> Result<SshStream, SessionResult> {
         // Load private key from file.
         let key = match load_secret_key(&ssh.private_key_file, None) {
-            Ok(key) => Arc::new(key),
+            Ok(key) => Arc::new(repair_p521_key(key)),
             Err(err) => {
                 error!(%addr, %err, path = %ssh.private_key_file, "failed to load SSH private key");
                 return Err(SessionResult::FatalError(format!(
@@ -264,8 +268,20 @@ impl CacheSession {
             }
         };
 
-        // Authenticate with public key.
-        let key_with_alg = PrivateKeyWithHashAlg::new(key, None);
+        // RSA keys sign with the best hash the server lists in server-sig-algs
+        // (RFC 8332, RFC 8308), not SHA-1, which OpenSSH 8.8+ refuses.
+        let hash_alg = if key.algorithm().is_rsa() {
+            match handle.best_supported_rsa_hash().await {
+                Ok(hash) => hash.flatten(),
+                Err(err) => {
+                    warn!(%addr, %err, "SSH server-sig-algs lookup failed");
+                    return Err(SessionResult::Disconnected);
+                }
+            }
+        } else {
+            None
+        };
+        let key_with_alg = PrivateKeyWithHashAlg::new(key, hash_alg);
         match handle
             .authenticate_publickey(&ssh.username, key_with_alg)
             .await
@@ -875,6 +891,49 @@ impl client::Handler for SshHandler {
             }
         }
     }
+}
+
+/// The key, with a P-521 private scalar moved back to the end of its buffer.
+/// The key parser puts a scalar stored in fewer than 66 bytes at the front,
+/// and such a key can't sign. We keep the shift the public key verifies.
+fn repair_p521_key(key: PrivateKey) -> PrivateKey {
+    let KeypairData::Ecdsa(EcdsaKeypair::NistP521 { public, private }) = key.key_data() else {
+        return key;
+    };
+    if signs_for_public_key(&key) {
+        return key;
+    }
+    let scalar = private.as_slice();
+    for shift in 1..=2 {
+        let (head, tail) = scalar.split_at(scalar.len() - shift);
+        if tail.iter().any(|byte| *byte != 0) {
+            continue;
+        }
+        let mut encoded = (scalar.len() as u32).to_be_bytes().to_vec();
+        encoded.resize(encoded.len() + shift, 0);
+        encoded.extend_from_slice(head);
+        let Ok(private) = EcdsaPrivateKey::<66>::decode(&mut encoded.as_slice()) else {
+            continue;
+        };
+        let keypair = EcdsaKeypair::NistP521 {
+            public: *public,
+            private,
+        };
+        let Ok(candidate) = PrivateKey::new(KeypairData::Ecdsa(keypair), key.comment()) else {
+            continue;
+        };
+        if signs_for_public_key(&candidate) {
+            return candidate;
+        }
+    }
+    key
+}
+
+/// Whether a signature made with the key verifies with its public key.
+fn signs_for_public_key(key: &PrivateKey) -> bool {
+    let message = b"rpki-rtr key check";
+    let signature: Result<Signature, _> = key.try_sign(message);
+    signature.is_ok_and(|signature| Verifier::verify(key.public_key(), message, &signature).is_ok())
 }
 
 #[cfg(test)]
