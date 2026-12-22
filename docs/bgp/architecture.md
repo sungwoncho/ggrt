@@ -273,11 +273,13 @@ peer task owns both and picks one:
   (higher ASN on a tie, RFC 6286). The losing connection gets a CEASE.
 - If the dial fails, or the dialed connection dies first, the held one takes
   over.
-- A new connection from the peer while its own earlier one is still opening
-  is held too. The peer only dials again once it has given up the earlier
-  one, for example after a reboot. When the peer's OPEN arrives on the new
-  one, the earlier one gets a CEASE and the session continues on the new
-  one, without waiting out the earlier one's hold time. Routes kept for a
+- A new connection from the peer while its own earlier one is still opening,
+  or still waiting out DelayOpen, is held too. The peer only dials again
+  once it has given up the earlier one, for example after a reboot. When
+  the peer's OPEN arrives on the new one, the earlier one gets a CEASE (or
+  is just closed, if our OPEN wasn't sent on it yet) and the session
+  continues on the new one, without waiting out the earlier one's hold
+  time or DelayOpen. Routes kept for a
   graceful restart stay.
 - With graceful restart negotiated, a new connection from the peer while
   Established is either the peer coming back after a restart, or the

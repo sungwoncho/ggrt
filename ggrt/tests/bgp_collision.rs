@@ -147,6 +147,45 @@ async fn test_new_connection_replaces_stuck_one() {
     }
 }
 
+/// With DelayOpen, the peer's connection is silent and the peer connects
+/// again: the new connection gets its OPEN answered at once, and the silent
+/// one is closed without a NOTIFICATION, as no OPEN went out on it (RFC 4271
+/// Section 8.2.2).
+#[tokio::test]
+async fn test_new_connection_replaces_silent_one_during_delay_open() {
+    // Silent connections after the first one, before the live one.
+    for extra_silent in [0, 1] {
+        let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+        config
+            .insert_peer(PeerConfig {
+                addr: Some("127.0.0.1".parse().unwrap()),
+                passive_mode: true,
+                delay_open_time_secs: Some(60),
+                ..Default::default()
+            })
+            .unwrap();
+        let server = start_test_server(config).await;
+
+        let mut first = FakePeer::connect(None, &server).await;
+        first.asn = 65002;
+        let mut silent = Vec::new();
+        for _ in 0..extra_silent {
+            silent.push(first.connect_again(&server).await);
+        }
+        let mut live = first.connect_again(&server).await;
+        silent.push(first);
+        live.send_open(65002, Ipv4Addr::new(2, 2, 2, 2), 300).await;
+        live.read_open().await;
+        live.read_keepalive().await;
+        live.send_keepalive().await;
+        poll_peer_state(&server, BgpState::Established).await;
+
+        for mut conn in silent {
+            assert_conn_closed(conn.stream.as_mut().unwrap()).await;
+        }
+    }
+}
+
 /// The peer connects again, but its first connection reaches Established:
 /// the new connection is closed.
 #[tokio::test]
