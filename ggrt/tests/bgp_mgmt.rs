@@ -45,6 +45,7 @@ use ggrt::conf::language_bgp::{
     LsPrefixBlock, OriginateLsBlock, OriginateLsRoute, OriginateRoute, PeerBlock, PeerStmt,
     PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, Setting,
 };
+use ggrt::net::IpNetwork;
 use ggrt::telemetry::CaptureSink;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
@@ -1947,6 +1948,74 @@ async fn test_commit_policy_change_takes_effect() {
         )
         .await;
     }
+}
+
+/// A commit that changes one peer's export policy resends routes to that
+/// peer only.
+#[tokio::test]
+async fn test_commit_policy_change_spares_other_peers() {
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    add_passive_peer(&mut config, "127.0.0.3");
+    add_passive_peer(&mut config, "127.0.0.4");
+    let server = start_test_server(config).await;
+    apply_export_prefix_reject_policy(&server, "127.0.0.3", "block", vec![("10.9.0.0/24", None)])
+        .await;
+    let mut changed = FakePeer::connect_and_handshake(
+        Some("127.0.0.3"),
+        &server,
+        65001,
+        Ipv4Addr::new(3, 3, 3, 3),
+        None,
+    )
+    .await;
+    let mut other = FakePeer::connect_and_handshake(
+        Some("127.0.0.4"),
+        &server,
+        65001,
+        Ipv4Addr::new(4, 4, 4, 4),
+        None,
+    )
+    .await;
+    for addr in ["127.0.0.3", "127.0.0.4"] {
+        poll_peer_established(&server, addr).await;
+    }
+    let announce = |prefix: &str| {
+        announce_route(
+            &server,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                ..Default::default()
+            })),
+        )
+    };
+    let route: IpNetwork = "10.0.0.0/24".parse().unwrap();
+    announce("10.0.0.0/24").await;
+    for peer in [&mut changed, &mut other] {
+        assert_eq!(peer.read_update().await.nlri_prefixes(), vec![route]);
+    }
+
+    let text = server.client.get_config().await.unwrap().text;
+    let mut candidate = BgpConfig::from_conf_str(&text).unwrap();
+    candidate.defined_sets.prefix_sets[0]
+        .prefixes
+        .push(PrefixMatchConfig {
+            prefix: "10.0.0.0/24".to_string(),
+            masklength_range: None,
+        });
+    server
+        .apply_config(candidate.to_conf_str().unwrap())
+        .await
+        .expect("commit");
+    let withdrawn = changed.read_update().await;
+    assert_eq!(withdrawn.withdrawn_routes().len(), 1);
+
+    // The next UPDATE the other peer gets is the new route, not a resend.
+    announce("10.1.0.0/24").await;
+    assert_eq!(
+        other.read_update().await.nlri_prefixes(),
+        vec!["10.1.0.0/24".parse::<IpNetwork>().unwrap()]
+    );
 }
 
 /// Policy assignment and settings that only change import or export are
