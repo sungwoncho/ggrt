@@ -757,7 +757,8 @@ BGP is a client of krib, like every protocol:
   blocks the server loop.
 - From krib: events. BGP subscribes to the next hops its peers use, and krib
   sends the state of each one, and sends it again when it changes. krib also
-  sends the interfaces when one changes. BGP never reads the kernel.
+  sends the interfaces when one changes, and BGP picks its own next hops
+  again. BGP never reads the kernel.
 - When a session starts, BGP looks up its interface in krib.
 
 How a best path becomes a `ProtocolRoute`:

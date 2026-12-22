@@ -812,7 +812,7 @@ impl BgpServer {
                 .await
                 .map_err(krib_error)?;
         }
-        self.start_nh_tracking();
+        self.watch_krib();
         self.init_configured_peers();
         self.init_configured_bmp_servers();
         self.init_configured_rpki_caches();

@@ -414,6 +414,45 @@ impl BgpServer {
         }
     }
 
+    /// Picks our next hops for an established session over `iface` again. If
+    /// they changed, resends routes to the peer (RFC 2545 Section 3).
+    pub(super) fn refresh_session_next_hops(
+        &mut self,
+        peer_ip: IpAddr,
+        local_addr: IpAddr,
+        iface: Option<&InterfaceInfo>,
+    ) {
+        let next_hops = self.session_next_hops(peer_ip, local_addr, iface);
+        let Some(conn) = self
+            .peers
+            .get_mut(&peer_ip)
+            .and_then(PeerInfo::established_conn_mut)
+        else {
+            return;
+        };
+        let Some(conn_info) = conn.conn_info.as_mut() else {
+            return;
+        };
+        if conn_info.next_hops == next_hops {
+            return;
+        }
+        info!(
+            %peer_ip,
+            old = ?conn_info.next_hops,
+            new = ?next_hops,
+            "our next hops changed, resending routes"
+        );
+        conn_info.next_hops = next_hops;
+        let families = conn
+            .capabilities
+            .as_ref()
+            .map(|caps| caps.afi_safis())
+            .unwrap_or_default();
+        for family in families {
+            self.resend_routes_to_peer(peer_ip, family.afi, family.safi);
+        }
+    }
+
     async fn handle_peer_disconnected(
         &mut self,
         peer_ip: IpAddr,

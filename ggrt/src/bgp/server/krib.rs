@@ -68,7 +68,7 @@ impl Krib {
             client: KribClient::disconnected(),
             nhs: HashMap::new(),
             deadlines: VecDeque::new(),
-            // Closed until next hops are tracked.
+            // Closed until we watch krib.
             events_rx: mpsc::unbounded_channel().1,
         }
     }
@@ -228,12 +228,13 @@ fn log_state(nh: &NextHop, state: &NextHopState) {
 }
 
 impl BgpServer {
-    /// Tracks the next hops of received paths if krib installs routes.
-    pub(super) fn start_nh_tracking(&mut self) {
+    /// Watches krib for interface changes. Also tracks the next hops of
+    /// received paths if krib installs routes.
+    pub(super) fn watch_krib(&mut self) {
+        self.krib.events_rx = self.krib.watch();
         if !self.krib.installs_routes() {
             return;
         }
-        self.krib.events_rx = self.krib.watch();
         self.rib.set_track_nhs(true);
     }
 
@@ -416,7 +417,8 @@ impl BgpServer {
     }
 
     /// Finds the interface of each session again: its address may have moved,
-    /// or the interface was created again with a new index.
+    /// or the interface was created again with a new index. Then picks our next
+    /// hops again.
     async fn handle_iface_changes(&mut self, ifaces: &[InterfaceInfo]) {
         let sessions: Vec<(IpAddr, IpAddr)> = self
             .peers
@@ -436,6 +438,7 @@ impl BgpServer {
             if let Some(iface) = iface {
                 self.set_session_iface(peer_ip, iface.index).await;
             }
+            self.refresh_session_next_hops(peer_ip, local_addr, iface);
         }
     }
 
@@ -641,7 +644,7 @@ mod tests {
             .with_listen_addr("127.0.0.1:0".parse().unwrap());
         let mut server = BgpServer::from_config(config).unwrap();
         server.set_krib(krib_client(RouteInstall::On { metric: 20 }).await);
-        server.start_nh_tracking();
+        server.watch_krib();
 
         let announce = |prefix, next_hop| {
             PendingRoute::Announce(RoutePath {
