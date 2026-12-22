@@ -39,7 +39,7 @@ use ggrt::bgp::grpc::proto::{
     extended_community::{Community, TwoOctetAsSpecific},
     tunnel_encap_sub_tlv::SubTlv,
     AddIpRouteRequest, AddRouteRequest, AsPathSegment, BgpState, ExtendedCommunity,
-    ListRoutesRequest, Origin, SessionConfig, UnknownAttribute,
+    ListRoutesRequest, Origin, RibType, SessionConfig, UnknownAttribute,
 };
 use ggrt::bgp::wire::community;
 use ggrt::bgp::wire::ext_community::*;
@@ -1256,6 +1256,116 @@ async fn test_med_best_path_independent_of_arrival_order() {
         )],
     )])
     .await;
+}
+
+/// RFC 4271 Section 9.1.2.2 (c): an iBGP path whose AS_PATH starts with an
+/// AS_SET has the local AS as its neighbor AS; an eBGP path has the peer's.
+#[tokio::test]
+async fn test_med_neighbor_as_with_leading_as_set() {
+    let hub = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+    // BGP IDs are the addresses, so e1 wins ties against e2.
+    let (e1, e2, i1) = (0, 1, 2);
+    let addrs = ["127.0.0.2", "127.0.0.3", "127.0.0.4"];
+    let mut peers = [
+        connect_fake_peer(&hub, addrs[e1], 65010).await,
+        connect_fake_peer(&hub, addrs[e2], 65010).await,
+        connect_fake_peer(&hub, addrs[i1], 65001).await,
+    ];
+    for addr in addrs {
+        apply_import_accept_all(&hub, addr).await;
+    }
+
+    const SEQ: u8 = 2;
+    const SET: u8 = 1;
+    // (10.119.<n>.0/24, [(peer, AS_PATH, MED)], expected best peer)
+    type Paths<'a> = Vec<(usize, Vec<(u8, &'a [u32])>, u32)>;
+    let tests: [(u8, Paths, usize); 3] = [
+        (
+            1,
+            vec![
+                (e1, vec![(SEQ, &[65010, 65050])], 20),
+                (i1, vec![(SET, &[65080]), (SEQ, &[65010])], 5),
+            ],
+            e1,
+        ),
+        (
+            4,
+            vec![
+                (e1, vec![(SEQ, &[65010, 65050])], 30),
+                (e2, vec![(SEQ, &[65010, 65060])], 20),
+                (i1, vec![(SET, &[65080]), (SEQ, &[65010])], 5),
+            ],
+            e2,
+        ),
+        (
+            5,
+            vec![
+                (e1, vec![(SET, &[65010, 65080]), (SEQ, &[65050])], 20),
+                (e2, vec![(SEQ, &[65010, 65060])], 5),
+            ],
+            e2,
+        ),
+    ];
+
+    for (net, paths, _) in &tests {
+        for (peer, as_path, med) in paths {
+            let msg = build_raw_update(
+                &[],
+                &[
+                    &attr_origin_igp(),
+                    &attr_as_path_segments(as_path),
+                    &attr_next_hop(addrs[*peer].parse().unwrap()),
+                    &attr_local_pref(100),
+                    &build_attr_bytes(
+                        attr_flags::OPTIONAL,
+                        attr_type_code::MULTI_EXIT_DISC,
+                        4,
+                        &med.to_be_bytes(),
+                    ),
+                ],
+                &[24, 10, 119, *net],
+                None,
+            );
+            peers[*peer].send_raw(&msg).await;
+        }
+    }
+
+    for (net, paths, expected) in &tests {
+        let prefix = format!("10.119.{net}.0/24");
+        // Every path is in its peer's Adj-RIB-In before we check the best.
+        for (peer, _, _) in paths {
+            poll_until(
+                || async {
+                    hub.client
+                        .list_routes(ListRoutesRequest {
+                            rib_type: Some(RibType::AdjIn as i32),
+                            peer_addr: Some(addrs[*peer].to_string()),
+                            ..Default::default()
+                        })
+                        .await
+                        .is_ok_and(|routes| routes.iter().any(|r| route_has_prefix(r, &prefix)))
+                },
+                "path not received",
+            )
+            .await;
+        }
+        let routes = hub
+            .client
+            .list_routes(ListRoutesRequest::default())
+            .await
+            .unwrap();
+        let route = routes
+            .iter()
+            .find(|r| route_has_prefix(r, &prefix))
+            .unwrap();
+        assert_eq!(route.paths[0].peer_addr, addrs[*expected], "{prefix}");
+    }
 }
 
 #[tokio::test]
