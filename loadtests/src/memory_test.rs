@@ -16,7 +16,9 @@
 //! paths, then eBGP receivers take the table and reconnect.
 
 use crate::sender::{establish_connection, SenderConnection};
-use crate::utils::{create_load_test_policies, establish_upstream_peers, BgpClient, BgpdProcess};
+use crate::utils::{
+    create_load_test_policies, env_usize, establish_upstream_peers, rss_mb, BgpClient, BgpdProcess,
+};
 use crate::{create_update_message, generate_test_routes};
 use ggrt::bgp::grpc::proto::{
     AddPeerRequest, BgpState, GetServerInfoRequest, ListPeersRequest, SessionConfig,
@@ -25,8 +27,6 @@ use ggrt::bgp::grpc::proto::{
 use ggrt::bgp::wire::msg::{read_bgp_message, AfiSafiMask, BgpMessage, MessageFormat};
 use ggrt::bgp::wire::msg_update_types::Origin;
 use ggrt::net::IpNetwork;
-use std::env;
-use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -37,28 +37,6 @@ const RECEIVERS: usize = 2;
 const RECONNECTS: usize = 3;
 /// Prefixes that share one attribute set.
 const PREFIXES_PER_ATTRS: usize = 3;
-
-fn env_usize(name: &str, default: usize) -> usize {
-    env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
-}
-
-/// VmRSS and VmHWM of `pid`, in MB.
-fn rss_mb(pid: u32) -> (u64, u64) {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-    let field = |name: &str| {
-        status
-            .lines()
-            .find(|line| line.starts_with(name))
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|kb| kb.parse::<u64>().ok())
-            .unwrap()
-            / 1024
-    };
-    (field("VmRSS:"), field("VmHWM:"))
-}
 
 /// Print RSS once it stops changing.
 async fn report(pid: u32, phase: &str) {

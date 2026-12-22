@@ -25,6 +25,8 @@ mod route_refresh_test;
 #[cfg(test)]
 mod rpki_test;
 #[cfg(test)]
+mod stall_test;
+#[cfg(test)]
 mod update_flood_test;
 #[cfg(test)]
 mod utils;

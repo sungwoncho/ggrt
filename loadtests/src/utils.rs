@@ -27,6 +27,7 @@ use ggrt::conf::bgp::BgpConfig;
 use ggrt::net::IpNetwork;
 use std::env;
 use std::error::Error;
+use std::fs;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::process::CommandExt;
@@ -344,4 +345,27 @@ pub(crate) async fn wait_for_routes(client: &mut BgpClient, count: usize) {
         }
         sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// `name` from the environment, or `default`.
+pub(crate) fn env_usize(name: &str, default: usize) -> usize {
+    env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+/// VmRSS and VmHWM of `pid`, in MB.
+pub(crate) fn rss_mb(pid: u32) -> (u64, u64) {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find(|line| line.starts_with(name))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|kb| kb.parse::<u64>().ok())
+            .unwrap()
+            / 1024
+    };
+    (field("VmRSS:"), field("VmHWM:"))
 }
