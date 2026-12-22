@@ -36,7 +36,9 @@ as received for the hold timer.
 
 Each TCP connection has its own read and write tasks. A NOTIFICATION drops
 the messages still waiting and goes out next. We keep trying to send it for
-10 seconds, even after the session is closed.
+10 seconds, even after the session is closed. When a write fails, we stop
+sending but still read what the peer sent before the connection failed, so
+a NOTIFICATION among it isn't mistaken for a lost connection.
 
 ## Routes
 
