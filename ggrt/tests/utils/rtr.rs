@@ -284,15 +284,26 @@ impl FakeSshCache {
     /// then held open without a word of SSH, like a server that hangs after
     /// accepting.
     pub async fn listen_stalling(stalled: usize) -> Self {
+        Self::listen_with(stalled, &random_client_key(Algorithm::Ed25519)).await
+    }
+
+    /// Like `listen`, with the given client key in OpenSSH format.
+    pub async fn listen_with_client_key(client_key: &str) -> Self {
+        Self::listen_with(0, client_key).await
+    }
+
+    async fn listen_with(stalled: usize, client_key: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
 
         let server_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
-        let client_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
 
-        let client_key_path = format!("/tmp/bgpgg_test_ssh_key_{}", std::process::id());
-        let key_pem = client_key.to_openssh(ssh_key::LineEnding::LF).unwrap();
-        std::fs::write(&client_key_path, key_pem.as_bytes()).unwrap();
+        let client_key_path = format!(
+            "/tmp/bgpgg_test_ssh_key_{}_{}",
+            std::process::id(),
+            listener.local_addr().unwrap().port()
+        );
+        std::fs::write(&client_key_path, client_key).unwrap();
 
         let mut config = russh::server::Config::default();
         config.keys.push(server_key);
@@ -358,6 +369,29 @@ impl FakeSshCache {
         self.cache.send_vrps(vrps).await;
     }
 }
+
+/// A new client key of the given type, in OpenSSH format.
+pub fn random_client_key(algorithm: Algorithm) -> String {
+    let key = PrivateKey::random(&mut OsRng, algorithm).unwrap();
+    key.to_openssh(ssh_key::LineEnding::LF).unwrap().to_string()
+}
+
+/// A P-521 client key from ssh-keygen whose private scalar is 65 bytes long
+/// (its top byte is zero), so the file stores it in fewer than 66 bytes.
+pub const P521_SHORT_SCALAR_KEY: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAArAAAABNlY2RzYS
+1zaGEyLW5pc3RwNTIxAAAACG5pc3RwNTIxAAAAhQQB8tMG7xtD/6p47+xpVBA7KFEfquEg
+j3PfhPaRRSOd7+xGlQGX0gLRCYtrbn+d72a+2IyJeHQw6d2nZvcMCKXW2MUBLiofJwCIcT
+F20l5Pz8MVHcrlgaxu2C4I94J3Gd9xJmDPYXVe8dq+JkcgFdbp23rgtulh6o2FvUEiXDLU
+5sYXgPQAAAEAI/ckVCP3JFQAAAATZWNkc2Etc2hhMi1uaXN0cDUyMQAAAAhuaXN0cDUyMQ
+AAAIUEAfLTBu8bQ/+qeO/saVQQOyhRH6rhII9z34T2kUUjne/sRpUBl9IC0QmLa25/ne9m
+vtiMiXh0MOndp2b3DAil1tjFAS4qHycAiHExdtJeT8/DFR3K5YGsbtguCPeCdxnfcSZgz2
+F1XvHaviZHIBXW6dt64LbpYeqNhb1BIlwy1ObGF4D0AAAAQRC/fBmNbU38u7PZ/+v6QqT2
+J2adUnD0L2J6p3VjUw4LJkPLigK5/EQU6W3yBwJfMD20zpRibdgXpeCiTW4lx7psAAAAAA
+ECAw==
+-----END OPENSSH PRIVATE KEY-----
+";
 
 impl Drop for FakeSshCache {
     fn drop(&mut self) {

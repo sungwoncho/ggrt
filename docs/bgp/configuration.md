@@ -204,6 +204,8 @@ Caches are organized into preference tiers. ggbgpd uses the lowest tier that has
 
 If a cache doesn't answer a query, or an SSH login, within `retry-interval` seconds, ggbgpd drops the connection and reconnects.
 
+The SSH private key can be Ed25519, ECDSA (P-256, P-384, P-521) or RSA. With an RSA key, ggbgpd signs with SHA-2 (`rsa-sha2-512` or `rsa-sha2-256`) when the cache offers it, as OpenSSH 8.8 and later require.
+
 ## BMP Server
 
 Stream BGP events to an external BMP collector (RFC 7854):
