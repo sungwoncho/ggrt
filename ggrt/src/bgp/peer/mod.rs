@@ -928,8 +928,6 @@ impl Peer {
         let peer_ip = self.addr;
         let server_tx = self.server_tx.clone();
 
-        // Spawn restart timer. restart_time=0 with LLGR yields once to let
-        // PeerDisconnected mark routes stale before firing (RFC 9494 Section 4.2).
         let timer = tokio::spawn(async move {
             tokio::time::sleep(tokio::time::Duration::from_secs(restart_time as u64)).await;
             let _ = server_tx.send(ServerOp::GracefulRestartTimerExpired {
@@ -1007,20 +1005,21 @@ impl Peer {
                 self.consecutive_down_count += 1;
             }
 
-            // Start GR timer if applicable
-            if !gr_afi_safis.is_empty() {
-                self.start_gr_restart_timer();
-            }
-
             // Routes received before the drop go to the server ahead of it.
             if !self.pending_routes.is_empty() {
                 self.flush_pending_routes();
             }
+            let preserve_routes = !gr_afi_safis.is_empty();
             let _ = self.server_tx.send(ServerOp::PeerDisconnected {
                 peer_ip: self.addr,
                 reason,
                 gr_afi_safis,
             });
+            // Started last: the server marks routes stale on PeerDisconnected,
+            // and a zero restart time expires at once (RFC 9494 Section 4.2).
+            if preserve_routes {
+                self.start_gr_restart_timer();
+            }
         }
     }
 
@@ -1325,6 +1324,11 @@ pub mod test_helpers {
 mod tests {
     use super::test_helpers::*;
     use super::*;
+    use crate::bgp::wire::msg_open_types::LlgrEntry;
+    use crate::net::IpNetwork;
+    use std::str::FromStr;
+    use std::task::{Context, Wake, Waker};
+    use std::thread;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
@@ -1415,6 +1419,62 @@ mod tests {
                 "peer task still running in {state:?} (close={close})"
             );
         }
+    }
+
+    /// Stalls the thread that sends to the server.
+    struct StallSender;
+
+    impl Wake for StallSender {
+        fn wake(self: Arc<Self>) {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The server marks routes stale on PeerDisconnected, so a zero restart
+    /// time must not expire ahead of it, even if we stall while disconnecting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_zero_restart_time_expires_after_disconnect() {
+        let ipv4 = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
+        let mut peer = create_test_peer_with_state(BgpState::Established).await;
+        peer.capabilities.graceful_restart = Some(GracefulRestartCapability {
+            restart_state: false,
+            restart_time: 0,
+            afi_safi_list: vec![(ipv4, true)],
+        });
+        peer.capabilities.llgr = Some(LlgrCapability {
+            entries: vec![LlgrEntry {
+                afi_safi: ipv4,
+                forwarding_preserved: true,
+                stale_time: 60,
+            }],
+        });
+        let prefix = IpNetwork::from_str("10.0.0.0/24").unwrap();
+        peer.pending_routes
+            .push(PendingRoute::Withdraw((RouteKey::Prefix(prefix), None)));
+        let (server_tx, mut server_rx) = mpsc::unbounded_channel();
+        peer.server_tx = server_tx;
+
+        // Stall on the first op sent, the pending routes.
+        let waker = Waker::from(Arc::new(StallSender));
+        assert!(server_rx
+            .poll_recv(&mut Context::from_waker(&waker))
+            .is_pending());
+        peer.disconnect(true, PeerDownReason::RemoteNoNotification);
+
+        let mut ops = Vec::new();
+        while ops.last() != Some(&"expired") {
+            let op = timeout(Duration::from_secs(10), server_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match op {
+                ServerOp::PeerUpdate { .. } => ops.push("routes"),
+                ServerOp::PeerDisconnected { .. } => ops.push("disconnected"),
+                ServerOp::GracefulRestartTimerExpired { .. } => ops.push("expired"),
+                _ => {}
+            }
+        }
+        assert_eq!(ops, ["routes", "disconnected", "expired"]);
     }
 
     #[test]
