@@ -1444,6 +1444,52 @@ async fn test_rpki_add_list_remove() {
     assert!(resp.caches.is_empty());
 }
 
+/// gRPC: a cache or BMP server already configured under its IPv4 address
+/// is refused when added again as v4-mapped IPv6, and ggrt.conf keeps one.
+#[tokio::test]
+async fn test_add_v4_mapped_duplicate_refused() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    let client = &server.client;
+
+    client
+        .add_rpki_cache(AddRpkiCacheRequest {
+            addr: "10.0.0.2:323".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let err = client
+        .add_rpki_cache(AddRpkiCacheRequest {
+            addr: "[::ffff:10.0.0.2]:323".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.message().contains("duplicate RPKI cache address"),
+        "{err:?}"
+    );
+    let resp = client.list_rpki_caches().await.unwrap();
+    assert_eq!(resp.caches.len(), 1);
+
+    client
+        .add_bmp_server("127.0.0.1:11701".to_string(), None)
+        .await
+        .unwrap();
+    let err = client
+        .add_bmp_server("[::ffff:127.0.0.1]:11701".to_string(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.message().contains("duplicate BMP server address"),
+        "{err:?}"
+    );
+
+    let saved = BgpConfig::from_conf_file(&server.config_path()).unwrap();
+    assert_eq!(saved.rpki_caches.len(), 1);
+    assert_eq!(saved.bmp_servers.len(), 1);
+}
+
 /// gRPC: AddRpkiCache with SSH transport validates required fields.
 #[tokio::test]
 async fn test_rpki_add_ssh_missing_fields() {

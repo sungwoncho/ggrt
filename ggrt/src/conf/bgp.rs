@@ -1511,16 +1511,25 @@ impl BgpConfig {
                 None => format!("peer {}: {}", peer.name, e),
             })?;
         }
+        let mut bmp_addrs = HashSet::new();
         for bmp in &self.bmp_servers {
-            bmp.addr
+            let addr = bmp
+                .addr
                 .parse::<SocketAddr>()
                 .map_err(|e| format!("invalid BMP server address '{}': {}", bmp.addr, e))?;
+            if !bmp_addrs.insert(canonical_socket_addr(addr)) {
+                return Err(format!("duplicate BMP server address '{}'", bmp.addr));
+            }
         }
+        let mut cache_addrs = HashSet::new();
         for cache in &self.rpki_caches {
-            cache
+            let addr = cache
                 .addr
                 .parse::<SocketAddr>()
                 .map_err(|e| format!("invalid RPKI cache address '{}': {}", cache.addr, e))?;
+            if !cache_addrs.insert(canonical_socket_addr(addr)) {
+                return Err(format!("duplicate RPKI cache address '{}'", cache.addr));
+            }
         }
         if let Some(prometheus) = self
             .telemetry
@@ -2116,6 +2125,17 @@ fn rpki_config_from_block(block: &RpkiCacheBlock) -> RpkiCacheConfig {
         retry_interval: block.retry_interval(),
         refresh_interval: block.refresh_interval(),
         expire_interval: block.expire_interval(),
+    }
+}
+
+/// `addr` with a v4-mapped IPv6 address (`[::ffff:192.0.2.1]:323`) as IPv4.
+fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(v4.into(), v6.port()),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
     }
 }
 
@@ -4129,6 +4149,58 @@ service bgp {
                     ..base()
                 },
                 Some("invalid RPKI cache address 'nope'"),
+            ),
+            (
+                "duplicate BMP address in another spelling",
+                BgpConfig {
+                    bmp_servers: ["[fd31:96::20]:11019", "[fd31:96:0::20]:11019"]
+                        .map(|addr| BmpConfig {
+                            addr: addr.to_string(),
+                            statistics_timeout: None,
+                        })
+                        .to_vec(),
+                    ..base()
+                },
+                Some("duplicate BMP server address '[fd31:96:0::20]:11019'"),
+            ),
+            (
+                "duplicate RPKI address in another spelling",
+                BgpConfig {
+                    rpki_caches: ["[fd31:96::20]:1323", "[fd31:96:0::20]:1323"]
+                        .map(|addr| RpkiCacheConfig {
+                            addr: addr.to_string(),
+                            ..Default::default()
+                        })
+                        .to_vec(),
+                    ..base()
+                },
+                Some("duplicate RPKI cache address '[fd31:96:0::20]:1323'"),
+            ),
+            (
+                "duplicate RPKI address as v4-mapped IPv6",
+                BgpConfig {
+                    rpki_caches: ["172.31.96.20:323", "[::ffff:172.31.96.20]:323"]
+                        .map(|addr| RpkiCacheConfig {
+                            addr: addr.to_string(),
+                            ..Default::default()
+                        })
+                        .to_vec(),
+                    ..base()
+                },
+                Some("duplicate RPKI cache address '[::ffff:172.31.96.20]:323'"),
+            ),
+            (
+                "RPKI caches on one host, other ports",
+                BgpConfig {
+                    rpki_caches: ["172.31.96.20:323", "172.31.96.20:1323"]
+                        .map(|addr| RpkiCacheConfig {
+                            addr: addr.to_string(),
+                            ..Default::default()
+                        })
+                        .to_vec(),
+                    ..base()
+                },
+                None,
             ),
             (
                 "bad prometheus address",
