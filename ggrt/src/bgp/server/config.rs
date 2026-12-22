@@ -287,10 +287,8 @@ async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: 
     server.config_body = body;
     let old_config = server.config.clone();
     server.policy_ctx = policy_ctx;
-    let refresh_peer_ips = server.reconfigure_peers(&config).await;
-    server
-        .reconfigure_originate_routes(&old_config, &config)
-        .await;
+    let (refresh_peer_ips, mut delta) = server.reconfigure_peers(&config);
+    delta.extend(server.reconfigure_originate_routes(&old_config, &config));
     server.reconfigure_bmp_servers(&old_config, &config);
     server.reconfigure_rpki_caches(&old_config, &config);
     server.reconfigure_prometheus(&config);
@@ -315,21 +313,22 @@ async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: 
     } else {
         refresh_peer_ips
     };
-    if !peers.is_empty() {
-        refresh_peers(server, &peers).await;
-    }
+    refresh_peers(server, &peers, delta).await;
 }
 
-/// Rebuild the peers' policies, re-run import on their Adj-RIB-In and
-/// resend exports.
-async fn refresh_peers(server: &mut BgpServer, peer_ips: &[IpAddr]) {
-    let mut delta = RouteDelta::new();
+/// Rebuild the peers' policies and re-run import on their Adj-RIB-In.
+/// Propagate the result together with `delta`, the commit's other route
+/// changes, then resend the peers' exports.
+async fn refresh_peers(server: &mut BgpServer, peer_ips: &[IpAddr], mut delta: RouteDelta) {
     for peer_ip in peer_ips {
         server.refresh_peer_policies(*peer_ip);
         delta.extend(server.reapply_import_policy(*peer_ip, None));
     }
     if delta.has_changes() {
         server.apply_delta(delta).await;
+    }
+    if peer_ips.is_empty() {
+        return;
     }
     for peer_ip in peer_ips {
         let families = server

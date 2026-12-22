@@ -37,7 +37,7 @@ use crate::bgp::policy::{AfiSafiPolicies, Policy, PolicyContext};
 use crate::bgp::rpki::manager::{RpkiOp, RtrCacheConfig, RtrManager, RtrTransport, SshTransport};
 use crate::bgp::rpki::vrp::VrpTable;
 use crate::bgp::table::rib_loc::LocRibConfig;
-use crate::bgp::table::{PathAttrs, Rib, RouteKey};
+use crate::bgp::table::{PathAttrs, Rib, RouteDelta, RouteKey};
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::msg::{Message, MessageFormat, PRE_OPEN_FORMAT};
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
@@ -950,8 +950,9 @@ impl BgpServer {
 
     /// Diff `self.config.peers` vs `new.peers` and apply: spawn added, drop
     /// removed, restart changed. Changes that don't need a session reset keep
-    /// the session. Returns the peers whose import and export must run again.
-    pub(crate) async fn reconfigure_peers(&mut self, new: &BgpConfig) -> Vec<IpAddr> {
+    /// the session. Returns the peers whose import and export must run again
+    /// and the route changes to propagate.
+    pub(crate) fn reconfigure_peers(&mut self, new: &BgpConfig) -> (Vec<IpAddr>, RouteDelta) {
         let old_ips: Vec<IpAddr> = self
             .config
             .peers
@@ -960,9 +961,10 @@ impl BgpServer {
             .collect();
         let new_ips: HashSet<IpAddr> = new.peers.iter().filter_map(|cfg| cfg.ip()).collect();
 
+        let mut delta = RouteDelta::new();
         for ip in &old_ips {
             if !new_ips.contains(ip) {
-                self.shutdown_and_remove_peer(*ip).await;
+                delta.extend(self.shutdown_and_remove_peer(*ip));
             }
         }
 
@@ -987,7 +989,7 @@ impl BgpServer {
                 }
                 _ => {
                     info!(%ip, "peer config changed -- restarting session");
-                    self.shutdown_and_remove_peer(ip).await;
+                    delta.extend(self.shutdown_and_remove_peer(ip));
                     self.spawn_and_start_peer(ip, new_cfg.clone());
                     continue;
                 }
@@ -999,7 +1001,7 @@ impl BgpServer {
             }
             if old_cfg.admin_down != new_cfg.admin_down {
                 if new_cfg.admin_down {
-                    self.admin_stop_peer(ip).await;
+                    delta.extend(self.admin_stop_peer(ip));
                 } else {
                     self.admin_start_peer(ip, new_cfg.passive_mode);
                 }
@@ -1011,7 +1013,7 @@ impl BgpServer {
                 refresh_peers.push(ip);
             }
         }
-        refresh_peers
+        (refresh_peers, delta)
     }
 
     /// True if the peer is Established and can't resend its routes (RFC 2918).
@@ -1036,15 +1038,15 @@ impl BgpServer {
         self.handle_reset_soft_in(peer_ip, &families, None);
     }
 
-    /// Stop a peer's session and keep it stopped. Returns false if unknown.
-    pub(crate) async fn admin_stop_peer(&mut self, peer_ip: IpAddr) -> bool {
+    /// Stop a peer's session and keep it stopped. Returns the route changes to
+    /// propagate.
+    pub(crate) fn admin_stop_peer(&mut self, peer_ip: IpAddr) -> RouteDelta {
         let Some(entry) = self.peers.get_mut(&peer_ip) else {
-            return false;
+            return RouteDelta::new();
         };
         entry.admin_state = AdminState::Down;
         let _ = entry.peer_tx.send(PeerOp::ManualStop);
-        self.remove_peer_routes(peer_ip).await;
-        true
+        self.remove_peer_routes(peer_ip)
     }
 
     /// Start a peer stopped by `admin_stop_peer`. Returns false if unknown.
@@ -1269,19 +1271,23 @@ impl BgpServer {
     }
 
     /// Apply the change in originated routes from `old` to `new` to the
-    /// Loc-RIB and propagate it. A changed entry replaces the route; an
-    /// unchanged one is left alone.
-    pub(crate) async fn reconfigure_originate_routes(&mut self, old: &BgpConfig, new: &BgpConfig) {
+    /// Loc-RIB. A changed entry replaces the route; an unchanged one is left
+    /// alone. Returns the route changes to propagate.
+    pub(crate) fn reconfigure_originate_routes(
+        &mut self,
+        old: &BgpConfig,
+        new: &BgpConfig,
+    ) -> RouteDelta {
         let old_routes: HashMap<RouteKey, PathAttrs> = originated_routes(old).into_iter().collect();
         let new_routes = originated_routes(new);
         let new_keys: HashSet<&RouteKey> = new_routes.iter().map(|(key, _)| key).collect();
 
+        let mut delta = RouteDelta::new();
         for key in old_routes.keys() {
             if new_keys.contains(key) {
                 continue;
             }
-            let delta = self.rib.remove_local_route(key);
-            self.apply_delta(delta).await;
+            delta.extend(self.rib.remove_local_route(key));
             info!(?key, "withdrew configured originate");
         }
 
@@ -1290,13 +1296,14 @@ impl BgpServer {
                 continue;
             }
             match self.rib.add_local_route(key.clone(), attrs) {
-                Ok(delta) => {
-                    self.apply_delta(delta).await;
+                Ok(change) => {
+                    delta.extend(change);
                     info!(?key, "originated configured route");
                 }
                 Err(err) => warn!(?key, ?err, "loc-rib rejected configured originate"),
             }
         }
+        delta
     }
 
     fn spawn_rtr_manager(&mut self) -> mpsc::UnboundedSender<RpkiOp> {
@@ -1373,10 +1380,11 @@ impl BgpServer {
         info!(%peer_ip, passive = config.passive_mode, admin_down = config.admin_down, total_peers = self.peers.len(), "peer added");
     }
 
-    /// Tear down a peer session and drop it.
-    pub(crate) async fn shutdown_and_remove_peer(&mut self, peer_ip: IpAddr) {
+    /// Tear down a peer session and drop it. Returns the route changes to
+    /// propagate.
+    pub(crate) fn shutdown_and_remove_peer(&mut self, peer_ip: IpAddr) -> RouteDelta {
         let Some(entry) = self.peers.get(&peer_ip) else {
-            return;
+            return RouteDelta::new();
         };
 
         let _ = entry
@@ -1404,15 +1412,13 @@ impl BgpServer {
         }
 
         let Some(mut peer_info) = self.peers.remove(&peer_ip) else {
-            return;
+            return RouteDelta::new();
         };
         peer_info.llgr_timers.cancel_all();
         peer_info.rr_stale_timers.cancel_all();
         self.rib.clear_adj_out(peer_ip);
-        let delta = self.rib.remove_peer(peer_ip);
-        self.apply_delta(delta).await;
-
         info!(%peer_ip, "peer removed");
+        self.rib.remove_peer(peer_ip)
     }
 
     async fn accept_peer(&mut self, stream: TcpStream) {
