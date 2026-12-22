@@ -35,6 +35,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use std::time::{Duration, Instant};
@@ -42,6 +43,7 @@ use std::time::{Duration, Instant};
 use crate::bgp::metrics;
 use crate::telemetry::{MetricRecord, Unit, Value};
 use collision::PendingConn;
+use out_queue::{OutQueue, QueuedRoutes};
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot, Semaphore};
@@ -322,10 +324,10 @@ const ROUTE_UPDATE_PERMITS: usize = 4;
 /// timer.
 const ROUTE_FLUSH_WATERMARK: usize = 1000;
 
-/// A serialized message in the outbound queue.
+/// A message in the outbound queue.
 #[derive(Debug)]
 enum QueuedMessage {
-    Update(Vec<u8>),
+    Update(QueuedRoutes),
     /// End-of-RIB advertises no destination, so it starts no MRAI window
     /// (RFC 4271 Section 9.2.1.1).
     EndOfRib(Vec<u8>),
@@ -368,6 +370,7 @@ mod collision;
 mod fsm;
 mod incoming;
 mod messages;
+mod out_queue;
 mod state_active;
 mod state_connect;
 mod state_established;
@@ -425,10 +428,10 @@ const MAX_IDLE_HOLD_TIME: Duration = Duration::from_secs(120);
 
 /// Operations that can be sent to a peer task
 pub enum PeerOp {
-    /// An UPDATE built for the given session.
+    /// Routes to send in the given session.
     SendUpdate {
         session: u64,
-        update: Vec<u8>,
+        update: QueuedRoutes,
     },
     SendRouteRefresh {
         afi: Afi,
@@ -510,6 +513,8 @@ const NOTIFICATION_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A message for the write task.
 enum Outgoing {
     Message(Vec<u8>),
+    /// Routes, and the peer's count of UPDATEs written.
+    Routes(QueuedRoutes, Arc<AtomicU64>),
     /// Drops the messages still queued and is written last.
     Notification(Vec<u8>),
 }
@@ -588,6 +593,14 @@ impl PeerConn {
             .map_err(|_| Error::new(ErrorKind::BrokenPipe, "write task ended"))
     }
 
+    /// Queue routes for the write task. A newer change to a queued route
+    /// replaces it.
+    fn write_routes(&self, routes: QueuedRoutes, written: Arc<AtomicU64>) -> Result<(), Error> {
+        self.msg_tx
+            .send(Outgoing::Routes(routes, written))
+            .map_err(|_| Error::new(ErrorKind::BrokenPipe, "write task ended"))
+    }
+
     /// Send a NOTIFICATION. The messages still queued are dropped, and it is
     /// written even after the connection is dropped.
     fn write_notification(&self, bytes: Vec<u8>) -> Result<(), Error> {
@@ -600,17 +613,29 @@ impl PeerConn {
 /// Write `outgoing` to the socket in order until the connection is dropped. A
 /// NOTIFICATION replaces the messages still queued and is written last.
 async fn write_messages(mut tx: OwnedWriteHalf, mut outgoing: mpsc::UnboundedReceiver<Outgoing>) {
-    let mut queue = VecDeque::new();
+    let mut queue = OutQueue::default();
+    // UPDATEs of the routes being written.
+    let mut encoded = VecDeque::new();
     loop {
-        let bytes = match queue.pop_front() {
+        let bytes = match encoded.pop_front() {
             Some(bytes) => bytes,
-            None => match outgoing.recv().await {
-                Some(Outgoing::Message(bytes)) => bytes,
-                Some(Outgoing::Notification(bytes)) => {
-                    let _ = timeout(NOTIFICATION_WRITE_TIMEOUT, tx.write_all(&bytes)).await;
-                    return;
+            None => match queue.pop() {
+                Some(messages) => {
+                    encoded = messages.into();
+                    continue;
                 }
-                None => return,
+                None => match outgoing.recv().await {
+                    Some(Outgoing::Message(bytes)) => bytes,
+                    Some(Outgoing::Routes(routes, written)) => {
+                        queue.push_routes(routes, written);
+                        continue;
+                    }
+                    Some(Outgoing::Notification(bytes)) => {
+                        let _ = timeout(NOTIFICATION_WRITE_TIMEOUT, tx.write_all(&bytes)).await;
+                        return;
+                    }
+                    None => return,
+                },
             },
         };
 
@@ -626,7 +651,8 @@ async fn write_messages(mut tx: OwnedWriteHalf, mut outgoing: mpsc::UnboundedRec
                     break None;
                 }
                 msg = outgoing.recv() => match msg {
-                    Some(Outgoing::Message(bytes)) => queue.push_back(bytes),
+                    Some(Outgoing::Message(bytes)) => queue.push_message(bytes),
+                    Some(Outgoing::Routes(routes, written)) => queue.push_routes(routes, written),
                     Some(Outgoing::Notification(bytes)) => break Some(bytes),
                     None => return,
                 },
@@ -654,6 +680,8 @@ pub struct Peer {
     pub bgp_id: Option<std::net::Ipv4Addr>,
     pub session_type: Option<SessionType>,
     pub statistics: PeerStatistics,
+    /// Route UPDATEs written by the connection's write task.
+    updates_written: Arc<AtomicU64>,
     pub config: PeerConfig,
     /// TCP connection - None when disconnected (Idle/Connect/Active states)
     conn: Option<PeerConn>,
@@ -729,6 +757,7 @@ impl Peer {
             bgp_id: None,
             session_type: None,
             statistics: PeerStatistics::default(),
+            updates_written: Arc::default(),
             mrai_interval: Duration::from_secs(
                 config.min_route_advertisement_interval_secs.unwrap_or(0),
             ),
@@ -1112,6 +1141,13 @@ impl Peer {
         }
     }
 
+    /// Message counts, route UPDATEs as written to the socket.
+    fn statistics(&self) -> PeerStatistics {
+        let mut statistics = self.statistics.clone();
+        statistics.update_sent += self.updates_written.load(Ordering::Relaxed);
+        statistics
+    }
+
     /// Queue End-of-RIB for the AFI/SAFI once per session (RFC 4724 Section 4).
     fn queue_eor(&mut self, afi_safi: AfiSafi) {
         if !self.eor_sent.insert(afi_safi) {
@@ -1295,6 +1331,7 @@ pub mod test_helpers {
             bgp_id: Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),
             session_type: Some(SessionType::Ebgp),
             statistics: PeerStatistics::default(),
+            updates_written: Arc::default(),
             config: PeerConfig::default(),
             peer_rx,
             server_tx,

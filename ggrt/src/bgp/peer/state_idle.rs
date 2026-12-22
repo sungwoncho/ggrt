@@ -71,7 +71,7 @@ impl Peer {
                             return false;
                         }
                         Some(PeerOp::GetStatistics(response)) => {
-                            let _ = response.send(self.statistics.clone());
+                            let _ = response.send(self.statistics());
                         }
                         Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                             if self.on_conn_accepted(tcp_tx, tcp_rx).await {
@@ -132,7 +132,7 @@ impl Peer {
                             return false;
                         }
                         Some(PeerOp::GetStatistics(response)) => {
-                            let _ = response.send(self.statistics.clone());
+                            let _ = response.send(self.statistics());
                         }
                         Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                             if self.on_conn_accepted(tcp_tx, tcp_rx).await {

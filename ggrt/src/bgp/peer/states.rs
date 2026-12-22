@@ -129,7 +129,7 @@ impl Peer {
                             // Drop silently
                         }
                         PeerOp::GetStatistics(response) => {
-                            let _ = response.send(self.statistics.clone());
+                            let _ = response.send(self.statistics());
                         }
                         PeerOp::HardReset => {
                             info!(peer_ip = %peer_ip, "hard reset requested");
@@ -455,6 +455,7 @@ pub(super) mod tests {
             bgp_id: Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),
             session_type: Some(SessionType::Ebgp),
             statistics: PeerStatistics::default(),
+            updates_written: Arc::default(),
             config: PeerConfig::default(),
             peer_rx,
             server_tx,
