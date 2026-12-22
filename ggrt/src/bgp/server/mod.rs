@@ -14,6 +14,7 @@
 
 pub(crate) mod config;
 mod handle;
+mod jobs;
 pub(crate) mod metrics;
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
@@ -59,10 +60,11 @@ use crate::net::{create_tcp_listener, IpNetwork};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
+use jobs::ServerJob;
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
-use std::collections::{HashMap, HashSet};
-use std::future::Future;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::{ready, Future};
 use std::hash::Hash;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -587,6 +589,8 @@ pub struct BgpServer {
     pub(crate) prometheus_listener: Option<(PrometheusConfig, JoinHandle<()>)>,
     /// Interfaces come from krib, and best routes go to it.
     krib: KribClient,
+    /// Route work left to do, a batch per step.
+    pub(crate) jobs: VecDeque<ServerJob>,
 }
 
 /// The `service` block this daemon owns in ggrt.conf.
@@ -658,6 +662,7 @@ impl BgpServer {
             bmp_tasks: HashMap::new(),
             rpki_tx: None,
             vrp_table: VrpTable::new(),
+            jobs: VecDeque::new(),
             listener_fd: None,
             config_path: None,
             telemetry,
@@ -837,6 +842,10 @@ impl BgpServer {
                 // Handle server operations from peers
                 Some(op) = self.op_rx.recv() => {
                     self.handle_server_op(op).await;
+                }
+
+                _ = ready(()), if !self.jobs.is_empty() => {
+                    self.run_job_step().await;
                 }
 
                 _ = metrics_interval.tick() => {
@@ -1795,6 +1804,9 @@ mod tests {
                 session: 7,
             })
             .await;
+        while !server.jobs.is_empty() {
+            server.run_job_step().await;
+        }
         add_local_route(&mut server, "10.2.0.0/24").await;
         server
             .handle_server_op(ServerOp::LocalRibSent { peer_ip, afi_safi })

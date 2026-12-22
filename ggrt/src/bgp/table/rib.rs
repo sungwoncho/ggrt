@@ -303,7 +303,7 @@ impl<A: PathIdAllocator> Rib<A> {
     }
 
     /// The keys the peer sent paths for, of one family or all.
-    fn peer_keys(&self, peer_ip: IpAddr, family: Option<AfiSafi>) -> Vec<RouteKey> {
+    pub(crate) fn peer_keys(&self, peer_ip: IpAddr, family: Option<AfiSafi>) -> Vec<RouteKey> {
         self.peer_keys
             .get(&peer_ip)
             .map(|keys| keys.keys(family).cloned().collect())

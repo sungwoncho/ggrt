@@ -509,7 +509,6 @@ impl BgpServer {
         let Some(capabilities) = conn.capabilities.clone() else {
             return;
         };
-        let peer_tx = peer.peer_tx.clone();
         let session = conn.session;
 
         // BMP PeerUp: emit once per session.
@@ -560,25 +559,9 @@ impl BgpServer {
 
         // Send full loc-rib to the newly established peer
         let negotiated_afi_safis = capabilities.afi_safis();
-        for afi_safi in &negotiated_afi_safis {
-            let start = Instant::now();
-            self.resend_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
-            self.telemetry.metric(
-                metrics::INITIAL_ADVERTISEMENT_MILLISECONDS,
-                start.elapsed().as_millis() as u64,
-                Unit::Milliseconds,
-                &[("Peer", &peer_ip), ("AfiSafi", afi_safi)],
-                &[&["Peer"], &["AfiSafi"], &["Peer", "AfiSafi"]],
-                &[],
-            );
-        }
-
-        // Signal that loc-rib has been sent for all negotiated AFI/SAFIs
-        for afi_safi in &negotiated_afi_safis {
-            let _ = peer_tx.send(PeerOp::LocalRibSent {
-                session,
-                afi_safi: *afi_safi,
-            });
+        for afi_safi in negotiated_afi_safis {
+            let done = vec![PeerOp::LocalRibSent { session, afi_safi }];
+            self.queue_resend(peer_ip, afi_safi, done);
         }
     }
 
@@ -792,7 +775,7 @@ impl BgpServer {
         if enhanced {
             self.send_enhanced_route_refresh(peer_ip, afi, safi);
         } else {
-            self.resend_routes_to_peer(peer_ip, afi, safi);
+            self.queue_resend(peer_ip, afi_safi, Vec::new());
         }
 
         self.telemetry.metric(
@@ -820,12 +803,12 @@ impl BgpServer {
             safi,
             subtype: RouteRefreshSubtype::BoRR,
         });
-        self.resend_routes_to_peer(peer_ip, afi, safi);
-        let _ = peer_tx.send(PeerOp::SendRouteRefresh {
+        let eorr = PeerOp::SendRouteRefresh {
             afi,
             safi,
             subtype: RouteRefreshSubtype::EoRR,
-        });
+        };
+        self.queue_resend(peer_ip, AfiSafi::new(afi, safi), vec![eorr]);
     }
 
     /// RFC 7313: Mark all routes from peer as stale for the given AFI/SAFI.

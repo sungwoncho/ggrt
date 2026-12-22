@@ -658,7 +658,7 @@ impl BgpServer {
         response: oneshot::Sender<Result<(), Error>>,
     ) {
         for afi_safi in afi_safis {
-            self.resend_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
+            self.queue_resend(peer_ip, *afi_safi, Vec::new());
         }
         let _ = response.send(Ok(()));
     }

@@ -22,7 +22,6 @@ use crate::bgp::log::{error, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::policy::set_tunnel::TunnelSet;
 use crate::bgp::policy::PolicyContext;
-use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{PathAttrs, RouteKey};
 use crate::bgp::wire::bgpls::{LsAttrTlvType, LsTlv};
 use crate::bgp::wire::bgpls_attr::{
@@ -315,13 +314,9 @@ async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: 
 /// Rebuild the peers' policies, re-run import on their Adj-RIB-In and
 /// resend exports.
 async fn refresh_peers(server: &mut BgpServer, peer_ips: &[IpAddr]) {
-    let mut delta = RouteDelta::new();
     for peer_ip in peer_ips {
         server.refresh_peer_policies(*peer_ip);
-        delta.extend(server.reapply_import_policy(*peer_ip, None));
-    }
-    if delta.has_changes() {
-        server.apply_delta(delta).await;
+        server.queue_reimport(*peer_ip);
     }
     for peer_ip in peer_ips {
         let families = server
@@ -332,7 +327,7 @@ async fn refresh_peers(server: &mut BgpServer, peer_ips: &[IpAddr]) {
             .map(|caps| caps.afi_safis())
             .unwrap_or_default();
         for family in families {
-            server.resend_routes_to_peer(*peer_ip, family.afi, family.safi);
+            server.queue_resend(*peer_ip, family, Vec::new());
         }
     }
     info!(
