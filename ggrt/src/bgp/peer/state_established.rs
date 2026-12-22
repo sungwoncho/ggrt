@@ -130,6 +130,12 @@ impl Peer {
         let route_update_permits = self.route_update_permits.clone();
 
         loop {
+            // Hand full batches to the server while it has room for them.
+            while self.pending_route_count() >= self.route_flush_watermark
+                && !self.no_route_update_permit()
+            {
+                self.flush_pending_batch();
+            }
             let has_pending_routes = self.pending_route_count() > 0;
             // While the server is behind on our route updates, keep reading
             // into `pending_routes` and stop only once it is full.
