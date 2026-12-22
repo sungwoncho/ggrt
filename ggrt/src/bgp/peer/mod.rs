@@ -1250,14 +1250,22 @@ impl Peer {
         // Router ID and negotiate capabilities from the received OPEN.
         self.bgp_id = Some(std::net::Ipv4Addr::from(open.bgp_identifier.to_be_bytes()));
         let peer_capabilities = messages::extract_capabilities(&open);
-        let event = FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
+        let params = BgpOpenParams {
             peer_asn: open.asn,
             peer_hold_time: open.hold_time,
             local_asn: self.local_config.asn,
             local_hold_time: self.local_config.hold_time,
             peer_capabilities,
             peer_bgp_id: open.bgp_identifier,
-        });
+        };
+        // RFC 4271 Section 8.2.2: an OPEN error here is Event 22, before we
+        // send our OPEN.
+        if let Some(notif) = self.open_peer_error(&params) {
+            self.try_process_event(&FsmEvent::BgpOpenMsgErr(notif))
+                .await;
+            return;
+        }
+        let event = FsmEvent::BgpOpenWithDelayOpenTimer(params);
         // Store received OPEN for BMP PeerUp.
         self.received_open = Some(open);
         if let Err(e) = self.process_event(&event).await {

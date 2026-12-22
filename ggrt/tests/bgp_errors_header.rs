@@ -18,7 +18,7 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::wire::msg::BGP_MARKER;
-use ggrt::bgp::wire::msg_notification::{BgpError, MessageHeaderError};
+use ggrt::bgp::wire::msg_notification::{BgpError, MessageHeaderError, OpenMessageError};
 use std::net::Ipv4Addr;
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
@@ -149,48 +149,68 @@ async fn test_invalid_message_type() {
 
 #[tokio::test]
 async fn test_send_notification_without_open() {
-    for flag in [true, false] {
-        let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
-        config
-            .insert_peer(ggrt::conf::bgp::PeerConfig {
-                addr: Some("127.0.0.1".parse().unwrap()),
-                passive_mode: true,
-                send_notification_without_open: flag,
-                delay_open_time_secs: Some(60),
-                ..Default::default()
-            })
-            .unwrap();
-        let server = start_test_server(config).await;
-
-        let mut peer = FakePeer::connect(None, &server).await;
-
-        // Send invalid marker before OPEN is sent (delay_open delays it)
-        let mut corrupted_marker = BGP_MARKER;
-        corrupted_marker[0] = 0x00;
-        let msg = build_raw_open(
+    let mut corrupted_marker = BGP_MARKER;
+    corrupted_marker[0] = 0x00;
+    let bad_marker = RawOpenOptions {
+        marker_override: Some(corrupted_marker),
+        ..Default::default()
+    };
+    // (name, peer's configured AS, OPEN it sends, error we send with the flag on)
+    let cases = [
+        (
+            "bad marker",
             65002,
-            300,
-            0x02020202,
-            RawOpenOptions {
-                marker_override: Some(corrupted_marker),
-                ..Default::default()
-            },
-        );
-        peer.send_raw(&msg).await;
+            build_raw_open(65002, 300, 0x02020202, bad_marker),
+            BgpError::MessageHeaderError(MessageHeaderError::ConnectionNotSynchronized),
+        ),
+        (
+            "wrong peer AS",
+            65002,
+            build_raw_open(65003, 300, 0x02020202, RawOpenOptions::default()),
+            BgpError::OpenMessageError(OpenMessageError::BadPeerAs),
+        ),
+        (
+            "internal peer with our BGP ID",
+            65001,
+            build_raw_open(65001, 300, 0x01010101, RawOpenOptions::default()),
+            BgpError::OpenMessageError(OpenMessageError::BadBgpIdentifier),
+        ),
+    ];
+    for (name, peer_asn, msg, want) in cases {
+        for flag in [true, false] {
+            let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+            config
+                .insert_peer(ggrt::conf::bgp::PeerConfig {
+                    addr: Some("127.0.0.1".parse().unwrap()),
+                    asn: Some(peer_asn),
+                    passive_mode: true,
+                    send_notification_without_open: flag,
+                    delay_open_time_secs: Some(60),
+                    ..Default::default()
+                })
+                .unwrap();
+            let server = start_test_server(config).await;
 
-        let mut buf = [0u8; 1];
-        let result = timeout(
-            Duration::from_millis(100),
-            peer.stream.as_mut().unwrap().read(&mut buf),
-        )
-        .await;
+            // The OPEN arrives while DelayOpen holds ours back.
+            let mut peer = FakePeer::connect(None, &server).await;
+            peer.send_raw(&msg).await;
 
-        if flag {
-            assert!(result.is_ok(), "flag={}: should receive notification", flag);
-        } else {
-            match result {
-                Ok(Ok(0)) | Err(_) => {} // EOF or timeout - no notification sent
-                other => panic!("flag={}: unexpected {:?}", flag, other),
+            // RFC 4271 Section 8.2.2: no OPEN, and a NOTIFICATION only with
+            // the flag on.
+            if flag {
+                let notif = peer.read_notification().await;
+                assert_eq!(notif.error(), &want, "{name}");
+            } else {
+                let mut buf = [0u8; 1];
+                let result = timeout(
+                    Duration::from_millis(500),
+                    peer.stream.as_mut().unwrap().read(&mut buf),
+                )
+                .await;
+                match result {
+                    Ok(Ok(0)) | Err(_) => {} // EOF or timeout - nothing sent
+                    other => panic!("{name}: flag off: unexpected {:?}", other),
+                }
             }
         }
     }
