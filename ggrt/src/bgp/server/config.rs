@@ -327,7 +327,7 @@ async fn refresh_peers(server: &mut BgpServer, peer_ips: &[IpAddr]) {
             .map(|caps| caps.afi_safis())
             .unwrap_or_default();
         for family in families {
-            server.queue_resend(*peer_ip, family, Vec::new());
+            server.queue_resend(*peer_ip, family, Vec::new(), Vec::new());
         }
     }
     info!(

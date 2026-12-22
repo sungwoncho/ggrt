@@ -561,7 +561,7 @@ impl BgpServer {
         let negotiated_afi_safis = capabilities.afi_safis();
         for afi_safi in negotiated_afi_safis {
             let done = vec![PeerOp::LocalRibSent { session, afi_safi }];
-            self.queue_resend(peer_ip, afi_safi, done);
+            self.queue_resend(peer_ip, afi_safi, Vec::new(), done);
         }
     }
 
@@ -775,7 +775,7 @@ impl BgpServer {
         if enhanced {
             self.send_enhanced_route_refresh(peer_ip, afi, safi);
         } else {
-            self.queue_resend(peer_ip, afi_safi, Vec::new());
+            self.queue_resend(peer_ip, afi_safi, Vec::new(), Vec::new());
         }
 
         self.telemetry.metric(
@@ -790,25 +790,13 @@ impl BgpServer {
 
     /// RFC 7313: Wrap route resend with BoRR/EoRR demarcation.
     fn send_enhanced_route_refresh(&mut self, peer_ip: IpAddr, afi: Afi, safi: Safi) {
-        let peer_tx = self
-            .peers
-            .get(&peer_ip)
-            .and_then(|p| p.established_peer_tx())
-            .cloned();
-
-        let Some(peer_tx) = peer_tx else { return };
-
-        let _ = peer_tx.send(PeerOp::SendRouteRefresh {
-            afi,
-            safi,
-            subtype: RouteRefreshSubtype::BoRR,
-        });
-        let eorr = PeerOp::SendRouteRefresh {
-            afi,
-            safi,
-            subtype: RouteRefreshSubtype::EoRR,
-        };
-        self.queue_resend(peer_ip, AfiSafi::new(afi, safi), vec![eorr]);
+        let marker = |subtype| PeerOp::SendRouteRefresh { afi, safi, subtype };
+        self.queue_resend(
+            peer_ip,
+            AfiSafi::new(afi, safi),
+            vec![marker(RouteRefreshSubtype::BoRR)],
+            vec![marker(RouteRefreshSubtype::EoRR)],
+        );
     }
 
     /// RFC 7313: Mark all routes from peer as stale for the given AFI/SAFI.

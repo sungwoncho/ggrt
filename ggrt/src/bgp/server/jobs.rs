@@ -31,13 +31,14 @@ pub(crate) enum ServerJob {
         keys: Vec<RouteKey>,
         next: usize,
     },
-    /// Send the Loc-RIB to the peer's session, then `done`.
+    /// Send `start`, the Loc-RIB, then `done` to the peer's session.
     Resend {
         peer_ip: IpAddr,
         session: u64,
         afi_safi: AfiSafi,
         keys: Vec<RouteKey>,
         next: usize,
+        start: Vec<PeerOp>,
         done: Vec<PeerOp>,
     },
 }
@@ -56,8 +57,14 @@ impl BgpServer {
     }
 
     /// Queue a resend of the family's Loc-RIB to the peer's current session,
-    /// followed by `done`.
-    pub(crate) fn queue_resend(&mut self, peer_ip: IpAddr, afi_safi: AfiSafi, done: Vec<PeerOp>) {
+    /// with `start` before it and `done` after it.
+    pub(crate) fn queue_resend(
+        &mut self,
+        peer_ip: IpAddr,
+        afi_safi: AfiSafi,
+        start: Vec<PeerOp>,
+        done: Vec<PeerOp>,
+    ) {
         let Some(session) = self
             .peers
             .get(&peer_ip)
@@ -78,6 +85,7 @@ impl BgpServer {
             afi_safi,
             keys,
             next: 0,
+            start,
             done,
         });
     }
@@ -107,6 +115,7 @@ impl BgpServer {
                 afi_safi,
                 keys,
                 next,
+                start,
                 done,
             } => {
                 let current = self
@@ -118,19 +127,12 @@ impl BgpServer {
                 if current != Some(*session) {
                     return;
                 }
+                self.send_to_peer(*peer_ip, start);
                 let end = (*next + JOB_BATCH).min(keys.len());
                 self.resend_keys_to_peer(*peer_ip, *afi_safi, keys[*next..end].to_vec());
                 *next = end;
                 if end == keys.len() {
-                    if let Some(peer_tx) = self
-                        .peers
-                        .get(peer_ip)
-                        .and_then(|peer| peer.established_peer_tx())
-                    {
-                        for op in done.drain(..) {
-                            let _ = peer_tx.send(op);
-                        }
-                    }
+                    self.send_to_peer(*peer_ip, done);
                     true
                 } else {
                     false
@@ -139,6 +141,19 @@ impl BgpServer {
         };
         if !finished {
             self.jobs.push_front(job);
+        }
+    }
+
+    /// Send and drain `ops` to the peer if its session is Established.
+    fn send_to_peer(&self, peer_ip: IpAddr, ops: &mut Vec<PeerOp>) {
+        if let Some(peer_tx) = self
+            .peers
+            .get(&peer_ip)
+            .and_then(|peer| peer.established_peer_tx())
+        {
+            for op in ops.drain(..) {
+                let _ = peer_tx.send(op);
+            }
         }
     }
 }
