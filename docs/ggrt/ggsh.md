@@ -83,7 +83,7 @@ ggsh> show bgp routes 10.10.0.0/16
 Total routes: 1
 ```
 
-`encap:ip-in-ip(7)` is the Encapsulation extended community: a tunnel of that type to the next hop. Tunnels show their type by name and number, or `type <N>` (`encap:<N>`) for types ggrt doesn't decode. Tunnel parameters show as received, in order. Ones ggrt doesn't read, malformed ones and ones the tunnel type doesn't use show as `sub-tlv <code>`, and so do all parameters of tunnel types ggrt doesn't decode. See [Tunnel Encapsulation](../bgp/tunnel-encapsulation.md) for which parameters count.
+`encap:ip-in-ip(7)` is the Encapsulation extended community: a tunnel of that type to the next hop. `mac:<mac>` is the Router's MAC extended community. Tunnels show their type by name and number, or `type <N>` (`encap:<N>`) for types ggrt doesn't decode. Tunnel parameters show as received, in order. Ones ggrt doesn't read, malformed ones and ones the tunnel type doesn't use show as `sub-tlv <code>`, and so do all parameters of tunnel types ggrt doesn't decode. See [Tunnel Encapsulation](../bgp/tunnel-encapsulation.md) for which parameters count.
 
 See [krib](../krib/configuration.md#show-routes-and-next-hops) for what the `show krib` commands show.
 

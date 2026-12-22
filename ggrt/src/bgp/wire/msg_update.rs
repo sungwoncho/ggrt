@@ -21,7 +21,7 @@ pub use super::msg_update_types::{
 use super::bgpls_attr::LsAttr;
 use super::bgpls_nlri::{write_ls_nlri_list, LsNlri};
 use super::byte_reader::ByteReader;
-use super::ext_community::is_encapsulation;
+use super::ext_community::is_tunnel_community;
 use super::msg::{Message, MessageFormat, MessageType, MAX_MESSAGE_SIZE, MIN_UPDATE_SIZE};
 use super::msg_notification::{BgpError, UpdateMessageError};
 use super::msg_update_codec::{
@@ -654,11 +654,12 @@ impl UpdateMessage {
         });
     }
 
-    /// Remove Encapsulation extended communities (RFC 9012 Section 4.1).
-    pub fn strip_encapsulation_communities(&mut self) {
+    /// Remove Encapsulation and Router's MAC extended communities (RFC 9012
+    /// Section 11).
+    pub fn strip_tunnel_communities(&mut self) {
         for attr in &mut self.path_attributes {
             if let PathAttrValue::ExtendedCommunities(communities) = &mut attr.value {
-                communities.retain(|extcomm| !is_encapsulation(*extcomm));
+                communities.retain(|extcomm| !is_tunnel_community(*extcomm));
             }
         }
     }

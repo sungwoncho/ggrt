@@ -147,7 +147,20 @@ pub const fn is_encapsulation(extcomm: u64) -> bool {
     ext_type(extcomm) == TYPE_TRANSITIVE_OPAQUE && ext_subtype(extcomm) == SUBTYPE_ENCAPSULATION
 }
 
-/// Create a Router's MAC extended community (RFC 9012, EVPN)
+/// Whether an extended community is a Router's MAC community (RFC 9135
+/// Section 8.1).
+pub const fn is_router_mac(extcomm: u64) -> bool {
+    ext_type(extcomm) == TYPE_EVPN && ext_subtype(extcomm) == SUBTYPE_ROUTER_MAC
+}
+
+/// Whether an extended community is an Encapsulation or Router's MAC
+/// community, filtered with the Tunnel Encapsulation attribute (RFC 9012
+/// Section 11).
+pub const fn is_tunnel_community(extcomm: u64) -> bool {
+    is_encapsulation(extcomm) || is_router_mac(extcomm)
+}
+
+/// Create a Router's MAC extended community (RFC 9135 Section 8.1)
 /// Type 0x06: [Type][Subtype][MAC address (6 bytes)]
 pub const fn from_router_mac(mac: [u8; 6]) -> u64 {
     ((TYPE_EVPN as u64) << byte_shift(0))
@@ -696,6 +709,32 @@ mod tests {
         let value = ext_value(extcomm);
         assert_eq!(value, mac);
         assert!(is_transitive(extcomm));
+    }
+
+    #[test]
+    fn test_is_tunnel_community() {
+        // (community, Router's MAC, tunnel community)
+        let cases = [
+            (
+                from_router_mac([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+                true,
+                true,
+            ),
+            (from_encapsulation(8), false, true),
+            (from_color(10), false, false),
+            // Route Origin shares the Router's MAC subtype
+            (
+                from_two_octet_as(SUBTYPE_ROUTE_ORIGIN, 65000, 1),
+                false,
+                false,
+            ),
+            // EVPN MAC Mobility (RFC 7432 Section 7.7)
+            ((TYPE_EVPN as u64) << 56, false, false),
+        ];
+        for (extcomm, router_mac, tunnel) in cases {
+            assert_eq!(is_router_mac(extcomm), router_mac, "{extcomm:#x}");
+            assert_eq!(is_tunnel_community(extcomm), tunnel, "{extcomm:#x}");
+        }
     }
 
     #[test]

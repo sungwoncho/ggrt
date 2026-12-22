@@ -28,6 +28,12 @@ tunnels, and policy can match, add and remove them.
 - The Encapsulation extended community (`encapsulation:<type>` in config,
   `encap:<name>(<type>)` or `encap:<type>` in ggsh): a tunnel of that type
   to the route's next hop, with no other parameters.
+- The Router's MAC extended community (`router-mac:<mac>` in config,
+  `mac:<mac>` in ggsh, RFC 9135 Section 8.1): the MAC address of the
+  advertising router, used with VXLAN and NVGRE tunnels. A VXLAN or NVGRE
+  tunnel can carry a MAC address too; where the two differ, the
+  community's is the one that counts (RFC 9012 Section 4.2). ggrt shows
+  both as received.
 - The Color extended community (`color:<N>`) is shown and passed on, and
   policy can match and set it like any extended community.
 
@@ -93,8 +99,9 @@ ones that don't count.
 
 The attribute tells routers where to send traffic, so it must not leak out
 of the network it was meant for (RFC 9012 Section 11). By default ggrt
-removes the attribute, whatever tunnels it carries, and the Encapsulation
-extended community, on every session, iBGP included:
+removes the attribute, whatever tunnels it carries, the Encapsulation
+extended community and the Router's MAC extended community, on every
+session, iBGP included:
 
 - from received routes, before anything else looks at them, and
 - from sent routes.
@@ -116,7 +123,9 @@ only inside the same administration, for example the ASes of one operator.
 (`rs-client`) follow the same rule.
 
 Before this, ggrt treated attribute 23 as an unknown attribute and passed
-it to every peer. Sessions that relied on that need both settings.
+it to every peer. Sessions that relied on that need both settings. The
+same goes for the Router's MAC community, which ggrt used to pass to every
+peer.
 
 ## Adding Tunnels With Policy
 
@@ -157,8 +166,10 @@ Each `tunnel <type>` block takes a type from the table at the top. See
 
 `set tunnel-encap` replaces the route's tunnels. A tunnel with only an
 endpoint of `next-hop` is sent as the Encapsulation extended community, as
-RFC 9012 Section 4.1 requires. See
-[Policy](policy.md) for the match and set clauses.
+RFC 9012 Section 4.1 requires. `set tunnel-encap` leaves the Router's MAC
+community alone: set it with `set ext-community add
+router-mac:02:00:00:00:00:01`. See [Policy](policy.md) for the match and
+set clauses.
 
 `endpoint next-hop` follows the next hop as it is sent: with
 `next-hop-self`, the tunnel ends at this router. ggrt doesn't rewrite

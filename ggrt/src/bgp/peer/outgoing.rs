@@ -27,7 +27,7 @@ use crate::bgp::table::{
 use crate::bgp::wire::bgpls_nlri::LsNlri;
 use crate::bgp::wire::community;
 use crate::bgp::wire::ext_community::{
-    from_rpki_state_community, is_encapsulation, is_rpki_state_community, is_transitive,
+    from_rpki_state_community, is_rpki_state_community, is_transitive, is_tunnel_community,
 };
 use crate::bgp::wire::msg::{AfiSafiMask, Message, MessageFormat, MAX_MESSAGE_SIZE};
 use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, UpdateMessage};
@@ -329,14 +329,14 @@ pub fn build_export_med(path: &Path, ctx: &PeerExportContext) -> Option<u32> {
 /// eBGP peers.
 /// RFC 7947: route servers preserve all extended communities.
 /// RFC 8097: attach the RPKI state extended community toward iBGP peers.
-/// RFC 9012 Section 11: Encapsulation communities only to peers we send
-/// tunnels to, route server clients included.
+/// RFC 9012 Section 11: Encapsulation and Router's MAC communities only to
+/// peers we send tunnels to, route server clients included.
 pub fn build_export_extended_communities(path: &Path, ctx: &PeerExportContext) -> ThinVec<u64> {
     let mut communities: ThinVec<u64> = path
         .extended_communities()
         .iter()
         .filter(|&&extcomm| ctx.rs_client || !ctx.is_ebgp() || is_transitive(extcomm))
-        .filter(|&&extcomm| ctx.tunnel_encap_send || !is_encapsulation(extcomm))
+        .filter(|&&extcomm| ctx.tunnel_encap_send || !is_tunnel_community(extcomm))
         .copied()
         .collect();
     if ctx.send_rpki_community && !ctx.rs_client && !ctx.is_ebgp() {
