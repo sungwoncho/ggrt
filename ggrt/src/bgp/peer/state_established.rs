@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::fsm::{BgpState, FsmEvent};
-use super::{Peer, PeerError, PeerOp, QueuedMessage};
+use super::{Peer, PeerError, PeerOp, QueuedMessage, PENDING_ROUTES_MAX};
 use crate::bgp::log::{debug, error, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::types::PeerDownReason;
@@ -131,8 +131,10 @@ impl Peer {
 
         loop {
             let has_pending_routes = self.pending_route_count() > 0;
-            // Stop reading while the server is behind on our route updates.
+            // While the server is behind on our route updates, keep reading
+            // into `pending_routes` and stop only once it is full.
             let no_route_update_permit = self.no_route_update_permit();
+            let pending_full = self.pending_route_count() >= PENDING_ROUTES_MAX;
             let conn = match self.conn.as_mut() {
                 Some(c) => c,
                 None => {
@@ -160,7 +162,7 @@ impl Peer {
             };
 
             tokio::select! {
-                result = conn.msg_rx.recv(), if !no_route_update_permit => {
+                result = conn.msg_rx.recv(), if !(no_route_update_permit && pending_full) => {
                     match result {
                         Some(Ok(bytes)) => {
                             let format = self.capabilities.receive_format(self.session_type);
@@ -173,7 +175,9 @@ impl Peer {
                                     }
 
                                     // Don't wait for the flush timer under heavy load
-                                    if self.pending_route_count() >= self.route_flush_watermark {
+                                    if self.pending_route_count() >= self.route_flush_watermark
+                                        && !self.no_route_update_permit()
+                                    {
                                         self.flush_pending_routes();
                                     }
                                 }
@@ -344,12 +348,16 @@ impl Peer {
                 }
 
                 // The server processed one of our route updates
-                _ = route_update_permits.acquire(), if no_route_update_permit => {}
+                _ = route_update_permits.acquire(), if no_route_update_permit => {
+                    if has_pending_routes {
+                        self.flush_pending_routes();
+                    }
+                }
 
                 _ = timer_interval.tick() => {
                     // Messages left unread while the server is behind count
                     // as received for the hold timer.
-                    if no_route_update_permit && self.conn.as_ref().is_some_and(|c| !c.msg_rx.is_empty()) {
+                    if no_route_update_permit && pending_full && self.conn.as_ref().is_some_and(|c| !c.msg_rx.is_empty()) {
                         self.fsm.timers.reset_hold_timer();
                     }
                     // Hold timer check

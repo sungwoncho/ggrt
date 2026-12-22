@@ -482,10 +482,12 @@ impl Peer {
                 // flushes periodically so multiple UPDATEs coalesce into
                 // a single ServerOp::PeerUpdate preserving temporal order.
                 if let Some((announced, withdrawn)) = delta {
-                    self.pending_routes
-                        .extend(withdrawn.into_iter().map(PendingRoute::Withdraw));
-                    self.pending_routes
-                        .extend(announced.into_iter().map(PendingRoute::Announce));
+                    for withdrawal in withdrawn {
+                        self.pending_routes.push(PendingRoute::Withdraw(withdrawal));
+                    }
+                    for route in announced {
+                        self.pending_routes.push(PendingRoute::Announce(route));
+                    }
                 }
                 Ok(())
             }

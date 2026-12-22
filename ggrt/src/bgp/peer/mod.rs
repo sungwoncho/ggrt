@@ -31,9 +31,11 @@ use crate::bgp::wire::utils::ParserError;
 use crate::conf::bgp::{Hops, LlgrConfig, PeerConfig};
 use crate::krib::KribClient;
 use crate::net::{TTL_MAX, TTL_ONE_HOP};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{Error, ErrorKind};
+use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -321,6 +323,10 @@ pub struct LocalConfig {
 /// stops reading.
 const ROUTE_UPDATE_PERMITS: usize = 4;
 
+/// Routes held in `pending_routes` while the server is behind, before we
+/// stop reading.
+const PENDING_ROUTES_MAX: usize = 4_000_000;
+
 /// Routes at which `pending_routes` is flushed without waiting for the flush
 /// timer.
 const ROUTE_FLUSH_WATERMARK: usize = 1000;
@@ -361,6 +367,39 @@ impl PendingRoute {
             }
         }
         (announced, withdrawn)
+    }
+}
+
+/// Route updates waiting for the server, the latest one per route.
+#[derive(Debug, Default)]
+pub(crate) struct PendingRoutes {
+    routes: Vec<PendingRoute>,
+    index: HashMap<RouteKey, usize>,
+}
+
+impl PendingRoutes {
+    /// Add `route`, replacing an earlier update for the same route.
+    fn push(&mut self, route: PendingRoute) {
+        match self.index.entry(route.route_key()) {
+            Entry::Occupied(slot) => self.routes[*slot.get()] = route,
+            Entry::Vacant(slot) => {
+                slot.insert(self.routes.len());
+                self.routes.push(route);
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.routes.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.routes.is_empty()
+    }
+
+    fn take(&mut self) -> Vec<PendingRoute> {
+        self.index.clear();
+        mem::take(&mut self.routes)
     }
 }
 
@@ -696,7 +735,7 @@ pub struct Peer {
     /// Graceful Restart runtime state (RFC 4724)
     gr_state: Option<GracefulRestartState>,
     /// Accumulated route events awaiting flush to server, in temporal order.
-    pending_routes: Vec<PendingRoute>,
+    pending_routes: PendingRoutes,
     /// Flush `pending_routes` once it holds this many.
     route_flush_watermark: usize,
     /// Each `PeerUpdate` takes one until the server drops it. The peer stops
@@ -753,7 +792,7 @@ impl Peer {
             received_open: None,
             capabilities: PeerCapabilities::default(),
             gr_state: None,
-            pending_routes: Vec::new(),
+            pending_routes: PendingRoutes::default(),
             route_flush_watermark: ROUTE_FLUSH_WATERMARK,
             route_update_permits: Arc::new(Semaphore::new(ROUTE_UPDATE_PERMITS)),
             eor_received: HashSet::new(),
@@ -795,7 +834,7 @@ impl Peer {
     fn flush_pending_routes(&mut self) {
         let _ = self.server_tx.send(ServerOp::PeerUpdate {
             peer_ip: self.addr,
-            routes: std::mem::take(&mut self.pending_routes),
+            routes: self.pending_routes.take(),
             permit: self.route_update_permits.clone().try_acquire_owned().ok(),
         });
     }
@@ -1315,7 +1354,7 @@ pub mod test_helpers {
             received_open: None,
             capabilities: PeerCapabilities::default(),
             gr_state: None,
-            pending_routes: Vec::new(),
+            pending_routes: PendingRoutes::default(),
             route_flush_watermark: ROUTE_FLUSH_WATERMARK,
             route_update_permits: Arc::new(Semaphore::new(ROUTE_UPDATE_PERMITS)),
             eor_received: HashSet::new(),
