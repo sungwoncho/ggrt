@@ -920,6 +920,7 @@ impl UpdateMessage {
         if !nlri_list.is_empty() || has_mp_reach_nlri {
             treat_as_withdraw |=
                 !validate_well_known_mandatory_attributes(&path_attributes, !nlri_list.is_empty());
+            treat_as_withdraw |= !validate_no_as_sets(&path_attributes, format.use_4byte_asn);
         }
         if !nlri_list.is_empty() || has_unicast_mp_reach(&path_attributes) {
             treat_as_withdraw |= !validate_tunnel_encap(&path_attributes);
@@ -1144,6 +1145,29 @@ fn has_unicast_mp_reach(path_attributes: &[PathAttribute]) -> bool {
     })
 }
 
+/// RFC 9774 Section 3: false when the AS_PATH holds an AS_SET or
+/// AS_CONFED_SET segment, or the AS4_PATH holds an AS_SET. A NEW speaker's
+/// AS4_PATH is skipped: it is discarded anyway (RFC 6793 Section 4.1).
+fn validate_no_as_sets(path_attributes: &[PathAttribute], use_4byte_asn: bool) -> bool {
+    let has_set = path_attributes.iter().any(|attr| {
+        let segments = match &attr.value {
+            PathAttrValue::AsPath(as_path) => &as_path.segments,
+            PathAttrValue::As4Path(as4_path) if !use_4byte_asn => &as4_path.segments,
+            _ => return false,
+        };
+        segments.iter().any(|segment| {
+            matches!(
+                segment.segment_type,
+                AsPathSegmentType::AsSet | AsPathSegmentType::AsConfedSet
+            )
+        })
+    });
+    if has_set {
+        warn!("AS_PATH or AS4_PATH with AS_SET or AS_CONFED_SET, treat-as-withdraw per RFC 9774 Section 3");
+    }
+    !has_set
+}
+
 /// RFC 9012 Section 13: false when the Tunnel Encapsulation attribute has no
 /// valid tunnel.
 fn validate_tunnel_encap(path_attributes: &[PathAttribute]) -> bool {
@@ -1253,7 +1277,7 @@ mod tests {
         PathAttrFlag::TRANSITIVE,
         AttrType::AsPath as u8,
         0x0a, // 1 + 1 + 2*4 = 10 bytes (4-byte ASN)
-        AsPathSegmentType::AsSet as u8,
+        AsPathSegmentType::AsSequence as u8,
         0x02,
         0x00,
         0x00,
@@ -1377,7 +1401,7 @@ mod tests {
                         AsPath {
                             segments: vec![
                                 AsPathSegment {
-                                    segment_type: AsPathSegmentType::AsSet,
+                                    segment_type: AsPathSegmentType::AsSequence,
                                     asn_list: vec![16, 274],
                                 }
                             ]
@@ -1427,7 +1451,7 @@ mod tests {
                         AsPath {
                             segments: vec![
                                 AsPathSegment {
-                                    segment_type: AsPathSegmentType::AsSet,
+                                    segment_type: AsPathSegmentType::AsSequence,
                                     asn_list: vec![16, 274],
                                 }
                             ]
@@ -1491,7 +1515,7 @@ mod tests {
         PathAttrFlag::TRANSITIVE, // Attribute flags
         AttrType::AsPath as u8,   // Attribute type
         0x0a,                     // Attribute length (10 bytes, 4-byte ASN)
-        AsPathSegmentType::AsSet as u8,
+        AsPathSegmentType::AsSequence as u8,
         0x02, // Number of ASes
         0x00,
         0x00,
@@ -2302,6 +2326,85 @@ mod tests {
                 "Failed for {}: path_attributes should be cleared",
                 name
             );
+        }
+    }
+
+    #[test]
+    fn test_as_set_treat_as_withdraw() {
+        // RFC 9774 Section 3: an AS_SET or AS_CONFED_SET in the AS_PATH, or
+        // an AS_SET in an OLD speaker's AS4_PATH, withdraws the NLRI.
+        let format_2byte = MessageFormat {
+            use_4byte_asn: false,
+            ..DEFAULT_FORMAT
+        };
+        let as_path_4byte = |segment_type: u8| -> Vec<u8> {
+            vec![
+                PathAttrFlag::TRANSITIVE,
+                AttrType::AsPath as u8,
+                0x06,
+                segment_type,
+                0x01,
+                0x00,
+                0x00,
+                0xfd,
+                0xe9, // AS 65001
+            ]
+        };
+        let as_path_2byte_trans: &[u8] = &[
+            PathAttrFlag::TRANSITIVE,
+            AttrType::AsPath as u8,
+            0x04,
+            AsPathSegmentType::AsSequence as u8,
+            0x01,
+            0x5b,
+            0xa0, // AS_TRANS
+        ];
+        let as4_path_set: &[u8] = &[
+            PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE,
+            AttrType::As4Path as u8,
+            0x06,
+            AsPathSegmentType::AsSet as u8,
+            0x01,
+            0xfa,
+            0x56,
+            0xea,
+            0x01, // AS 4200000001
+        ];
+        let sequence = as_path_4byte(AsPathSegmentType::AsSequence as u8);
+        let set = as_path_4byte(AsPathSegmentType::AsSet as u8);
+        let confed_set = as_path_4byte(AsPathSegmentType::AsConfedSet as u8);
+
+        let test_cases: Vec<(&str, MessageFormat, Vec<&[u8]>, bool)> = vec![
+            ("AS_SEQUENCE only", DEFAULT_FORMAT, vec![&sequence], false),
+            ("AS_SET in AS_PATH", DEFAULT_FORMAT, vec![&set], true),
+            (
+                "AS_CONFED_SET in AS_PATH",
+                DEFAULT_FORMAT,
+                vec![&confed_set],
+                true,
+            ),
+            (
+                "AS_SET in AS4_PATH from an OLD speaker",
+                format_2byte,
+                vec![as_path_2byte_trans, as4_path_set],
+                true,
+            ),
+            (
+                "AS_SET in AS4_PATH from a NEW speaker",
+                DEFAULT_FORMAT,
+                vec![&sequence, as4_path_set],
+                false,
+            ),
+        ];
+
+        for (name, format, as_attrs, withdrawn) in test_cases {
+            let mut attrs: Vec<&[u8]> = vec![PATH_ATTR_ORIGIN_IGP];
+            attrs.extend(as_attrs);
+            attrs.push(PATH_ATTR_NEXT_HOP);
+            let input = build_update_body(&attrs, NLRI_SINGLE);
+            let msg = UpdateMessage::from_bytes(input, format, &[]).unwrap();
+            assert_eq!(msg.nlri_list.is_empty(), withdrawn, "{name}");
+            assert_eq!(msg.withdrawn_routes.len(), withdrawn as usize, "{name}");
         }
     }
 
