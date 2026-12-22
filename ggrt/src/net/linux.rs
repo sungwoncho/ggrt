@@ -96,6 +96,55 @@ pub fn apply_gtsm(fd: RawFd, addr: IpAddr, min_ttl: u8) -> io::Result<()> {
     Ok(())
 }
 
+// SO_ATTACH_FILTER (asm-generic/socket.h), not exported by libc for Linux.
+const SO_ATTACH_FILTER: libc::c_int = 26;
+
+// Classic BPF program for apply_gtsm_filter. Socket filters on TCP see the TCP
+// header at offset 0 and the IP header at SKF_NET_OFF.
+fn gtsm_filter_program(min_ttl: u8) -> [libc::sock_filter; 11] {
+    let net = |offset: u32| (libc::SKF_NET_OFF as u32).wrapping_add(offset);
+    let ld_byte = (libc::BPF_LD | libc::BPF_B | libc::BPF_ABS) as u16;
+    let stmt = |code: u16, k: u32| libc::sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+    let jump = |code: u32, k: u32, jt: u8, jf: u8| libc::sock_filter {
+        code: (libc::BPF_JMP | code | libc::BPF_K) as u16,
+        jt,
+        jf,
+        k,
+    };
+    [
+        // 0: TCP flags. SYN segments go to accept.
+        stmt(ld_byte, 13),
+        jump(libc::BPF_JSET, 0x02, 7, 0),
+        // 2: IP version picks where the TTL (hop limit) is.
+        stmt(ld_byte, net(0)),
+        stmt((libc::BPF_ALU | libc::BPF_RSH | libc::BPF_K) as u16, 4),
+        jump(libc::BPF_JEQ, 4, 0, 2),
+        stmt(ld_byte, net(8)),
+        jump(libc::BPF_JA, 1, 0, 0),
+        stmt(ld_byte, net(7)),
+        // 8: compare with the minimum.
+        jump(libc::BPF_JGE, u32::from(min_ttl), 0, 1),
+        stmt((libc::BPF_RET | libc::BPF_K) as u16, u32::MAX),
+        stmt((libc::BPF_RET | libc::BPF_K) as u16, 0),
+    ]
+}
+
+/// Socket filter that drops every segment but SYNs (so the SYN-ACK of a
+/// connect) with a TTL (hop limit) below `min_ttl`, RFC 5082 Section 3.
+pub fn apply_gtsm_filter(fd: RawFd, min_ttl: u8) -> io::Result<()> {
+    let mut program = gtsm_filter_program(min_ttl);
+    let fprog = libc::sock_fprog {
+        len: program.len() as libc::c_ushort,
+        filter: program.as_mut_ptr(),
+    };
+    setsockopt(fd, libc::SOL_SOCKET, SO_ATTACH_FILTER, fprog)
+}
+
 /// Set TCP MD5 signature key on a socket for the given peer address (RFC 2385).
 /// An IPv6 socket takes keys for IPv4 peers in v4-mapped form.
 pub fn apply_tcp_md5(fd: RawFd, peer_addr: IpAddr, key: &[u8]) -> io::Result<()> {
@@ -120,7 +169,10 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::os::unix::io::AsRawFd;
     use std::ptr::addr_of;
-    use tokio::net::TcpSocket;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpSocket};
+    use tokio::time::timeout;
 
     #[test]
     fn test_tcp_md5sig() {
@@ -199,5 +251,59 @@ mod tests {
             getsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_MINHOPCOUNT),
             254,
         );
+    }
+
+    // The SYN-ACK passes whatever its TTL; data below the minimum doesn't.
+    #[tokio::test]
+    async fn test_apply_gtsm_filter() {
+        let v4_ttl = (libc::IPPROTO_IP, libc::IP_TTL);
+        let v6_ttl = (libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS);
+        let cases = [
+            ("127.0.0.1:0", v4_ttl, 64, 255, false),
+            ("127.0.0.1:0", v4_ttl, 254, 255, false),
+            ("127.0.0.1:0", v4_ttl, 254, 254, true),
+            ("127.0.0.1:0", v4_ttl, 255, 255, true),
+            ("[::1]:0", v6_ttl, 64, 255, false),
+            ("[::1]:0", v6_ttl, 255, 255, true),
+        ];
+        for (listen, (level, opt), peer_ttl, min_ttl, delivered) in cases {
+            let listener = TcpListener::bind(listen).await.unwrap();
+            setsockopt(
+                listener.as_raw_fd(),
+                level,
+                opt,
+                libc::c_int::from(peer_ttl),
+            )
+            .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let socket = if addr.is_ipv4() {
+                TcpSocket::new_v4().unwrap()
+            } else {
+                TcpSocket::new_v6().unwrap()
+            };
+            match apply_gtsm_filter(socket.as_raw_fd(), min_ttl) {
+                Ok(()) => {}
+                // Some kernels let only CAP_NET_ADMIN attach socket filters.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    eprintln!("skipping test_apply_gtsm_filter: {e}");
+                    return;
+                }
+                Err(e) => panic!("{e}"),
+            }
+            let mut client = socket.connect(addr).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            peer.write_all(b"open").await.unwrap();
+
+            let mut buf = [0u8; 4];
+            let read = timeout(Duration::from_millis(500), client.read_exact(&mut buf)).await;
+            assert_eq!(
+                read.is_ok(),
+                delivered,
+                "{} peer ttl {} min {}",
+                listen,
+                peer_ttl,
+                min_ttl
+            );
+        }
     }
 }
