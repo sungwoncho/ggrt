@@ -24,6 +24,7 @@ use russh::server::{Auth, Msg, Session};
 use russh::{Channel, ChannelId, ChannelStream};
 use std::collections::HashMap;
 use std::future::pending;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -267,10 +268,18 @@ impl FakeTcpCache {
     }
 }
 
+/// A new Ed25519 public key as `<type> <base64>`, for known_hosts lines.
+pub fn random_host_key() -> String {
+    let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    key.public_key().to_openssh().unwrap()
+}
+
 /// FakeSshCache: speaks RTR over SSH using the rpki-rtr subsystem.
 pub struct FakeSshCache {
     addr: String,
     client_key_path: String,
+    host_key: String,
+    connections: Arc<AtomicUsize>,
     pub cache: FakeCache<ChannelStream<Msg>>,
     channel_rx: tokio::sync::mpsc::Receiver<Channel<Msg>>,
 }
@@ -288,6 +297,7 @@ impl FakeSshCache {
         let addr = listener.local_addr().unwrap().to_string();
 
         let server_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let host_key = server_key.public_key().to_openssh().unwrap();
         let client_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
 
         let client_key_path = format!("/tmp/bgpgg_test_ssh_key_{}", std::process::id());
@@ -301,6 +311,8 @@ impl FakeSshCache {
         let config = Arc::new(config);
 
         let (channel_tx, channel_rx) = tokio::sync::mpsc::channel(1);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
 
         tokio::spawn(async move {
             let mut held = Vec::new();
@@ -309,6 +321,7 @@ impl FakeSshCache {
                     Ok(conn) => conn,
                     Err(_) => break,
                 };
+                accepted.fetch_add(1, Ordering::SeqCst);
                 if held.len() < stalled {
                     held.push(socket);
                     continue;
@@ -328,6 +341,8 @@ impl FakeSshCache {
         FakeSshCache {
             addr,
             client_key_path,
+            host_key,
+            connections,
             cache: FakeCache::new(),
             channel_rx,
         }
@@ -339,6 +354,27 @@ impl FakeSshCache {
 
     pub fn client_key_path(&self) -> &str {
         &self.client_key_path
+    }
+
+    /// The server's host key as `<type> <base64>`, for known_hosts lines.
+    pub fn host_key(&self) -> &str {
+        &self.host_key
+    }
+
+    /// TCP connections accepted so far.
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    /// True if a client has opened the rpki-rtr channel.
+    pub fn try_accept(&mut self) -> bool {
+        match self.channel_rx.try_recv() {
+            Ok(channel) => {
+                self.cache.set_stream(channel.into_stream());
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     pub async fn accept(&mut self) {

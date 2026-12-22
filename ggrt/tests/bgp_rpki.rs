@@ -29,7 +29,7 @@ use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::future::pending;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use tokio::io::{AsyncRead, AsyncWrite};
-use utils::rtr::{FakeCache, FakeSshCache, FakeTcpCache};
+use utils::rtr::{random_host_key, FakeCache, FakeSshCache, FakeTcpCache};
 
 fn vrp4(a: u8, b: u8, c: u8, d: u8, prefix_length: u8, max_length: u8, origin_as: u32) -> Vrp {
     Vrp {
@@ -1121,6 +1121,89 @@ async fn test_rpki_ssh_stalled_handshake_reconnects() {
     cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
 
     announce_and_verify_rpki(&server2, &server1, "10.0.0.0/24", RpkiValidation::RpkiValid).await;
+}
+
+/// RFC 8210 Section 9.1: the cache's host key is checked against an OpenSSH
+/// known_hosts file the way OpenSSH reads it. A key on a `@revoked` line for
+/// the host is refused even when another line lists it; key rotation,
+/// tabs, extra spaces and wildcard patterns are accepted.
+#[tokio::test]
+async fn test_rpki_ssh_known_hosts() {
+    let other_key = random_host_key();
+    // (name, known_hosts from host, the cache's key and another key, accepted)
+    type KnownHosts = fn(&str, &str, &str) -> String;
+    let cases: &[(&str, KnownHosts, bool)] = &[
+        (
+            "revoked",
+            |host, key, _| format!("@revoked {host} {key}\n{host} {key}\n"),
+            false,
+        ),
+        (
+            "revoked wildcard",
+            |host, key, _| format!("{host} {key}\n@revoked * {key}\n"),
+            false,
+        ),
+        (
+            "changed",
+            |host, _, other| format!("{host} {other}\n"),
+            false,
+        ),
+        (
+            "rotation",
+            |host, key, other| format!("{host} {other}\n{host} {key}\n"),
+            true,
+        ),
+        (
+            "whitespace",
+            |host, key, _| format!(" {host}\t{}\n", key.replacen(' ', "  ", 1)),
+            true,
+        ),
+        (
+            "wildcard",
+            |host, key, _| format!("{} {key}\n", host.replace("127.0.0.1", "127.0.0.*")),
+            true,
+        ),
+    ];
+
+    for (index, (name, known_hosts, accepted)) in cases.iter().enumerate() {
+        let mut cache = FakeSshCache::listen().await;
+        let (ip, port) = cache.addr().split_once(':').unwrap();
+        let host = format!("[{ip}]:{port}");
+        let path = format!("/tmp/ggrt_test_known_hosts_{}_{index}", std::process::id());
+        std::fs::write(&path, known_hosts(&host, cache.host_key(), &other_key)).unwrap();
+
+        let _server = start_test_server(BgpConfig {
+            asn: 65001,
+            listen_addr: "127.0.0.1:0".to_string(),
+            router_id: Ipv4Addr::new(1, 1, 1, 1),
+            rpki_caches: vec![RpkiCacheConfig {
+                addr: cache.addr().to_string(),
+                transport: TransportType::Ssh,
+                ssh_username: Some("test".to_string()),
+                ssh_private_key_file: Some(cache.client_key_path().to_string()),
+                ssh_known_hosts_file: Some(path.clone()),
+                retry_interval: Some(1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await;
+
+        if *accepted {
+            tokio::time::timeout(Duration::from_secs(10), cache.accept())
+                .await
+                .unwrap_or_else(|_| panic!("{name}: host key refused"));
+        } else {
+            // The router reconnects only after the first attempt has failed.
+            poll_until(
+                || async { cache.connections() >= 2 },
+                &format!("{name}: router did not retry"),
+            )
+            .await;
+            assert!(!cache.try_accept(), "{name}: host key accepted");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 /// RFC 8210 Section 8.4: after No Data Available, in reply to a Reset Query
