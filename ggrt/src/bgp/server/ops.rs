@@ -19,7 +19,7 @@ use super::{
 };
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
-use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute, SessionType};
+use crate::bgp::peer::{hops, BgpState, PeerCapabilities, PeerOp, PendingRoute, SessionType};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rpki::vrp::{Vrp, VrpTable};
 use crate::bgp::table::Interned;
@@ -36,8 +36,8 @@ use crate::bgp::wire::msg_open_types::StaleFilter;
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
-use crate::conf::bgp::{AddPathSend, MaxPrefixAction, MaxPrefixSetting, PeerConfig};
-use crate::krib::InterfaceInfo;
+use crate::conf::bgp::{AddPathSend, Hops, MaxPrefixAction, MaxPrefixSetting, PeerConfig};
+use crate::krib::{FibRoute, FibRouteKind, InterfaceInfo};
 use crate::net::IpNetwork;
 use crate::telemetry::{MetricRecord, Unit};
 use std::collections::{HashMap, HashSet};
@@ -908,6 +908,9 @@ impl BgpServer {
         // Treat-as-withdraw routes that fail a check, so they neither stay in
         // adj-rib-in nor count toward max-prefix
         checks.withdraw_invalid(&mut routes);
+        if checks.is_ebgp() && hops(&peer_cfg, SessionType::Ebgp) == Hops::Direct {
+            self.withdraw_off_link_next_hops(peer_ip, &mut routes).await;
+        }
 
         // Store routes in adj-rib-in in arrival order (RFC 4271 3.2:
         // "unprocessed"), scrub eBGP attributes, then apply import policy.
@@ -1028,6 +1031,64 @@ impl BgpServer {
             delta.extend(self.reapply_import_policy(peer_ip, keys));
         }
         delta
+    }
+
+    /// RFC 4271 Section 6.3 (b): treat-as-withdraw a directly connected eBGP
+    /// peer's unicast routes whose NEXT_HOP is neither the peer nor on one of
+    /// our connected subnets. Skipped when the peer itself isn't on one.
+    async fn withdraw_off_link_next_hops(&self, peer_ip: IpAddr, routes: &mut [PendingRoute]) {
+        let to_check: HashSet<IpAddr> = routes
+            .iter()
+            .filter_map(|route| match route {
+                PendingRoute::Announce(route_path) => {
+                    off_peer_next_hop(&route_path.key, &route_path.path.attrs.next_hop, peer_ip)
+                }
+                PendingRoute::Withdraw(_) => None,
+            })
+            .collect();
+        if to_check.is_empty() {
+            return;
+        }
+        let peer_on_link = self
+            .krib
+            .fib_lookup(peer_ip)
+            .await
+            .is_some_and(|route| is_connected(&route) && !is_host_route(&route));
+        if !peer_on_link {
+            return;
+        }
+        let mut off_link = HashSet::new();
+        for next_hop in to_check {
+            let on_link = self
+                .krib
+                .fib_lookup(next_hop)
+                .await
+                .is_some_and(|route| is_connected(&route));
+            if !on_link {
+                warn!(
+                    %peer_ip,
+                    %next_hop,
+                    "NEXT_HOP is not on a connected subnet, treat-as-withdraw per RFC 4271 Section 6.3"
+                );
+                off_link.insert(next_hop);
+            }
+        }
+        if off_link.is_empty() {
+            return;
+        }
+        for route in routes.iter_mut() {
+            let PendingRoute::Announce(route_path) = route else {
+                continue;
+            };
+            let off = off_peer_next_hop(&route_path.key, &route_path.path.attrs.next_hop, peer_ip)
+                .is_some_and(|next_hop| off_link.contains(&next_hop));
+            if off {
+                *route = PendingRoute::Withdraw((
+                    route_path.key.clone(),
+                    route_path.path.remote_path_id,
+                ));
+            }
+        }
     }
 
     /// UPDATE-time checks for the peer's last established session, None if
@@ -1192,6 +1253,39 @@ fn is_next_hop_local(path: &Path, local_addr: Option<IpAddr>) -> bool {
     }
 }
 
+/// The NEXT_HOP of a unicast route, unless it is the peer's address or a
+/// link-local address, which are always on the link to the peer.
+fn off_peer_next_hop(key: &RouteKey, next_hop: &NextHopAddr, peer_ip: IpAddr) -> Option<IpAddr> {
+    if !matches!(key, RouteKey::Prefix(_)) {
+        return None;
+    }
+    let next_hop = match *next_hop {
+        NextHopAddr::Ipv4(addr) => IpAddr::V4(addr),
+        NextHopAddr::Ipv6(addr) if !addr.is_unicast_link_local() => IpAddr::V6(addr),
+        NextHopAddr::Ipv6(_) | NextHopAddr::Ipv6WithLinkLocal(..) => return None,
+    };
+    (next_hop != peer_ip).then_some(next_hop)
+}
+
+/// A route straight out of an interface, with no gateway, e.g. a connected
+/// subnet.
+fn is_connected(route: &FibRoute) -> bool {
+    route.kind == FibRouteKind::Unicast
+        && !route.next_hops.is_empty()
+        && route
+            .next_hops
+            .iter()
+            .all(|next_hop| next_hop.gateway.is_none())
+}
+
+/// A /32 or /128 route.
+fn is_host_route(route: &FibRoute) -> bool {
+    match route.prefix {
+        IpNetwork::V4(net) => net.prefix_length == 32,
+        IpNetwork::V6(net) => net.prefix_length == 128,
+    }
+}
+
 /// RFC 4271 9.1.2: AS_PATH must not contain local ASN.
 fn has_as_path_loop(path: &Path, local_asn: u32) -> bool {
     path.as_path()
@@ -1319,6 +1413,38 @@ mod tests {
         for (list, expected) in cases {
             let expected = expected.map(|addr| addr.parse::<Ipv6Addr>().unwrap());
             assert_eq!(ipv6_next_hop(&addrs(&list)), expected, "{:?}", list);
+        }
+    }
+
+    #[test]
+    fn test_off_peer_next_hop() {
+        let peer_ip: IpAddr = "2001:db8::2".parse().unwrap();
+        let v6 = |addr: &str| addr.parse::<Ipv6Addr>().unwrap();
+        let unicast = RouteKey::Prefix("2001:db8:5::/48".parse().unwrap());
+        // (next hop, expected)
+        let cases = [
+            (NextHopAddr::Ipv6(v6("2001:db8::2")), None),
+            (NextHopAddr::Ipv6(v6("fe80::2")), None),
+            (
+                NextHopAddr::Ipv6WithLinkLocal(v6("2001:db8:9::1"), v6("fe80::2")),
+                None,
+            ),
+            (
+                NextHopAddr::Ipv6(v6("2001:db8:9::1")),
+                Some("2001:db8:9::1"),
+            ),
+            (
+                NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
+                Some("192.0.2.1"),
+            ),
+        ];
+        for (next_hop, expected) in cases {
+            let expected = expected.map(|addr| addr.parse::<IpAddr>().unwrap());
+            assert_eq!(
+                off_peer_next_hop(&unicast, &next_hop, peer_ip),
+                expected,
+                "{next_hop}"
+            );
         }
     }
 }

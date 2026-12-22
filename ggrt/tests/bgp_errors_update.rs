@@ -24,7 +24,8 @@ use ggrt::bgp::wire::msg::MessageType;
 use ggrt::bgp::wire::msg::BGP_MARKER;
 use ggrt::bgp::wire::msg_notification::{BgpError, MessageHeaderError, UpdateMessageError};
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, Origin};
-use ggrt::conf::bgp::{Afi, Safi};
+use ggrt::conf::bgp::{Afi, Hops, Safi};
+use ggrt::krib::{FibNextHop, FibRoute, FibRouteKind, MemoryKernel};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// RFC 7606: missing well-known mandatory attribute -> treat-as-withdraw (session stays up)
@@ -552,6 +553,117 @@ async fn test_next_hop_is_local_addr_rejected() {
         routes.is_empty(),
         "Route should be rejected when NEXT_HOP is local address"
     );
+}
+
+fn fib_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
+    FibRoute {
+        prefix: prefix.parse().unwrap(),
+        metric: 100,
+        ours: false,
+        kind: FibRouteKind::Unicast,
+        next_hops: vec![FibNextHop {
+            gateway: gateway.map(|addr| addr.parse().unwrap()),
+            ifindex: Some(2),
+            weight: 1,
+        }],
+    }
+}
+
+/// RFC 4271 Section 6.3 (b): a directly connected eBGP peer's route whose
+/// NEXT_HOP is neither the peer nor on a connected subnet is treat-as-withdraw.
+#[tokio::test]
+async fn test_next_hop_off_connected_subnets() {
+    // (name, peer on a connected subnet, hops, NEXT_HOP, installed)
+    let test_cases = vec![
+        ("peer address", true, None, "127.0.0.2", true),
+        ("on the peer's subnet", true, None, "127.0.0.9", true),
+        ("on another connected subnet", true, None, "192.0.2.7", true),
+        ("through a gateway", true, None, "198.51.100.1", false),
+        ("no route", true, None, "203.0.113.1", false),
+        (
+            "multihop peer",
+            true,
+            Some(Hops::Multiple),
+            "198.51.100.1",
+            true,
+        ),
+        (
+            "peer not on a connected subnet",
+            false,
+            None,
+            "198.51.100.1",
+            true,
+        ),
+    ];
+
+    for (name, peer_on_link, hops, next_hop, installed) in test_cases {
+        let kernel = MemoryKernel::new();
+        if peer_on_link {
+            kernel.add_other_route(fib_route("127.0.0.0/8", None), false);
+        }
+        kernel.add_other_route(fib_route("192.0.2.0/24", None), false);
+        kernel.add_other_route(fib_route("198.51.100.0/24", Some("192.0.2.1")), false);
+
+        let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+        add_passive_peer(&mut config, "127.0.0.2");
+        config.peers[0].hops = hops;
+        let server = start_test_server_with_krib(config, kernel).await;
+        let mut peer = FakePeer::connect_and_handshake(
+            Some("127.0.0.2"),
+            &server,
+            65002,
+            Ipv4Addr::new(2, 2, 2, 2),
+            None,
+        )
+        .await;
+        poll_peer_established(&server, "127.0.0.2").await;
+        apply_import_accept_all(&server, "127.0.0.2").await;
+
+        // A valid route first: an invalid one replaces it with a withdrawal.
+        fake_announce_prefix(&server, &mut peer, &[24, 10, 11, 12], "10.11.12.0/24").await;
+        let update = build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &peer.as_path(),
+                &attr_next_hop(next_hop.parse().unwrap()),
+            ],
+            &[24, 10, 11, 12],
+            None,
+        );
+        peer.send_raw(&update).await;
+        poll_peer_stats(
+            &server,
+            &peer.addr,
+            ExpectedStats {
+                update_received: Some(2),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let expected: Vec<&str> = if installed { vec![next_hop] } else { vec![] };
+        poll_until(
+            || async {
+                let routes = server
+                    .client
+                    .list_routes(ListRoutesRequest::default())
+                    .await
+                    .unwrap();
+                let next_hops: Vec<String> = routes
+                    .iter()
+                    .flat_map(|route| route.paths.iter().map(|path| path.next_hop.clone()))
+                    .collect();
+                next_hops == expected
+            },
+            &format!("{name}: routes"),
+        )
+        .await;
+        assert!(
+            verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await,
+            "{name}: peer should stay established"
+        );
+    }
 }
 
 /// RFC 7606: malformed AS_PATH (parse errors) -> treat-as-withdraw (session stays up)

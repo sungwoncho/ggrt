@@ -118,6 +118,8 @@ The block header is the peer's name, which ggsh uses to refer to it. Names and a
 
 An eBGP peer that isn't directly connected, such as one peered over loopbacks or a route collector, needs `hops multiple`.
 
+From a directly connected eBGP peer, we ignore a route whose next hop is neither the peer's address nor on one of our connected subnets, and log it (RFC 4271 Section 6.3). We skip this check when the peer's own address isn't on one of our connected subnets, and on FreeBSD and macOS.
+
 To peer with an IPv6 link-local address, add the interface it is on after a `%`, as in `fe80::1%eth0`. We dial out of that interface and accept connections from that address only on it.
 
 | Key | Value | Description |
