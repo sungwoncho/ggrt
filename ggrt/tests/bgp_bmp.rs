@@ -25,6 +25,7 @@ use ggrt::bgp::bmp::utils::PEER_HEADER_SIZE;
 use ggrt::bgp::grpc::proto::{
     remove_route_request, BgpState, ListRoutesRequest, RemoveRouteRequest, SessionConfig,
 };
+use ggrt::bgp::wire::community::GRACEFUL_SHUTDOWN;
 use ggrt::bgp::wire::msg::{AfiSafiMask, MessageFormat, BGP_HEADER_SIZE_BYTES, MAX_MESSAGE_SIZE};
 use ggrt::bgp::wire::msg_update::UpdateMessage;
 use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code};
@@ -618,6 +619,17 @@ async fn read_route_monitoring_update(
     Some((length, update))
 }
 
+/// Read BMP messages up to the next announced route.
+async fn read_announcement(bmp_server: &mut FakeBmpServer) -> UpdateMessage {
+    loop {
+        if let Some((_, update)) = read_route_monitoring_update(bmp_server).await {
+            if !update.nlri_prefixes().is_empty() {
+                return update;
+            }
+        }
+    }
+}
+
 /// RFC 7854 Section 4.6 and RFC 4271 Section 4: the table dump to a new
 /// collector splits routes that share attributes into UPDATEs of at most
 /// 4096 octets.
@@ -722,4 +734,71 @@ async fn test_route_monitoring_large_update_is_split() {
         coalesced > 0,
         "withdrawals were never coalesced, test proves nothing"
     );
+}
+
+/// Live Route Monitoring and the table dump both report a route as the peer
+/// sent it (RFC 7854 Section 5), without the edits made to eBGP routes.
+#[tokio::test]
+async fn test_route_monitoring_attributes_as_received() {
+    let mut live = FakeBmpServer::new().await;
+    let mut server = setup_server_with_passive_peer().await;
+    let mut peer = FakePeer::connect_and_handshake(
+        None,
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![build_capability_4byte_asn(65002)]),
+    )
+    .await;
+    setup_bmp_monitoring(&mut server, &mut live).await;
+    let _peer_up = live.read_peer_up().await;
+
+    // GRACEFUL_SHUTDOWN sets LOCAL_PREF 0 on import, and an RPKI state
+    // community (RFC 8097) is removed.
+    let rpki_invalid: u64 = 0x4300_0000_0000_0002;
+    let optional_transitive = attr_flags::OPTIONAL | attr_flags::TRANSITIVE;
+    let attrs = [
+        attr_origin_igp(),
+        build_attr_bytes(
+            attr_flags::TRANSITIVE,
+            attr_type_code::AS_PATH,
+            6,
+            &[2, 1, 0x00, 0x00, 0xfd, 0xea], // AS_SEQUENCE [65002]
+        ),
+        attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+        build_attr_bytes(
+            optional_transitive,
+            attr_type_code::COMMUNITIES,
+            4,
+            &GRACEFUL_SHUTDOWN.to_be_bytes(),
+        ),
+        build_attr_bytes(
+            optional_transitive,
+            attr_type_code::EXTENDED_COMMUNITIES,
+            8,
+            &rpki_invalid.to_be_bytes(),
+        ),
+    ];
+    let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
+    peer.send_raw(&build_raw_update(&[], &attrs, &[24, 10, 0, 0], None))
+        .await;
+    let live_update = read_announcement(&mut live).await;
+
+    let mut dump = FakeBmpServer::new().await;
+    setup_bmp_monitoring(&mut server, &mut dump).await;
+    let dump_update = read_announcement(&mut dump).await;
+
+    for (source, update) in [("live", live_update), ("dump", dump_update)] {
+        assert_eq!(update.local_pref(), None, "{source}");
+        assert_eq!(
+            update.communities(),
+            Some(vec![GRACEFUL_SHUTDOWN]),
+            "{source}"
+        );
+        assert_eq!(
+            update.extended_communities(),
+            Some(vec![rpki_invalid]),
+            "{source}"
+        );
+    }
 }
