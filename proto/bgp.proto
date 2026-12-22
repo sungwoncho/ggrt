@@ -578,7 +578,7 @@ message ExtendedCommunity {
 
   message Opaque {
     bool is_transitive = 1;
-    bytes value = 2;            // 6 bytes of opaque data (validate length)
+    bytes value = 2;            // 6 bytes of opaque data (validate length), sub-type 0x00
   }
 
   message Unknown {
