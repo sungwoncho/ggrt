@@ -93,8 +93,9 @@ flowchart TD
 ```
 
 1. A path arrives from A. It is stored in A's Adj-RIB-In as received.
-2. It is checked for AS path loops, a next hop that is our own address, a
-   wrong first AS and route reflector loops. A path that fails is treated
+2. It is checked for AS path loops, a next hop that is our own address or
+   a loopback address (unless the session runs over loopback), a wrong
+   first AS and route reflector loops. A path that fails is treated
    as withdrawn.
 3. A's import policy accepts, changes or rejects it.
 4. With `service krib`, we check that its next hop can be reached. If it

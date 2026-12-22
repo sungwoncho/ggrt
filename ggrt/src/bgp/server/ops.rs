@@ -1191,9 +1191,11 @@ impl IngressChecks {
     /// Treat-as-withdraw routes that fail a check.
     fn withdraw_invalid(&self, routes: &mut [PendingRoute]) {
         let is_ebgp = self.is_ebgp();
-        withdraw_invalid_routes(routes, |path| {
+        withdraw_invalid_routes(routes, |afi, path| {
             (is_ebgp && self.enforce_first_as && !check_first_as(path, self.peer_asn, self.peer_ip))
                 || is_next_hop_local(path, self.local_addr)
+                || (afi != Afi::LinkState
+                    && is_next_hop_loopback(&path.attrs.next_hop, self.peer_ip))
                 || has_as_path_loop(path, self.local_asn)
                 || (!is_ebgp && has_route_reflector_loop(path, self.local_bgp_id, self.cluster_id))
         });
@@ -1209,16 +1211,17 @@ impl IngressChecks {
 
 /// Turn announcements whose path fails `is_invalid` into withdrawals. A batch
 /// can hold several UPDATEs, so each attribute set (shared by one UPDATE's
-/// NLRI) is checked once.
-fn withdraw_invalid_routes(routes: &mut [PendingRoute], is_invalid: impl Fn(&Path) -> bool) {
-    let mut verdicts: HashMap<*const PathAttrs, bool> = HashMap::new();
+/// NLRI) is checked once per AFI.
+fn withdraw_invalid_routes(routes: &mut [PendingRoute], is_invalid: impl Fn(Afi, &Path) -> bool) {
+    let mut verdicts: HashMap<(*const PathAttrs, Afi), bool> = HashMap::new();
     for route in routes.iter_mut() {
         let PendingRoute::Announce(route_path) = route else {
             continue;
         };
+        let afi = route_path.key.afi_safi().afi;
         let invalid = *verdicts
-            .entry(Interned::as_ptr(&route_path.path.attrs))
-            .or_insert_with(|| is_invalid(&route_path.path));
+            .entry((Interned::as_ptr(&route_path.path.attrs), afi))
+            .or_insert_with(|| is_invalid(afi, &route_path.path));
         if invalid {
             *route =
                 PendingRoute::Withdraw((route_path.key.clone(), route_path.path.remote_path_id));
@@ -1266,6 +1269,24 @@ fn is_next_hop_local(path: &Path, local_addr: Option<IpAddr>) -> bool {
         (NextHopAddr::Ipv6(nh), IpAddr::V6(local)) => nh == &local,
         _ => false,
     }
+}
+
+/// RFC 4271 Section 6.3: a loopback NEXT_HOP is not a usable host address,
+/// unless the session itself runs over loopback.
+fn is_next_hop_loopback(next_hop: &NextHopAddr, peer_ip: IpAddr) -> bool {
+    if peer_ip.to_canonical().is_loopback() {
+        return false;
+    }
+    let loopback = match *next_hop {
+        NextHopAddr::Ipv4(nh) => nh.is_loopback(),
+        NextHopAddr::Ipv6(nh) | NextHopAddr::Ipv6WithLinkLocal(nh, _) => {
+            IpAddr::V6(nh).to_canonical().is_loopback()
+        }
+    };
+    if loopback {
+        warn!(%peer_ip, %next_hop, "loopback NEXT_HOP, treat-as-withdraw");
+    }
+    loopback
 }
 
 /// RFC 4271 9.1.2: AS_PATH must not contain local ASN.
@@ -1372,6 +1393,40 @@ mod tests {
         for (list, expected) in cases {
             let expected = expected.map(|addr| addr.parse::<Ipv4Addr>().unwrap());
             assert_eq!(ipv4_next_hop(&addrs(&list)), expected, "{:?}", list);
+        }
+    }
+
+    #[test]
+    fn test_is_next_hop_loopback() {
+        let v4 = |addr: &str| NextHopAddr::Ipv4(addr.parse().unwrap());
+        let v6 = |addr: &str| NextHopAddr::Ipv6(addr.parse().unwrap());
+        let ll = |addr: &str| {
+            NextHopAddr::Ipv6WithLinkLocal(addr.parse().unwrap(), "fe80::1".parse().unwrap())
+        };
+        let cases = [
+            ("10.0.0.2", v4("127.0.0.1"), true),
+            ("10.0.0.2", v4("127.255.0.9"), true),
+            ("10.0.0.2", v4("10.0.0.2"), false),
+            ("2001:db8::2", v6("::1"), true),
+            ("2001:db8::2", v6("::ffff:127.0.0.1"), true),
+            ("2001:db8::2", ll("::1"), true),
+            ("2001:db8::2", v6("2001:db8::2"), false),
+            // RFC 8950: IPv6 next hop for IPv4 routes.
+            ("10.0.0.2", v6("::1"), true),
+            // Sessions over loopback keep loopback next hops.
+            ("127.0.0.2", v4("127.0.0.2"), false),
+            ("::1", v6("::1"), false),
+            ("::ffff:127.0.0.2", v4("127.0.0.1"), false),
+        ];
+        for (peer_ip, next_hop, expected) in cases {
+            let peer_ip: IpAddr = peer_ip.parse().unwrap();
+            assert_eq!(
+                is_next_hop_loopback(&next_hop, peer_ip),
+                expected,
+                "peer {} next hop {}",
+                peer_ip,
+                next_hop
+            );
         }
     }
 
