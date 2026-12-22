@@ -20,9 +20,10 @@ pub use utils::*;
 use std::net::Ipv4Addr;
 
 use ggrt::bgp::grpc::proto::{
-    remove_route_request, AfiSafiConfig, BgpState, ListRoutesRequest, LsAttribute, LsLinkAttribute,
-    LsLinkDescriptor, LsNlri, LsNlriType, LsNodeAttribute, LsNodeDescriptor, LsPrefixAttribute,
-    LsPrefixDescriptor, LsProtocolId, LsTlv, RemoveRouteRequest, Route, SessionConfig,
+    remove_route_request, route, AfiSafiConfig, BgpState, ListRoutesRequest, LsAttribute,
+    LsLinkAttribute, LsLinkDescriptor, LsNlri, LsNlriType, LsNodeAttribute, LsNodeDescriptor,
+    LsPrefixAttribute, LsPrefixDescriptor, LsProtocolId, LsTlv, RemoveRouteRequest, RibType, Route,
+    SessionConfig,
 };
 
 fn ls_peer_config() -> PeerConfig {
@@ -547,4 +548,99 @@ async fn test_ls_attribute_non_transitive_accepted() {
         )
         .await;
     }
+}
+
+/// The IGP router IDs of the LS node routes in `server`'s Loc-RIB, or in
+/// its Adj-RIB-In from `peer`.
+async fn ls_router_ids(server: &TestServer, peer: Option<&TestServer>) -> Vec<Vec<u8>> {
+    let routes = server
+        .client
+        .list_routes(ListRoutesRequest {
+            rib_type: peer.map(|_| RibType::AdjIn as i32),
+            peer_addr: peer.map(|peer| peer.addr.to_string()),
+            afi: Some(16388),
+            safi: Some(71),
+        })
+        .await
+        .unwrap();
+    let mut ids: Vec<Vec<u8>> = routes
+        .iter()
+        .filter_map(|route| match &route.key {
+            Some(route::Key::LsNlri(nlri)) => Some(nlri.local_node.as_ref()?.igp_router_id.clone()),
+            _ => None,
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+async fn add_ls_node(server: &TestServer, router_id: &[u8]) {
+    announce_route(
+        server,
+        RouteParams::Ls(Box::new(LsRouteParams {
+            nlri: Some(make_ls_node_nlri(server.asn, router_id)),
+            attribute: Some(make_ls_node_attr("node")),
+            next_hop: Some(server.addr.to_string()),
+        })),
+    )
+    .await;
+}
+
+async fn remove_ls_node(server: &TestServer, router_id: &[u8]) {
+    server
+        .client
+        .remove_route(RemoveRouteRequest {
+            key: Some(remove_route_request::Key::LsNlri(Box::new(
+                make_ls_node_nlri(server.asn, router_id),
+            ))),
+        })
+        .await
+        .unwrap();
+}
+
+/// Routes refused at max-ls-entries go in once there is room: a learned one
+/// when our own route is removed, our own one when the peer withdraws.
+#[tokio::test]
+async fn test_ls_refused_at_limit_installed_when_room_frees() {
+    let mut config1 = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 90);
+    config1.bgp_ls.max_ls_entries = 1;
+    let config2 = bgp_config(65002, "127.0.0.2:0", Ipv4Addr::new(2, 2, 2, 2), 90);
+    let [server1, server2] = chain_servers(
+        [
+            start_test_server(config1).await,
+            start_test_server(config2).await,
+        ],
+        ls_peer_config(),
+    )
+    .await;
+    let (own_a, own_c, learned_b) = (vec![10, 0, 0, 1], vec![10, 0, 0, 3], vec![10, 0, 0, 2]);
+
+    // Our own A fills the table; the peer's B is received but refused.
+    add_ls_node(&server1, &own_a).await;
+    add_ls_node(&server2, &learned_b).await;
+    poll_until(
+        || async { ls_router_ids(&server1, Some(&server2)).await == [&learned_b[..]] },
+        "B not received",
+    )
+    .await;
+    assert_eq!(ls_router_ids(&server1, None).await, [&own_a[..]]);
+
+    // Removing A makes room for B.
+    remove_ls_node(&server1, &own_a).await;
+    poll_until(
+        || async { ls_router_ids(&server1, None).await == [&learned_b[..]] },
+        "B not installed once A was removed",
+    )
+    .await;
+
+    // Our own C is refused while B fills the table, and goes in when the
+    // peer withdraws B.
+    add_ls_node(&server1, &own_c).await;
+    assert_eq!(ls_router_ids(&server1, None).await, [&learned_b[..]]);
+    remove_ls_node(&server2, &learned_b).await;
+    poll_until(
+        || async { ls_router_ids(&server1, None).await == [&own_c[..]] },
+        "C not installed once B was withdrawn",
+    )
+    .await;
 }
