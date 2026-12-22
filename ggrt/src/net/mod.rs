@@ -14,7 +14,11 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+#[cfg(target_os = "linux")]
+use std::sync::Once;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+#[cfg(target_os = "linux")]
+use tracing::warn;
 
 use std::os::unix::io::AsRawFd;
 
@@ -30,6 +34,12 @@ mod utils;
 pub use bsd::apply_gtsm;
 #[cfg(target_os = "linux")]
 pub use linux::apply_gtsm;
+#[cfg(target_os = "linux")]
+use linux::apply_gtsm_filter;
+
+/// Warned that the GTSM filter could not be set.
+#[cfg(target_os = "linux")]
+static GTSM_FILTER_WARNING: Once = Once::new();
 
 #[cfg(target_os = "freebsd")]
 pub use bsd::apply_tcp_md5;
@@ -253,6 +263,17 @@ pub async fn create_and_bind_tcp_socket(
     // Before connect, so the SYN has it too.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     set_outgoing_ttl(socket.as_raw_fd(), ttl)?;
+
+    // The peer may send before we can set IP_MINTTL below. Without the
+    // filter (it needs CAP_NET_ADMIN on some kernels) we still connect.
+    #[cfg(target_os = "linux")]
+    if let Some(min_ttl) = ttl_min {
+        if let Err(e) = apply_gtsm_filter(socket.as_raw_fd(), min_ttl) {
+            GTSM_FILTER_WARNING.call_once(|| {
+                warn!(error = %e, "GTSM filter not set; segments below ttl-min sent right after connect may get through");
+            });
+        }
+    }
 
     // Connect to remote peer
     let stream = socket.connect(remote_addr).await?;

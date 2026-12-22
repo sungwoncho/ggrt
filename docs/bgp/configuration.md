@@ -95,7 +95,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `remote-as` | ASN | Required. Peer ASN. |
 | `port` | u16 | TCP port (default 179). |
 | `md5-key-file` | path | TCP MD5 key file (RFC 2385). Mode 600 recommended. |
-| `ttl-min` | u8 | RFC 5082 GTSM minimum TTL. |
+| `ttl-min` | u8 | RFC 5082 GTSM minimum TTL. On Linux, without root or `CAP_NET_ADMIN`, what the peer sends right after we connect to it may not be checked. |
 | `multihop` | bool | Whether the peer may be several hops away. `false`: it must be on a subnet of one of our interfaces, and we send with TTL 1. `true`: we send with TTL 255. Unset: `false` for eBGP, `true` for iBGP. With `ttl-min`, we always send with TTL 255. |
 | `local-addr` | IP | Source IP of our connections to the peer. Unset, the OS picks it. |
 | `passive` | bool | Do not initiate connections. |
