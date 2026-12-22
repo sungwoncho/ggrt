@@ -1209,9 +1209,14 @@ impl Peer {
                         BgpMessage::Notification(notif) => {
                             self.handle_notification_received(&notif).await;
                         }
-                        _ => {
-                            error!(peer_ip = %self.addr, "unexpected message while waiting for DelayOpen");
-                            self.disconnect(true, PeerDownReason::RemoteNoNotification);
+                        // RFC 4271 Section 8.2.2: Events 26-27 -> Idle. ROUTE-REFRESH
+                        // has no event of its own and is handled like an UPDATE.
+                        BgpMessage::Keepalive(_) => {
+                            self.try_process_event(&FsmEvent::BgpKeepaliveReceived)
+                                .await;
+                        }
+                        BgpMessage::Update(_) | BgpMessage::RouteRefresh(_) => {
+                            self.try_process_event(&FsmEvent::BgpUpdateReceived).await;
                         }
                     }
                 }
