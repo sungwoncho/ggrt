@@ -28,8 +28,10 @@ use crate::bgp::rpki::vrp::Vrp;
 use crate::net::set_tcp_keepalive;
 use crate::net::IpNetwork;
 use russh::client::{self, AuthResult, Handle, Msg};
-use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
-use russh::ChannelStream;
+use russh::keys::known_hosts::known_host_keys_path;
+use russh::keys::{load_secret_key, Algorithm, PrivateKeyWithHashAlg};
+use russh::{ChannelStream, Preferred};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::future::pending;
 use std::net::{IpAddr, SocketAddr};
@@ -246,6 +248,10 @@ impl CacheSession {
 
         let config = client::Config {
             keepalive_interval: Some(Duration::from_secs(30)),
+            preferred: Preferred {
+                key: Cow::Owned(host_key_order(addr, ssh.known_hosts_file.as_deref())),
+                ..Default::default()
+            },
             ..Default::default()
         };
 
@@ -827,6 +833,45 @@ type SshStream = (
     Handle<SshHandler>,
 );
 
+/// Host key algorithms to offer the cache, in order of preference.
+///
+/// The server presents the host key of the first algorithm in this list
+/// that it supports (RFC 4253 Section 7.1), and that is the only key
+/// checked against known_hosts. Like OpenSSH's client, put the key types
+/// known_hosts lists for this host first, so a cache with several host
+/// keys presents the one the operator recorded. The rest keep the default
+/// order.
+fn host_key_order(addr: SocketAddr, known_hosts_file: Option<&str>) -> Vec<Algorithm> {
+    let default = Preferred::DEFAULT.key.to_vec();
+    let Some(path) = known_hosts_file else {
+        return default;
+    };
+    // A file that can't be read or parsed fails the host key check later
+    // with its own error; the order doesn't matter then.
+    let known = match known_host_keys_path(&addr.ip().to_string(), addr.port(), path) {
+        Ok(known) => known,
+        Err(_) => return default,
+    };
+    let known_types: Vec<Algorithm> = known
+        .iter()
+        .map(|(_, key)| key_type(&key.algorithm()))
+        .collect();
+    let (mut order, rest): (Vec<_>, Vec<_>) = default
+        .into_iter()
+        .partition(|alg| known_types.contains(&key_type(alg)));
+    order.extend(rest);
+    order
+}
+
+/// The key type of a host key algorithm: an RSA key signs with any of the
+/// RSA hashes (RFC 8332), so the hash is left out.
+fn key_type(alg: &Algorithm) -> Algorithm {
+    match alg {
+        Algorithm::Rsa { .. } => Algorithm::Rsa { hash: None },
+        other => other.clone(),
+    }
+}
+
 /// SSH client handler for RTR cache connections.
 ///
 /// Handles host key verification. All other callbacks use defaults.
@@ -880,6 +925,40 @@ impl client::Handler for SshHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env::temp_dir;
+    use std::fs;
+
+    /// A known_hosts RSA key moves every RSA signature algorithm to the
+    /// front, in the default order; the rest follow in the default order.
+    #[test]
+    fn test_host_key_order_known_rsa_first() {
+        let rsa_key = [
+            "AAAAB3NzaC1yc2EAAAADAQABAAABAQDW1ricX+E+1ESvo981dS1T3xm4uO5zkvnl",
+            "RozgtdIZnO/FJ2oDgHIt6lu7zXw267rlgSfCWll4pQyYJk8nPClRbjeyJglF7No/",
+            "zuKjCcq7BGJlh5EX5UWzNrP3R3aXs9WcasDjyqc4+xKc3fela6ibuMnagvMDBJ/l",
+            "JQqZruMqtbiNQ5995pW7LZ7L5V6O9WzTlyPyIorA3jS8To0sebHT+gF3YvkGyNIw",
+            "0kHAntzB39OctSzYOWkzK4Yea0wdn8t+l5nXXEftXcLHTQ4R95ybaLDfQ9B4bGaa",
+            "D1rsxMvNtl5XvNWE1lS368joGOnKZXrEkNk4502bzTuIdftGotl5",
+        ]
+        .concat();
+        let path = temp_dir().join(format!("ggrt_host_key_order_{}", std::process::id()));
+        fs::write(&path, format!("[192.0.2.1]:2222 ssh-rsa {rsa_key}\n")).unwrap();
+        let addr: SocketAddr = "192.0.2.1:2222".parse().unwrap();
+        let order = host_key_order(addr, path.to_str());
+        let other_port = host_key_order("192.0.2.1:22".parse().unwrap(), path.to_str());
+        fs::remove_file(&path).unwrap();
+
+        let default = Preferred::DEFAULT.key.to_vec();
+        let (rsa, rest): (Vec<_>, Vec<_>) = default
+            .iter()
+            .cloned()
+            .partition(|alg| matches!(alg, Algorithm::Rsa { .. }));
+        assert_eq!(rsa.len(), 3);
+        assert_eq!(order, [rsa, rest].concat());
+        // No entry for the host and port: the default order.
+        assert_eq!(other_port, default);
+        assert_eq!(host_key_order(addr, None), default);
+    }
 
     #[test]
     fn test_make_ip_network() {

@@ -271,6 +271,7 @@ impl FakeTcpCache {
 pub struct FakeSshCache {
     addr: String,
     client_key_path: String,
+    host_keys: Vec<ssh_key::PublicKey>,
     pub cache: FakeCache<ChannelStream<Msg>>,
     channel_rx: tokio::sync::mpsc::Receiver<Channel<Msg>>,
 }
@@ -284,21 +285,38 @@ impl FakeSshCache {
     /// then held open without a word of SSH, like a server that hangs after
     /// accepting.
     pub async fn listen_stalling(stalled: usize) -> Self {
+        Self::listen_with(stalled, &[Algorithm::Ed25519]).await
+    }
+
+    /// Like `listen`, with a host key of each of `host_keys`.
+    pub async fn listen_with_host_keys(host_keys: &[Algorithm]) -> Self {
+        Self::listen_with(0, host_keys).await
+    }
+
+    async fn listen_with(stalled: usize, host_key_algs: &[Algorithm]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
 
-        let server_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let server_keys: Vec<PrivateKey> = host_key_algs
+            .iter()
+            .map(|alg| PrivateKey::random(&mut OsRng, alg.clone()).unwrap())
+            .collect();
+        let host_keys = server_keys
+            .iter()
+            .map(|key| key.public_key().clone())
+            .collect();
         let client_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
 
         let client_key_path = format!("/tmp/bgpgg_test_ssh_key_{}", std::process::id());
         let key_pem = client_key.to_openssh(ssh_key::LineEnding::LF).unwrap();
         std::fs::write(&client_key_path, key_pem.as_bytes()).unwrap();
 
-        let mut config = russh::server::Config::default();
-        config.keys.push(server_key);
-        config.auth_rejection_time = std::time::Duration::ZERO;
-        config.inactivity_timeout = None;
-        let config = Arc::new(config);
+        let config = Arc::new(russh::server::Config {
+            keys: server_keys,
+            auth_rejection_time: std::time::Duration::ZERO,
+            inactivity_timeout: None,
+            ..Default::default()
+        });
 
         let (channel_tx, channel_rx) = tokio::sync::mpsc::channel(1);
 
@@ -328,6 +346,7 @@ impl FakeSshCache {
         FakeSshCache {
             addr,
             client_key_path,
+            host_keys,
             cache: FakeCache::new(),
             channel_rx,
         }
@@ -339,6 +358,11 @@ impl FakeSshCache {
 
     pub fn client_key_path(&self) -> &str {
         &self.client_key_path
+    }
+
+    /// Public host keys, in the order given to `listen_with_host_keys`.
+    pub fn host_keys(&self) -> &[ssh_key::PublicKey] {
+        &self.host_keys
     }
 
     pub async fn accept(&mut self) {
