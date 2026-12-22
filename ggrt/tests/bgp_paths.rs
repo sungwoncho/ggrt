@@ -242,51 +242,50 @@ async fn test_originating_speaker_as_path() {
     .await;
 }
 
+/// RFC 9774 Section 3: a route whose AS_PATH holds an AS_SET is
+/// treat-as-withdraw. S1 is configured to send one (allowed for local routes);
+/// S2 keeps the plain route, drops the AS_SET one, and withdraws the plain
+/// route once S1 resends it with an AS_SET.
 #[tokio::test]
-async fn test_ebgp_prepend_as_before_as_set() {
-    // RFC 4271 Section 5.1.2: AS_PATH handling with AS_SET
-    //
-    // Topology: S1(AS65001) -> S2(AS65002)
-    //                          eBGP
-    //
-    // S1 injects a route with AS_SET[65003, 65004] as the first segment.
-    // S2 should receive it with AS_SEQUENCE[65001] prepended by S1.
-
+async fn test_as_set_treat_as_withdraw() {
     let [server1, server2] = &mut create_asn_chain([65001, 65002], None).await;
 
-    // S1 adds a route with AS_SET as the first segment
+    let route = |prefix: &str, as_path: Vec<AsPathSegment>| {
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: prefix.to_string(),
+            next_hop: "192.168.1.1".to_string(),
+            as_path,
+            ..Default::default()
+        }))
+    };
+    let with_set = || vec![as_set(vec![65003, 65004]), as_sequence(vec![65005])];
+
     announce_route(
         server1,
-        RouteParams::Ip(Box::new(IpRouteParams {
-            prefix: "10.0.0.0/24".to_string(),
-            next_hop: "192.168.1.1".to_string(),
-            as_path: vec![
-                as_set(vec![65003, 65004]), // AS_SET as first segment
-                as_sequence(vec![65005]),   // AS_SEQUENCE after
-            ],
-            ..Default::default()
-        })),
+        route("10.0.0.0/24", vec![as_sequence(vec![65005])]),
     )
     .await;
-
-    // Verify S2 receives the route with AS_SEQUENCE[65001] prepended
-    // Result: AS_SEQUENCE[65001], AS_SET[65003, 65004], AS_SEQUENCE[65005]
-    // eBGP: NEXT_HOP rewritten to S1's router ID
-    poll_rib(&[(
-        server2,
-        vec![expected_route(
-            "10.0.0.0/24",
-            PathParams {
-                as_path: vec![
-                    as_sequence(vec![65001]),   // Prepended by S1 (eBGP)
-                    as_set(vec![65003, 65004]), // Original AS_SET
-                    as_sequence(vec![65005]),   // Original AS_SEQUENCE
-                ],
-                ..PathParams::from_peer(server1) // eBGP: NEXT_HOP rewritten to S1's local address
-            },
-        )],
-    )])
+    announce_route(server1, route("10.0.1.0/24", with_set())).await;
+    // Sent after 10.0.1.0/24 on the same session: once it is in, the
+    // AS_SET route has been received and dropped.
+    announce_route(
+        server1,
+        route("10.0.2.0/24", vec![as_sequence(vec![65005])]),
+    )
     .await;
+    let plain = |prefix: &str| {
+        expected_route(
+            prefix,
+            PathParams {
+                as_path: vec![as_sequence(vec![65001, 65005])],
+                ..PathParams::from_peer(server1)
+            },
+        )
+    };
+    poll_rib(&[(server2, vec![plain("10.0.0.0/24"), plain("10.0.2.0/24")])]).await;
+
+    announce_route(server1, route("10.0.0.0/24", with_set())).await;
+    poll_rib(&[(server2, vec![plain("10.0.2.0/24")])]).await;
 }
 
 /// RFC 4271 Section 5.1.2: a prepend that makes an AS_SEQUENCE longer than
