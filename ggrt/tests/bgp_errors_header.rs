@@ -53,8 +53,10 @@ async fn test_invalid_marker() {
 #[tokio::test]
 async fn test_bad_message_length() {
     let test_cases = vec![
-        ("too small", [0x00, 0x12]), // 18: less than minimum (19)
-        ("too large", [0x10, 0x01]), // 4097: greater than maximum (4096)
+        ("too small", [0x00, 0x12]),        // 18: less than minimum (19)
+        ("too large", [0x10, 0x01]),        // 4097: greater than maximum (4096)
+        ("open header only", [0x00, 0x13]), // 19: less than OPEN minimum (29)
+        ("open too small", [0x00, 0x1c]),   // 28
     ];
 
     for (name, length) in test_cases {

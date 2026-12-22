@@ -25,6 +25,9 @@ pub const BGP_HEADER_SIZE_BYTES: usize = 19;
 pub const MAX_MESSAGE_SIZE: u16 = 4096;
 /// Header + Withdrawn Routes Length (2) + Total Path Attribute Length (2)
 pub(super) const MIN_UPDATE_SIZE: u16 = BGP_HEADER_SIZE_BYTES as u16 + 4;
+/// Header + Version (1) + My AS (2) + Hold Time (2) + BGP Identifier (4)
+/// + Opt Parm Len (1)
+const MIN_OPEN_SIZE: u16 = BGP_HEADER_SIZE_BYTES as u16 + 10;
 /// Header + Error Code (1) + Error Subcode (1)
 const MIN_NOTIFICATION_SIZE: u16 = BGP_HEADER_SIZE_BYTES as u16 + 2;
 
@@ -301,6 +304,14 @@ fn validate_length(message_length: u16, message_type: u8) -> Result<(), ParserEr
     if message_type == MessageType::Keepalive.as_u8()
         && message_length != BGP_HEADER_SIZE_BYTES as u16
     {
+        return Err(ParserError::BgpError {
+            error: BgpError::MessageHeaderError(MessageHeaderError::BadMessageLength),
+            data: message_length.to_be_bytes().to_vec(),
+        });
+    }
+
+    // RFC 4271 Section 4.2 and 6.1
+    if message_type == MessageType::Open.as_u8() && message_length < MIN_OPEN_SIZE {
         return Err(ParserError::BgpError {
             error: BgpError::MessageHeaderError(MessageHeaderError::BadMessageLength),
             data: message_length.to_be_bytes().to_vec(),
