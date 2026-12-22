@@ -693,7 +693,8 @@ impl CacheSession {
         match report.error_code {
             ErrorCode::NoDataAvailable => {
                 info!(%addr, "cache has no data available, will retry");
-                // RFC 8210 Section 8.4: retry with Reset Queries.
+                // RFC 8210 Section 8.4: try other caches, retry with Reset Queries.
+                let _ = self.manager_tx.send(CacheEvent::NoData(addr));
                 self.reset_session();
                 self.refresh_deadline = Instant::now() + Duration::from_secs(self.retry_interval);
                 self.answer_deadline = None;
