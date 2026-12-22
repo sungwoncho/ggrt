@@ -1793,6 +1793,101 @@ async fn test_graceful_restart_reconnect() {
     .await;
 }
 
+/// RFC 4724 Section 4.2: after a Graceful Restart drop we redial before the
+/// peer's Restart Time ends, even with the default idle hold and damping, so
+/// a passive peer's stale routes survive.
+#[tokio::test]
+async fn test_graceful_restart_redial_within_restart_time() {
+    let gr_restart_time_secs = 10u32;
+    let mut peer = FakePeer::new("127.0.0.1:0", 65002).await;
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.1".to_string(),
+            Some(SessionConfig {
+                port: Some(peer.port() as u32),
+                graceful_restart: Some(GracefulRestartConfig {
+                    enabled: Some(true),
+                    restart_time_secs: Some(gr_restart_time_secs),
+                }),
+                idle_hold_time_secs: Some(30),
+                damp_peer_oscillations: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    peer.accept().await;
+    peer.read_open().await;
+    peer.send_open_with_gr(
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        90,
+        gr_restart_time_secs as u16,
+        false,
+    )
+    .await;
+    peer.send_keepalive().await;
+    peer.read_keepalive().await;
+    poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+    apply_import_accept_all(&server, "127.0.0.1").await;
+
+    peer.send_raw(&build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_2byte(vec![65002]),
+            &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+        ],
+        &[24, 10, 1, 0],
+        None,
+    ))
+    .await;
+    let has_route = || async {
+        server
+            .client
+            .list_routes(ListRoutesRequest::default())
+            .await
+            .ok()
+            .is_some_and(|routes| routes.len() == 1 && route_has_prefix(&routes[0], "10.1.0.0/24"))
+    };
+    poll_until(has_route, "route should be in loc-rib").await;
+
+    // Drop TCP without NOTIFICATION -> GR
+    drop(peer.stream.take());
+    poll_peer_not_established(&server, "127.0.0.1").await;
+
+    tokio::time::timeout(
+        Duration::from_secs(gr_restart_time_secs as u64),
+        peer.accept(),
+    )
+    .await
+    .expect("should redial within the Restart Time");
+    assert!(has_route().await, "stale route should still be held");
+
+    peer.read_open().await;
+    peer.send_open_with_gr(
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        90,
+        gr_restart_time_secs as u16,
+        true,
+    )
+    .await;
+    peer.send_keepalive().await;
+    peer.read_keepalive().await;
+    poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+    assert!(has_route().await, "route should be kept after reconnect");
+}
+
 /// RFC 4724 Section 4: End-of-RIB follows the initial update for each family
 /// of the session, on every session. The second session is a GR restart that
 /// adds IPv6.

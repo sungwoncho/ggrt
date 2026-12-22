@@ -1016,7 +1016,9 @@ impl Peer {
                         )
                     )
             );
-            if apply_damping && !is_collision {
+            // A drop that keeps routes for Graceful Restart is the peer's
+            // restart, not an oscillation.
+            if apply_damping && !is_collision && gr_afi_safis.is_empty() {
                 self.consecutive_down_count += 1;
             }
 
@@ -1038,17 +1040,38 @@ impl Peer {
     }
 
     /// Compute idle hold time with DampPeerOscillations backoff (RFC 4271 8.1.1).
-    /// Returns None if automatic restart is disabled.
+    /// While the Graceful Restart timer runs it is at most half the peer's
+    /// Restart Time, so we redial a passive peer before its stale routes go
+    /// (RFC 4724 Section 4.2). Returns None if automatic restart is disabled.
     fn get_idle_hold_time(&self) -> Option<Duration> {
         let cfg = &self.config;
         let base = Duration::from_secs(cfg.idle_hold_time_secs?);
-        if !cfg.damp_peer_oscillations || self.consecutive_down_count == 0 {
-            Some(base)
+        let hold = if !cfg.damp_peer_oscillations || self.consecutive_down_count == 0 {
+            base
         } else {
             let exp = self.consecutive_down_count.min(6);
             let backoff = base * 2u32.pow(exp);
-            Some(backoff.min(MAX_IDLE_HOLD_TIME))
+            backoff.min(MAX_IDLE_HOLD_TIME)
+        };
+        Some(self.gr_redial_limit().map_or(hold, |limit| hold.min(limit)))
+    }
+
+    /// Half the peer's Restart Time while its Graceful Restart timer runs,
+    /// for a peer we dial.
+    fn gr_redial_limit(&self) -> Option<Duration> {
+        if self.config.passive_mode {
+            return None;
         }
+        let timer_running = self
+            .gr_state
+            .as_ref()
+            .and_then(|state| state.restart_timer.as_ref())
+            .is_some_and(|timer| !timer.is_finished());
+        let restart_time = self.capabilities.graceful_restart.as_ref()?.restart_time;
+        if !timer_running || restart_time == 0 {
+            return None;
+        }
+        Some(Duration::from_secs(u64::from(restart_time)) / 2)
     }
 
     /// Notify server of state change.
