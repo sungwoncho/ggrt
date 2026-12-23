@@ -64,6 +64,7 @@ async fn add_llgr_peer(
                     restart_time_secs: Some(gr_restart_time.into()),
                 }),
                 llgr,
+                afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
                 ..Default::default()
             }),
         )
@@ -513,7 +514,6 @@ async fn test_llgr_peer_recovery() {
 }
 
 /// RFC 9494 Section 4.2: immediate sweep on reconnect when F-bit/cap conditions not met.
-/// Three sub-cases: f_bit_zero, afi_safi_absent, no_llgr_cap.
 #[tokio::test]
 async fn test_llgr_sweep_on_reconnect() {
     struct TestCase {
@@ -555,6 +555,14 @@ async fn test_llgr_sweep_on_reconnect() {
                 build_multiprotocol_capability_ipv4_unicast(),
                 build_gr_capability(1, true),
                 // GR present but no LLGR capability
+            ],
+        },
+        TestCase {
+            name: "afi_safi_not_negotiated",
+            reconnect_caps: vec![
+                build_multiprotocol_capability_ipv6_unicast(),
+                build_gr_capability(1, true),
+                build_llgr_capability(true, 30),
             ],
         },
     ];

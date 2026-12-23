@@ -14,7 +14,6 @@
 
 use crate::bgp::wire::byte_reader::ByteReader;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
-use std::collections::HashSet;
 use std::iter;
 
 pub(crate) const BGP_VERSION: u8 = 4;
@@ -117,14 +116,6 @@ pub struct LlgrCapability {
 pub trait StaleFilter {
     /// Returns true if stale routes for this AFI/SAFI should be cleared on reconnect.
     fn should_clear_stale(&self, afi_safi: AfiSafi) -> bool;
-
-    /// Filter stale AFI/SAFIs to those that should be cleared on reconnect.
-    fn filter_stale(&self, stale: HashSet<AfiSafi>) -> Vec<AfiSafi> {
-        stale
-            .into_iter()
-            .filter(|a| self.should_clear_stale(*a))
-            .collect()
-    }
 }
 
 impl StaleFilter for GracefulRestartCapability {

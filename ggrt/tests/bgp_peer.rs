@@ -2852,9 +2852,10 @@ async fn test_bare_open_ignores_peer_capabilities() {
 }
 
 /// RFC 4724 Section 4.2: a family negotiated but absent from the peer's GR
-/// capability is removed when the session drops; the GR family stays stale.
+/// capability is removed when the session drops. The GR family stays stale,
+/// until the peer returns without negotiating it.
 #[tokio::test]
-async fn test_gr_non_gr_family_removed_on_disconnect() {
+async fn test_gr_removes_families_not_retained() {
     let server = start_test_server(test_config(65001, 1)).await;
     server
         .client
@@ -2862,6 +2863,7 @@ async fn test_gr_non_gr_family_removed_on_disconnect() {
             "127.0.0.2".to_string(),
             Some(SessionConfig {
                 passive_mode: Some(true),
+                idle_hold_time_secs: Some(0),
                 graceful_restart: Some(GracefulRestartConfig {
                     enabled: Some(true),
                     restart_time_secs: Some(60),
@@ -2962,6 +2964,31 @@ async fn test_gr_non_gr_family_removed_on_disconnect() {
         routes.iter().any(|r| route_has_prefix(r, "10.0.0.0/24")),
         "GR family route must be retained as stale"
     );
+
+    // IPv4 is still in the GR capability with F=1, but no longer negotiated
+    poll_peer_not_established(&server, "127.0.0.2").await;
+    let _fake = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            build_multiprotocol_capability_ipv6_unicast(),
+            build_gr_capability(60, true),
+        ]),
+    )
+    .await;
+    poll_until(
+        || async {
+            server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|routes| routes.is_empty())
+        },
+        "Timeout waiting for the stale route of the family not negotiated to be removed",
+    )
+    .await;
 }
 
 /// Routes received just before the session drops must not be installed
