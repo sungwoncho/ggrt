@@ -350,6 +350,33 @@ commit
     );
 }
 
+/// `show diff` shows the removal of a family that has no policies.
+#[tokio::test]
+async fn configure_diff_empty_family() {
+    let seed = SEED_WITH_PEER.replace(
+        "    hops multiple\n",
+        "    hops multiple\n    family ipv4 unicast {\n    }\n    family ipv6 unicast {\n    }\n",
+    );
+    let ggrt = Ggrt::new(&seed).await;
+
+    let out = ggrt.ggsh(
+        "configure
+service bgp
+unset peer edge1 family ipv6 unicast
+show diff
+commit
+",
+    );
+
+    let changes: Vec<&str> = out
+        .lines()
+        .filter(|line| line.starts_with("- ") || line.starts_with("+ "))
+        .collect();
+    assert_eq!(changes, vec!["- peer edge1 family ipv6 unicast"], "{}", out);
+    let text = fs::read_to_string(ggrt.config_path()).unwrap();
+    assert!(!text.contains("family ipv6"), "{}", text);
+}
+
 #[tokio::test]
 async fn configure_exit_discards() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;
