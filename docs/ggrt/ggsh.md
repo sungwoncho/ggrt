@@ -107,6 +107,8 @@ ggsh(config-bgp)> commit
 ggsh>
 ```
 
+Put a value with spaces in double quotes, as in `ggrt.conf`: `sys-descr "ggrt edge router"`.
+
 ### Settings
 
 ```
