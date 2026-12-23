@@ -500,6 +500,13 @@ impl AcceptedPath {
             _ => Ordering::Equal,
         }
     }
+
+    /// best_path_cmp, then the lowest received path ID: a peer's paths can tie
+    /// on everything else (RFC 7911).
+    fn rank_cmp(&self, other: &Self) -> Ordering {
+        self.best_path_cmp(other)
+            .then_with(|| other.path.remote_path_id.cmp(&self.path.remote_path_id))
+    }
 }
 
 /// Order paths best first per RFC 4271 Section 9.1.2.2. MED only compares
@@ -519,7 +526,7 @@ pub fn rank_paths(paths: &mut Vec<AcceptedPath>) {
     }
     // Worst first, so each group's best path is at the end.
     for group in &mut groups {
-        group.0.sort_by(|worse, better| worse.best_path_cmp(better));
+        group.0.sort_by(|worse, better| worse.rank_cmp(better));
     }
     let mut heap = BinaryHeap::from(groups);
     while let Some(mut group) = heap.pop() {
@@ -538,7 +545,7 @@ struct Group(Vec<AcceptedPath>);
 impl Ord for Group {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self.0.last(), other.0.last()) {
-            (Some(mine), Some(theirs)) => mine.best_path_cmp(theirs),
+            (Some(mine), Some(theirs)) => mine.rank_cmp(theirs),
             _ => Ordering::Equal,
         }
     }
@@ -709,6 +716,50 @@ mod tests {
             });
             assert_eq!(first.best_path_cmp(&second), expected, "{}", name);
             assert_eq!(second.best_path_cmp(&first), expected.reverse(), "{}", name);
+        }
+    }
+
+    #[test]
+    fn test_rank_paths_tied_from_one_peer() {
+        // (name, neighbor AS of path IDs 1, 2 and 3)
+        let tests = [
+            ("same neighbor AS", [100, 100, 100]),
+            ("different neighbor ASes", [100, 200, 300]),
+            ("mixed neighbor ASes", [100, 200, 100]),
+        ];
+        let arrival_orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+
+        for (name, neighbor_ases) in tests {
+            for order in arrival_orders {
+                let mut paths: Vec<AcceptedPath> = order
+                    .into_iter()
+                    .map(|idx: usize| {
+                        let mut path = make_base_path()
+                            .with_remote_path_id(Some(PathId::from(idx as u32 + 1)));
+                        path.update_attrs(|attrs| {
+                            attrs.as_path[0].asn_list = vec![neighbor_ases[idx]];
+                        });
+                        accepted(path, 0)
+                    })
+                    .collect();
+                for round in 0..2 {
+                    rank_paths(&mut paths);
+                    let ranked: Vec<Option<PathId>> =
+                        paths.iter().map(|path| path.path.remote_path_id).collect();
+                    assert_eq!(
+                        ranked,
+                        [1, 2, 3].map(|id| Some(PathId::from(id))),
+                        "test case: {name}, arrival order {order:?}, round {round}"
+                    );
+                }
+            }
         }
     }
 

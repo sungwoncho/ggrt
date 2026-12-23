@@ -950,6 +950,62 @@ async fn test_addpath_graceful_restart_identical_readvertise() {
     .await;
 }
 
+/// Two equally good paths from one peer keep their order while a third, worse
+/// path for the prefix changes. The lowest path ID is best.
+#[tokio::test]
+async fn test_addpath_tied_paths_keep_order() {
+    let (server, mut fake) =
+        setup_fakepeer_addpath(Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(2, 2, 2, 2), None).await;
+
+    let announce = |path_id: u8, local_pref: u32| {
+        build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_empty(),
+                &attr_next_hop(Ipv4Addr::new(192, 168, path_id, 1)),
+                &attr_local_pref(local_pref),
+            ],
+            &addpath_nlri(u32::from(path_id), &[24, 10, 0, 0]),
+            None,
+        )
+    };
+    // (next hop, LOCAL_PREF) of each path, best first
+    let ranked_paths = || async {
+        let routes = server
+            .client
+            .list_routes(ListRoutesRequest::default())
+            .await
+            .unwrap();
+        routes
+            .into_iter()
+            .flat_map(|route| route.paths)
+            .map(|path| (path.next_hop, path.local_pref))
+            .collect::<Vec<_>>()
+    };
+    fake.send_raw(&announce(2, 100)).await;
+    fake.send_raw(&announce(1, 100)).await;
+
+    for local_pref in 50..54 {
+        fake.send_raw(&announce(3, local_pref)).await;
+        let worst = ("192.168.3.1".to_string(), Some(local_pref));
+        poll_until(
+            || async { ranked_paths().await.contains(&worst) },
+            "third path should be updated",
+        )
+        .await;
+
+        assert_eq!(
+            ranked_paths().await,
+            [
+                ("192.168.1.1".to_string(), Some(100)),
+                ("192.168.2.1".to_string(), Some(100)),
+                worst,
+            ],
+        );
+    }
+}
+
 /// iBGP ADD-PATH: S3->S4 is iBGP (same ASN). Verifies iBGP export rules apply:
 /// - next_hop preserved (S1/S2 addresses, not rewritten to S3)
 /// - AS_PATH not prepended on iBGP hop (just [65001] / [65002], no 65003)

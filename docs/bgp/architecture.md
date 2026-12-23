@@ -133,7 +133,8 @@ map in the table.
 
 Paths are ranked by the usual BGP rules (RFC 4271 Section 9.1.2.2). MED is
 only compared between paths from the same neighbor AS, so paths are ranked
-within each neighbor AS first, then merged.
+within each neighbor AS first, then merged. If a peer sends several equally
+good paths with ADD-PATH, the one with the lowest path ID wins.
 
 One of the rules prefers the path whose next hop is closest, by IGP metric.
 krib tells BGP that metric. Without `service krib` we don't know it, so the
