@@ -39,10 +39,12 @@ mod capture;
 mod emf;
 mod json;
 pub mod prometheus;
+mod stdout;
 
 pub use capture::CaptureSink;
 pub use emf::EmfSink;
 pub use json::JsonSink;
+pub use stdout::NonBlockingStdout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unit {
