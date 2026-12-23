@@ -22,6 +22,7 @@ pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
 pub(crate) mod propagate;
+pub(crate) mod read;
 
 use crate::bgp::bmp::destination::{BmpDestination, BmpTcpClient};
 use crate::bgp::bmp::task::BmpTask;
@@ -61,6 +62,7 @@ use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
+use read::{ReadOp, ReadPacer};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::Hash;
@@ -566,6 +568,9 @@ pub struct BgpServer {
     pub(crate) local_port: u16,
     mgmt_tx: mpsc::Sender<MgmtOp>,
     mgmt_rx: mpsc::Receiver<MgmtOp>,
+    read_tx: mpsc::Sender<ReadOp>,
+    read_rx: mpsc::Receiver<ReadOp>,
+    read_pacer: ReadPacer,
     pub(crate) op_tx: mpsc::UnboundedSender<ServerOp>,
     op_rx: mpsc::UnboundedReceiver<ServerOp>,
     pub(crate) bmp_tasks: HashMap<SocketAddr, BmpTaskInfo>,
@@ -635,6 +640,7 @@ impl BgpServer {
         let local_addr = sock_addr.ip();
 
         let (mgmt_tx, mgmt_rx) = mpsc::channel(100);
+        let (read_tx, read_rx) = mpsc::channel(100);
         let (op_tx, op_rx) = mpsc::unbounded_channel();
 
         let telemetry = Telemetry::new(config.router_id.to_string());
@@ -653,6 +659,9 @@ impl BgpServer {
             local_port: sock_addr.port(),
             mgmt_tx,
             mgmt_rx,
+            read_tx,
+            read_rx,
+            read_pacer: ReadPacer::default(),
             op_tx,
             op_rx,
             bmp_tasks: HashMap::new(),
@@ -668,7 +677,7 @@ impl BgpServer {
 
     /// A handle for managing this server once it runs.
     pub fn handle(&self) -> Server {
-        Server::new(self.mgmt_tx.clone())
+        Server::new(self.mgmt_tx.clone(), self.read_tx.clone())
     }
 
     /// Uses this krib. Without one, the server starts its own, which
@@ -837,6 +846,13 @@ impl BgpServer {
                 // Handle server operations from peers
                 Some(op) = self.op_rx.recv() => {
                     self.handle_server_op(op).await;
+                }
+
+                // Handle route listings, a step at a time
+                Some(op) = self.read_rx.recv(),
+                    if self.op_rx.is_empty() || self.read_pacer.is_due() =>
+                {
+                    self.handle_read_op(op);
                 }
 
                 _ = metrics_interval.tick() => {

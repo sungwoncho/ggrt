@@ -45,6 +45,13 @@ impl<'a> AdjRibIn<'a> {
         })
     }
 
+    /// Keys of one family, or all.
+    pub fn keys(&self, afi_safi: Option<AfiSafi>) -> Vec<RouteKey> {
+        self.keys
+            .map(|keys| keys.keys(afi_safi).cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// The peer's routes of one family, or all.
     pub fn get_routes(&self, afi_safi: Option<AfiSafi>) -> Vec<Route> {
         let Some(keys) = self.keys else {
