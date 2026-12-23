@@ -16,8 +16,9 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
-    remove_route_request, route, AddPathSendMode, AfiSafiConfig, BgpState, ListRoutesRequest,
-    Origin, RemoveRouteRequest, ResetType, RibType, Route, SessionConfig,
+    remove_route_request, route, ActionsConfig, AddPathSendMode, AfiSafiConfig, BgpState,
+    ListRoutesRequest, Origin, RemoveRouteRequest, ResetType, RibType, Route, SessionConfig,
+    StatementConfig,
 };
 use ggrt::bgp::wire::msg::Message;
 use std::net::Ipv4Addr;
@@ -310,22 +311,26 @@ async fn setup_fakepeer_addpath(
     (server, fake)
 }
 
-/// Drop TCP to trigger GR, then reconnect with R=1 and re-establish.
-async fn gr_reconnect(fake: &mut FakePeer, gr_restart_time: u16) {
+/// Drop TCP to trigger GR, then reconnect with R=1, with or without ADD-PATH,
+/// and re-establish.
+async fn gr_reconnect(fake: &mut FakePeer, gr_restart_time: u16, addpath: bool) {
     drop(fake.stream.take());
 
     fake.accept().await;
     fake.read_open().await;
+    let mut capabilities = vec![
+        build_multiprotocol_capability_ipv4_unicast(),
+        build_gr_capability(gr_restart_time, true),
+    ];
+    if addpath {
+        capabilities.push(build_addpath_capability_ipv4_unicast());
+    }
     let open = build_raw_open(
         65001,
         300,
         u32::from(Ipv4Addr::new(2, 2, 2, 2)),
         RawOpenOptions {
-            capabilities: Some(vec![
-                build_multiprotocol_capability_ipv4_unicast(),
-                build_addpath_capability_ipv4_unicast(),
-                build_gr_capability(gr_restart_time, true),
-            ]),
+            capabilities: Some(capabilities),
             ..Default::default()
         },
     );
@@ -693,7 +698,7 @@ async fn test_addpath_graceful_restart_stale_sweep() {
     )])
     .await;
 
-    gr_reconnect(&mut fake, 120).await;
+    gr_reconnect(&mut fake, 120, true).await;
 
     // Resend only path_id=1, then EOR (path_id=2 should be swept)
     fake.send_raw(&update1).await;
@@ -929,7 +934,7 @@ async fn test_addpath_graceful_restart_identical_readvertise() {
     )
     .await;
 
-    gr_reconnect(&mut fake, 120).await;
+    gr_reconnect(&mut fake, 120, true).await;
 
     // Resend identical path (same path_id=1, same attrs), then EOR
     fake.send_raw(&update).await;
@@ -946,6 +951,108 @@ async fn test_addpath_graceful_restart_identical_readvertise() {
         },
         Duration::from_secs(2),
         "Identical re-advertised path should survive stale sweep",
+    )
+    .await;
+}
+
+/// RFC 4271 Section 9: a withdrawal without a path ID removes all of the peer's
+/// stale paths for the prefix, so an import policy change can't restore them.
+#[tokio::test]
+async fn test_addpath_graceful_restart_withdraw_without_path_id() {
+    let (server, mut fake) = setup_fakepeer_addpath(
+        Ipv4Addr::new(1, 1, 1, 1),
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(120),
+    )
+    .await;
+
+    // Two paths each for 10.0.0.0/24 and 10.0.1.0/24
+    for path_id in [1, 2] {
+        let nlri = [
+            addpath_nlri(path_id, &[24, 10, 0, 0]),
+            addpath_nlri(path_id, &[24, 10, 0, 1]),
+        ]
+        .concat();
+        let update = build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_empty(),
+                &attr_next_hop(Ipv4Addr::new(192, 168, path_id as u8, 1)),
+                &attr_local_pref(100),
+            ],
+            &nlri,
+            None,
+        );
+        fake.send_raw(&update).await;
+    }
+    poll_until(
+        || async {
+            server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|routes| {
+                    routes.len() == 2 && routes.iter().all(|route| route.paths.len() == 2)
+                })
+        },
+        "both prefixes should have two paths",
+    )
+    .await;
+
+    gr_reconnect(&mut fake, 120, false).await;
+
+    let withdraw = build_raw_update(&[24, 10, 0, 0], &[], &[], None);
+    fake.send_raw(&withdraw).await;
+    poll_until(
+        || async {
+            server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|routes| {
+                    routes.len() == 1 && route_has_prefix(&routes[0], "10.0.1.0/24")
+                })
+        },
+        "10.0.0.0/24 should be withdrawn",
+    )
+    .await;
+
+    // The community shows that import ran again.
+    let community = 65001 << 16 | 1;
+    server
+        .client
+        .add_policy(
+            "tag".to_string(),
+            vec![StatementConfig {
+                conditions: None,
+                actions: Some(ActionsConfig {
+                    add_communities: vec!["65001:1".to_string()],
+                    accept: Some(true),
+                    ..Default::default()
+                }),
+            }],
+        )
+        .await
+        .unwrap();
+    apply_policy_to_common_families(&server, "127.0.0.2", "import", "tag").await;
+    poll_until(
+        || async {
+            server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|routes| {
+                    routes.len() == 1
+                        && route_has_prefix(&routes[0], "10.0.1.0/24")
+                        && routes[0].paths.len() == 2
+                        && routes[0]
+                            .paths
+                            .iter()
+                            .all(|path| path.communities.contains(&community))
+                })
+        },
+        "only 10.0.1.0/24 should be left after the policy change",
     )
     .await;
 }
