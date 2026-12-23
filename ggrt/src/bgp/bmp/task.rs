@@ -128,10 +128,10 @@ impl BmpTask {
                     self.send_statistics().await;
                 }
                 // Periodic flush on timeout
-                _ = tokio::time::sleep_until(self.last_flush + MAX_BATCH_TIME) => {
-                    if !self.batch.is_empty() {
-                        self.flush().await;
-                    }
+                _ = tokio::time::sleep_until(self.last_flush + MAX_BATCH_TIME),
+                    if !self.batch.is_empty() =>
+                {
+                    self.flush().await;
                 }
             }
         }
@@ -266,5 +266,38 @@ impl BmpTask {
 
             self.send(&msg).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bgp::bmp::destination::BmpTcpClient;
+    use std::future::{poll_fn, Future};
+    use std::pin::pin;
+
+    #[tokio::test]
+    async fn test_event_loop_idle_does_not_spin() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let (_op_tx, op_rx) = mpsc::unbounded_channel();
+        let (server_tx, _server_rx) = mpsc::unbounded_channel();
+        let mut task = BmpTask::new(
+            addr,
+            BmpDestination::TcpClient(BmpTcpClient::new(addr)),
+            op_rx,
+            server_tx,
+            None,
+        );
+
+        let mut polls = 0;
+        let mut event_loop = pin!(task.event_loop());
+        let counted = poll_fn(|cx| {
+            polls += 1;
+            event_loop.as_mut().poll(cx)
+        });
+        let result = tokio::time::timeout(MAX_BATCH_TIME * 5, counted).await;
+
+        assert!(result.is_err(), "event loop exited");
+        assert!(polls < 10, "idle event loop polled {polls} times");
     }
 }
