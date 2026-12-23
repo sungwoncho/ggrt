@@ -92,7 +92,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | Key | Value | Description |
 |---|---|---|
 | `addr` | IP | Required. Peer address, with `%<interface>` for a link-local address. |
-| `remote-as` | ASN | Required. Peer ASN. |
+| `remote-as` | ASN | Peer ASN. A session with any other AS is refused. Unset, any AS is accepted, including our own (an iBGP session), and a warning is logged. Set it unless you need that. |
 | `port` | u16 | TCP port (default 179). |
 | `md5-key-file` | path | TCP MD5 key file (RFC 2385). Mode 600 recommended. |
 | `ttl-min` | u8 | RFC 5082 GTSM minimum TTL. |
