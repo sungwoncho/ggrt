@@ -17,6 +17,7 @@ use super::config::{
     save_originates,
 };
 use super::metrics::STATS_TIMEOUT;
+use super::ops::validate_origin;
 use super::Error;
 use super::{
     bmp_route_format, AdminState, BgpServer, BmpOp, BmpPeerStats, ConfigChange, ConfigSnapshot,
@@ -762,9 +763,28 @@ impl BgpServer {
     fn get_routes(&self, table: Table, afi_safi: Option<AfiSafi>) -> Result<Vec<Route>, Error> {
         match table {
             Table::Loc => Ok(self.rib.loc().get_routes(afi_safi)),
-            Table::AdjIn(peer_ip) => self.get_adj_rib_in(peer_ip, afi_safi),
-            Table::AdjOut(peer_ip) => self.get_adj_rib_out(peer_ip, afi_safi),
+            Table::AdjIn(peer_ip) => Ok(self.validated(self.get_adj_rib_in(peer_ip, afi_safi)?)),
+            Table::AdjOut(peer_ip) => Ok(self.validated(self.get_adj_rib_out(peer_ip, afi_safi)?)),
         }
+    }
+
+    /// Stamp the RPKI state on each path. Adj-RIB paths don't store it.
+    fn validated(&self, mut routes: Vec<Route>) -> Vec<Route> {
+        if self.vrp_table.is_empty() {
+            return routes;
+        }
+        for route in &mut routes {
+            let RouteKey::Prefix(prefix) = &route.key else {
+                continue;
+            };
+            for path in &mut route.paths {
+                let state = validate_origin(&self.vrp_table, self.config.asn, prefix, path);
+                if path.rpki_state != state {
+                    Arc::make_mut(path).rpki_state = state;
+                }
+            }
+        }
+        routes
     }
 
     fn handle_get_peers_stream(&self, tx: mpsc::UnboundedSender<GetPeersResponse>) {

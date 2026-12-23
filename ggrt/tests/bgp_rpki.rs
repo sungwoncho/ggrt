@@ -17,7 +17,8 @@ pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
     extended_community::{Community, Opaque},
-    ExtendedCommunity, ListRoutesRequest, Route, RpkiValidation, SessionConfig,
+    ActionsConfig, ConditionsConfig, ExtendedCommunity, ListRoutesRequest, RibType, Route,
+    RpkiValidation, SessionConfig, StatementConfig,
 };
 use ggrt::bgp::rpki::rtr::ErrorCode;
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
@@ -492,6 +493,135 @@ async fn test_rpki_vrp_update_reevaluation() {
         ],
     )])
     .await;
+}
+
+/// Adj-RIB-In and Adj-RIB-Out list the current RPKI state, also of routes
+/// import policy rejects.
+#[tokio::test]
+async fn test_rpki_state_in_adj_ribs() {
+    let mut cache = FakeTcpCache::listen().await;
+    let mut config = test_config(65001, 1);
+    config.rpki_caches = vec![RpkiCacheConfig {
+        addr: cache.addr(),
+        ..Default::default()
+    }];
+    let [sender, server, receiver] = chain_servers(
+        [
+            start_test_server(test_config(65002, 2)).await,
+            start_test_server(config).await,
+            start_test_server(test_config(65003, 3)).await,
+        ],
+        PeerConfig::default(),
+    )
+    .await;
+    let reject_invalid = StatementConfig {
+        conditions: Some(ConditionsConfig {
+            rpki_validation: Some(RpkiValidation::RpkiInvalid as i32),
+            ..Default::default()
+        }),
+        actions: Some(ActionsConfig {
+            reject: Some(true),
+            ..Default::default()
+        }),
+    };
+    let accept = StatementConfig {
+        conditions: None,
+        actions: Some(ActionsConfig {
+            accept: Some(true),
+            ..Default::default()
+        }),
+    };
+    server
+        .client
+        .add_policy("rpki-filter".to_string(), vec![reject_invalid, accept])
+        .await
+        .unwrap();
+    let sender_addr = sender.addr.to_string();
+    let receiver_addr = receiver.addr.to_string();
+    apply_policy_to_common_families(&server, &sender_addr, "import", "rpki-filter").await;
+
+    cache.accept().await;
+    cache.read_reset_query().await;
+    let vrps = [
+        vrp4(10, 0, 0, 0, 24, 24, 65002),
+        vrp4(10, 1, 0, 0, 24, 24, 65099),
+    ];
+    cache.send_vrps(&vrps).await;
+    poll_until(
+        || async {
+            let caches = server.client.list_rpki_caches().await.unwrap();
+            caches.total_vrp_count == 2
+        },
+        "VRPs not applied to server",
+    )
+    .await;
+    for prefix in ["10.0.0.0/24", "10.1.0.0/24", "192.168.1.0/24"] {
+        announce_route(
+            &sender,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: sender_addr.clone(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+
+    let poll_states = |rib_type: RibType, peer_addr: &str, want: Vec<(&str, RpkiValidation)>| {
+        let client = server.client.clone();
+        let request = ListRoutesRequest {
+            rib_type: Some(rib_type as i32),
+            peer_addr: Some(peer_addr.to_string()),
+            ..Default::default()
+        };
+        let want: Vec<(String, i32)> = want
+            .into_iter()
+            .map(|(prefix, state)| (prefix.to_string(), state as i32))
+            .collect();
+        async move {
+            poll_until(
+                || async {
+                    let routes = client.list_routes(request.clone()).await.unwrap();
+                    let mut got: Vec<(String, i32)> = routes
+                        .iter()
+                        .map(|route| {
+                            let state = route.paths[0].rpki_validation;
+                            (route_prefix(route).to_string(), state)
+                        })
+                        .collect();
+                    got.sort();
+                    got == want
+                },
+                &format!("{rib_type:?} doesn't have {want:?}"),
+            )
+            .await;
+        }
+    };
+    let (valid, invalid, not_found) = (
+        RpkiValidation::RpkiValid,
+        RpkiValidation::RpkiInvalid,
+        RpkiValidation::RpkiNotFound,
+    );
+    let received = vec![
+        ("10.0.0.0/24", valid),
+        ("10.1.0.0/24", invalid),
+        ("192.168.1.0/24", not_found),
+    ];
+    poll_states(RibType::AdjIn, &sender_addr, received).await;
+    let sent = vec![("10.0.0.0/24", valid), ("192.168.1.0/24", not_found)];
+    poll_states(RibType::AdjOut, &receiver_addr, sent).await;
+
+    // Without VRPs, nothing is rejected
+    cache.send_notify().await;
+    cache.read_serial_query().await;
+    cache.send_vrp_withdrawals(&vrps).await;
+    let all_not_found = vec![
+        ("10.0.0.0/24", not_found),
+        ("10.1.0.0/24", not_found),
+        ("192.168.1.0/24", not_found),
+    ];
+    poll_states(RibType::AdjIn, &sender_addr, all_not_found.clone()).await;
+    poll_states(RibType::AdjOut, &receiver_addr, all_not_found).await;
 }
 
 /// VRP re-evaluation repeats the UPDATE-time checks: a looped path stays
