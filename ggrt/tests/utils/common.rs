@@ -2851,6 +2851,15 @@ pub fn attr_next_hop(ip: Ipv4Addr) -> Vec<u8> {
     build_attr_bytes(attr_flags::TRANSITIVE, attr_type_code::NEXT_HOP, 4, &octets)
 }
 
+pub fn attr_med(value: u32) -> Vec<u8> {
+    build_attr_bytes(
+        attr_flags::OPTIONAL,
+        attr_type_code::MULTI_EXIT_DISC,
+        4,
+        &value.to_be_bytes(),
+    )
+}
+
 pub fn attr_local_pref(value: u32) -> Vec<u8> {
     build_attr_bytes(
         attr_flags::TRANSITIVE,
