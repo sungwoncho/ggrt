@@ -48,6 +48,16 @@ pub enum ServiceKind {
     Bgp,
 }
 
+/// Which masklength qualifier follows the prefix of a prefix-list entry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EntryRange {
+    Plain,
+    Exact,
+    Ge,
+    Le,
+    GeLe,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
     Bgpgg(BgpggCommand),
@@ -67,7 +77,7 @@ pub enum Command {
     SetPeerFamily(FamilyDirectiveKey), // args: [addr, afi, safi, name]
     SetPolicyMatch,                    // args: [name, set, action]
     SetPolicyDefault,                  // args: [name, action]
-    SetPrefixListEntry,                // args: [name, prefix]
+    SetPrefixListEntry(EntryRange),    // args: [name, prefix, masklens...]
     SetBmpServer(BmpServerKey),        // args: [addr, value]
     SetRpkiCache(RpkiCacheKey),        // args: [addr, value]
     SetBgpLs(BgpLsKey),                // args: [value]
@@ -84,7 +94,7 @@ pub enum Command {
     UnsetPeerFamilyDirective(FamilyDirectiveKey), // args: [addr, afi, safi]
     UnsetPolicy,                                  // args: [name]
     UnsetPrefixList,                              // args: [name]
-    UnsetPrefixListEntry,                         // args: [name, prefix]
+    UnsetPrefixListEntry(EntryRange),             // args: [name, prefix, masklens...]
     UnsetBmpServer,                               // args: [addr]
     UnsetBmpServerSetting(BmpServerKey),          // args: [addr]
     UnsetRpkiCache,                               // args: [addr]
@@ -439,12 +449,25 @@ mod tests {
 
     #[test]
     fn test_parse_config_bgp_prefix_list() {
-        let (cmd, args) = parse_cfg_bgp("prefix-list my-prefixes 10.0.0.0/24");
-        assert_eq!(cmd, Command::SetPrefixListEntry);
-        assert_eq!(
-            args,
-            vec!["my-prefixes".to_string(), "10.0.0.0/24".to_string()]
-        );
+        let cases = [
+            ("", EntryRange::Plain, vec![]),
+            (" exact", EntryRange::Exact, vec![]),
+            (" ge 26", EntryRange::Ge, vec!["26"]),
+            (" le 28", EntryRange::Le, vec!["28"]),
+            (" ge 26 le 28", EntryRange::GeLe, vec!["26", "28"]),
+        ];
+        for (tail, range, masklens) in cases {
+            let want_args = [vec!["p", "10.0.0.0/24"], masklens].concat();
+            let line = format!("prefix-list p 10.0.0.0/24{}", tail);
+
+            let (cmd, args) = parse_cfg_bgp(&line);
+            assert_eq!(cmd, Command::SetPrefixListEntry(range), "{}", line);
+            assert_eq!(args, want_args, "{}", line);
+
+            let (cmd, args) = parse_cfg_bgp(&format!("unset {}", line));
+            assert_eq!(cmd, Command::UnsetPrefixListEntry(range), "{}", line);
+            assert_eq!(args, want_args, "{}", line);
+        }
     }
 
     #[test]
@@ -536,10 +559,6 @@ mod tests {
             ]
         );
 
-        let (cmd, args) = parse_cfg_bgp("unset prefix-list p 10.0.0.0/24");
-        assert_eq!(cmd, Command::UnsetPrefixListEntry);
-        assert_eq!(args, vec!["p".to_string(), "10.0.0.0/24".to_string()]);
-
         let (cmd, args) = parse_cfg_bgp("unset bgp-ls");
         assert_eq!(cmd, Command::UnsetBgpLs);
         assert!(args.is_empty());
@@ -557,6 +576,7 @@ mod tests {
             "rpki-cache 127.0.0.1:323 transport ftp",
             "rpki-cache 127.0.0.1:323 preference 999", // u8 overflow
             "telemetry prometheus listen notanaddr",
+            "prefix-list p 10.0.0.0/24 ge notnum",
         ] {
             let tokens: Vec<&str> = bad.split_whitespace().collect();
             assert!(

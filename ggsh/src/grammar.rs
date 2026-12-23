@@ -17,7 +17,7 @@ use ggrt::conf::language_bgp::{
     ValueKind,
 };
 
-use crate::parser::{BgpggCommand, Command, ServiceKind};
+use crate::parser::{BgpggCommand, Command, EntryRange, ServiceKind};
 
 #[derive(Clone)]
 pub(crate) struct Node {
@@ -393,19 +393,33 @@ fn policy_subtree() -> Node {
     .children(name_children)])
 }
 
-/// `prefix-list <name> <prefix>` subtree.
+/// `<prefix> [exact | ge N [le M] | le M]` node of a prefix-list entry.
+fn prefix_list_entry_node(make_cmd: fn(EntryRange) -> Command) -> Node {
+    let masklen = |range| Node::arg("<masklen>", "Masklength", ValueKind::U8).cmd(make_cmd(range));
+    let le = |range| {
+        Node::keyword("le", "Match masklengths up to this one").children(vec![masklen(range)])
+    };
+    Node::arg("<prefix>", "Prefix in CIDR notation", ValueKind::Prefix)
+        .cmd(make_cmd(EntryRange::Plain))
+        .children(vec![
+            Node::keyword("exact", "Match only the prefix's own masklength")
+                .cmd(make_cmd(EntryRange::Exact)),
+            Node::keyword("ge", "Match masklengths from this one")
+                .children(vec![
+                    masklen(EntryRange::Ge).children(vec![le(EntryRange::GeLe)])
+                ]),
+            le(EntryRange::Le),
+        ])
+}
+
+/// `prefix-list <name> <prefix> [range]` subtree.
 fn prefix_list_subtree() -> Node {
     Node::keyword("prefix-list", "Named prefix list").children(vec![Node::arg(
         "<name>",
         "Prefix-list name",
         ValueKind::String,
     )
-    .children(vec![Node::arg(
-        "<prefix>",
-        "Prefix in CIDR notation",
-        ValueKind::Prefix,
-    )
-    .cmd(Command::SetPrefixListEntry)])])
+    .children(vec![prefix_list_entry_node(Command::SetPrefixListEntry)])])
 }
 
 /// `bmp-server <addr> <key> <value>` subtree.
@@ -513,12 +527,7 @@ fn unset_subtree() -> Vec<Node> {
             ValueKind::String,
         )
         .cmd(Command::UnsetPrefixList)
-        .children(vec![Node::arg(
-            "<prefix>",
-            "Prefix in CIDR notation",
-            ValueKind::Prefix,
-        )
-        .cmd(Command::UnsetPrefixListEntry)])]),
+        .children(vec![prefix_list_entry_node(Command::UnsetPrefixListEntry)])]),
     );
 
     let mut bmp_children = vec![];

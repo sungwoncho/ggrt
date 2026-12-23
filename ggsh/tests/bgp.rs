@@ -350,6 +350,53 @@ commit
     );
 }
 
+/// Entries of a prefix-list with the same prefix and another length range are
+/// added and removed one by one.
+#[tokio::test]
+async fn configure_prefix_list_entry_range() {
+    let seed = SEED_EMPTY.replace(
+        "\n}\n",
+        "
+  prefix-list internal {
+    10.70.0.0/16 ge 24 le 32
+  }
+}
+",
+    );
+    let ggrt = Ggrt::new(&seed).await;
+    let ranged = "10.70.0.0/16 ge 24 le 32";
+    let plain = "10.70.0.0/16";
+    let cases: [(&str, &[&str]); 6] = [
+        ("prefix-list internal 10.70.0.0/16", &[ranged, plain]),
+        ("unset prefix-list internal 10.70.0.0/16", &[ranged]),
+        (
+            "unset prefix-list internal 10.70.0.0/16\nprefix-list internal 10.70.0.0/16",
+            &[ranged, plain],
+        ),
+        (
+            "unset prefix-list internal 10.70.0.0/16 ge 24 le 32",
+            &[plain],
+        ),
+        (
+            "prefix-list internal 10.70.0.0/16 ge 24 le 32",
+            &[plain, ranged],
+        ),
+        (
+            "prefix-list internal 10.70.0.0/16 le 20",
+            &[plain, ranged, "10.70.0.0/16 le 20"],
+        ),
+    ];
+    for (edit, want) in cases {
+        ggrt.ggsh(&format!("configure\nservice bgp\n{edit}\ncommit\n"));
+        let conf = fs::read_to_string(ggrt.config_path()).unwrap();
+        let want = format!(
+            "  prefix-list internal {{\n    {}\n  }}\n",
+            want.join("\n    ")
+        );
+        assert!(conf.contains(&want), "after {edit:?}, ggrt.conf: {conf}");
+    }
+}
+
 #[tokio::test]
 async fn configure_exit_discards() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;
