@@ -14,10 +14,11 @@
 
 mod common;
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{poll_until_ok, Ggrt};
 use ggrt::bgp::grpc::proto::{
@@ -369,31 +370,57 @@ exit
     assert!(ggrt.client.get_peers().await.unwrap().is_empty());
 }
 
+/// Commands on stdin stop at the first one that fails, and ggsh exits
+/// non-zero. Nothing after it runs, so a later commit can't apply the rest.
 #[tokio::test]
-async fn configure_rejects_invalid() {
-    let ggrt = Ggrt::new(SEED_EMPTY).await;
+async fn script_stops_at_first_error() {
+    let mut ggrt = Ggrt::new(SEED_EMPTY).await;
+    let before = fs::read_to_string(ggrt.config_path()).unwrap();
 
-    // Bad value -> grammar rejects it -> candidate untouched. We then
-    // `exit` instead of `commit` so the candidate is discarded.
-    let out = ggrt.ggsh(
-        "configure
-service bgp
-peer 192.0.2.30 remote-as not-a-number
-exit
-exit
-",
-    );
-    let lower = out.to_lowercase();
-    assert!(
-        lower.contains("error") || lower.contains("unknown"),
-        "expected rejection message, got: {}",
-        out
-    );
+    let peer = "configure\nservice bgp\npeer ib addr 192.0.2.30\npeer ib remote-as 65000\n";
+    let cases = [
+        // Unknown command, bad value, incomplete command.
+        (
+            format!("{peer}peer ib family ipv4 unicast imprt policy x\ncommit\n"),
+            "unknown command 'imprt'",
+        ),
+        (
+            format!("{peer}peer ib port not-a-number\ncommit\n"),
+            "unknown command 'not-a-number'",
+        ),
+        (
+            format!("{peer}peer ib family ipv4 unicast import policy\ncommit\n"),
+            "incomplete command",
+        ),
+        // Refused by the daemon.
+        (
+            "configure\nservice bgp\nasn 5\ncommit\nshow version\n".to_string(),
+            "commit failed",
+        ),
+        (
+            "show bgp bogus\nshow version\n".to_string(),
+            "unknown command 'bogus'",
+        ),
+    ];
+    let version = format!("ggsh {}", env!("CARGO_PKG_VERSION"));
+    for (script, expected) in &cases {
+        let (status, out) = ggrt.ggsh_status(script);
+        assert_eq!(status.code(), Some(1), "{:?}: {}", script, out);
+        assert!(out.contains(expected), "{:?}: {}", script, out);
+        assert!(!out.contains(&version), "{:?}: {}", script, out);
+        let after = fs::read_to_string(ggrt.config_path()).unwrap();
+        assert_eq!(before, after, "{:?} changed ggrt.conf", script);
+        assert!(ggrt.client.get_peers().await.unwrap().is_empty());
+    }
 
-    // The bogus peer was never parsed, so the on-disk and running configs
-    // both stay peer-free.
-    assert!(ggrt.read_ggrt_conf().peers.is_empty());
-    assert!(ggrt.client.get_peers().await.unwrap().is_empty());
+    // Comments, blank lines and asking for help are not errors.
+    let out = ggrt.ggsh("# routers\n\nshow ?\nshow version\n");
+    assert!(out.contains(&version), "{}", out);
+
+    ggrt.stop();
+    let (status, out) = ggrt.ggsh_status("show bgp summary\n");
+    assert_eq!(status.code(), Some(1), "{}", out);
+    assert!(out.contains("Failed to connect"), "{}", out);
 }
 
 #[tokio::test]
@@ -510,27 +537,54 @@ async fn apply_config_hashes() {
     assert_eq!(got.text.matches("/32").count(), 260_000);
 }
 
+/// Start of an interactive prompt: rustyline turns on bracketed paste.
+const PROMPT_START: &str = "\x1b[?2004h";
+
+/// Read from an interactive ggsh up to its next prompt.
+fn read_to_prompt(pty: &mut File) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&out);
+        if text.contains(PROMPT_START) {
+            return text.into_owned();
+        }
+        let mut pollfd = libc::pollfd {
+            fd: pty.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        // SAFETY: poll(2) on one pollfd we own.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, timeout.as_millis() as i32) };
+        assert!(ready > 0, "no prompt from ggsh: {}", text);
+        match pty.read(&mut buf) {
+            Ok(read) if read > 0 => out.extend_from_slice(&buf[..read]),
+            _ => panic!("ggsh exited: {}", text),
+        }
+    }
+}
+
 /// A commit after someone else changed the config fails, replays the typed
 /// commands on the new config and shows the diff. The next commit applies.
 #[tokio::test]
 async fn configure_commit_conflict() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;
 
-    let mut ggsh = ggrt.ggsh_spawn(
-        "configure
-service bgp
-peer edge60 addr 192.0.2.60
-peer edge60 remote-as 65043
-show candidate
-",
-    );
-    let mut stdout = ggsh.stdout.take().unwrap();
-    let mut out = Vec::new();
-    let mut buf = [0u8; 4096];
-    while !String::from_utf8_lossy(&out).contains("192.0.2.60") {
-        let read = stdout.read(&mut buf).unwrap();
-        assert!(read > 0, "ggsh exited: {}", String::from_utf8_lossy(&out));
-        out.extend_from_slice(&buf[..read]);
+    let (mut pty, mut child) = ggrt.ggsh_pty();
+    read_to_prompt(&mut pty);
+    let mut run = |line: &str| {
+        pty.write_all(format!("{}\n", line).as_bytes()).unwrap();
+        read_to_prompt(&mut pty)
+    };
+    for line in [
+        "configure",
+        "service bgp",
+        "peer edge60 addr 192.0.2.60",
+        "peer edge60 remote-as 65043",
+    ] {
+        run(line);
     }
 
     ggrt.client
@@ -544,21 +598,17 @@ show candidate
         .await
         .expect("add_peer");
 
-    let stdin = ggsh.stdin.as_mut().unwrap();
-    stdin.write_all(b"commit\ncommit\n").unwrap();
-    drop(ggsh.stdin.take());
-    stdout.read_to_end(&mut out).unwrap();
-    let mut stderr = String::new();
-    ggsh.stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
-    let _ = ggsh.wait();
-
-    let out = String::from_utf8_lossy(&out);
-    assert!(stderr.contains("config changed"), "stderr: {}", stderr);
+    let out = run("commit");
+    assert!(out.contains("config changed"), "{}", out);
     assert!(out.contains("+ "), "expected a diff, got: {}", out);
+
+    // An error keeps the interactive session open.
+    let out = run("bogus");
+    assert!(out.contains("unknown command 'bogus'"), "{}", out);
+    run("commit");
+    let _ = child.kill();
+    let _ = child.wait();
+
     let mut addrs: Vec<String> = ggrt
         .read_ggrt_conf()
         .peers

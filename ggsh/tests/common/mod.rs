@@ -105,11 +105,17 @@ impl Ggrt {
         cmd
     }
 
-    /// Run `ggsh` with `stdin` text, close stdin, wait for exit. Asserts
-    /// the process exited 0 and returns combined stdout+stderr -- per-line
-    /// errors from the shell go to stderr but the process itself stays
-    /// on the success exit code in piped mode.
+    /// Run `ggsh` with `stdin` text and assert it exits 0. Returns combined
+    /// stdout+stderr.
     pub fn ggsh(&self, stdin: &str) -> String {
+        let (status, output) = self.ggsh_status(stdin);
+        assert!(status.success(), "ggsh exited {}: {}", status, output);
+        output
+    }
+
+    /// Run `ggsh` with `stdin` text, close stdin, wait for exit. Returns
+    /// the exit status and combined stdout+stderr.
+    pub fn ggsh_status(&self, stdin: &str) -> (ExitStatus, String) {
         let mut child = self
             .ggsh_command()
             .stdin(Stdio::piped())
@@ -130,13 +136,7 @@ impl Ggrt {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
         );
-        assert!(
-            out.status.success(),
-            "ggsh exited {}: {}",
-            out.status,
-            combined
-        );
-        combined
+        (out.status, combined)
     }
 
     /// Run `ggsh` with one-shot subcommand args (e.g. `ggsh show bgp summary`).
@@ -191,7 +191,8 @@ impl Ggrt {
         let stderr = tty;
 
         let mut cmd = self.ggsh_command();
-        cmd.stdin(Stdio::from(stdin))
+        cmd.env("TERM", "xterm")
+            .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr));
         // SAFETY: setsid/TIOCSCTTY are async-signal-safe and required
@@ -247,26 +248,6 @@ impl Ggrt {
         let _ = child.wait();
 
         String::from_utf8_lossy(&drain.join().expect("drain thread")).into_owned()
-    }
-
-    /// Spawn `ggsh` with `stdin_prefix` written but not closed. Caller
-    /// drives the child's stdin to keep configure mode open across
-    /// concurrency tests.
-    pub fn ggsh_spawn(&self, stdin_prefix: &str) -> Child {
-        let mut child = self
-            .ggsh_command()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn ggsh");
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(stdin_prefix.as_bytes())
-            .expect("write ggsh stdin prefix");
-        child
     }
 
     /// Stop the daemon with SIGTERM and wait for it to exit.
