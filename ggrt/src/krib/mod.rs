@@ -33,6 +33,7 @@ mod task;
 mod tbl_group;
 mod tbl_nh;
 mod tbl_route;
+mod tbl_unreachable;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr};

@@ -303,13 +303,20 @@ impl<B: Kernel> KribTask<B> {
         };
         let prefixes: Vec<IpNetwork> = deletes.iter().map(|(prefix, _)| *prefix).collect();
         let results = self.kernel.delete_routes(metric, &prefixes).await;
+        let mut deleted = Vec::new();
         for ((prefix, state), result) in deletes.into_iter().zip(results) {
             match result {
                 Ok(()) | Err(KernelError::NotFound) => {
                     self.rib.set_fib_state(&prefix, state);
+                    deleted.push(prefix);
                 }
                 Err(err) => warn!(%prefix, %err, "failed to delete route"),
             }
+        }
+        // Linux refuses an IPv6 gateway behind another gateway, so a route
+        // of ours can block those through its addresses.
+        for prefix in deleted {
+            self.rib.retry_unreachable(&prefix);
         }
     }
 
@@ -471,6 +478,16 @@ mod tests {
         kernel.add_other_route(connected_route("192.0.2.0/24", 2), false);
         kernel.add_other_route(connected_route("198.51.100.0/24", 2), false);
         kernel
+    }
+
+    /// Refuses the route for `prefix`, or its gateway if the kernel has next hop
+    /// groups. With `None`, stops refusing it.
+    fn refuse(kernel: &MemoryKernel, prefix: &str, gateway: &str, error: Option<KernelError>) {
+        if kernel.has_nh_groups() {
+            kernel.set_gateway_error(gateway.parse().unwrap(), error);
+        } else {
+            kernel.set_error(net(prefix), error);
+        }
     }
 
     async fn new_task(kernel: &MemoryKernel) -> KribTask<MemoryKernel> {
@@ -985,6 +1002,174 @@ mod tests {
             task.handle_kernel_event(event).await;
             assert_eq!(task.rib.needs_writing(), rewritten, "{}", name);
             write_all(&mut task).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unreachable_route_retried_when_next_hop_route_changes() {
+        let host = other_route("192.0.2.1/32", 0, "192.0.2.9");
+        let elsewhere = other_route("192.0.2.128/25", 0, "192.0.2.9");
+        let default = other_route("0.0.0.0/0", 0, "192.0.2.9");
+        let host_v6 = other_route("2001:db8:1::1/128", 0, "2001:db8:1::9");
+        // (name, another's route added and deleted, error of the install,
+        // gateway, retried)
+        let cases = [
+            (
+                "route to the next hop",
+                host.clone(),
+                KernelError::Unreachable,
+                "192.0.2.1",
+                true,
+            ),
+            (
+                "last address of the route",
+                elsewhere.clone(),
+                KernelError::Unreachable,
+                "192.0.2.255",
+                true,
+            ),
+            (
+                "default route",
+                default.clone(),
+                KernelError::Unreachable,
+                "192.0.2.1",
+                true,
+            ),
+            (
+                "IPv6 next hop",
+                host_v6,
+                KernelError::Unreachable,
+                "2001:db8:1::1",
+                true,
+            ),
+            (
+                "route to somewhere else",
+                elsewhere,
+                KernelError::Unreachable,
+                "192.0.2.1",
+                false,
+            ),
+            (
+                "default route of the other family",
+                default,
+                KernelError::Unreachable,
+                "2001:db8:1::1",
+                false,
+            ),
+            (
+                "failed for another reason",
+                host,
+                KernelError::Exists,
+                "192.0.2.1",
+                false,
+            ),
+        ];
+        let prefix = net("10.0.0.0/24");
+        for (name, other, error, gateway, retried) in cases {
+            for kernel in [MemoryKernel::new(), MemoryKernel::with_nh_groups()] {
+                let added = KernelEvent::RouteAdded(other.clone());
+                let deleted = KernelEvent::RouteDeleted(other.clone());
+                let kernel = connect(kernel);
+                kernel.add_other_route(connected_route("2001:db8:1::/64", 2), false);
+                refuse(&kernel, "10.0.0.0/24", gateway, Some(error.clone()));
+                let mut task = new_task(&kernel).await;
+                let name = format!("{}, {:?}", name, task.rib.nh_mode());
+                task.handle_op(KribOp::BestRouteChange(vec![set("10.0.0.0/24", gateway)]))
+                    .await;
+                write_all(&mut task).await;
+                assert_eq!(
+                    task.rib.fib_state(&prefix),
+                    &FibState::Failed(error.clone()),
+                    "{}",
+                    name
+                );
+
+                // Still unreachable: tried once per event.
+                for event in [added.clone(), deleted.clone()] {
+                    task.handle_kernel_event(event).await;
+                    assert_eq!(task.rib.needs_writing(), retried, "{}", name);
+                    write_all(&mut task).await;
+                }
+
+                refuse(&kernel, "10.0.0.0/24", gateway, None);
+                task.handle_kernel_event(added).await;
+                write_all(&mut task).await;
+                assert_eq!(kernel.routes().contains_key(&prefix), retried, "{}", name);
+
+                // Installed: nothing left to try.
+                if retried {
+                    task.handle_kernel_event(deleted).await;
+                    assert!(!task.rib.needs_writing(), "{}", name);
+                }
+            }
+        }
+    }
+
+    /// A refused group whose gateway moves is tried again for the new one.
+    #[tokio::test]
+    async fn test_unreachable_group_follows_its_gateway() {
+        let kernel = connect(MemoryKernel::with_nh_groups());
+        let mut task = new_task(&kernel).await;
+        let igp = |gateway| other_route("10.255.0.0/16", 0, gateway);
+        for gateway in ["192.0.2.1", "192.0.2.2"] {
+            refuse(
+                &kernel,
+                "10.0.0.0/24",
+                gateway,
+                Some(KernelError::Unreachable),
+            );
+        }
+        let change = KribChange::Set(ProtocolRoute {
+            protocol: RouteProtocol::Bgp,
+            prefix: net("10.0.0.0/24"),
+            nhs: BTreeMap::from([(
+                NextHop::Recursive("10.255.0.1".parse().unwrap()),
+                Weight::ONE,
+            )]),
+        });
+        task.handle_op(KribOp::BestRouteChange(vec![change])).await;
+        for event in [
+            KernelEvent::RouteAdded(igp("192.0.2.1")),
+            KernelEvent::RouteReplaced(igp("192.0.2.2")),
+        ] {
+            task.handle_kernel_event(event).await;
+            write_all(&mut task).await;
+        }
+
+        for (host, retried) in [("192.0.2.1/32", false), ("192.0.2.2/32", true)] {
+            let event = KernelEvent::RouteAdded(other_route(host, 0, "192.0.2.9"));
+            task.handle_kernel_event(event).await;
+            assert_eq!(task.rib.needs_writing(), retried, "{}", host);
+            write_all(&mut task).await;
+        }
+    }
+
+    /// The kernel refuses an IPv6 gateway that is itself behind a gateway,
+    /// so our own host route for a next hop blocks the routes through it.
+    #[tokio::test]
+    async fn test_unreachable_route_retried_when_our_route_is_deleted() {
+        let (host, blocked) = ("2001:db8:1::13/128", "2001:db8:100::/48");
+        for kernel in [MemoryKernel::new(), MemoryKernel::with_nh_groups()] {
+            let kernel = connect(kernel);
+            kernel.add_other_route(connected_route("2001:db8:1::/64", 2), false);
+            let gateway = "2001:db8:1::13";
+            refuse(&kernel, blocked, gateway, Some(KernelError::Unreachable));
+            let mut task = new_task(&kernel).await;
+            let changes = vec![set(host, "2001:db8:1::2"), set(blocked, gateway)];
+            task.handle_op(KribOp::BestRouteChange(changes)).await;
+            write_all(&mut task).await;
+            assert!(!kernel.routes().contains_key(&net(blocked)));
+
+            refuse(&kernel, blocked, gateway, None);
+            task.handle_op(KribOp::BestRouteChange(vec![remove(host)]))
+                .await;
+            write_all(&mut task).await;
+            let routes = kernel.route_nhs().into_iter();
+            let gateways: Vec<_> = routes
+                .map(|(prefix, nhs)| (prefix, nhs[0].gateway.addr.to_string()))
+                .collect();
+            let expected = [(net(blocked), gateway.to_string())];
+            assert_eq!(gateways, expected, "{:?}", task.rib.nh_mode());
         }
     }
 

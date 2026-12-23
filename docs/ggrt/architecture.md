@@ -157,7 +157,9 @@ flowchart TD
   replace or delete any route at it. We never change routes at other
   metrics. When another route for the same prefix has a lower
   metric, the kernel uses that one. If someone else deletes or changes
-  one of ours, we install it again.
+  one of ours, we install it again. If the kernel refuses a route because
+  it can't reach the gateway, we try again when another program's route to
+  the gateway changes or one of ours to it is deleted.
 - **The kernel's routes**, connected subnets included, sit in the same
   table as ours, kept up to date from kernel events on Linux. krib resolves
   next hops through them. They never take part in choosing ours: the kernel

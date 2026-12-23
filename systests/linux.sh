@@ -773,6 +773,102 @@ CONF
     cleanup
 }
 
+# NS2's krib can't install NS1's routes until the kernel reaches their next
+# hops: 2001:db8:200::13 and 2001:db8:200::14 are on the link, but behind a
+# host route through NS1, ours for the first and another program's for the
+# second. With `multihop false`, krib writes the next hops as they are, and the
+# kernel refuses them.
+test_krib_late_next_hop() {
+    echo "=== krib installs a route once its next hop is reachable ==="
+    local p1_grpc=unix:$TMPDIR/peer1.sock
+    local p2_grpc=unix:$TMPDIR/peer2.sock
+    mkdir -p "$TMPDIR"
+
+    ip netns add "$NS1"
+    ip netns add "$NS2"
+    ip link add "$VETH1" type veth peer name "$VETH2"
+    ip link set "$VETH1" netns "$NS1"
+    ip link set "$VETH2" netns "$NS2"
+    ip netns exec "$NS1" ip addr add 10.200.0.1/24 dev "$VETH1"
+    ip netns exec "$NS2" ip addr add 10.200.0.2/24 dev "$VETH2"
+    ip netns exec "$NS1" ip -6 addr add 2001:db8:200::1/64 dev "$VETH1" nodad
+    ip netns exec "$NS2" ip -6 addr add 2001:db8:200::2/64 dev "$VETH2" nodad
+    for ns in "$NS1" "$NS2"; do
+        ip netns exec "$ns" ip link set lo up
+    done
+    ip netns exec "$NS1" ip link set "$VETH1" up
+    ip netns exec "$NS2" ip link set "$VETH2" up
+    ip netns exec "$NS2" ip -6 route add 2001:db8:200::14/128 \
+        via 2001:db8:200::1 dev "$VETH2"
+
+    cat > "$TMPDIR/peer1.conf" <<CONF
+service bgp {
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr 0.0.0.0:13179
+  originate 2001:db8:98::/48 nexthop 2001:db8:200::14
+  originate 2001:db8:200::13/128 nexthop 2001:db8:200::1
+  peer peer2 {
+    addr 10.200.0.2
+    remote-as 65001
+    port 13179
+    family ipv4 unicast {
+    }
+    family ipv6 unicast {
+    }
+  }
+}
+CONF
+
+    cat > "$TMPDIR/peer2.conf" <<CONF
+service krib {}
+
+service bgp {
+  asn 65001
+  router-id 2.2.2.2
+  listen-addr 0.0.0.0:13179
+  peer peer1 {
+    addr 10.200.0.1
+    remote-as 65001
+    port 13179
+    multihop false
+    family ipv4 unicast {
+    }
+    family ipv6 unicast {
+    }
+  }
+}
+CONF
+
+    ip netns exec "$NS2" "$RTD" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
+    PEER2_PID=$!
+    ip netns exec "$NS1" "$BGPD" --config "$TMPDIR/peer1.conf" --grpc-socket "$TMPDIR/peer1.sock" &
+    PEER1_PID=$!
+
+    local ours="ip netns exec $NS2 ip -o -6 route show proto 210"
+    local routes="ip netns exec $NS2 $GGSH --bgp-addr $p2_grpc show bgp routes"
+    poll_until "host route not installed" 30 "$ours | grep -q '^2001:db8:200::13 '"
+    ggsh_configure "$NS1" "$p1_grpc" \
+        "originate 2001:db8:99::/48 nexthop 2001:db8:200::13"
+    poll_until "routes not received" 15 \
+        "$routes | grep -qF 2001:db8:98::/48 && $routes | grep -qF 2001:db8:99::/48"
+    poll_while "route installed with an unreachable next hop" 3 \
+        "! $ours | grep -q '^2001:db8:9[89]::/48 '"
+
+    ip netns exec "$NS2" ip -6 route del 2001:db8:200::14/128
+    poll_until "route not installed after another program's host route went away" 10 \
+        "$ours | grep -q '^2001:db8:98::/48 .*via 2001:db8:200::14 '"
+    echo "  installed after another program's host route went away"
+
+    ggsh_configure "$NS1" "$p1_grpc" \
+        "unset originate 2001:db8:200::13/128"
+    poll_until "route not installed after our host route went away" 10 \
+        "$ours | grep -q '^2001:db8:99::/48 .*via 2001:db8:200::13 '"
+    echo "  installed after our host route went away"
+
+    cleanup
+}
+
 test_link_local_peering
 test_link_local_other_link
 test_local_next_hop "IPv6 route over IPv4 session" 0.0.0.0:13179 \
@@ -789,5 +885,6 @@ test_krib_install "$BGPD" 30 "
 "
 test_krib_link_local_next_hop
 test_krib_recursive_next_hop
+test_krib_late_next_hop
 
 echo "All Linux system tests passed"

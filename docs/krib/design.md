@@ -279,6 +279,7 @@ something is different:
 |---|---|---|
 | We write `10.5.0.0/16 via 192.168.1.1`, and the kernel refuses | | `Failed` |
 | BGP sends another next hop, or the gateway changes to `192.168.1.7` | write `10.5.0.0/16 via 192.168.1.7`: the kernel refused the old gateway, not this one | `Installed` if the kernel accepts it, else still `Failed` |
+| The kernel can't reach the gateway `192.168.1.1`, and another program's route covering it is added, changed or deleted, or ours is deleted | write `10.5.0.0/16` again: the kernel may reach the gateway now. Linux refuses an IPv6 gateway that is itself behind a gateway, so a route of ours can be what blocked it | `Failed` until the kernel accepts it |
 | An interface changes, or we lost kernel events | write every failed route again, as the change may have fixed it | `Failed` until the kernel accepts it |
 | BGP withdraws the route, or its next hop no longer resolves | nothing to write | `NotInstalled` |
 
@@ -423,7 +424,8 @@ table each time a group changes.
 - If the kernel refuses a group, no route that points to it can be installed.
   All of them become `Failed`, and we delete any that are in the kernel, as
   they would still use the old gateway. We try the group again when its gateways
-  change, and on every interface event.
+  change, when a route to a gateway the kernel couldn't reach changes, and on
+  every interface event.
 
 **What we remember.** krib thinks in gateways, such as `192.0.2.1` on `eth0`,
 but a group in the kernel lists its next hops by id. So krib keeps a record of
