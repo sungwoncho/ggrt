@@ -405,7 +405,8 @@ impl Server {
         self.call(|response| MgmtOp::GetConfig { response }).await
     }
 
-    /// Replace the whole config with `text`. With `expected_hash`, fails with
+    /// Replace the `service bgp` block with `text`, which may hold no other
+    /// `service` block. With `expected_hash`, fails with
     /// `Error::Conflict` unless the running config still has it. Returns
     /// the new hash.
     pub async fn apply_config(

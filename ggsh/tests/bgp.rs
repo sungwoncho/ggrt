@@ -421,16 +421,17 @@ async fn imperative_call_saves() {
     );
 }
 
-/// The daemon rewrites only its own block: comments and other daemons'
-/// blocks stay byte for byte. Its own block keeps its order and comments
-/// through single calls and ggsh commits.
+/// The daemon rewrites only its own block: comments and blocks added to
+/// the file since it started stay byte for byte. Its own block keeps its
+/// order and comments through single calls and ggsh commits.
 #[tokio::test]
 async fn config_write_keeps_other_blocks() {
     let head = "# shared by all daemons\nservice ospf {\n  area 0 { } # backbone\n}\n\n";
     let tail = "\n# end\n";
     let own_lines = "  router-id 5.5.5.5\n  # our AS\n  asn 65000 # public\n";
     let bgp = SEED_EMPTY.replace("  asn 65000\n  router-id 5.5.5.5\n", own_lines);
-    let ggrt = Ggrt::new(&format!("{}{}{}", head, bgp, tail)).await;
+    let ggrt = Ggrt::new(&bgp).await;
+    fs::write(ggrt.config_path(), format!("{}{}{}", head, bgp, tail)).unwrap();
 
     ggrt.client
         .add_peer(

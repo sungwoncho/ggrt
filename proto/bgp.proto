@@ -63,7 +63,8 @@ message ConfigChunk {
     string text = 2;
 }
 
-// Replace the whole config. With `expected_hash` (from GetConfig) in the
+// Replace the `service bgp` block. Text with another `service` block fails
+// with INVALID_ARGUMENT. With `expected_hash` (from GetConfig) in the
 // first message, the apply fails with ABORTED unless the running config
 // still has that hash. The text may be split across messages.
 message ApplyConfigRequest {

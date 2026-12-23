@@ -13,6 +13,9 @@ block in `ggrt.conf`. `ggbgpd` runs BGP and krib, for anyone running
 just BGP. Both read the same `ggrt.conf` and serve the same gRPC API to
 ggsh.
 
+Both parse the whole file at startup: an unknown or repeated `service`
+block, or a line outside a block, stops them.
+
 ```mermaid
 flowchart TD
   clients["ggsh / gRPC clients"] --> bgp["BGP tasks"]
