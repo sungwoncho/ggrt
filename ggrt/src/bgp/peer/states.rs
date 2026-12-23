@@ -338,7 +338,7 @@ impl Peer {
             CeaseSubcode::MaxPrefixesReached => AdminState::PrefixLimitReached,
             _ => AdminState::Down,
         };
-        let _ = self.server_tx.send(ServerOp::SetAdminState {
+        self.server_tx.send(ServerOp::SetAdminState {
             peer_ip: self.addr,
             state: admin_state,
         });
@@ -402,6 +402,7 @@ pub(super) mod tests {
         BgpState, Fsm, LocalConfig, PeerCapabilities, PeerConn, PeerStatistics, SessionType,
         ROUTE_FLUSH_WATERMARK, ROUTE_UPDATE_PERMITS,
     };
+    use crate::bgp::server::ops::PeerOpSender;
     use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, UpdateMessageError};
     use crate::conf::bgp::PeerConfig;
     use crate::krib::KribClient;
@@ -457,7 +458,7 @@ pub(super) mod tests {
             statistics: PeerStatistics::default(),
             config: PeerConfig::default(),
             peer_rx,
-            server_tx,
+            server_tx: PeerOpSender::new(server_tx, addr.ip(), 1),
             local_config,
             krib: KribClient::disconnected(),
             consecutive_down_count: 0,

@@ -85,7 +85,7 @@ impl Peer {
                     if let (Some(local_addr), Some(remote_addr)) =
                         (conn.local_addr, conn.remote_addr)
                     {
-                        let _ = self.server_tx.send(ServerOp::PeerConnectionInfo {
+                        self.server_tx.send(ServerOp::PeerConnectionInfo {
                             peer_ip: self.addr,
                             // A dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d.
                             local_addr: local_addr.ip().to_canonical(),
@@ -121,6 +121,7 @@ mod tests {
     use crate::bgp::peer::BgpOpenParams;
     use crate::bgp::peer::GracefulRestartState;
     use crate::bgp::peer::PeerCapabilities;
+    use crate::bgp::server::ops::PeerOpSender;
     use crate::bgp::wire::msg_notification::{
         BgpError, CeaseSubcode, NotificationMessage, UpdateMessageError,
     };
@@ -574,7 +575,7 @@ mod tests {
             afi_safis: HashSet::new(),
         });
         let (server_tx, mut server_rx) = mpsc::unbounded_channel();
-        peer.server_tx = server_tx;
+        peer.server_tx = PeerOpSender::new(server_tx, peer.addr, 1);
         peer.session = 1;
 
         peer.process_event(&FsmEvent::BgpKeepaliveReceived)
@@ -586,7 +587,10 @@ mod tests {
         assert_eq!(peer.session, 2);
         let mut reported = None;
         while let Ok(op) = server_rx.try_recv() {
-            if let ServerOp::PeerStateChanged { state, session, .. } = op {
+            let ServerOp::FromPeer { op, .. } = op else {
+                continue;
+            };
+            if let ServerOp::PeerStateChanged { state, session, .. } = *op {
                 reported = Some((state, session));
             }
         }

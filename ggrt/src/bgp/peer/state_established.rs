@@ -397,7 +397,7 @@ mod tests {
     use crate::bgp::peer::states::tests::create_test_peer_with_state;
     use crate::bgp::peer::BgpOpenParams;
     use crate::bgp::peer::{PeerCapabilities, PeerConn, PendingRoute};
-    use crate::bgp::server::ops::ServerOp;
+    use crate::bgp::server::ops::{PeerOpSender, ServerOp};
     use crate::bgp::wire::msg_keepalive::KeepaliveMessage;
     use crate::bgp::wire::msg_notification::{
         CeaseSubcode, MessageHeaderError, OpenMessageError, UpdateMessageError,
@@ -1008,7 +1008,7 @@ mod tests {
         peer.route_flush_watermark = 10;
         peer.route_update_permits = Arc::new(Semaphore::new(1));
         let (server_tx, mut server_rx) = mpsc::unbounded_channel();
-        peer.server_tx = server_tx;
+        peer.server_tx = PeerOpSender::new(server_tx, peer.addr, 1);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap())
             .await
@@ -1043,7 +1043,10 @@ mod tests {
         let mut held = Vec::new();
         let mut routes = 0;
         while let Ok(Some(op)) = timeout(Duration::from_secs(1), server_rx.recv()).await {
-            if let ServerOp::PeerUpdate { routes: batch, .. } = &op {
+            let ServerOp::FromPeer { op, .. } = op else {
+                continue;
+            };
+            if let ServerOp::PeerUpdate { routes: batch, .. } = &*op {
                 assert!(batch.iter().all(|r| matches!(r, PendingRoute::Withdraw(_))));
                 routes += batch.len();
                 held.push(op);
@@ -1059,7 +1062,10 @@ mod tests {
                 .await
                 .expect("peer did not read again after the server caught up")
                 .unwrap();
-            if let ServerOp::PeerUpdate { routes: batch, .. } = op {
+            let ServerOp::FromPeer { op, .. } = op else {
+                continue;
+            };
+            if let ServerOp::PeerUpdate { routes: batch, .. } = *op {
                 routes += batch.len();
             }
         }

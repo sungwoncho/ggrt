@@ -44,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
-use tokio::sync::{oneshot, OwnedSemaphorePermit};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit};
 
 // Server operations sent from peer tasks to the main server loop
 pub enum ServerOp {
@@ -145,6 +145,49 @@ pub enum ServerOp {
     },
     /// A metric for the server to emit.
     Metric(MetricRecord),
+    /// An op from a peer task or one of its timers. Dropped once the peer
+    /// is removed, even if a new peer has the same address.
+    FromPeer {
+        peer_ip: IpAddr,
+        task_id: u64,
+        op: Box<ServerOp>,
+    },
+}
+
+/// A peer task's channel to the server.
+#[derive(Clone)]
+pub struct PeerOpSender {
+    server_tx: mpsc::UnboundedSender<ServerOp>,
+    peer_ip: IpAddr,
+    /// Different for every peer task, also for the same address.
+    task_id: u64,
+}
+
+impl PeerOpSender {
+    pub fn new(server_tx: mpsc::UnboundedSender<ServerOp>, peer_ip: IpAddr, task_id: u64) -> Self {
+        Self {
+            server_tx,
+            peer_ip,
+            task_id,
+        }
+    }
+
+    pub fn task_id(&self) -> u64 {
+        self.task_id
+    }
+
+    pub fn send(&self, op: ServerOp) {
+        let _ = self.server_tx.send(ServerOp::FromPeer {
+            peer_ip: self.peer_ip,
+            task_id: self.task_id,
+            op: Box::new(op),
+        });
+    }
+
+    /// Send a metric. Emitted even after the peer is removed.
+    pub fn send_metric(&self, record: MetricRecord) {
+        let _ = self.server_tx.send(ServerOp::Metric(record));
+    }
 }
 
 impl BgpServer {
@@ -254,6 +297,18 @@ impl BgpServer {
                 self.handle_vrp_update(added, removed).await;
             }
             ServerOp::Metric(record) => self.telemetry.emit(record),
+            ServerOp::FromPeer {
+                peer_ip,
+                task_id,
+                op,
+            } => {
+                let current = self.peers.get(&peer_ip).map(|peer| peer.op_tx.task_id());
+                if current != Some(task_id) {
+                    debug!(%peer_ip, "dropping op from a removed peer");
+                    return;
+                }
+                Box::pin(self.handle_server_op(*op)).await;
+            }
         }
     }
 
@@ -652,7 +707,7 @@ impl BgpServer {
                     afi_safi,
                     llst as u64,
                     ServerOp::LlgrTimerExpired { peer_ip, afi_safi },
-                    self.op_tx.clone(),
+                    peer_info.op_tx.clone(),
                 );
             }
         }
@@ -842,7 +897,7 @@ impl BgpServer {
                     afi_safi,
                     ttl,
                     ServerOp::EnhancedRrStaleTimerExpired { peer_ip, afi_safi },
-                    self.op_tx.clone(),
+                    peer_info.op_tx.clone(),
                 );
             }
         }
