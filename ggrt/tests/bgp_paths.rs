@@ -2587,3 +2587,66 @@ async fn test_route_too_large_to_send_withdraws_previous() {
         }
     }
 }
+
+/// RFC 4271 Section 9.2: a route that doesn't fit in an UPDATE is not
+/// advertised, but shorter prefixes with the same attributes are.
+#[tokio::test]
+async fn test_route_too_large_to_send_keeps_others() {
+    let server = setup_server_with_passive_peer().await;
+    let mut upstream = FakePeer::connect_and_handshake(
+        None,
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![build_capability_4byte_asn(65002)]),
+    )
+    .await;
+    // FakePeer reads reject messages over 4096 octets
+    let mut early = connect_fake_peer(&server, "127.0.0.3", 65003).await;
+
+    // UPDATE with an unknown attribute of `padding` octets
+    let update = |padding: u16, nlri: &[u8]| {
+        let mut unknown = vec![
+            attr_flags::OPTIONAL | attr_flags::TRANSITIVE | attr_flags::EXTENDED_LENGTH,
+            200,
+        ];
+        unknown.extend_from_slice(&padding.to_be_bytes());
+        unknown.extend(vec![0; padding as usize]);
+        let attrs = [
+            attr_origin_igp(),
+            attr_as_path_4byte(vec![65002]),
+            attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+            unknown,
+        ];
+        let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
+        build_raw_update(&[], &attrs, nlri, None)
+    };
+
+    // Pad so that our copy with a /8 is exactly 4096 octets
+    let small = 300;
+    upstream.send_raw(&update(small, &[8, 13])).await;
+    let sent = early.read_update_bytes().await.len();
+    let padding = small + (4096 - sent) as u16;
+
+    for nlri in [&[8, 11][..], &[32, 10, 0, 0, 1], &[8, 12]] {
+        upstream.send_raw(&update(padding, nlri)).await;
+    }
+    let received = read_sorted_prefixes(&mut early, 2).await;
+    assert_eq!(received, ["11.0.0.0/8", "12.0.0.0/8"]);
+
+    // A peer that connects later gets the table in one go
+    let mut late = connect_fake_peer(&server, "127.0.0.4", 65004).await;
+    let received = read_sorted_prefixes(&mut late, 3).await;
+    assert_eq!(received, ["11.0.0.0/8", "12.0.0.0/8", "13.0.0.0/8"]);
+}
+
+/// Read UPDATEs until at least `count` prefixes are announced.
+async fn read_sorted_prefixes(peer: &mut FakePeer, count: usize) -> Vec<String> {
+    let mut received = Vec::new();
+    while received.len() < count {
+        let update = peer.read_update().await;
+        received.extend(update.nlri_prefixes().iter().map(ToString::to_string));
+    }
+    received.sort();
+    received
+}
