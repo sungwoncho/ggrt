@@ -55,21 +55,28 @@ A server started from code has no config file: config changes apply in memory on
 
 ## Tunnel Encapsulation
 
-`PathAttrs::tunnel_encap` holds a route's Tunnel Encapsulation attribute ([RFC 9012](../bgp/tunnel-encapsulation.md)). Attach tunnels to a route you add:
+To originate a route with tunnels ([RFC 9012](../bgp/tunnel-encapsulation.md)), define a `tunnel-set` in the config and name it in an `originate` line:
 
 ```rust
-use ggrt::bgp::{Tunnel, TunnelEncap, TunnelEndpoint};
-use std::sync::Arc;
-
-let tunnel = Tunnel::new_ip_in_ip(TunnelEndpoint::Addr("10.0.0.10".parse()?)).with_color(10);
-let attrs = PathAttrs {
-    tunnel_encap: Some(Arc::new(TunnelEncap { tunnels: vec![tunnel] })),
-    ..PathAttrs::local(NextHopAddr::from(next_hop))
-};
-bgp.add_route(prefix, attrs).await?;
+let config = Config::from_conf_str(
+    "service bgp {
+       asn 65001
+       router-id 1.1.1.1
+       tunnel-set edge-tunnels {
+         tunnel ip-in-ip {
+           endpoint 10.0.0.10
+           color 10
+         }
+       }
+       originate 10.10.0.0/16 nexthop 192.0.2.1 tunnel-encap edge-tunnels
+     }",
+)?;
+let bgp = Server::start(config).await?;
 ```
 
-Routes from `routes` carry the attribute as received. Each tunnel's `info()` gives the decoded parameters, or `None` for tunnel types ggrt doesn't decode, which are kept as raw bytes. `PeerConfig::tunnel_encap_accept` and `tunnel_encap_send` turn off the per-peer filters (default `false`).
+On a running server, add the `tunnel-set` and the `originate` line to the text from `config`, and pass it to `apply_config`. `add_route` refuses a route with `PathAttrs::tunnel_encap` set.
+
+Routes from `routes` carry the attribute as received, in `PathAttrs::tunnel_encap`. Each tunnel's `info()` gives the decoded parameters, or `None` for tunnel types ggrt doesn't decode, which are kept as raw bytes. `PeerConfig::tunnel_encap_accept` and `tunnel_encap_send` turn off the per-peer filters (default `false`).
 
 ## Metrics
 
