@@ -483,8 +483,8 @@ pub fn remove_tcp_md5(fd: RawFd, peer_addr: IpAddr) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::create_tcp_listener;
     use crate::net::utils::getsockopt_int;
+    use crate::net::{bind_listener_socket, LISTEN_BACKLOG};
     use std::net::TcpListener;
     use std::os::unix::io::AsRawFd;
     use tokio::net::TcpSocket;
@@ -597,7 +597,10 @@ mod tests {
             ("[::1]:0", "::1", "::1"),
         ];
         for (listen, peer, want) in cases {
-            let listener = create_tcp_listener(listen.parse().unwrap()).unwrap();
+            let listener = bind_listener_socket(listen.parse().unwrap())
+                .unwrap()
+                .listen(LISTEN_BACKLOG)
+                .unwrap();
             let got = sadb_local_addr(listener.as_raw_fd(), peer.parse().unwrap()).unwrap();
             assert_eq!(got, want.parse::<IpAddr>().unwrap(), "{listen} -> {peer}");
         }

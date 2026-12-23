@@ -27,9 +27,18 @@ use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code, NextHopAddr,
 use ggrt::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use ggrt::conf::bgp::PeerConfig as ConfPeerConfig;
 use ggrt::conf::language_bgp::OriginateRoute;
+#[cfg(target_os = "linux")]
+use ggrt::conf::testutil::TempDir;
 use ggrt::net::IpNetwork;
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(target_os = "linux")]
+use std::{
+    fs::File, future::Future, io::ErrorKind, io::Write, net::TcpListener as StdTcpListener,
+    process::Command,
+};
+#[cfg(target_os = "linux")]
+use tokio::{net::TcpStream, task::spawn_blocking};
 
 #[tokio::test]
 async fn test_announce_withdraw() {
@@ -1378,6 +1387,88 @@ async fn test_tcp_md5_mismatching_keys() {
 
     std::fs::remove_file(&key_a).ok();
     std::fs::remove_file(&key_b).ok();
+}
+
+/// An MD5 key file that blocks its reader until `write_key` gets the key.
+#[cfg(target_os = "linux")]
+fn make_key_fifo(dir: &TempDir) -> String {
+    let path = dir.path().join("md5.key").to_str().unwrap().to_string();
+    let status = Command::new("mkfifo").arg(&path).status().unwrap();
+    assert!(status.success());
+    path
+}
+
+/// Waits until the server reads the key file, runs `during_read`, then hands
+/// the server the key.
+#[cfg(target_os = "linux")]
+async fn write_key<T>(path: &str, during_read: impl Future<Output = T>) -> T {
+    let path = path.to_string();
+    let mut fifo = spawn_blocking(move || File::options().write(true).open(path).unwrap())
+        .await
+        .unwrap();
+    let result = during_read.await;
+    fifo.write_all(b"bgp-secret").unwrap();
+    result
+}
+
+// An unsigned connection that the kernel completed before the listener got
+// the peer's key must not become a session (RFC 2385 Section 2.0).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_tcp_md5_drops_unsigned_queued_before_key() {
+    for listen in ["127.0.0.1:0", "[::ffff:127.0.0.1]:0"] {
+        let dir = TempDir::new().unwrap();
+        let key_path = make_key_fifo(&dir);
+        let config = bgp_config(65001, listen, Ipv4Addr::new(1, 1, 1, 1), 300);
+        let server = start_test_server(config).await;
+
+        let add_peer = server.client.add_peer(
+            "127.0.0.1".to_string(),
+            Some(SessionConfig {
+                md5_key_file: Some(key_path.clone()),
+                passive_mode: Some(true),
+                ..Default::default()
+            }),
+        );
+        let connect = write_key(&key_path, FakePeer::connect(Some("127.0.0.1"), &server));
+        let (added, mut fake_peer) = tokio::join!(add_peer, connect);
+        added.unwrap();
+
+        assert_conn_closed(fake_peer.stream.as_mut().unwrap()).await;
+        poll_peer_state(&server, BgpState::Active).await;
+    }
+}
+
+// At startup we take connections only once the listener has every key.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_tcp_md5_keys_set_before_listen() {
+    let dir = TempDir::new().unwrap();
+    let key_path = make_key_fifo(&dir);
+    // An address of its own, so no other test takes the port.
+    let free_port = StdTcpListener::bind("127.0.53.2:0").unwrap();
+    let listen_addr = free_port.local_addr().unwrap();
+    drop(free_port);
+    let mut config = bgp_config(
+        65001,
+        &listen_addr.to_string(),
+        Ipv4Addr::new(1, 1, 1, 1),
+        300,
+    );
+    config
+        .insert_peer(ConfPeerConfig {
+            addr: Some("127.0.0.1".parse().unwrap()),
+            passive_mode: true,
+            md5_key_file: Some(key_path.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let connect = write_key(&key_path, TcpStream::connect(listen_addr));
+    let (server, connected) = tokio::join!(start_test_server(config), connect);
+
+    assert_eq!(connected.unwrap_err().kind(), ErrorKind::ConnectionRefused);
+    poll_peer_state(&server, BgpState::Active).await;
 }
 
 /// Build raw MP_REACH_NLRI attribute with 32-byte IPv6 next-hop (global + link-local).
