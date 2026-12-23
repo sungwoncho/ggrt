@@ -23,15 +23,18 @@ use ggrt::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use ggrt::conf::bgp::PeerConfig as ConfPeerConfig;
 use std::net::Ipv4Addr;
 
-/// Create server with a passive peer and connect FakePeer with basic route refresh.
+/// Create server with a passive peer and connect FakePeer without enhanced RR.
 /// Without `multiprotocol`, the peer has only implicit IPv4 Unicast (RFC 4760).
-async fn setup_basic_rr_peers(multiprotocol: bool) -> (TestServer, FakePeer) {
+/// Without `route_refresh`, it doesn't advertise the route refresh capability.
+async fn setup_basic_rr_peers(multiprotocol: bool, route_refresh: bool) -> (TestServer, FakePeer) {
     let mut config = test_config(65001, 1);
     add_passive_peer(&mut config, "127.0.0.2");
     let server = start_test_server(config).await;
 
-    let rr_cap = vec![2, 0]; // Route Refresh but no Enhanced Route Refresh
-    let mut caps = vec![rr_cap, build_capability_4byte_asn(65002)];
+    let mut caps = vec![build_capability_4byte_asn(65002)];
+    if route_refresh {
+        caps.push(vec![2, 0]);
+    }
     if multiprotocol {
         caps.push(build_multiprotocol_capability_ipv4_unicast());
     }
@@ -100,11 +103,12 @@ async fn connect_enhanced_rr_gr(server: &TestServer, gr_cap: Vec<u8>) -> FakePee
 
 /// RFC 2918: Basic route refresh without enhanced RR.
 /// Server should resend routes without BoRR/EoRR wrapping, and ResetPeer
-/// should work, with or without the Multiprotocol capability.
+/// should work, with or without the Multiprotocol capability. A request is
+/// answered even if the peer didn't advertise route refresh itself.
 #[tokio::test]
 async fn test_basic_route_refresh() {
-    for multiprotocol in [true, false] {
-        let (server, mut fake) = setup_basic_rr_peers(multiprotocol).await;
+    for (multiprotocol, route_refresh) in [(true, true), (false, true), (true, false)] {
+        let (server, mut fake) = setup_basic_rr_peers(multiprotocol, route_refresh).await;
 
         // Inject a route so server has something to resend
         announce_route(
@@ -123,8 +127,9 @@ async fn test_basic_route_refresh() {
         let msg = fake.read_message().await;
         assert!(
             matches!(msg, BgpMessage::Update(_)),
-            "multiprotocol={}: expected UPDATE after route refresh, got {:?}",
+            "multiprotocol={}, route_refresh={}: expected UPDATE after route refresh, got {:?}",
             multiprotocol,
+            route_refresh,
             msg
         );
 
@@ -136,14 +141,17 @@ async fn test_basic_route_refresh() {
         reset(ResetType::SoftOut).await.unwrap();
         fake.read_update().await;
 
-        reset(ResetType::SoftIn).await.unwrap();
-        let msg = fake.read_message().await;
-        assert!(
-            matches!(msg, BgpMessage::RouteRefresh(_)),
-            "multiprotocol={}: expected ROUTE_REFRESH, got {:?}",
-            multiprotocol,
-            msg
-        );
+        // We may send ROUTE_REFRESH only to a peer that advertised it
+        if route_refresh {
+            reset(ResetType::SoftIn).await.unwrap();
+            let msg = fake.read_message().await;
+            assert!(
+                matches!(msg, BgpMessage::RouteRefresh(_)),
+                "multiprotocol={}: expected ROUTE_REFRESH, got {:?}",
+                multiprotocol,
+                msg
+            );
+        }
 
         reset(ResetType::Hard).await.unwrap();
         fake.read_notification().await;
@@ -240,7 +248,7 @@ async fn test_unknown_subtype_ignored() {
 /// RFC 7313: When enhanced RR is not negotiated, BoRR/EoRR should be ignored.
 #[tokio::test]
 async fn test_borr_ignored_without_capability() {
-    let (server, mut fake) = setup_basic_rr_peers(true).await;
+    let (server, mut fake) = setup_basic_rr_peers(true, true).await;
 
     fake_announce_prefix(&server, &mut fake, &[24, 10, 0, 1], "10.0.1.0/24").await;
 
