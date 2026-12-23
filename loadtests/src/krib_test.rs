@@ -136,6 +136,7 @@ fn kernel_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
         prefix: prefix.parse().unwrap(),
         metric: 0,
         ours: false,
+        connected: gateway.is_none(),
         kind: FibRouteKind::Unicast,
         nhs: vec![FibNextHop {
             via: gateway.map_or(Via::Interface(eth0_index()), |gateway| {

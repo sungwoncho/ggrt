@@ -43,6 +43,8 @@ pub enum Route {
     /// resolve next hops.
     Kernel {
         metric: u32,
+        /// The subnet of one of our interfaces.
+        connected: bool,
         kind: FibRouteKind,
         nhs: Vec<FibNextHop>,
     },
@@ -74,6 +76,7 @@ impl From<FibRoute> for Route {
     fn from(route: FibRoute) -> Self {
         Route::Kernel {
             metric: route.metric,
+            connected: route.connected,
             kind: route.kind,
             nhs: route.nhs,
         }
@@ -202,6 +205,23 @@ impl Destination {
         matches!(self.fib_state, FibState::Failed(_))
     }
 
+    /// Whether the prefix is the subnet of an interface that is up. A
+    /// protocol's route for it would cut us off from the routers on it
+    /// (RFC 4271 Section 9.1.2.1), so we don't install one.
+    pub fn is_connected(&self, up_ifaces: &HashSet<InterfaceIndex>) -> bool {
+        self.routes
+            .iter()
+            .flat_map(|route| match route {
+                Route::Kernel {
+                    connected: true,
+                    nhs,
+                    ..
+                } => nhs.as_slice(),
+                _ => &[],
+            })
+            .any(|nh| up_ifaces.contains(&nh.via.ifindex()))
+    }
+
     /// Interfaces the kernel's routes go through.
     pub fn ifaces(&self) -> HashSet<InterfaceIndex> {
         self.routes
@@ -299,10 +319,16 @@ impl RouteTable {
     pub fn kernel_lookup(&self, addr: IpAddr) -> Option<FibRoute> {
         self.covering(addr)
             .find_map(|(prefix, dest)| match dest.kernel_routes().next()? {
-                Route::Kernel { metric, kind, nhs } => Some(FibRoute {
+                Route::Kernel {
+                    metric,
+                    connected,
+                    kind,
+                    nhs,
+                } => Some(FibRoute {
                     prefix,
                     metric: *metric,
                     ours: false,
+                    connected: *connected,
                     kind: *kind,
                     nhs: nhs.clone(),
                     nh_group: None,
@@ -321,6 +347,7 @@ mod tests {
     fn kernel_route(metric: u32, gateway: &str) -> Route {
         Route::Kernel {
             metric,
+            connected: false,
             kind: FibRouteKind::Unicast,
             nhs: vec![FibNextHop {
                 via: Via::Gateway(Gateway {
@@ -398,6 +425,7 @@ mod tests {
                 "10.9.0.0/16",
                 Route::Kernel {
                     metric: 0,
+                    connected: false,
                     kind: FibRouteKind::Blackhole,
                     nhs: Vec::new(),
                 },

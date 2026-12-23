@@ -519,6 +519,7 @@ mod tests {
             prefix: net(prefix),
             metric,
             ours: false,
+            connected: false,
             kind: FibRouteKind::Unicast,
             nhs: vec![FibNextHop {
                 via: Via::Gateway(Gateway {
@@ -538,6 +539,7 @@ mod tests {
             prefix: net(prefix),
             metric: 0,
             ours: false,
+            connected: true,
             kind: FibRouteKind::Unicast,
             nhs: vec![FibNextHop {
                 via: Via::Interface(iface_index(ifindex)),
@@ -985,6 +987,103 @@ mod tests {
             task.handle_kernel_event(event).await;
             assert_eq!(task.rib.needs_writing(), rewritten, "{}", name);
             write_all(&mut task).await;
+        }
+    }
+
+    /// A BGP route for a connected subnet stays out of the kernel for as
+    /// long as the subnet is connected.
+    #[tokio::test]
+    async fn test_connected_subnet_not_installed() {
+        type Step = fn(&MemoryKernel, FibRoute);
+        const NOTHING: Step = |_, _| {};
+        const CONNECT: Step = |kernel, connected| kernel.add_other_route(connected, true);
+        const DISCONNECT: Step =
+            |kernel, connected| kernel.delete_other_route(connected.prefix, connected.metric, true);
+        const CONNECT_SILENTLY: Step = |kernel, connected| {
+            kernel.add_other_route(connected, false);
+            kernel.lose_route_events();
+        };
+        const DISCONNECT_SILENTLY: Step = |kernel, connected| {
+            kernel.delete_other_route(connected.prefix, connected.metric, false);
+            kernel.lose_route_events();
+        };
+        // The gateway is on eth0, the subnet on eth1.
+        const LINK_DOWN: Step = |kernel, _| {
+            kernel.set_ifaces(vec![
+                iface(2, "eth0", &[]),
+                InterfaceInfo {
+                    up: false,
+                    ..iface(3, "eth1", &[])
+                },
+            ])
+        };
+        const LINK_UP: Step =
+            |kernel, _| kernel.set_ifaces(vec![iface(2, "eth0", &[]), iface(3, "eth1", &[])]);
+
+        // (name, step, whether our route is in the kernel after it)
+        let steps = [
+            ("not connected", NOTHING, true),
+            ("connected", CONNECT, false),
+            ("disconnected", DISCONNECT, true),
+            ("connected, event lost", CONNECT_SILENTLY, false),
+            ("link down", LINK_DOWN, true),
+            ("link up", LINK_UP, false),
+            ("disconnected, event lost", DISCONNECT_SILENTLY, true),
+        ];
+        // (prefix, metric of its connected route, gateway)
+        let subnets = [
+            ("2001:db8:1::/64", 256, "2001:db8:2::11"),
+            ("203.0.113.0/24", 100, "192.0.2.11"),
+            ("203.0.113.0/24", 0, "192.0.2.11"),
+        ];
+        let cases = subnets
+            .into_iter()
+            .flat_map(|subnet| [(subnet, false), (subnet, true)]);
+        for ((prefix, metric, gateway), nh_groups) in cases {
+            let connected = FibRoute {
+                metric,
+                ..connected_route(prefix, 3)
+            };
+            let kernel = connect(if nh_groups {
+                MemoryKernel::with_nh_groups()
+            } else {
+                MemoryKernel::new()
+            });
+            kernel.add_other_route(connected_route("2001:db8:2::/64", 2), false);
+            LINK_UP(&kernel, connected.clone());
+            let (mut task, _client) = new_task_with_client(&kernel).await;
+            task.handle_op(KribOp::BestRouteChange(vec![set(prefix, gateway)]))
+                .await;
+            for (name, step, in_kernel) in steps {
+                step(&kernel, connected.clone());
+                handle_queued_ops(&mut task).await;
+                write_all(&mut task).await;
+                let gateways = kernel.route_nhs().remove(&net(prefix)).map(|nhs| {
+                    let gateways = nhs.iter().map(|nh| nh.gateway.addr.to_string());
+                    gateways.collect::<Vec<_>>()
+                });
+                assert_eq!(
+                    gateways,
+                    in_kernel.then(|| vec![gateway.to_string()]),
+                    "{} metric {} groups {}: {}",
+                    prefix,
+                    metric,
+                    nh_groups,
+                    name
+                );
+            }
+
+            // Withdrawn while connected: nothing to install afterwards.
+            CONNECT(&kernel, connected.clone());
+            handle_queued_ops(&mut task).await;
+            write_all(&mut task).await;
+            task.handle_op(KribOp::BestRouteChange(vec![remove(prefix)]))
+                .await;
+            write_all(&mut task).await;
+            DISCONNECT(&kernel, connected);
+            handle_queued_ops(&mut task).await;
+            write_all(&mut task).await;
+            assert!(kernel.routes().is_empty(), "{}: withdrawn", prefix);
         }
     }
 
@@ -1470,6 +1569,17 @@ mod tests {
         write_all(&mut task).await;
         assert!(kernel.routes().is_empty());
         assert!(kernel.nh_groups().is_empty());
+        assert_eq!(task.rib.fib_state(&prefix), &refused);
+
+        // Not a failure while the prefix is a connected subnet.
+        let connected = connected_route("10.0.0.0/24", 2);
+        kernel.add_other_route(connected.clone(), true);
+        handle_queued_ops(&mut task).await;
+        write_all(&mut task).await;
+        assert_eq!(task.rib.fib_state(&prefix), &FibState::NotInstalled);
+        kernel.delete_other_route(connected.prefix, connected.metric, true);
+        handle_queued_ops(&mut task).await;
+        write_all(&mut task).await;
         assert_eq!(task.rib.fib_state(&prefix), &refused);
 
         // An interface event tries again, even if the interfaces look the same.

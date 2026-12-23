@@ -158,10 +158,13 @@ flowchart TD
   metrics. When another route for the same prefix has a lower
   metric, the kernel uses that one. If someone else deletes or changes
   one of ours, we install it again.
+- **Connected subnets.** We don't install a route for a subnet one of our
+  interfaces is on while that interface is up, so a peer can't take over
+  the link we reach other routers on.
 - **The kernel's routes**, connected subnets included, sit in the same
   table as ours, kept up to date from kernel events on Linux. krib resolves
   next hops through them. They never take part in choosing ours: the kernel
-  picks between theirs and ours by metric.
+  picks between theirs and ours by metric, except for connected subnets.
 - **Stop and start.** We delete our routes when we stop, and any left
   from a crash when we start.
 - **Link down.** The kernel deletes routes through a link that goes down,
