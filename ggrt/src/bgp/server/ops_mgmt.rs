@@ -14,14 +14,14 @@
 
 use super::{
     bmp_route_format, BgpServer, BmpOp, BmpPeerStats, Error, GetPeerResponse, GetPeersResponse,
-    PeerInfo, ResetType, Table,
+    PeerInfo, ResetType,
 };
 use crate::bgp::peer::outgoing::batch_announcements;
 use crate::bgp::policy::DefinedSetType;
 use crate::bgp::rpki::manager::{RpkiCacheState, RpkiOp};
 use crate::bgp::rpki::vrp::{RpkiValidation, Vrp};
-use crate::bgp::table::{Rib, Route, RoutePath};
-use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
+use crate::bgp::table::{Rib, RoutePath};
+use crate::bgp::wire::mp::{Afi, Safi};
 use crate::conf::bgp::{ActionsConfig, Asn, DefinedSetConfig, StatementConfig};
 use crate::net::IpNetwork;
 use std::net::IpAddr;
@@ -43,16 +43,6 @@ pub enum MgmtOp {
     GetPeer {
         addr: IpAddr,
         response: oneshot::Sender<Result<GetPeerResponse, Error>>,
-    },
-    GetRoutes {
-        table: Table,
-        afi_safi: Option<AfiSafi>,
-        response: oneshot::Sender<Result<Vec<Route>, Error>>,
-    },
-    GetRoutesStream {
-        table: Table,
-        afi_safi: Option<AfiSafi>,
-        tx: mpsc::UnboundedSender<Route>,
     },
     GetPeersStream {
         tx: mpsc::UnboundedSender<GetPeersResponse>,
@@ -172,26 +162,6 @@ impl BgpServer {
             MgmtOp::GetPeer { addr, response } => {
                 self.handle_get_peer(addr, response);
             }
-            MgmtOp::GetRoutes {
-                table,
-                afi_safi,
-                response,
-            } => {
-                let _ = response.send(self.get_routes(table, afi_safi));
-            }
-            MgmtOp::GetRoutesStream {
-                table,
-                afi_safi,
-                tx,
-            } => {
-                if let Ok(routes) = self.get_routes(table, afi_safi) {
-                    for route in routes {
-                        if tx.send(route).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
             MgmtOp::GetPeersStream { tx } => {
                 self.handle_get_peers_stream(tx);
             }
@@ -235,48 +205,8 @@ impl BgpServer {
         }
     }
 
-    fn get_routes(&self, table: Table, afi_safi: Option<AfiSafi>) -> Result<Vec<Route>, Error> {
-        match table {
-            Table::Loc => Ok(self.rib.loc().get_routes(afi_safi)),
-            Table::AdjIn(peer_ip) => self.get_adj_rib_in(peer_ip, afi_safi),
-            Table::AdjOut(peer_ip) => self.get_adj_rib_out(peer_ip, afi_safi),
-        }
-    }
-
     pub(super) fn adj_rib_in_count(&self, peer_ip: IpAddr) -> u64 {
         self.rib.adj_in(peer_ip).len() as u64
-    }
-
-    fn get_adj_rib_in(
-        &self,
-        peer_addr: IpAddr,
-        afi_safi: Option<AfiSafi>,
-    ) -> Result<Vec<Route>, Error> {
-        let peer_info = self
-            .peers
-            .get(&peer_addr)
-            .ok_or(Error::PeerNotFound(peer_addr))?;
-
-        if peer_info.established_conn().is_none() {
-            return Err(Error::PeerNotEstablished(peer_addr));
-        }
-
-        Ok(self.rib.adj_in(peer_addr).get_routes(afi_safi))
-    }
-
-    fn get_adj_rib_out(
-        &self,
-        peer_addr: IpAddr,
-        afi_safi: Option<AfiSafi>,
-    ) -> Result<Vec<Route>, Error> {
-        if !self.peers.contains_key(&peer_addr) {
-            return Err(Error::PeerNotFound(peer_addr));
-        }
-        Ok(self
-            .rib
-            .adj_out(peer_addr)
-            .map(|adj_rib_out| adj_rib_out.get_routes(afi_safi))
-            .unwrap_or_default())
     }
 
     fn handle_get_bmp_servers(&self, response: oneshot::Sender<Result<Vec<String>, Error>>) {
@@ -348,48 +278,5 @@ impl BgpServer {
         let validation = self.vrp_table.validate(prefix, Asn::new(origin_as));
         let covering = self.vrp_table.covering_vrps(prefix);
         let _ = response.send(Ok((validation, covering)));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bgp::peer::BgpState;
-    use crate::bgp::server::test_helpers::{announce, make_established, peer_ip};
-
-    #[tokio::test]
-    async fn test_get_routes() {
-        let (mut server, _dir, _peer_op_rx) = make_established();
-        server
-            .handle_peer_update(peer_ip(), vec![announce("10.1.0.0/24")])
-            .await;
-        let unknown: IpAddr = "10.0.0.9".parse().unwrap();
-
-        // (session state, table, number of routes)
-        let cases = [
-            (BgpState::Established, Table::AdjIn(peer_ip()), Ok(1)),
-            (BgpState::Established, Table::AdjOut(peer_ip()), Ok(0)),
-            (
-                BgpState::Established,
-                Table::AdjIn(unknown),
-                Err(Error::PeerNotFound(unknown)),
-            ),
-            (
-                BgpState::Established,
-                Table::AdjOut(unknown),
-                Err(Error::PeerNotFound(unknown)),
-            ),
-            (
-                BgpState::Idle,
-                Table::AdjIn(peer_ip()),
-                Err(Error::PeerNotEstablished(peer_ip())),
-            ),
-            (BgpState::Idle, Table::AdjOut(peer_ip()), Ok(0)),
-        ];
-        for (state, table, expected) in cases {
-            server.peers.get_mut(&peer_ip()).unwrap().conn.state = state;
-            let count = server.get_routes(table, None).map(|routes| routes.len());
-            assert_eq!(count, expected, "{state:?} {table:?}");
-        }
     }
 }

@@ -196,6 +196,14 @@ pub struct LastSession {
     pub local_addr: Option<IpAddr>,
 }
 
+/// Tells a peer's sessions apart, also after the peer is removed and added
+/// again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionId {
+    task_id: PeerTaskId,
+    session_num: SessionNum,
+}
+
 impl PeerInfo {
     pub fn new(
         task_id: PeerTaskId,
@@ -234,6 +242,14 @@ impl PeerInfo {
     /// Get the connection state if the session is Established
     pub fn established_conn(&self) -> Option<&ConnectionState> {
         (self.conn.state == BgpState::Established).then_some(&self.conn)
+    }
+
+    /// The current session. None if it isn't Established.
+    pub fn session_id(&self) -> Option<SessionId> {
+        self.established_conn().map(|conn| SessionId {
+            task_id: self.task_id,
+            session_num: conn.session_num,
+        })
     }
 
     /// Get mutable connection state if the session is Established

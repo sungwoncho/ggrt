@@ -43,6 +43,7 @@ mod ops_stale;
 mod ops_update;
 pub(crate) mod prometheus;
 pub(crate) mod propagate;
+pub(crate) mod read;
 
 use crate::bgp::log::{error, info, warn};
 use crate::bgp::peer::{BgpState, PeerStatistics};
@@ -72,6 +73,7 @@ use ops_mgmt::MgmtOp;
 use ops_peer::PeerEvent;
 use ops_update::validate_origin;
 use peer::{PeerStop, PeerStopKind};
+use read::{ReadOp, ReadPacer};
 use restart::RestartManager;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -184,6 +186,8 @@ pub struct BgpServer {
     mgmt_ops: BoundedChannel<MgmtOp>,
     /// To the config task, which runs as long as the server exists.
     config_op_tx: mpsc::Sender<ConfigOp>,
+    read_ops: BoundedChannel<ReadOp>,
+    read_pacer: ReadPacer,
     server_ops: UnboundedChannel<ServerOp>,
     peer_events: UnboundedChannel<PeerEvent>,
     rpki_events: UnboundedChannel<RpkiEvent>,
@@ -217,6 +221,9 @@ const MGMT_OP_QUEUE_SIZE: usize = 100;
 
 /// How many config ops can wait before the sender waits.
 const CONFIG_OP_QUEUE_SIZE: usize = 100;
+
+/// How many read ops can wait before the sender waits.
+const READ_OP_QUEUE_SIZE: usize = 100;
 
 /// How often the server emits periodic metrics.
 const METRICS_INTERVAL: Duration = Duration::from_secs(60);
@@ -291,6 +298,8 @@ impl BgpServer {
             local_port: sock_addr.port(),
             mgmt_ops: BoundedChannel::new(MGMT_OP_QUEUE_SIZE),
             config_op_tx,
+            read_ops: BoundedChannel::new(READ_OP_QUEUE_SIZE),
+            read_pacer: ReadPacer::default(),
             server_ops,
             peer_events: UnboundedChannel::new(),
             rpki_events: UnboundedChannel::new(),
@@ -310,7 +319,11 @@ impl BgpServer {
 
     /// A handle for managing this server once it runs.
     pub fn handle(&self) -> Server {
-        Server::new(self.mgmt_ops.tx.clone(), self.config_op_tx.clone())
+        Server::new(
+            self.mgmt_ops.tx.clone(),
+            self.config_op_tx.clone(),
+            self.read_ops.tx.clone(),
+        )
     }
 
     /// Uses this krib. Without one, the server starts its own, which
@@ -474,6 +487,11 @@ impl BgpServer {
                 // Checked at the top of the loop.
                 _ = wait_until(deferral_deadline) => {}
 
+                // Handle route listings, a step at a time
+                Some(op) = self.read_ops.rx.recv(), if self.can_read() => {
+                    self.handle_read_op(op);
+                }
+
                 _ = metrics_interval.tick() => {
                     let snapshot = self.collect_metrics_snapshot();
                     self.emit_periodic_metrics(&snapshot);
@@ -488,6 +506,14 @@ impl BgpServer {
                 }
             }
         }
+    }
+
+    /// Whether peers, RPKI, krib or other tasks wait for the server.
+    fn has_events_waiting(&self) -> bool {
+        !self.peer_events.rx.is_empty()
+            || !self.rpki_events.rx.is_empty()
+            || !self.server_ops.rx.is_empty()
+            || !self.krib.krib_event_rx.is_empty()
     }
 
     /// Close every session and wait until the Ceases are written, the peer
@@ -839,7 +865,8 @@ mod tests {
     async fn test_stopped_after_server_panic() {
         let (mgmt_op_tx, mgmt_op_rx) = mpsc::channel(1);
         let (config_op_tx, _) = mpsc::channel(1);
-        let bgp = Server::new(mgmt_op_tx, config_op_tx);
+        let (read_op_tx, _) = mpsc::channel(1);
+        let bgp = Server::new(mgmt_op_tx, config_op_tx, read_op_tx);
         let thread = TaskThread::spawn(async move {
             let _mgmt_op_rx = mgmt_op_rx;
             panic!("server panic");

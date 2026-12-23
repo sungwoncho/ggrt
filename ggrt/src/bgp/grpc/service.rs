@@ -411,6 +411,7 @@ impl BgpService for BgpGrpcService {
         }))
     }
 
+    #[allow(clippy::result_large_err)]
     async fn list_routes_stream(
         &self,
         request: Request<ListRoutesRequest>,
@@ -422,7 +423,9 @@ impl BgpService for BgpGrpcService {
             .server
             .routes_stream(table, AfiSafi::from_raw(req.afi, req.safi))
             .await?;
-        Ok(Response::new(Box::pin(routes.map(route_to_proto).map(Ok))))
+        Ok(Response::new(Box::pin(routes.map(|route| {
+            route.map(route_to_proto).map_err(Status::from)
+        }))))
     }
 
     async fn get_server_info(

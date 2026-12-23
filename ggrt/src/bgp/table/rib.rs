@@ -20,7 +20,7 @@ use crate::bgp::table::rib_loc::{LocRib, LocRibConfig, LocRibError};
 use crate::bgp::table::rib_out::AdjRibOut;
 use crate::bgp::table::stale::filter_and_mark_llgr_stale;
 use crate::bgp::table::{
-    rank_paths, AcceptedPath, Path, PathAttrs, PendingRoute, PerFamily, RouteKey, RoutePath,
+    rank_paths, AcceptedPath, Path, PathAttrs, PendingRoute, PerFamily, Route, RouteKey, RoutePath,
     RouteSource, RouteTable, TieBreak, DEFAULT_LOCAL_PREF,
 };
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
@@ -58,6 +58,18 @@ impl Destination {
 
     pub fn best(&self) -> Option<&Arc<Path>> {
         self.accepted.first().map(|accepted| &accepted.path)
+    }
+
+    /// The accepted paths as a route.
+    pub fn to_route(&self) -> Route {
+        Route {
+            key: self.key.clone(),
+            paths: self
+                .accepted
+                .iter()
+                .map(|accepted| accepted.path.clone())
+                .collect(),
+        }
     }
 
     /// The paths `peer_ip` sent.

@@ -17,7 +17,7 @@ with. BGP's other tasks send it messages. The BGP box has all of BGP's tasks:
 flowchart TD
   ggsh["ggsh"] <-->|gRPC| grpc
   subgraph bgp["BGP"]
-    grpc["gRPC service"] -->|MgmtOp| server["server task: routes, policies, config"]
+    grpc["gRPC service"] -->|"MgmtOp, ReadOp"| server["server task: routes, policies, config"]
     grpc -->|ConfigOp| config["config task: service bgp in ggrt.conf"]
     config -->|"ServerOp: apply"| server
     server -->|PeerOp| peer["peer tasks, one per peer"]
@@ -41,8 +41,9 @@ An `Op` is a request: "do this". An `Event` is a fact: "this happened".
 
 | Channel | From | To | Carries |
 |---|---|---|---|
-| `MgmtOp` | gRPC, library users | server | Requests that don't involve the config text: show routes, reset a peer, shut down. At most 100 wait, then the sender waits. |
+| `MgmtOp` | gRPC, library users | server | Requests that don't involve the config text: show peers, reset a peer, shut down. At most 100 wait, then the sender waits. |
 | `ConfigOp` | gRPC, library users | config task | Requests to read or change the config: show it, add a peer, originate a route, commit a config. At most 100 wait, then the sender waits. |
+| `ReadOp` | gRPC, library users | server | Requests for the next routes of a table. At most 100 wait, then the sender waits. |
 | `PeerEvent` | peer tasks and their timers | server | Received routes, session changes, expired timers, and metrics. Has the ID of the peer task. |
 | `ServerOp` | config, BMP and Prometheus tasks | server | Config changes to apply, requests for statistics, and BMP metrics. |
 | `PeerOp` | server | one peer task | UPDATEs to send, start and stop, config changes, and accepted connections. |
@@ -71,9 +72,27 @@ An `Op` is a request: "do this". An `Event` is a fact: "this happened".
   that way.
 - The server accepts all incoming connections, and hands each to the task of
   the peer it comes from.
-- All channels but `MgmtOp` and `ConfigOp` are unbounded, so sending never waits. What keeps a
+- All channels but `MgmtOp`, `ConfigOp` and `ReadOp` are unbounded, so sending never waits. What keeps a
   fast peer from filling up `PeerEvent` is a limit on its route updates, see
   below.
+
+### Listing routes
+
+Listing a large table in one go would hold up every peer's routes. So `ggsh`,
+gRPC and library users get a table in steps of 1000 routes, and the server does
+other work in between:
+
+- While peers' updates or other tasks' messages are waiting, listings get at
+  most half of the server's time.
+- The next step is read once the client has taken the last one. A client that
+  stops reading costs only a list of prefixes and one step of routes, and one
+  that disconnects ends its listing.
+- A listing isn't a snapshot. A route that changes meanwhile shows up as it is
+  when its step is read, one withdrawn meanwhile can be missing, and new ones are
+  left out.
+- A listing of a peer's Adj-RIB-In or Adj-RIB-Out belongs to the session it
+  started on. Once that session is over, the next step fails, even if the peer
+  has a new one.
 
 ### Events of a replaced peer task
 
