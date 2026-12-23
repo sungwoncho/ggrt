@@ -19,7 +19,7 @@ use ggrt::krib::{
     self, FibSnapshot, Gateway, IfaceChange, IfaceIndex, IfaceInfo, IntendedRoute, Kernel,
     KernelError, KernelEvent, KribChange, Nh, NhGroupId, NhId, NhObject, NhObjectId, ObservedNh,
     ObservedRoute, ObservedRouteKind, ProtocolRoute, RouteInstall, RouteOutcome, RouteProtocol,
-    Via, Weight,
+    UpdateId, Via, Weight,
 };
 use ggrt::net::{IpNetwork, Ipv4Net};
 use ggrt::telemetry::Telemetry;
@@ -241,6 +241,7 @@ async fn run(nhs: usize, nh_groups: bool) {
     let started = Instant::now();
     for first in (0..PREFIXES).step_by(BATCH) {
         krib.update(
+            UpdateId(0),
             (first..first + BATCH)
                 .map(|index| route(index, nhs))
                 .collect(),

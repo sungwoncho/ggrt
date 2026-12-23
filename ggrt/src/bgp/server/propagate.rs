@@ -37,14 +37,27 @@ impl BgpServer {
         }
     }
 
-    /// Installs best route changes and propagates them to peers.
+    /// Sends best route changes to krib and propagates the change to peers.
+    /// With installs, peers get a new best route once the kernel has it.
     pub(crate) async fn apply_delta(&mut self, delta: RouteDelta) {
         self.install_best_routes(&delta.best_changed);
         self.propagate_routes(delta).await;
+        self.installs.send_due_eors();
     }
 
-    /// Tells krib the best routes for `keys`.
-    pub(super) fn install_best_routes(&self, keys: &[RouteKey]) {
+    /// Propagates routes that waited for their write to the kernel.
+    pub(super) async fn propagate_written_routes(&mut self, keys: Vec<RouteKey>) {
+        self.propagate_routes(RouteDelta {
+            best_changed: keys.clone(),
+            changed: keys,
+        })
+        .await;
+        self.installs.send_due_eors();
+    }
+
+    /// Tells krib the best routes for `keys`. Those it installs wait for their
+    /// write.
+    pub(super) fn install_best_routes(&mut self, keys: &[RouteKey]) {
         let loc = self.rib.loc();
         let changes: Vec<KribChange> = keys
             .iter()
@@ -58,7 +71,7 @@ impl BgpServer {
             })
             .collect();
         if !changes.is_empty() {
-            self.krib.update(changes);
+            self.installs.send(&self.krib, changes);
         }
     }
 
@@ -71,6 +84,8 @@ impl BgpServer {
     ///
     /// This includes the peer whose UPDATE caused the change: it may need a withdraw
     /// or a replacement path. Split horizon is applied per path on export.
+    ///
+    /// A route not in the kernel yet is only withdrawn (RFC 4271 Section 9.1.3).
     ///
     /// Loops per-AFI/SAFI so ADD-PATH is checked per address family, not globally.
     ///
@@ -138,11 +153,14 @@ impl BgpServer {
             };
 
             let (loc_rib, adj_rib_out) = self.rib.export_tables(*peer_addr);
-            propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out);
+            propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out, |key| {
+                self.installs.contains(key)
+            });
         }
     }
 
     /// Send the peer the routes of a family that its Adj-RIB-Out doesn't hold.
+    /// Those on their way to the kernel follow once written.
     pub(super) fn send_routes_to_peer(&mut self, peer_ip: IpAddr, afi: Afi, safi: Safi) {
         let Some(peer_info) = self.peers.get(&peer_ip) else {
             warn!(%peer_ip, "send routes to unknown peer");
@@ -232,7 +250,9 @@ impl BgpServer {
             changed: all_keys,
         };
         let (loc_rib, adj_rib_out) = self.rib.export_tables(peer_ip);
-        propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out);
+        propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out, |key| {
+            self.installs.contains(key)
+        });
 
         info!(%peer_ip, ?afi, "sent routes to peer");
     }

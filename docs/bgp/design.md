@@ -30,7 +30,7 @@ flowchart TD
   bmp -->|TCP| collectors["BMP collectors"]
   rtr <-->|RTR| caches["RPKI caches"]
   server -->|"KribOp: best routes"| krib["krib"]
-  krib -->|"KribEvent: next hop states"| server
+  krib -->|"KribEvent: next hop states, interfaces, written routes"| server
 ```
 
 krib is outside the box because it isn't part of BGP: it has its own task and its
@@ -47,7 +47,7 @@ An `Op` is a request: "do this". An `Event` is a fact: "this happened".
 | `ServerOp` | config, BMP and Prometheus tasks | server | Config changes to apply, requests for statistics, and BMP metrics. |
 | `PeerOp` | server | one peer task | UPDATEs to send, start and stop, config changes, and accepted connections. |
 | `KribOp` | server | krib | Best routes, and next hops to track. |
-| `KribEvent` | krib | server | New states of next hops, and interface changes. Only with `service krib`. |
+| `KribEvent` | krib | server | New states of next hops, interface changes, and which routes were written. Only with `service krib`. |
 | `BmpOp` | server | every BMP task | Peer Up, Peer Down and received routes. |
 | `RpkiOp` | server | RPKI manager | Caches to add and remove, and requests for their state. |
 | `RpkiEvent` | RPKI manager | server | VRP changes. |
@@ -205,9 +205,11 @@ flowchart TD
    in use.
 5. It goes into the Loc-RIB. Once all routes of the UPDATE are in, each changed
    route's paths are ranked again.
-6. If the best path changed, krib gets the new one. For each peer, we set the
-   default next hop and MED, and then its export policy decides what to send
-   it. Its Adj-RIB-Out records what was sent, so we
+6. If the best path changed, krib gets the new one. With `service krib`, peers
+   get a new best route only after krib has tried to write it to the kernel. A
+   peer that gets no path for the prefix anymore gets the withdrawal at once.
+   For each peer, we set the default next hop and MED, and then its export
+   policy decides what to send it. Its Adj-RIB-Out records what was sent, so we
    know what to withdraw later and don't send the same path again. Peers with
    [ADD-PATH](add-path.md) are sent every path that changed, not only the best.
 

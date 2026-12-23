@@ -19,7 +19,7 @@ use super::{
 };
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
-use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp, SessionNum};
+use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, SessionNum};
 use crate::bgp::policy::AfiSafiPolicies;
 use crate::bgp::table::PendingRoute;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
@@ -592,13 +592,8 @@ impl BgpServer {
             );
         }
 
-        // The Loc-RIB is sent: End-of-RIB for all negotiated AFI/SAFIs
-        for afi_safi in &negotiated_afi_safis {
-            let _ = peer_op_tx.send(PeerOp::SendEndOfRib {
-                session_num,
-                afi_safi: *afi_safi,
-            });
-        }
+        self.installs
+            .queue_eor(peer_op_tx, session_num, negotiated_afi_safis);
     }
 
     /// Remove every route learned from the peer, stale ones included, and
@@ -616,14 +611,19 @@ impl BgpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::peer::PeerOp;
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::server::test_helpers::{make_server, peer_task_id};
     use crate::bgp::table::{PathAttrs, RouteKey};
     use crate::bgp::wire::msg_update::NextHopAddr;
     use crate::conf::bgp::{BgpConfig, PeerAddr};
-    use crate::krib::{start as start_krib, IfaceIndex, MemoryKernel, RouteInstall};
+    use crate::krib::{
+        start as start_krib, IfaceIndex, KribChange, MemoryKernel, ProtocolRoute, RouteInstall,
+        RouteProtocol,
+    };
     use crate::net::IpNetwork;
     use crate::telemetry::Telemetry;
+    use std::collections::BTreeMap;
     use std::str::FromStr;
 
     fn addrs(list: &[&str]) -> Vec<IpAddr> {
@@ -736,37 +736,39 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_peer_ops_tagged_with_session() {
-        let peer_ip: IpAddr = "10.0.0.1".parse().unwrap();
+    /// A server with one iBGP peer that hasn't established yet, and what the
+    /// peer's task gets.
+    fn server_with_peer(peer_ip: IpAddr) -> (BgpServer, mpsc::UnboundedReceiver<PeerOp>) {
         let mut config = BgpConfig::new(Asn::new(65000).unwrap(), Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:0".parse().unwrap());
         config.peers.push(PeerConfig {
-            addr: Some("10.0.0.1".parse().unwrap()),
+            addr: Some(PeerAddr::new(peer_ip, None).unwrap()),
             ..Default::default()
         });
         let mut server = BgpServer::from_config(config).unwrap();
-        let (peer_op_tx, mut peer_op_rx) = mpsc::unbounded_channel();
+        let (peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
         let mut peer = PeerInfo::new(peer_task_id(), false, peer_op_tx);
         peer.conn.asn = Asn::new(65000);
         peer.conn.capabilities = Some(PeerCapabilities::default());
         server.peers.insert(peer_ip, peer);
         server.refresh_peer_policies(peer_ip);
+        (server, peer_op_rx)
+    }
 
-        // Idle: nothing sent
-        add_local_route(&mut server, "10.1.0.0/24").await;
-        // Resends 10.1.0.0/24, then SendEndOfRib
+    async fn establish(server: &mut BgpServer, session_num: SessionNum) {
         server
             .handle_peer_event(PeerEvent {
                 task_id: peer_task_id(),
                 body: PeerEventBody::StateChanged {
                     state: BgpState::Established,
-                    session_num: SessionNum(7),
+                    session_num,
                 },
             })
             .await;
-        add_local_route(&mut server, "10.2.0.0/24").await;
+    }
 
+    /// The UPDATEs and End-of-RIBs the peer's task got, with their session.
+    fn sent_ops(peer_op_rx: &mut mpsc::UnboundedReceiver<PeerOp>) -> Vec<(&'static str, u64)> {
         let mut ops = Vec::new();
         while let Ok(op) = peer_op_rx.try_recv() {
             match op {
@@ -775,6 +777,59 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(ops, [("update", 7), ("end-of-rib", 7), ("update", 7)]);
+        ops
+    }
+
+    #[tokio::test]
+    async fn test_peer_ops_tagged_with_session() {
+        let (mut server, mut peer_op_rx) = server_with_peer("10.0.0.1".parse().unwrap());
+
+        // Idle: nothing sent
+        add_local_route(&mut server, "10.1.0.0/24").await;
+        // Sends 10.1.0.0/24, then SendEndOfRib
+        establish(&mut server, SessionNum(7)).await;
+        add_local_route(&mut server, "10.2.0.0/24").await;
+
+        assert_eq!(
+            sent_ops(&mut peer_op_rx),
+            [("update", 7), ("end-of-rib", 7), ("update", 7)]
+        );
+    }
+
+    /// RFC 4724 Section 4: a new peer gets End-of-RIB after the routes that
+    /// were on their way to the kernel.
+    #[tokio::test]
+    async fn test_eor_waits_for_installs() {
+        let (mut server, mut peer_op_rx) = server_with_peer("10.0.0.1".parse().unwrap());
+        let route_install = RouteInstall::On {
+            metric: 20,
+            retain_fib: false,
+            fib_sync_interval: None,
+        };
+        let krib = start_krib(MemoryKernel::new(), route_install, Telemetry::default())
+            .await
+            .unwrap();
+        server.set_krib(krib);
+        server.start_nh_tracking();
+
+        let prefix = "10.1.0.0/24";
+        add_local_route(&mut server, prefix).await;
+        let route = ProtocolRoute {
+            protocol: RouteProtocol::Bgp,
+            prefix: prefix.parse().unwrap(),
+            nhs: BTreeMap::new(),
+        };
+        server
+            .installs
+            .send(&server.krib, vec![KribChange::Set(route)]);
+        establish(&mut server, SessionNum(7)).await;
+        assert_eq!(sent_ops(&mut peer_op_rx), []);
+
+        let written = server.krib.next_event().await.unwrap();
+        server.handle_krib_event(written).await;
+        assert_eq!(
+            sent_ops(&mut peer_op_rx),
+            [("update", 7), ("end-of-rib", 7)]
+        );
     }
 }

@@ -248,10 +248,11 @@ impl BgpServer {
             }
             self.send_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
             if let Some(peer) = self.peers.get(&peer_ip) {
-                let _ = peer.peer_op_tx.send(PeerOp::SendEndOfRib {
-                    session_num: peer.conn.session_num,
-                    afi_safi,
-                });
+                self.installs.queue_eor(
+                    peer.peer_op_tx.clone(),
+                    peer.conn.session_num,
+                    vec![afi_safi],
+                );
             }
         }
     }
