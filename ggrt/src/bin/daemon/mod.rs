@@ -105,6 +105,9 @@ pub fn run(config: PathBuf, grpc_socket: PathBuf, need_bgp: bool) -> Result<(), 
         .json()
         .with_current_span(false)
         .with_span_events(FmtSpan::NONE)
+        // A failed log write is reported with eprintln!, which panics when
+        // stderr fails too.
+        .log_internal_errors(false)
         .init();
 
     let runtime = Builder::new_multi_thread().enable_all().build()?;
@@ -133,10 +136,9 @@ async fn serve(
     let bgp = match server {
         Some(mut server) => {
             server.set_krib(krib.clone());
-            let (bgp, grpc_ended) =
-                serve_bgp(&grpc_socket, server, &mut sigterm, &mut sigint).await?;
-            if let Some(reason) = grpc_ended {
-                result = Err(format!("gRPC server ended: {reason}").into());
+            let (bgp, ended) = serve_bgp(&grpc_socket, server, &mut sigterm, &mut sigint).await?;
+            if let Some(reason) = ended {
+                result = Err(reason.into());
             }
             Some(bgp)
         }
@@ -165,8 +167,8 @@ async fn serve(
     result
 }
 
-/// Starts BGP and its gRPC service, and serves until a signal or the gRPC
-/// server ends. Returns why the gRPC server ended, if it did.
+/// Starts BGP and its gRPC service, and serves until a signal or until one
+/// of them ends. Returns why it ended, if it wasn't a signal.
 async fn serve_bgp(
     grpc_socket: &Path,
     server: BgpServer,
@@ -194,7 +196,7 @@ async fn serve_bgp(
     let bgp = server.start().await?;
     let grpc_service = BgpGrpcService::new(bgp.clone());
 
-    let mut grpc_ended = None;
+    let mut ended = None;
     tokio::select! {
         served = Server::builder()
             .add_service(BgpServiceServer::new(grpc_service))
@@ -204,11 +206,15 @@ async fn serve_bgp(
                 Err(e) => e.to_string(),
             };
             error!(error = %reason, "gRPC server ended; shutting down");
-            grpc_ended = Some(reason);
+            ended = Some(format!("gRPC server ended: {reason}"));
+        },
+        _ = bgp.stopped() => {
+            error!("BGP server ended; shutting down");
+            ended = Some("BGP server ended".to_string());
         },
         _ = wait_for_signal(sigterm, sigint) => {},
     }
-    Ok((bgp, grpc_ended))
+    Ok((bgp, ended))
 }
 
 /// Pause before accepting again after a failed accept.

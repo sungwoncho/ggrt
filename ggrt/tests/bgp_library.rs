@@ -121,6 +121,7 @@ async fn test_peer_and_announce() {
     .await;
 
     bgp1.shutdown().await.unwrap();
+    bgp1.stopped().await;
     bgp2.shutdown().await.unwrap();
     assert_eq!(bgp1.peers().await.unwrap_err(), Error::Stopped);
 }

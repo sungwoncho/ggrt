@@ -1560,7 +1560,7 @@ mod tests {
     use std::future::pending;
     use std::net::{Ipv4Addr, SocketAddrV6};
     use tokio::runtime::Builder as RuntimeBuilder;
-    use tokio::time::sleep;
+    use tokio::time::{sleep, timeout};
 
     async fn add_local_route(server: &mut BgpServer, prefix: &str) {
         let prefix = IpNetwork::from_str(prefix).unwrap();
@@ -1930,5 +1930,19 @@ mod tests {
             drop(runtime);
             assert_eq!(Arc::strong_count(&alive), 1, "{name}: still running");
         }
+    }
+
+    #[tokio::test]
+    async fn test_stopped_after_server_panic() {
+        let (mgmt_tx, mgmt_rx) = mpsc::channel(1);
+        let bgp = Server::new(mgmt_tx);
+        let thread = ServerThread::spawn(async move {
+            let _mgmt_rx = mgmt_rx;
+            panic!("server panic");
+        });
+        timeout(Duration::from_secs(10), bgp.stopped())
+            .await
+            .unwrap();
+        thread.wait().await;
     }
 }
