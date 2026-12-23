@@ -2821,6 +2821,7 @@ async fn test_bare_open_ignores_peer_capabilities() {
             capabilities: Some(vec![
                 build_multiprotocol_capability_ipv4_unicast(),
                 build_capability_4byte_asn(65002),
+                vec![2, 0], // Route Refresh
             ]),
             ..Default::default()
         },
@@ -2849,6 +2850,26 @@ async fn test_bare_open_ignores_peer_capabilities() {
         .flat_map(|segment| segment.asn_list)
         .collect();
     assert_eq!(asns, vec![65001]);
+
+    // RFC 2918 Section 4: we didn't advertise route refresh, so a request is
+    // ignored. The server handles it before the route sent after it.
+    peer.asn = 65002;
+    peer.addr = "127.0.0.2".to_string(); // next hop, not our own address
+    peer.send_raw(&build_raw_route_refresh(1, 0, 1)).await;
+    fake_announce_prefix(&server, &mut peer, &[24, 10, 0, 1], "10.0.1.0/24").await;
+    announce_route(
+        &server,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.0.2.0/24".to_string(),
+            next_hop: "1.1.1.1".to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+    assert_eq!(
+        peer.read_update().await.nlri_prefixes(),
+        vec!["10.0.2.0/24".parse().unwrap()]
+    );
 }
 
 /// RFC 4724 Section 4.2: a family negotiated but absent from the peer's GR
