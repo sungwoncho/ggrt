@@ -1222,6 +1222,43 @@ async fn test_rpki_fatal_error_resets_session() {
     }
 }
 
+/// RFC 8210 Section 5.5: the answer to a Reset Query may carry any Session ID,
+/// also when an earlier load was cut off before its End of Data.
+#[tokio::test]
+async fn test_rpki_new_session_id_after_cut_load() {
+    for cut_reload in [false, true] {
+        let mut cache = FakeTcpCache::listen().await;
+        let (server1, server2) = setup_rpki_peer(
+            vec![RpkiCacheConfig {
+                addr: cache.addr(),
+                ..Default::default()
+            }],
+            65002,
+        )
+        .await;
+
+        cache.accept().await;
+        cache.read_reset_query().await;
+        if cut_reload {
+            cache
+                .send_vrps(&[vrp4(192, 168, 0, 0, 16, 24, 65002)])
+                .await;
+            cache.send_cache_reset().await;
+            cache.read_reset_query().await;
+        }
+        cache.send_cache_response(999).await;
+        cache.disconnect();
+
+        // Must load on this connection: no later one is answered.
+        cache.accept().await;
+        cache.read_reset_query().await;
+        cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
+
+        announce_and_verify_rpki(&server2, &server1, "10.0.0.0/24", RpkiValidation::RpkiValid)
+            .await;
+    }
+}
+
 /// RFC 8210 Section 6: VRPs expire when the cache stays unreachable, and
 /// after an expiry the router re-syncs with a Reset Query.
 #[tokio::test]

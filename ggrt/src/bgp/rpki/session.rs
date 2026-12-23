@@ -519,14 +519,15 @@ impl CacheSession {
     ) -> Option<SessionResult> {
         let addr = self.config.addr;
 
-        if let Some(expected) = self.session_id {
-            if resp.session_id != expected {
-                error!(%addr, expected, got = resp.session_id, "session ID mismatch");
+        if self.session_id != Some(resp.session_id) {
+            // The answer to a Reset Query may carry any Session ID
+            // (RFC 8210 Section 5.5).
+            if self.has_serial() {
+                error!(%addr, expected = ?self.session_id, got = resp.session_id, "session ID mismatch");
                 return self
                     .protocol_error(writer, ErrorCode::CorruptData, "session ID mismatch")
                     .await;
             }
-        } else {
             self.session_id = Some(resp.session_id);
             info!(%addr, session_id = resp.session_id, "new RTR session");
         }
