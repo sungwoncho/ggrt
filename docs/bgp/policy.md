@@ -106,7 +106,7 @@ policy import-from-customer {
 }
 ```
 
-A policy is evaluated top to bottom; the first matching statement with `accept` or `reject` decides the route. A statement matches when all its match clauses hold. If no statement decides, the policy's `default` action applies.
+A policy is evaluated top to bottom; the first matching statement with `accept` or `reject` decides the route. A statement matches when all its match clauses hold. If no statement decides, the policy's `default` action applies, wherever its line is in the policy.
 
 Each kind of `match` clause can appear once per statement. To require several communities, use a `community-set` with `all`. `set community`, `set ext-community` and `set large-community` can repeat and apply in order, e.g. remove one extended community and then add another. Other `set` clauses appear once.
 

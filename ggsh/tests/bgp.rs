@@ -350,6 +350,43 @@ commit
     );
 }
 
+/// A match added to a policy goes above its `default` line.
+#[tokio::test]
+async fn configure_policy_match_above_default() {
+    let seed = SEED_EMPTY.replace(
+        "\n}\n",
+        "
+  prefix-list internal {
+    10.1.0.0/24
+  }
+  prefix-list customer {
+    10.2.0.0/24
+  }
+  policy to-peer {
+    match internal reject
+    # everything else
+    default accept
+  }
+}
+",
+    );
+    let ggrt = Ggrt::new(&seed).await;
+    ggrt.ggsh(
+        "configure
+service bgp
+policy to-peer match customer reject
+commit
+",
+    );
+    let conf = fs::read_to_string(ggrt.config_path()).unwrap();
+    let want = "    match internal reject
+    match customer reject
+    # everything else
+    default accept
+";
+    assert!(conf.contains(want), "ggrt.conf: {conf}");
+}
+
 #[tokio::test]
 async fn configure_exit_discards() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;

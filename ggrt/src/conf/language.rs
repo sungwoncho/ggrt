@@ -155,6 +155,33 @@ pub fn set_stmt<T>(items: &mut Vec<Item<T>>, stmt: T, same: impl Fn(&T) -> bool)
     push_stmt(items, stmt);
 }
 
+/// Add `stmt` on a line of its own above the first statement that matches
+/// `before` and the comment lines right above that, or after the last line
+/// of `items` if none matches.
+pub fn insert_stmt_before<T>(items: &mut Vec<Item<T>>, stmt: T, before: impl Fn(&T) -> bool) {
+    let found = items
+        .iter()
+        .position(|item| matches!(item, Item::Stmt(old) if before(old)));
+    let Some(mut at) = found else {
+        push_stmt(items, stmt);
+        return;
+    };
+    while at >= 3
+        && matches!(
+            items[at - 3..at],
+            [Item::Newline, Item::Comment(_), Item::Newline]
+        )
+    {
+        at -= 2;
+    }
+    if at == 0 || !matches!(items[at - 1], Item::Newline) {
+        items.insert(at, Item::Newline);
+        at += 1;
+    }
+    items.splice(at..at, [Item::Stmt(stmt), Item::Newline]);
+    push_newline(items);
+}
+
 /// End the last line of `items`, if it has one.
 fn push_newline<T>(items: &mut Vec<Item<T>>) {
     if !matches!(items.last(), None | Some(Item::Newline)) {
@@ -765,7 +792,7 @@ mod tests {
         let parse_body = |text: &str| parse(text).unwrap().bgp().unwrap().clone();
         let input = "service bgp {\n  # our AS\n  asn 1 # public\n  router-id 1.1.1.1\n}";
         type Edit = fn(&mut BgpServiceBody);
-        let cases: [(Edit, &str); 4] = [
+        let cases: [(Edit, &str); 6] = [
             // Set in place: the comments stay.
             (
                 |body| {
@@ -787,6 +814,24 @@ mod tests {
             // A new line goes last.
             (
                 |body| push_stmt(&mut body.items, BodyStmt::Setting(Setting::HoldTime(30))),
+                "service bgp {\n  # our AS\n  asn 1 # public\n  router-id 1.1.1.1\n  hold-time 30\n}",
+            ),
+            // Insert: above the statement and its comment.
+            (
+                |body| {
+                    let hold_time = BodyStmt::Setting(Setting::HoldTime(30));
+                    insert_stmt_before(&mut body.items, hold_time, |stmt| {
+                        matches!(stmt, BodyStmt::Setting(Setting::Asn(_)))
+                    })
+                },
+                "service bgp {\n  hold-time 30\n  # our AS\n  asn 1 # public\n  router-id 1.1.1.1\n}",
+            ),
+            // Insert before a statement that isn't there: last.
+            (
+                |body| {
+                    let hold_time = BodyStmt::Setting(Setting::HoldTime(30));
+                    insert_stmt_before(&mut body.items, hold_time, |_| false)
+                },
                 "service bgp {\n  # our AS\n  asn 1 # public\n  router-id 1.1.1.1\n  hold-time 30\n}",
             ),
             // A new block goes last, after a blank line.

@@ -2303,10 +2303,12 @@ pub fn afi_safi_entry_mut(
 
 /// Convert a `PolicyBlock` into a runtime `PolicyDefinitionConfig`.
 /// `match <set> -> ACTION` becomes a statement with a `match_prefix_set`
-/// condition; `default -> ACTION` becomes a statement with no conditions.
+/// condition; `default -> ACTION` becomes a statement with no conditions,
+/// after all others wherever its line is.
 /// Action strings outside `{accept, reject}` are a parse error.
 fn policy_block_to_definition(block: &PolicyBlock) -> Result<PolicyDefinitionConfig, String> {
     let mut statements = Vec::new();
+    let mut defaults = Vec::new();
     for rule in block.rules() {
         match rule {
             PolicyRule::Match { set_name, action } => {
@@ -2323,7 +2325,7 @@ fn policy_block_to_definition(block: &PolicyBlock) -> Result<PolicyDefinitionCon
                 });
             }
             PolicyRule::Default { action } => {
-                statements.push(StatementConfig {
+                defaults.push(StatementConfig {
                     name: None,
                     conditions: ConditionsConfig::default(),
                     actions: action_to_config(action)?,
@@ -2334,6 +2336,7 @@ fn policy_block_to_definition(block: &PolicyBlock) -> Result<PolicyDefinitionCon
             }
         }
     }
+    statements.append(&mut defaults);
     Ok(PolicyDefinitionConfig {
         name: block.name.clone(),
         statements,
@@ -2498,16 +2501,21 @@ fn community_op_from_str(s: &str) -> Result<CommunityOpKind, String> {
 /// Statements that fit the simple shorthand (single `match_prefix_set`
 /// with `Any` or no conditions, action exactly `accept` xor `reject`,
 /// no transformations, no statement name) emit as `match` / `default`.
-/// Anything else emits as a full `statement { ... }` block.
+/// Anything else emits as a full `statement { ... }` block, and so does a
+/// statement without conditions that isn't the last: `default` applies last.
 pub fn policy_definition_to_block(def: &PolicyDefinitionConfig) -> Result<PolicyBlock, String> {
     let mut rules = Vec::with_capacity(def.statements.len());
-    for stmt in &def.statements {
-        if let Some(rule) = shorthand_for(stmt) {
-            rules.push(rule);
-        } else {
-            let block = statement_config_to_block(stmt)
-                .map_err(|err| format!("policy '{}': {}", def.name, err))?;
-            rules.push(PolicyRule::Statement(block));
+    for (idx, stmt) in def.statements.iter().enumerate() {
+        let is_last = idx + 1 == def.statements.len();
+        match shorthand_for(stmt) {
+            Some(rule) if is_last || !matches!(rule, PolicyRule::Default { .. }) => {
+                rules.push(rule)
+            }
+            _ => {
+                let block = statement_config_to_block(stmt)
+                    .map_err(|err| format!("policy '{}': {}", def.name, err))?;
+                rules.push(PolicyRule::Statement(block));
+            }
         }
     }
     Ok(PolicyBlock {
@@ -3359,6 +3367,52 @@ service bgp {
             reparsed.defined_sets.prefix_sets[0].prefixes.len(),
             set.prefixes.len()
         );
+    }
+
+    #[test]
+    fn test_policy_default_order_round_trip() {
+        let accept_all = StatementConfig {
+            name: None,
+            conditions: ConditionsConfig::default(),
+            actions: action_to_config("accept").unwrap(),
+        };
+        let reject_set = StatementConfig {
+            name: None,
+            conditions: ConditionsConfig {
+                match_prefix_set: Some(MatchSetRefConfig {
+                    set_name: "blocked".to_string(),
+                    match_option: MatchOptionConfig::Any,
+                }),
+                ..Default::default()
+            },
+            actions: action_to_config("reject").unwrap(),
+        };
+        let cases = [
+            (
+                vec![reject_set.clone(), accept_all.clone()],
+                "match blocked reject\n  default accept\n",
+            ),
+            // Not the last statement, so not the policy's default.
+            (
+                vec![accept_all.clone(), reject_set.clone()],
+                "statement {\n    accept\n  }\n  match blocked reject\n",
+            ),
+            (
+                vec![accept_all.clone(), accept_all.clone()],
+                "statement {\n    accept\n  }\n  default accept\n",
+            ),
+        ];
+        for (statements, want) in cases {
+            let policy = PolicyDefinitionConfig {
+                name: "p".to_string(),
+                statements,
+            };
+            let text = policy_definition_to_block(&policy).unwrap().to_string();
+            assert!(text.contains(want), "missing {want:?} in {text}");
+            let conf = format!("service bgp {{\nasn 1\nrouter-id 1.1.1.1\n{text}\n}}");
+            let config = BgpConfig::from_conf_str(&conf).unwrap();
+            assert_eq!(config.policy_definitions, [policy]);
+        }
     }
 
     #[test]
