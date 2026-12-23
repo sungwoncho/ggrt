@@ -231,7 +231,8 @@ impl Server {
         .await
     }
 
-    /// Routes in `table`, optionally only one address family.
+    /// Routes in `table`, optionally only one address family. The Adj-RIB-In
+    /// of a peer that is down has the routes kept for graceful restart.
     pub async fn routes(
         &self,
         table: Table,
@@ -245,20 +246,19 @@ impl Server {
         .await
     }
 
-    /// Like `routes`, one route at a time. The stream is empty if the
-    /// query fails (e.g. unknown peer).
+    /// Like `routes`, one route at a time.
     pub async fn routes_stream(
         &self,
         table: Table,
         afi_safi: Option<AfiSafi>,
     ) -> Result<UnboundedReceiverStream<Route>, Error> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.send(MgmtOp::GetRoutesStream {
-            table,
-            afi_safi,
-            tx,
-        })
-        .await?;
+        let rx = self
+            .call(|response| MgmtOp::GetRoutesStream {
+                table,
+                afi_safi,
+                response,
+            })
+            .await?;
         Ok(UnboundedReceiverStream::new(rx))
     }
 

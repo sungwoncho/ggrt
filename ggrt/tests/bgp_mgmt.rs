@@ -1001,6 +1001,65 @@ async fn test_list_routes_stream() {
     test_list_routes_impl(true).await;
 }
 
+/// Adj-RIB-In and Adj-RIB-Out can be listed in any peer state. Only an unknown
+/// peer is an error, in both calls.
+#[tokio::test]
+async fn test_list_routes_peer_states() {
+    let caps = |restart_time| {
+        Some(vec![
+            build_multiprotocol_capability_ipv4_unicast(),
+            build_gr_capability(restart_time, true),
+        ])
+    };
+    // (description, sender's capabilities, routes in its Adj-RIB-In once down)
+    let cases = [
+        ("no graceful restart", None, 0),
+        ("graceful restart", caps(60), 1),
+    ];
+    for (desc, sender_caps, kept) in cases {
+        let (server, mut sender, _receiver) = setup_sender_and_receiver(|_| {}, sender_caps).await;
+        let list = |rib_type: RibType, peer_addr: &str| {
+            let request = ListRoutesRequest {
+                rib_type: Some(rib_type as i32),
+                peer_addr: Some(peer_addr.to_string()),
+                ..Default::default()
+            };
+            let client = &server.client;
+            async move {
+                let unary = client.list_routes(request.clone()).await;
+                let stream = client.list_routes_stream(request).await;
+                [unary, stream].map(|reply| {
+                    reply
+                        .map(|routes| routes.len())
+                        .map_err(|status| status.code())
+                })
+            }
+        };
+
+        sender.send_raw(&tunnel_update(65002)).await;
+        poll_until(
+            || async { list(RibType::AdjIn, "127.0.0.2").await == [Ok(1), Ok(1)] },
+            desc,
+        )
+        .await;
+
+        drop(sender);
+        poll_peer_not_established(&server, "127.0.0.2").await;
+        for (rib_type, peer_addr, expected) in [
+            (RibType::AdjIn, "127.0.0.2", Ok(kept)),
+            (RibType::AdjOut, "127.0.0.2", Ok(0)),
+            (RibType::AdjIn, "192.0.2.99", Err(Code::NotFound)),
+            (RibType::AdjOut, "192.0.2.99", Err(Code::NotFound)),
+        ] {
+            assert_eq!(
+                list(rib_type, peer_addr).await,
+                [expected, expected],
+                "{desc}: {rib_type:?} of {peer_addr}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_list_peers_stream() {
     let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
