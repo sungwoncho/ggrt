@@ -746,10 +746,19 @@ fn next_hop_encodable(batch: &AnnouncementBatch, format: MessageFormat) -> bool 
     }
 }
 
+/// Route keys announced in an UPDATE.
+fn announced_keys(update: &UpdateMessage) -> Vec<RouteKey> {
+    let prefixes = update.nlri_prefixes().into_iter().map(RouteKey::Prefix);
+    let ls_nlri = update.ls_nlri_list().into_iter();
+    prefixes
+        .chain(ls_nlri.map(|nlri| RouteKey::LinkState(Box::new(nlri))))
+        .collect()
+}
+
 /// Batch announcements by shared path attributes and encode them into UPDATEs
-/// of at most MAX_MESSAGE_SIZE. Routes go in `skipped` instead if their
-/// attributes are too large for that (RFC 4271 Section 9.2) or their next hop
-/// can't be encoded for the peer.
+/// of at most MAX_MESSAGE_SIZE. Routes go in `skipped` instead if they don't
+/// fit in one (RFC 4271 Section 9.2) or their next hop can't be encoded for
+/// the peer.
 fn encode_announcements(
     ctx: &PeerExportContext,
     routes: &[RoutePath],
@@ -767,22 +776,25 @@ fn encode_announcements(
             encoded.skip(batch, &format.add_path);
             continue;
         }
-        let updates: Vec<Vec<u8>> = batch
-            .to_updates(format)
-            .iter()
-            .map(UpdateMessage::serialize)
-            .collect();
-        if updates
-            .iter()
-            .any(|update| update.len() > MAX_MESSAGE_SIZE as usize)
-        {
-            error!(peer_addr = %ctx.peer_addr, count = batch.keys.len(),
-                   max_size = MAX_MESSAGE_SIZE,
-                   "path attributes exceed maximum UPDATE size, not advertising");
-            encoded.skip(batch, &format.add_path);
-            continue;
+        let mut too_large = Vec::new();
+        for update in batch.to_updates(format) {
+            let bytes = update.serialize();
+            if bytes.len() > MAX_MESSAGE_SIZE as usize {
+                too_large.extend(announced_keys(&update));
+            } else {
+                encoded.updates.push(bytes);
+            }
         }
-        encoded.updates.extend(updates);
+        if !too_large.is_empty() {
+            error!(peer_addr = %ctx.peer_addr, count = too_large.len(),
+                   max_size = MAX_MESSAGE_SIZE,
+                   "routes exceed maximum UPDATE size, not advertising");
+            let too_large = AnnouncementBatch {
+                keys: too_large,
+                ..batch
+            };
+            encoded.skip(too_large, &format.add_path);
+        }
     }
     encoded
 }
@@ -944,9 +956,13 @@ mod tests {
     use crate::bgp::policy::Statement;
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::table::{PathAttrs, Rib, RouteKey, RoutePath, RouteSource};
+    use crate::bgp::wire::bgpls_nlri::{
+        build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
+    };
     use crate::bgp::wire::ext_community::{
         from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET,
     };
+    use crate::bgp::wire::msg::BGP_HEADER_SIZE_BYTES;
     use crate::bgp::wire::msg_update::{attr_flags, Origin, PathAttrFlag, PathAttrValue};
     use crate::bgp::wire::multiprotocol::Safi;
     use crate::bgp::wire::tunnel_encap::TunnelEncap;
@@ -2322,6 +2338,104 @@ mod tests {
             encoded.skipped,
             HashSet::from([(RouteKey::Prefix(prefix), None)])
         );
+    }
+
+    /// RFC 4271 Section 9.2: only the route that doesn't fit is skipped, not
+    /// the others with the same attributes.
+    #[test]
+    fn test_encode_announcements_one_route_too_large() {
+        let prefix = |prefix: &str| RouteKey::Prefix(prefix.parse().unwrap());
+        let ls_node = |router_id_len: usize, id: u8| {
+            let local_node = NodeDescriptor {
+                igp_router_id: Some(vec![id; router_id_len]),
+                ..NodeDescriptor::default()
+            };
+            RouteKey::LinkState(Box::new(build_ls_nlri(
+                LsNlriType::Node,
+                LsProtocolId::IsIsL1,
+                0,
+                LsDescriptors::Node { local_node },
+                None,
+            )))
+        };
+        let ipv4_next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1));
+        let ipv6_next_hop = NextHopAddr::Ipv6("2001:db8::1".parse().unwrap());
+        let ctx = make_peer_export_ctx(65000, 65001, false, false, false);
+
+        // (name, next hop, routes that fit, route that doesn't)
+        let cases = [
+            (
+                "IPv4",
+                ipv4_next_hop,
+                [prefix("11.0.0.0/8"), prefix("12.0.0.0/8")],
+                prefix("10.0.0.1/32"),
+            ),
+            (
+                "IPv6",
+                ipv6_next_hop,
+                [prefix("2001:db8::/32"), prefix("2001:db9::/32")],
+                prefix("2001:db8::1/128"),
+            ),
+            (
+                "BGP-LS",
+                ipv4_next_hop,
+                [ls_node(4, 1), ls_node(4, 2)],
+                ls_node(6, 3),
+            ),
+        ];
+        for (name, next_hop, fitting, too_large) in cases {
+            let encode = |keys: &[&RouteKey], padding: usize| {
+                let mut path = make_path(RouteSource::Local, vec![], next_hop);
+                let flags =
+                    attr_flags::OPTIONAL | attr_flags::TRANSITIVE | attr_flags::EXTENDED_LENGTH;
+                path.update_attrs(|attrs| {
+                    attrs.unknown_attrs = thin_vec![PathAttribute::new(
+                        PathAttrFlag(flags),
+                        PathAttrValue::Unknown {
+                            type_code: 200,
+                            flags,
+                            data: vec![0; padding],
+                        },
+                    )]
+                });
+                let path = Arc::new(path);
+                let routes: Vec<RoutePath> = keys
+                    .iter()
+                    .map(|key| RoutePath {
+                        key: (*key).clone(),
+                        path: Arc::clone(&path),
+                    })
+                    .collect();
+                encode_announcements(&ctx, &routes, ctx.send_format)
+            };
+            // Pad the attributes until a fitting route's UPDATE is full.
+            let min_padding = 1000;
+            let unpadded = encode(&[&fitting[0]], min_padding).updates[0].len();
+            let padding = min_padding + MAX_MESSAGE_SIZE as usize - unpadded;
+
+            for keys in [
+                [&too_large, &fitting[0], &fitting[1]],
+                [&fitting[0], &too_large, &fitting[1]],
+            ] {
+                let encoded = encode(&keys, padding);
+                let sent: Vec<RouteKey> = encoded
+                    .updates
+                    .iter()
+                    .flat_map(|bytes| {
+                        assert_eq!(bytes.len(), MAX_MESSAGE_SIZE as usize, "{name}");
+                        let body = bytes[BGP_HEADER_SIZE_BYTES..].to_vec();
+                        let update = UpdateMessage::from_bytes(body, ctx.send_format, &[]).unwrap();
+                        announced_keys(&update)
+                    })
+                    .collect();
+                assert_eq!(sent, fitting, "{name}");
+                assert_eq!(
+                    encoded.skipped,
+                    HashSet::from([(too_large.clone(), None)]),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]
