@@ -305,6 +305,11 @@ mod tests {
                 bgpgg(B::BgpRoute),
                 vec!["ipv6", "unicast"],
             ),
+            (
+                "show bgp routes ls link-state-vpn",
+                bgpgg(B::BgpRoute),
+                vec!["ls", "link-state-vpn"],
+            ),
             ("show rpki caches", bgpgg(B::RpkiCaches), vec![]),
             ("show rpki roa", bgpgg(B::RpkiRoa), vec![]),
             (

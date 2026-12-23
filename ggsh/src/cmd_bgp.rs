@@ -16,11 +16,14 @@ use crate::util::{parse_afi, parse_safi};
 use ggrt::bgp::grpc::proto::tunnel_encap_sub_tlv::SubTlv;
 use ggrt::bgp::grpc::proto::{
     extended_community, route, AddPathSendMode, AdminState, AsPathSegment, AsPathSegmentType,
-    BgpState, ExtendedCommunity, Hops, LargeCommunity, ListRoutesRequest, LsNlri, LsNlriType,
-    LsProtocolId, Path, RibType, Route, TunnelEncapSubTlv, TunnelEncapTlv,
+    BgpState, ExtendedCommunity, Hops, LargeCommunity, ListRoutesRequest, LsLinkDescriptor, LsNlri,
+    LsNlriType, LsNodeDescriptor, LsPrefixDescriptor, LsProtocolId, LsTlv, Path, RibType, Route,
+    TunnelEncapSubTlv, TunnelEncapTlv,
 };
 use ggrt::bgp::grpc::BgpClient;
+use ggrt::bgp::wire::route_distinguisher::RouteDistinguisher;
 use ggrt::bgp::wire::tunnel_encap::TunnelType;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The address of the peer named `peer`, or `peer` itself if no peer has
@@ -488,45 +491,153 @@ fn format_as_path(segments: &[AsPathSegment]) -> String {
         .join(" ")
 }
 
+/// `LS/<type>/<protocol>`, then every field that tells two NLRIs apart.
 fn format_ls_nlri(nlri: &LsNlri) -> String {
     let nlri_type = match LsNlriType::try_from(nlri.nlri_type) {
-        Ok(LsNlriType::LsNode) => "Node",
-        Ok(LsNlriType::LsLink) => "Link",
-        Ok(LsNlriType::LsPrefixV4) => "PrefixV4",
-        Ok(LsNlriType::LsPrefixV6) => "PrefixV6",
-        _ => "Unknown",
+        Ok(LsNlriType::LsNode) => "Node".to_string(),
+        Ok(LsNlriType::LsLink) => "Link".to_string(),
+        Ok(LsNlriType::LsPrefixV4) => "PrefixV4".to_string(),
+        Ok(LsNlriType::LsPrefixV6) => "PrefixV6".to_string(),
+        Err(_) => format!("Type-{}", format_code(nlri.unknown_nlri_type)),
     };
     let protocol = match LsProtocolId::try_from(nlri.protocol_id) {
-        Ok(LsProtocolId::LsIsisL1) => "ISIS-L1",
-        Ok(LsProtocolId::LsIsisL2) => "ISIS-L2",
-        Ok(LsProtocolId::LsOspfv2) => "OSPFv2",
-        Ok(LsProtocolId::LsDirect) => "Direct",
-        Ok(LsProtocolId::LsStatic) => "Static",
-        Ok(LsProtocolId::LsOspfv3) => "OSPFv3",
-        _ => "?",
+        Ok(LsProtocolId::LsIsisL1) => "ISIS-L1".to_string(),
+        Ok(LsProtocolId::LsIsisL2) => "ISIS-L2".to_string(),
+        Ok(LsProtocolId::LsOspfv2) => "OSPFv2".to_string(),
+        Ok(LsProtocolId::LsDirect) => "Direct".to_string(),
+        Ok(LsProtocolId::LsStatic) => "Static".to_string(),
+        Ok(LsProtocolId::LsOspfv3) => "OSPFv3".to_string(),
+        Err(_) => format!("Protocol-{}", format_code(nlri.unknown_protocol_id)),
     };
-    let node_info = nlri
-        .local_node
-        .as_ref()
-        .map(|nd| {
-            let asn = nd.as_number.map(|a| a.to_string()).unwrap_or_default();
-            let rid = if nd.igp_router_id.len() == 4 {
-                format!(
-                    "{}.{}.{}.{}",
-                    nd.igp_router_id[0],
-                    nd.igp_router_id[1],
-                    nd.igp_router_id[2],
-                    nd.igp_router_id[3]
-                )
-            } else if !nd.igp_router_id.is_empty() {
-                format!("{:?}", nd.igp_router_id)
-            } else {
-                String::new()
-            };
-            format!("AS{} {}", asn, rid)
-        })
-        .unwrap_or_default();
-    format!("LS/{}/{} {}", nlri_type, protocol, node_info)
+
+    let mut parts = vec![if nlri.raw.is_empty() {
+        format!("LS/{}/{}", nlri_type, protocol)
+    } else {
+        format!("LS/{}", nlri_type)
+    }];
+    if let Some(rd) = &nlri.route_distinguisher {
+        parts.push(match <[u8; 8]>::try_from(rd.as_slice()) {
+            Ok(bytes) => format!("rd {}", RouteDistinguisher(bytes)),
+            Err(_) => format!("rd {}", format_hex(rd)),
+        });
+    }
+    if nlri.identifier != 0 {
+        parts.push(format!("instance-id {}", nlri.identifier));
+    }
+    if let Some(node) = &nlri.local_node {
+        parts.extend(format_ls_node(node));
+    }
+    if let Some(node) = &nlri.remote_node {
+        parts.push("->".to_string());
+        parts.extend(format_ls_node(node));
+    }
+    if let Some(link) = &nlri.link_descriptors {
+        parts.extend(format_ls_link(link));
+    }
+    if let Some(prefix) = &nlri.prefix_descriptors {
+        let is_ipv6 = nlri.nlri_type == LsNlriType::LsPrefixV6 as i32;
+        parts.extend(format_ls_prefix(prefix, is_ipv6));
+    }
+    if !nlri.raw.is_empty() {
+        parts.push(format_hex(&nlri.raw));
+    }
+    parts.join(" ")
+}
+
+fn format_code(code: Option<u32>) -> String {
+    code.map_or("?".to_string(), |code| code.to_string())
+}
+
+fn format_ls_node(node: &LsNodeDescriptor) -> Vec<String> {
+    let mut parts = Vec::new();
+    if let Some(asn) = node.as_number {
+        parts.push(format!("AS{}", asn));
+    }
+    if let Ok(octets) = <[u8; 4]>::try_from(node.igp_router_id.as_slice()) {
+        parts.push(Ipv4Addr::from(octets).to_string());
+    } else if !node.igp_router_id.is_empty() {
+        parts.push(format_hex(&node.igp_router_id));
+    }
+    if let Some(area) = node.ospf_area_id {
+        parts.push(format!("area {}", area));
+    }
+    if let Some(id) = node.bgp_ls_id {
+        parts.push(format!("bgp-ls-id {}", id));
+    }
+    parts.extend(format_ls_tlvs(&node.unknown));
+    parts
+}
+
+fn format_ls_link(link: &LsLinkDescriptor) -> Vec<String> {
+    let mut parts = Vec::new();
+    if let Some(id) = link.link_local_id {
+        parts.push(format!("local-id {}", id));
+    }
+    if let Some(id) = link.link_remote_id {
+        parts.push(format!("remote-id {}", id));
+    }
+    for (name, addr) in [
+        ("interface", &link.ipv4_interface_addr),
+        ("neighbor", &link.ipv4_neighbor_addr),
+        ("interface", &link.ipv6_interface_addr),
+        ("neighbor", &link.ipv6_neighbor_addr),
+    ] {
+        if let Some(addr) = addr {
+            parts.push(format!("{} {}", name, addr));
+        }
+    }
+    parts.extend(format_mt_ids(&link.multi_topology_id));
+    parts.extend(format_ls_tlvs(&link.unknown));
+    parts
+}
+
+fn format_ls_prefix(prefix: &LsPrefixDescriptor, is_ipv6: bool) -> Vec<String> {
+    let mut parts = Vec::new();
+    if !prefix.ip_reachability.is_empty() {
+        parts.push(
+            format_ip_reachability(&prefix.ip_reachability, is_ipv6)
+                .unwrap_or_else(|| format_hex(&prefix.ip_reachability)),
+        );
+    }
+    if let Some(route_type) = prefix.ospf_route_type {
+        parts.push(format!("route-type {}", route_type));
+    }
+    parts.extend(format_mt_ids(&prefix.multi_topology_id));
+    parts.extend(format_ls_tlvs(&prefix.unknown));
+    parts
+}
+
+/// RFC 9552 Section 5.2.3.2: prefix length, then the octets it needs. None if
+/// malformed.
+fn format_ip_reachability(value: &[u8], is_ipv6: bool) -> Option<String> {
+    let (&length, octets) = value.split_first()?;
+    let max_length = if is_ipv6 { 128 } else { 32 };
+    if length > max_length || octets.len() != usize::from(length).div_ceil(8) {
+        return None;
+    }
+    let mut padded = [0u8; 16];
+    padded[..octets.len()].copy_from_slice(octets);
+    let addr = if is_ipv6 {
+        IpAddr::from(padded)
+    } else {
+        IpAddr::from([padded[0], padded[1], padded[2], padded[3]])
+    };
+    Some(format!("{}/{}", addr, length))
+}
+
+fn format_mt_ids(ids: &[u32]) -> Option<String> {
+    let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+    (!ids.is_empty()).then(|| format!("mt-id {}", ids.join(",")))
+}
+
+fn format_ls_tlvs(tlvs: &[LsTlv]) -> impl Iterator<Item = String> + '_ {
+    tlvs.iter()
+        .map(|tlv| format!("tlv {} {}", tlv.r#type, format_hex(&tlv.value)))
+}
+
+fn format_hex(bytes: &[u8]) -> String {
+    let digits: String = bytes.iter().map(|byte| format!("{:02x}", byte)).collect();
+    format!("0x{}", digits)
 }
 
 fn format_communities(path: &Path) -> String {
@@ -732,6 +843,116 @@ mod tests {
         MplsLabelStackSubTlv, PrefixSidSubTlv, ProtocolTypeSubTlv, TunnelEgressEndpointSubTlv,
         UdpDestinationPortSubTlv, VirtualNetworkEncapSubTlv,
     };
+
+    #[test]
+    fn test_format_ls_nlri() {
+        let node = |last_octet| {
+            Some(LsNodeDescriptor {
+                as_number: Some(65010),
+                igp_router_id: vec![10, 7, 0, last_octet],
+                ..Default::default()
+            })
+        };
+        let base = LsNlri {
+            protocol_id: LsProtocolId::LsOspfv2 as i32,
+            local_node: node(1),
+            ..Default::default()
+        };
+        let prefix = |nlri_type: LsNlriType, ip_reachability: &[u8]| LsNlri {
+            nlri_type: nlri_type as i32,
+            prefix_descriptors: Some(LsPrefixDescriptor {
+                ip_reachability: ip_reachability.to_vec(),
+                ..Default::default()
+            }),
+            ..base.clone()
+        };
+        let cases = [
+            (base.clone(), "LS/Node/OSPFv2 AS65010 10.7.0.1"),
+            (
+                LsNlri {
+                    protocol_id: -1,
+                    unknown_protocol_id: Some(7),
+                    ..base.clone()
+                },
+                "LS/Node/Protocol-7 AS65010 10.7.0.1",
+            ),
+            (
+                LsNlri {
+                    route_distinguisher: Some(vec![0, 0, 0xfd, 0xea, 0, 0, 0, 1]),
+                    identifier: 5,
+                    ..base.clone()
+                },
+                "LS/Node/OSPFv2 rd 65002:1 instance-id 5 AS65010 10.7.0.1",
+            ),
+            (
+                LsNlri {
+                    local_node: Some(LsNodeDescriptor {
+                        bgp_ls_id: Some(3),
+                        ospf_area_id: Some(0),
+                        igp_router_id: vec![0x19, 0x20, 0, 0, 0x20, 1],
+                        unknown: vec![LsTlv {
+                            r#type: 516,
+                            value: vec![10, 7, 0, 1],
+                        }],
+                        ..Default::default()
+                    }),
+                    ..base.clone()
+                },
+                "LS/Node/OSPFv2 0x192000002001 area 0 bgp-ls-id 3 tlv 516 0x0a070001",
+            ),
+            (
+                LsNlri {
+                    nlri_type: LsNlriType::LsLink as i32,
+                    remote_node: node(2),
+                    link_descriptors: Some(LsLinkDescriptor {
+                        link_local_id: Some(1),
+                        link_remote_id: Some(2),
+                        ipv4_interface_addr: Some("10.0.0.1".to_string()),
+                        ipv4_neighbor_addr: Some("10.0.0.2".to_string()),
+                        multi_topology_id: vec![2, 3],
+                        ..Default::default()
+                    }),
+                    ..base.clone()
+                },
+                "LS/Link/OSPFv2 AS65010 10.7.0.1 -> AS65010 10.7.0.2 local-id 1 remote-id 2 \
+                 interface 10.0.0.1 neighbor 10.0.0.2 mt-id 2,3",
+            ),
+            (
+                prefix(LsNlriType::LsPrefixV4, &[16, 10, 1]),
+                "LS/PrefixV4/OSPFv2 AS65010 10.7.0.1 10.1.0.0/16",
+            ),
+            (
+                prefix(LsNlriType::LsPrefixV4, &[0]),
+                "LS/PrefixV4/OSPFv2 AS65010 10.7.0.1 0.0.0.0/0",
+            ),
+            (
+                prefix(LsNlriType::LsPrefixV6, &[32, 0x20, 1, 0x0d, 0xb8]),
+                "LS/PrefixV6/OSPFv2 AS65010 10.7.0.1 2001:db8::/32",
+            ),
+            // Longer than an IPv4 prefix can be, and too few octets.
+            (
+                prefix(LsNlriType::LsPrefixV4, &[33, 10, 1, 0, 0, 0]),
+                "LS/PrefixV4/OSPFv2 AS65010 10.7.0.1 0x210a01000000",
+            ),
+            (
+                prefix(LsNlriType::LsPrefixV4, &[24, 10, 1]),
+                "LS/PrefixV4/OSPFv2 AS65010 10.7.0.1 0x180a01",
+            ),
+            (
+                LsNlri {
+                    nlri_type: -1,
+                    protocol_id: -1,
+                    unknown_nlri_type: Some(6),
+                    raw: vec![2, 0, 1],
+                    ..Default::default()
+                },
+                "LS/Type-6 0x020001",
+            ),
+        ];
+        for (nlri, expected) in cases {
+            assert_eq!(format_ls_nlri(&nlri), expected);
+        }
+    }
 
     #[test]
     fn test_format_tunnel() {

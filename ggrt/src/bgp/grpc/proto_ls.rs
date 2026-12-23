@@ -67,12 +67,23 @@ fn protocol_id_to_proto(wire: u8) -> i32 {
         4 => proto::LsProtocolId::LsDirect as i32,
         5 => proto::LsProtocolId::LsStatic as i32,
         6 => proto::LsProtocolId::LsOspfv3 as i32,
-        _ => 0,
+        _ => -1,
     }
 }
 
-fn proto_to_node_descriptor(proto: &proto::LsNodeDescriptor) -> NodeDescriptor {
-    NodeDescriptor {
+fn proto_to_node_descriptor(proto: &proto::LsNodeDescriptor) -> Result<NodeDescriptor, String> {
+    let unknown = proto
+        .unknown
+        .iter()
+        .map(|tlv| {
+            Ok(LsTlv {
+                tlv_type: u16::try_from(tlv.r#type)
+                    .map_err(|_| format!("invalid node descriptor TLV type: {}", tlv.r#type))?,
+                value: tlv.value.clone(),
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(NodeDescriptor {
         as_number: proto.as_number,
         bgp_ls_id: proto.bgp_ls_id,
         ospf_area_id: proto.ospf_area_id,
@@ -81,8 +92,8 @@ fn proto_to_node_descriptor(proto: &proto::LsNodeDescriptor) -> NodeDescriptor {
         } else {
             Some(proto.igp_router_id.clone())
         },
-        unknown: vec![],
-    }
+        unknown,
+    })
 }
 
 fn node_descriptor_to_proto(nd: &NodeDescriptor) -> proto::LsNodeDescriptor {
@@ -91,6 +102,14 @@ fn node_descriptor_to_proto(nd: &NodeDescriptor) -> proto::LsNodeDescriptor {
         bgp_ls_id: nd.bgp_ls_id,
         ospf_area_id: nd.ospf_area_id,
         igp_router_id: nd.igp_router_id.clone().unwrap_or_default(),
+        unknown: nd
+            .unknown
+            .iter()
+            .map(|tlv| proto::LsTlv {
+                r#type: tlv.tlv_type as u32,
+                value: tlv.value.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -208,6 +227,15 @@ fn prefix_descriptor_to_proto(pd: &PrefixDescriptor) -> proto::LsPrefixDescripto
 
 /// Convert a proto LsNlri to an internal LsNlri with encoded raw bytes.
 pub fn proto_to_ls_nlri(proto_nlri: &proto::LsNlri) -> Result<LsNlri, String> {
+    if proto_nlri.route_distinguisher.is_some() {
+        return Err("BGP-LS-VPN routes are not supported".to_string());
+    }
+    if proto_nlri.unknown_nlri_type.is_some()
+        || proto_nlri.unknown_protocol_id.is_some()
+        || !proto_nlri.raw.is_empty()
+    {
+        return Err("unknown_nlri_type, unknown_protocol_id and raw can't be set".to_string());
+    }
     let nlri_type = proto_nlri_type(proto_nlri.nlri_type)?;
     let protocol_id = proto_protocol_id(proto_nlri.protocol_id)?;
     let identifier = proto_nlri.identifier;
@@ -216,6 +244,7 @@ pub fn proto_to_ls_nlri(proto_nlri: &proto::LsNlri) -> Result<LsNlri, String> {
         .local_node
         .as_ref()
         .map(proto_to_node_descriptor)
+        .transpose()?
         .unwrap_or_default();
 
     let descriptors = match nlri_type {
@@ -225,6 +254,7 @@ pub fn proto_to_ls_nlri(proto_nlri: &proto::LsNlri) -> Result<LsNlri, String> {
                 .remote_node
                 .as_ref()
                 .map(proto_to_node_descriptor)
+                .transpose()?
                 .unwrap_or_default();
             let link_descriptors = proto_nlri
                 .link_descriptors
@@ -270,14 +300,14 @@ pub fn proto_to_ls_nlri(proto_nlri: &proto::LsNlri) -> Result<LsNlri, String> {
     ))
 }
 
-/// Convert an internal LsNlri to proto. Returns None for unknown/opaque NLRIs.
+/// Convert an internal LsNlri to proto. NLRIs we don't decode carry `raw`.
 pub fn ls_nlri_to_proto(nlri: &LsNlri) -> proto::LsNlri {
     let body = nlri.body.as_ref();
 
     let nlri_type = nlri_type_to_proto(nlri.nlri_type);
     let protocol_id = body
         .map(|b| protocol_id_to_proto(b.protocol_id))
-        .unwrap_or(0);
+        .unwrap_or(-1);
     let identifier = body.map(|b| b.identifier).unwrap_or(0);
 
     let (local_node, remote_node, link_descriptors, prefix_descriptors) =
@@ -319,6 +349,16 @@ pub fn ls_nlri_to_proto(nlri: &LsNlri) -> proto::LsNlri {
         remote_node,
         link_descriptors,
         prefix_descriptors,
+        route_distinguisher: nlri.route_distinguisher.map(|rd| rd.to_vec()),
+        unknown_nlri_type: (nlri_type == -1).then_some(nlri.nlri_type as u32),
+        unknown_protocol_id: body
+            .filter(|_| protocol_id == -1)
+            .map(|b| b.protocol_id as u32),
+        raw: if body.is_none() {
+            nlri.raw.clone()
+        } else {
+            vec![]
+        },
     }
 }
 
@@ -559,10 +599,12 @@ mod tests {
                 bgp_ls_id: None,
                 ospf_area_id: None,
                 igp_router_id: vec![10, 0, 0, 1],
+                unknown: vec![],
             }),
             remote_node: None,
             link_descriptors: None,
             prefix_descriptors: None,
+            ..Default::default()
         };
 
         let internal = proto_to_ls_nlri(&proto_nlri).expect("should parse");
@@ -601,12 +643,14 @@ mod tests {
                 bgp_ls_id: None,
                 ospf_area_id: Some(0),
                 igp_router_id: vec![1, 1, 1, 1],
+                unknown: vec![],
             }),
             remote_node: Some(proto::LsNodeDescriptor {
                 as_number: Some(65001),
                 bgp_ls_id: None,
                 ospf_area_id: Some(0),
                 igp_router_id: vec![2, 2, 2, 2],
+                unknown: vec![],
             }),
             link_descriptors: Some(proto::LsLinkDescriptor {
                 link_local_id: Some(1),
@@ -619,6 +663,7 @@ mod tests {
                 unknown: vec![],
             }),
             prefix_descriptors: None,
+            ..Default::default()
         };
 
         let internal = proto_to_ls_nlri(&proto_nlri).expect("should parse");

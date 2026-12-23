@@ -59,7 +59,21 @@ show rpki validate <prefix> origin <asn>
 show version
 ```
 
-AFIs accepted in show commands: `ipv4`, `ipv6`, `ls`. SAFIs: `unicast`, `multicast`.
+AFIs accepted in show commands: `ipv4`, `ipv6`, `ls`. SAFIs: `unicast`, `multicast`, `link-state`, `link-state-vpn`.
+
+BGP-LS routes show the NLRI type and source protocol, then what identifies the node, link or prefix:
+
+```
+ggsh> show bgp routes ls link-state
+  LS/Link/OSPFv2 AS65010 10.7.0.1 -> AS65010 10.7.0.2 interface 10.0.0.1 neighbor 10.0.0.2
+    via 192.0.2.1  lp 100  path 65010
+  LS/PrefixV4/OSPFv2 AS65010 10.7.0.1 10.1.0.0/16
+    via 192.0.2.1  lp 100  path 65010
+
+Total routes: 2
+```
+
+A BGP-LS-VPN route shows its Route Distinguisher as `rd 65002:1`. Protocols without a name show as `Protocol-<N>`, and NLRI types ggrt doesn't decode as `Type-<N>` with their bytes in hex.
 
 Routes with tunnels ([Tunnel Encapsulation](tunnel-encapsulation.md)) show one line per tunnel:
 

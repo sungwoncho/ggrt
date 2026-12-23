@@ -25,6 +25,8 @@ pub fn parse_safi(arg: Option<&String>) -> Option<u32> {
     arg.and_then(|s| match s.to_lowercase().as_str() {
         "unicast" => Some(1),
         "multicast" => Some(2),
+        "link-state" => Some(71),
+        "link-state-vpn" => Some(72),
         _ => None,
     })
 }

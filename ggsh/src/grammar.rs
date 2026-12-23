@@ -253,14 +253,14 @@ fn bgpgg(c: BgpggCommand) -> Command {
     Command::Bgpgg(c)
 }
 
-/// AFI/SAFI arg nodes. AFI accepts ipv4/ipv6/ls, SAFI accepts unicast/multicast.
+/// AFI/SAFI arg nodes.
 fn afi_safi_nodes(cmd: Command) -> Vec<Node> {
     vec![
         Node::arg("<afi>", "Address family (ipv4, ipv6, ls)", ValueKind::Afi)
             .cmd(cmd)
             .children(vec![Node::arg(
                 "<safi>",
-                "Sub-address family (unicast, multicast)",
+                "Sub-address family (unicast, multicast, link-state, link-state-vpn)",
                 ValueKind::Safi,
             )
             .cmd(cmd)]),
@@ -326,7 +326,7 @@ fn peer_subtree() -> Node {
         )
         .children(vec![Node::arg(
             "<safi>",
-            "Sub-address family (unicast, multicast)",
+            "Sub-address family (unicast, multicast, link-state, link-state-vpn)",
             ValueKind::Safi,
         )
         .children(family_directive_subtree(false))])]),

@@ -4248,7 +4248,12 @@ impl ValueKind {
             ValueKind::AddrPort => token.parse::<std::net::SocketAddr>().is_ok(),
             ValueKind::Prefix => token.contains('/'),
             ValueKind::Afi => matches!(token, "ipv4" | "ipv6" | "ls"),
-            ValueKind::Safi => matches!(token, "unicast" | "multicast"),
+            ValueKind::Safi => {
+                matches!(
+                    token,
+                    "unicast" | "multicast" | "link-state" | "link-state-vpn"
+                )
+            }
             ValueKind::LogLevel
             | ValueKind::String
             | ValueKind::PolicyName
