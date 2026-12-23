@@ -203,7 +203,9 @@ impl Server {
 
     /// Originate a route, replacing any we originate for the same key. It is
     /// saved to the config as an `originate` or `originate-ls` entry. A
-    /// BGP-LS NLRI gets the configured instance-id as its Identifier.
+    /// BGP-LS NLRI gets the configured instance-id as its Identifier. Fails
+    /// if `tunnel_encap` is set: use `apply_config` with an `originate` entry
+    /// that names a tunnel-set.
     pub async fn add_route(&self, key: RouteKey, attrs: PathAttrs) -> Result<(), Error> {
         self.add_routes(vec![(key, attrs)]).await
     }

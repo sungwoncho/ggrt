@@ -582,7 +582,7 @@ impl OriginateRoute {
         }
         if attrs.tunnel_encap.is_some() {
             return Err(
-                "routes with a Tunnel Encapsulation attribute can't be saved to the config"
+                "can't add a route with tunnels: use an originate line that names a tunnel-set"
                     .to_string(),
             );
         }

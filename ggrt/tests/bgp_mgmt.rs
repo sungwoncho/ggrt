@@ -33,7 +33,9 @@ use ggrt::bgp::server::BgpServer;
 use ggrt::bgp::wire::msg::BgpMessage;
 use ggrt::bgp::wire::msg_notification::{BgpError, CeaseSubcode};
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, NextHopAddr, UpdateMessage};
-use ggrt::bgp::{Error as ApiError, Table};
+use ggrt::bgp::{
+    Error as ApiError, PathAttrs, RouteKey, Table, Tunnel, TunnelEncap, TunnelEndpoint,
+};
 use ggrt::conf::bgp::{
     AddPathSend, Afi, AfiSafi, AfiSafiConfig, BgpConfig, BmpConfig, LlgrConfig, MaxPrefixAction,
     MaxPrefixSetting, PeerAddr, PeerConfig as ConfPeerConfig, PrefixMatchConfig, Safi,
@@ -225,6 +227,51 @@ async fn test_bgp_handle() {
         assert_eq!(got, want);
     }
     assert!(bgp.routes(Table::Loc, None).await.unwrap().is_empty());
+}
+
+/// A route with inline tunnels is refused. An `originate` line that names a
+/// tunnel-set adds it on a running server.
+#[tokio::test]
+async fn test_add_route_with_tunnels() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    let bgp = &server.bgp;
+    let tunnel =
+        Tunnel::new_ip_in_ip(TunnelEndpoint::Addr("10.0.0.10".parse().unwrap())).with_color(10);
+    let tunnel_encap = Some(Arc::new(TunnelEncap {
+        tunnels: vec![tunnel],
+    }));
+
+    let key = RouteKey::Prefix("10.10.0.0/16".parse().unwrap());
+    let attrs = PathAttrs {
+        tunnel_encap: tunnel_encap.clone(),
+        ..PathAttrs::local(NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)))
+    };
+    assert_eq!(
+        bgp.add_route(key, attrs).await.unwrap_err(),
+        ApiError::InvalidArgument(
+            "can't add a route with tunnels: use an originate line that names a tunnel-set".into()
+        )
+    );
+    assert!(bgp.routes(Table::Loc, None).await.unwrap().is_empty());
+
+    let text = bgp.config().await.unwrap().text;
+    let body = text.trim_end().strip_suffix('}').unwrap();
+    let text = format!(
+        "{body}
+  tunnel-set edge-tunnels {{
+    tunnel ip-in-ip {{
+      endpoint 10.0.0.10
+      color 10
+    }}
+  }}
+  originate 10.10.0.0/16 nexthop 192.0.2.1 tunnel-encap edge-tunnels
+}}
+"
+    );
+    bgp.apply_config(text, None).await.unwrap();
+    let routes = bgp.routes(Table::Loc, None).await.unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].paths[0].attrs.tunnel_encap, tunnel_encap);
 }
 
 #[tokio::test]
