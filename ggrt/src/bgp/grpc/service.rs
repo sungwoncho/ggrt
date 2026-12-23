@@ -662,7 +662,12 @@ fn ls_route_from_proto(ls: proto::AddLsRouteRequest) -> Result<(RouteKey, PathAt
     let nlri_msg = ls.nlri.ok_or("ls route requires nlri")?;
     let nlri =
         proto_ls::proto_to_ls_nlri(&nlri_msg).map_err(|e| format!("invalid ls_nlri: {e}"))?;
-    let ls_attr = ls.attribute.as_ref().map(proto_ls::proto_to_ls_attr);
+    let ls_attr = ls
+        .attribute
+        .as_ref()
+        .map(proto_ls::proto_to_ls_attr)
+        .transpose()
+        .map_err(|err| format!("invalid ls attribute: {err}"))?;
     let next_hop = match ls.next_hop {
         Some(nh) => match nh
             .parse::<IpAddr>()

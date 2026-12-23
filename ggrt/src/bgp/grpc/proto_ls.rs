@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
 
 use super::proto;
 use crate::bgp::wire::bgpls::LsTlv;
@@ -71,6 +72,39 @@ fn protocol_id_to_proto(wire: u8) -> i32 {
     }
 }
 
+/// Parse an optional address field.
+fn parse_addr<T: FromStr>(field: &str, value: &Option<String>) -> Result<Option<T>, String> {
+    value
+        .as_ref()
+        .map(|addr| {
+            addr.parse()
+                .map_err(|_| format!("invalid {field} '{addr}'"))
+        })
+        .transpose()
+}
+
+/// Convert a number to the width of its wire field.
+fn to_wire_width<T: TryFrom<u32>>(field: &str, value: u32) -> Result<T, String> {
+    T::try_from(value).map_err(|_| format!("{field} {value} is too large"))
+}
+
+fn proto_to_multi_topology_id(ids: &[u32]) -> Result<Option<Vec<u16>>, String> {
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    ids.iter()
+        .map(|&id| to_wire_width("multi_topology_id", id))
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+fn proto_to_tlv(tlv: &proto::LsTlv) -> Result<LsTlv, String> {
+    Ok(LsTlv {
+        tlv_type: to_wire_width("TLV type", tlv.r#type)?,
+        value: tlv.value.clone(),
+    })
+}
+
 fn proto_to_node_descriptor(proto: &proto::LsNodeDescriptor) -> NodeDescriptor {
     NodeDescriptor {
         as_number: proto.as_number,
@@ -94,44 +128,29 @@ fn node_descriptor_to_proto(nd: &NodeDescriptor) -> proto::LsNodeDescriptor {
     }
 }
 
-fn proto_to_link_descriptor(proto: &proto::LsLinkDescriptor) -> LinkDescriptor {
-    LinkDescriptor {
+fn proto_to_link_descriptor(proto: &proto::LsLinkDescriptor) -> Result<LinkDescriptor, String> {
+    // One TLV carries both IDs (RFC 9552 Section 5.2.2).
+    if proto.link_local_id.is_some() != proto.link_remote_id.is_some() {
+        return Err("link_local_id and link_remote_id must be set together".to_string());
+    }
+    Ok(LinkDescriptor {
         link_local_id: proto.link_local_id,
         link_remote_id: proto.link_remote_id,
-        ipv4_interface_addr: proto
-            .ipv4_interface_addr
-            .as_ref()
-            .and_then(|s| s.parse::<Ipv4Addr>().ok())
-            .map(|a| a.octets()),
-        ipv4_neighbor_addr: proto
-            .ipv4_neighbor_addr
-            .as_ref()
-            .and_then(|s| s.parse::<Ipv4Addr>().ok())
-            .map(|a| a.octets()),
-        ipv6_interface_addr: proto
-            .ipv6_interface_addr
-            .as_ref()
-            .and_then(|s| s.parse::<Ipv6Addr>().ok())
-            .map(|a| a.octets()),
-        ipv6_neighbor_addr: proto
-            .ipv6_neighbor_addr
-            .as_ref()
-            .and_then(|s| s.parse::<Ipv6Addr>().ok())
-            .map(|a| a.octets()),
-        multi_topology_id: if proto.multi_topology_id.is_empty() {
-            None
-        } else {
-            Some(proto.multi_topology_id.iter().map(|&v| v as u16).collect())
-        },
+        ipv4_interface_addr: parse_addr("ipv4_interface_addr", &proto.ipv4_interface_addr)?
+            .map(|addr: Ipv4Addr| addr.octets()),
+        ipv4_neighbor_addr: parse_addr("ipv4_neighbor_addr", &proto.ipv4_neighbor_addr)?
+            .map(|addr: Ipv4Addr| addr.octets()),
+        ipv6_interface_addr: parse_addr("ipv6_interface_addr", &proto.ipv6_interface_addr)?
+            .map(|addr: Ipv6Addr| addr.octets()),
+        ipv6_neighbor_addr: parse_addr("ipv6_neighbor_addr", &proto.ipv6_neighbor_addr)?
+            .map(|addr: Ipv6Addr| addr.octets()),
+        multi_topology_id: proto_to_multi_topology_id(&proto.multi_topology_id)?,
         unknown: proto
             .unknown
             .iter()
-            .map(|t| LsTlv {
-                tlv_type: t.r#type as u16,
-                value: t.value.clone(),
-            })
-            .collect(),
-    }
+            .map(proto_to_tlv)
+            .collect::<Result<_, _>>()?,
+    })
 }
 
 fn link_descriptor_to_proto(ld: &LinkDescriptor) -> proto::LsLinkDescriptor {
@@ -162,14 +181,15 @@ fn link_descriptor_to_proto(ld: &LinkDescriptor) -> proto::LsLinkDescriptor {
     }
 }
 
-fn proto_to_prefix_descriptor(proto: &proto::LsPrefixDescriptor) -> PrefixDescriptor {
-    PrefixDescriptor {
-        multi_topology_id: if proto.multi_topology_id.is_empty() {
-            None
-        } else {
-            Some(proto.multi_topology_id.iter().map(|&v| v as u16).collect())
-        },
-        ospf_route_type: proto.ospf_route_type.map(|v| v as u8),
+fn proto_to_prefix_descriptor(
+    proto: &proto::LsPrefixDescriptor,
+) -> Result<PrefixDescriptor, String> {
+    Ok(PrefixDescriptor {
+        multi_topology_id: proto_to_multi_topology_id(&proto.multi_topology_id)?,
+        ospf_route_type: proto
+            .ospf_route_type
+            .map(|route_type| to_wire_width("ospf_route_type", route_type))
+            .transpose()?,
         ip_reachability: if proto.ip_reachability.is_empty() {
             None
         } else {
@@ -178,12 +198,9 @@ fn proto_to_prefix_descriptor(proto: &proto::LsPrefixDescriptor) -> PrefixDescri
         unknown: proto
             .unknown
             .iter()
-            .map(|t| LsTlv {
-                tlv_type: t.r#type as u16,
-                value: t.value.clone(),
-            })
-            .collect(),
-    }
+            .map(proto_to_tlv)
+            .collect::<Result<_, _>>()?,
+    })
 }
 
 fn prefix_descriptor_to_proto(pd: &PrefixDescriptor) -> proto::LsPrefixDescriptor {
@@ -230,6 +247,7 @@ pub fn proto_to_ls_nlri(proto_nlri: &proto::LsNlri) -> Result<LsNlri, String> {
                 .link_descriptors
                 .as_ref()
                 .map(proto_to_link_descriptor)
+                .transpose()?
                 .unwrap_or_default();
             LsDescriptors::Link {
                 local_node,
@@ -242,6 +260,7 @@ pub fn proto_to_ls_nlri(proto_nlri: &proto::LsNlri) -> Result<LsNlri, String> {
                 .prefix_descriptors
                 .as_ref()
                 .map(proto_to_prefix_descriptor)
+                .transpose()?
                 .unwrap_or_default();
             LsDescriptors::PrefixV4 {
                 local_node,
@@ -253,6 +272,7 @@ pub fn proto_to_ls_nlri(proto_nlri: &proto::LsNlri) -> Result<LsNlri, String> {
                 .prefix_descriptors
                 .as_ref()
                 .map(proto_to_prefix_descriptor)
+                .transpose()?
                 .unwrap_or_default();
             LsDescriptors::PrefixV6 {
                 local_node,
@@ -324,13 +344,16 @@ pub fn ls_nlri_to_proto(nlri: &LsNlri) -> proto::LsNlri {
 
 /// Convert a proto LsAttribute to an internal LsAttr.
 /// Uses typed fields when present, falls back to raw TLVs.
-pub fn proto_to_ls_attr(proto_attr: &proto::LsAttribute) -> LsAttr {
+pub fn proto_to_ls_attr(proto_attr: &proto::LsAttribute) -> Result<LsAttr, String> {
     let mut tlvs = Vec::new();
 
     // Convert typed node attributes
     if let Some(node) = &proto_attr.node {
         if let Some(flags) = node.flag_bits {
-            tlvs.push(LsAttrTlv::Node(NodeAttrTlv::FlagBits(flags as u8)));
+            tlvs.push(LsAttrTlv::Node(NodeAttrTlv::FlagBits(to_wire_width(
+                "flag_bits",
+                flags,
+            )?)));
         }
         if let Some(opaque) = &node.opaque {
             tlvs.push(LsAttrTlv::Node(NodeAttrTlv::Opaque(opaque.clone())));
@@ -343,39 +366,27 @@ pub fn proto_to_ls_attr(proto_attr: &proto::LsAttribute) -> LsAttr {
                 node.isis_area_id.clone(),
             )));
         }
-        if let Some(ipv4) = &node.ipv4_router_id {
-            if let Ok(addr) = ipv4.parse::<Ipv4Addr>() {
-                tlvs.push(LsAttrTlv::Node(NodeAttrTlv::Ipv4RouterId(addr)));
-            }
+        if let Some(addr) = parse_addr("ipv4_router_id", &node.ipv4_router_id)? {
+            tlvs.push(LsAttrTlv::Node(NodeAttrTlv::Ipv4RouterId(addr)));
         }
-        if let Some(ipv6) = &node.ipv6_router_id {
-            if let Ok(addr) = ipv6.parse::<Ipv6Addr>() {
-                tlvs.push(LsAttrTlv::Node(NodeAttrTlv::Ipv6RouterId(addr)));
-            }
+        if let Some(addr) = parse_addr("ipv6_router_id", &node.ipv6_router_id)? {
+            tlvs.push(LsAttrTlv::Node(NodeAttrTlv::Ipv6RouterId(addr)));
         }
     }
 
     // Convert typed link attributes
     if let Some(link) = &proto_attr.link {
-        if let Some(s) = &link.ipv4_router_id_local {
-            if let Ok(addr) = s.parse::<Ipv4Addr>() {
-                tlvs.push(LsAttrTlv::Link(LinkAttrTlv::Ipv4RouterIdLocal(addr)));
-            }
+        if let Some(addr) = parse_addr("ipv4_router_id_local", &link.ipv4_router_id_local)? {
+            tlvs.push(LsAttrTlv::Link(LinkAttrTlv::Ipv4RouterIdLocal(addr)));
         }
-        if let Some(s) = &link.ipv6_router_id_local {
-            if let Ok(addr) = s.parse::<Ipv6Addr>() {
-                tlvs.push(LsAttrTlv::Link(LinkAttrTlv::Ipv6RouterIdLocal(addr)));
-            }
+        if let Some(addr) = parse_addr("ipv6_router_id_local", &link.ipv6_router_id_local)? {
+            tlvs.push(LsAttrTlv::Link(LinkAttrTlv::Ipv6RouterIdLocal(addr)));
         }
-        if let Some(s) = &link.ipv4_router_id_remote {
-            if let Ok(addr) = s.parse::<Ipv4Addr>() {
-                tlvs.push(LsAttrTlv::Link(LinkAttrTlv::Ipv4RouterIdRemote(addr)));
-            }
+        if let Some(addr) = parse_addr("ipv4_router_id_remote", &link.ipv4_router_id_remote)? {
+            tlvs.push(LsAttrTlv::Link(LinkAttrTlv::Ipv4RouterIdRemote(addr)));
         }
-        if let Some(s) = &link.ipv6_router_id_remote {
-            if let Ok(addr) = s.parse::<Ipv6Addr>() {
-                tlvs.push(LsAttrTlv::Link(LinkAttrTlv::Ipv6RouterIdRemote(addr)));
-            }
+        if let Some(addr) = parse_addr("ipv6_router_id_remote", &link.ipv6_router_id_remote)? {
+            tlvs.push(LsAttrTlv::Link(LinkAttrTlv::Ipv6RouterIdRemote(addr)));
         }
         if let Some(ag) = link.admin_group {
             tlvs.push(LsAttrTlv::Link(LinkAttrTlv::AdminGroup(ag)));
@@ -386,21 +397,31 @@ pub fn proto_to_ls_attr(proto_attr: &proto::LsAttribute) -> LsAttr {
         if let Some(bw) = link.max_reservable_bandwidth {
             tlvs.push(LsAttrTlv::Link(LinkAttrTlv::MaxRsvblLinkBw(bw.to_bits())));
         }
-        if link.unreserved_bandwidth.len() == 8 {
-            let mut arr = [0u32; 8];
-            for (i, &bw) in link.unreserved_bandwidth.iter().enumerate() {
-                arr[i] = bw.to_bits();
-            }
-            tlvs.push(LsAttrTlv::Link(LinkAttrTlv::UnreservedBw(arr)));
+        let unreserved = &link.unreserved_bandwidth;
+        if !unreserved.is_empty() {
+            let bandwidths: [f32; 8] = unreserved.as_slice().try_into().map_err(|_| {
+                format!(
+                    "unreserved_bandwidth needs 8 values, got {}",
+                    unreserved.len()
+                )
+            })?;
+            tlvs.push(LsAttrTlv::Link(LinkAttrTlv::UnreservedBw(
+                bandwidths.map(f32::to_bits),
+            )));
         }
         if let Some(metric) = link.te_default_metric {
             tlvs.push(LsAttrTlv::Link(LinkAttrTlv::TeDefaultMetric(metric)));
         }
         if let Some(prot) = link.link_protection {
-            tlvs.push(LsAttrTlv::Link(LinkAttrTlv::LinkProtection(prot as u16)));
+            tlvs.push(LsAttrTlv::Link(LinkAttrTlv::LinkProtection(to_wire_width(
+                "link_protection",
+                prot,
+            )?)));
         }
         if let Some(mask) = link.mpls_protocol_mask {
-            tlvs.push(LsAttrTlv::Link(LinkAttrTlv::MplsProtocolMask(mask as u8)));
+            tlvs.push(LsAttrTlv::Link(LinkAttrTlv::MplsProtocolMask(
+                to_wire_width("mpls_protocol_mask", mask)?,
+            )));
         }
         if let Some(metric) = link.igp_metric {
             tlvs.push(LsAttrTlv::Link(LinkAttrTlv::IgpMetric(metric)));
@@ -419,7 +440,10 @@ pub fn proto_to_ls_attr(proto_attr: &proto::LsAttribute) -> LsAttr {
     // Convert typed prefix attributes
     if let Some(prefix) = &proto_attr.prefix {
         if let Some(flags) = prefix.igp_flags {
-            tlvs.push(LsAttrTlv::Prefix(PrefixAttrTlv::IgpFlags(flags as u8)));
+            tlvs.push(LsAttrTlv::Prefix(PrefixAttrTlv::IgpFlags(to_wire_width(
+                "igp_flags",
+                flags,
+            )?)));
         }
         if !prefix.igp_route_tag.is_empty() {
             tlvs.push(LsAttrTlv::Prefix(PrefixAttrTlv::IgpRouteTag(
@@ -434,10 +458,8 @@ pub fn proto_to_ls_attr(proto_attr: &proto::LsAttribute) -> LsAttr {
         if let Some(metric) = prefix.metric {
             tlvs.push(LsAttrTlv::Prefix(PrefixAttrTlv::Metric(metric)));
         }
-        if let Some(addr_str) = &prefix.ospf_forwarding_addr {
-            if let Ok(addr) = addr_str.parse::<IpAddr>() {
-                tlvs.push(LsAttrTlv::Prefix(PrefixAttrTlv::OspfFwdAddr(addr)));
-            }
+        if let Some(addr) = parse_addr("ospf_forwarding_addr", &prefix.ospf_forwarding_addr)? {
+            tlvs.push(LsAttrTlv::Prefix(PrefixAttrTlv::OspfFwdAddr(addr)));
         }
         if let Some(opaque) = &prefix.opaque {
             tlvs.push(LsAttrTlv::Prefix(PrefixAttrTlv::Opaque(opaque.clone())));
@@ -446,13 +468,10 @@ pub fn proto_to_ls_attr(proto_attr: &proto::LsAttribute) -> LsAttr {
 
     // Append raw unknown TLVs from the tlvs field that aren't covered by typed fields
     for raw_tlv in &proto_attr.tlvs {
-        tlvs.push(LsAttrTlv::Unknown(LsTlv {
-            tlv_type: raw_tlv.r#type as u16,
-            value: raw_tlv.value.clone(),
-        }));
+        tlvs.push(LsAttrTlv::Unknown(proto_to_tlv(raw_tlv)?));
     }
 
-    build_ls_attr(tlvs)
+    Ok(build_ls_attr(tlvs))
 }
 
 /// Convert an internal LsAttr to proto LsAttribute with typed fields populated.
@@ -666,7 +685,7 @@ mod tests {
             prefix: None,
         };
 
-        let internal = proto_to_ls_attr(&proto_attr);
+        let internal = proto_to_ls_attr(&proto_attr).expect("should parse");
         assert_eq!(internal.tlvs.len(), 3); // FlagBits + Name + Ipv4RouterId
 
         let back = ls_attr_to_proto(&internal);
@@ -701,7 +720,7 @@ mod tests {
             prefix: None,
         };
 
-        let internal = proto_to_ls_attr(&proto_attr);
+        let internal = proto_to_ls_attr(&proto_attr).expect("should parse");
         let back = ls_attr_to_proto(&internal);
         let link = back.link.as_ref().expect("should have link");
         assert_eq!(link.admin_group, Some(0xFF));
