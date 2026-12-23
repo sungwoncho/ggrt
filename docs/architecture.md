@@ -210,10 +210,11 @@ routes while it sends them again, then remove the ones it didn't resend.
 - **Route refresh** marks when the peer sends a BoRR and sweeps on EoRR or
   when the stale timer expires.
 
-The stale mark is kept only on the received path. A sweep looks only at
-that peer's routes, through its index, so its cost depends on the size of
-the peer's table, not the whole table. A peer can send route refresh markers as
-often as it likes, so this matters.
+The stale mark is kept only on the received path. Each peer's index also
+keeps its stale routes apart from the rest, so marking looks only at routes
+that aren't stale yet and a sweep only at routes that are. A peer can send
+route refresh markers as often as it likes, so one that changes nothing must
+cost next to nothing, however many routes the peer has.
 
 ## Peer sessions
 

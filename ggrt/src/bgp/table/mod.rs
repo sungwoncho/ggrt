@@ -72,6 +72,15 @@ impl<T> PerFamily<T> {
         }
     }
 
+    fn get_mut(&mut self, afi_safi: &AfiSafi) -> Option<&mut T> {
+        match (afi_safi.afi, afi_safi.safi) {
+            (Afi::Ipv4, Safi::Unicast) => Some(&mut self.ipv4_unicast),
+            (Afi::Ipv6, Safi::Unicast) => Some(&mut self.ipv6_unicast),
+            (Afi::LinkState, Safi::LinkState | Safi::LinkStateVpn) => Some(&mut self.link_state),
+            _ => None,
+        }
+    }
+
     /// The value for the family of `key`.
     pub(super) fn of_key(&self, key: &RouteKey) -> &T {
         match key {

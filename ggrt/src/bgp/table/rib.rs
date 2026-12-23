@@ -27,6 +27,7 @@ use crate::bgp::wire::msg_update_types::PathId;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi};
 use crate::net::IpNetwork;
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -59,6 +60,19 @@ impl Destination {
         self.received
             .iter()
             .filter(move |path| path.is_from_peer(peer_ip))
+    }
+
+    /// Staleness of the paths `peer_ip` sent. None if it sent none.
+    fn staleness(&self, peer_ip: IpAddr) -> Option<Staleness> {
+        let mut paths = self.received_from(peer_ip);
+        let first = paths.next()?.stale;
+        Some(if paths.any(|path| path.stale != first) {
+            Staleness::Mixed
+        } else if first {
+            Staleness::Stale
+        } else {
+            Staleness::Fresh
+        })
     }
 
     /// Add a path `peer_ip` sent, in place of its path with the same
@@ -167,13 +181,77 @@ fn best_changed(old: Option<&Arc<Path>>, new: Option<&Arc<Path>>) -> bool {
     }
 }
 
+/// Whether the paths a peer sent at a key are stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Staleness {
+    Fresh,
+    /// Some are stale and some are not (ADD-PATH).
+    Mixed,
+    Stale,
+}
+
+/// The keys a peer sent paths for in one family. Each key is in the set for
+/// its staleness only.
+#[derive(Default)]
+pub(super) struct FamilyKeys {
+    fresh: HashSet<RouteKey>,
+    mixed: HashSet<RouteKey>,
+    stale: HashSet<RouteKey>,
+}
+
+impl FamilyKeys {
+    fn len(&self) -> usize {
+        self.fresh.len() + self.mixed.len() + self.stale.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &RouteKey> {
+        self.fresh.iter().chain(self.with_stale())
+    }
+
+    /// Keys with a stale path.
+    fn with_stale(&self) -> impl Iterator<Item = &RouteKey> {
+        self.mixed.iter().chain(&self.stale)
+    }
+
+    /// Keys with a path that isn't stale.
+    fn with_fresh(&self) -> impl Iterator<Item = &RouteKey> {
+        self.fresh.iter().chain(&self.mixed)
+    }
+
+    /// Put `key` in the set for `staleness`, or in none.
+    fn set(&mut self, key: &RouteKey, staleness: Option<Staleness>) {
+        for (keys, holds) in [
+            (&mut self.fresh, Staleness::Fresh),
+            (&mut self.mixed, Staleness::Mixed),
+            (&mut self.stale, Staleness::Stale),
+        ] {
+            if staleness != Some(holds) {
+                keys.remove(key);
+            } else if !keys.contains(key) {
+                keys.insert(key.clone());
+            }
+        }
+    }
+
+    /// Move every key to the stale set.
+    fn set_all_stale(&mut self) {
+        let fresh = mem::take(&mut self.fresh);
+        if self.stale.is_empty() {
+            self.stale = fresh;
+        } else {
+            self.stale.extend(fresh);
+        }
+        self.stale.extend(mem::take(&mut self.mixed));
+    }
+}
+
 /// The keys a peer sent paths for, per family.
-pub(super) type PeerKeys = PerFamily<HashSet<RouteKey>>;
+pub(super) type PeerKeys = PerFamily<FamilyKeys>;
 
 impl PeerKeys {
     /// Keys of one family, or all.
     pub(super) fn keys(&self, family: Option<AfiSafi>) -> impl Iterator<Item = &RouteKey> {
-        self.select(family).into_iter().flatten()
+        self.select(family).into_iter().flat_map(FamilyKeys::iter)
     }
 
     pub(super) fn counts(&self) -> PerFamily<usize> {
@@ -185,20 +263,19 @@ impl PeerKeys {
     }
 }
 
-/// Keep `key` in the peer's index exactly when the peer has a path there.
+/// Record the peer's paths at `key` in its index. `staleness` is None when it
+/// has none there.
 fn index_key(
     peer_keys: &mut HashMap<IpAddr, PeerKeys>,
     peer_ip: IpAddr,
     key: &RouteKey,
-    sent: bool,
+    staleness: Option<Staleness>,
 ) {
-    if sent {
-        let keys = peer_keys.entry(peer_ip).or_default().of_key_mut(key);
-        if !keys.contains(key) {
-            keys.insert(key.clone());
-        }
+    if staleness.is_some() {
+        let keys = peer_keys.entry(peer_ip).or_default();
+        keys.of_key_mut(key).set(key, staleness);
     } else if let Some(keys) = peer_keys.get_mut(&peer_ip) {
-        keys.of_key_mut(key).remove(key);
+        keys.of_key_mut(key).set(key, None);
     }
 }
 
@@ -293,8 +370,8 @@ impl<A: PathIdAllocator> Rib<A> {
         let result = edit(dest, &mut self.path_ids);
         let empty = dest.is_empty();
         if let Some(peer_ip) = peer_ip {
-            let sent = dest.received_from(peer_ip).next().is_some();
-            index_key(&mut self.peer_keys, peer_ip, key, sent);
+            let staleness = dest.staleness(peer_ip);
+            index_key(&mut self.peer_keys, peer_ip, key, staleness);
         }
         if empty {
             self.table.remove(key);
@@ -310,15 +387,23 @@ impl<A: PathIdAllocator> Rib<A> {
             .unwrap_or_default()
     }
 
-    /// Run `edit` on each destination the peer sent paths to, of `family`
-    /// or all.
+    /// The keys where the peer has a stale path of the family.
+    fn stale_keys(&self, peer_ip: IpAddr, afi_safi: &AfiSafi) -> Vec<RouteKey> {
+        self.peer_keys
+            .get(&peer_ip)
+            .and_then(|keys| keys.get(afi_safi))
+            .map(|keys| keys.with_stale().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Run `edit` on the destinations at `keys`, which the peer sent paths to.
     fn edit_peer(
         &mut self,
-        family: Option<AfiSafi>,
+        keys: Vec<RouteKey>,
         peer_ip: IpAddr,
         mut edit: impl FnMut(&mut Destination, &mut A),
     ) {
-        for key in self.peer_keys(peer_ip, family) {
+        for key in keys {
             self.edit(&key, Some(peer_ip), false, |dest, path_ids| {
                 edit(dest, path_ids)
             });
@@ -552,7 +637,8 @@ impl<A: PathIdAllocator> Rib<A> {
     /// Keep the peer's paths of the `keep` families. Remove the rest.
     pub fn retain_families(&mut self, peer_ip: IpAddr, keep: &[AfiSafi]) -> RouteDelta {
         let mut delta = RouteDelta::new();
-        self.edit_peer(None, peer_ip, |dest, path_ids| {
+        let keys = self.peer_keys(peer_ip, None);
+        self.edit_peer(keys, peer_ip, |dest, path_ids| {
             if !keep.contains(&dest.key.afi_safi()) {
                 remove_peer_paths(dest, peer_ip, path_ids, &mut delta);
             }
@@ -575,17 +661,29 @@ impl<A: PathIdAllocator> Rib<A> {
         delta
     }
 
-    /// Mark every path of the family from the peer stale. Returns the count.
+    /// Mark every path of the family from the peer stale. Returns how many
+    /// weren't stale yet.
     pub fn mark_stale(&mut self, peer_ip: IpAddr, afi_safi: AfiSafi) -> usize {
+        let Some(keys) = self
+            .peer_keys
+            .get_mut(&peer_ip)
+            .and_then(|keys| keys.get_mut(&afi_safi))
+        else {
+            return 0;
+        };
         let mut count = 0;
-        self.edit_peer(Some(afi_safi), peer_ip, |dest, _| {
+        for key in keys.with_fresh() {
+            let Some(dest) = self.table.get_mut(key) else {
+                continue;
+            };
             for path in &mut dest.received {
-                if path.is_from_peer(peer_ip) {
+                if !path.stale && path.is_from_peer(peer_ip) {
                     Arc::make_mut(path).stale = true;
                     count += 1;
                 }
             }
-        });
+        }
+        keys.set_all_stale();
         count
     }
 
@@ -594,10 +692,10 @@ impl<A: PathIdAllocator> Rib<A> {
         let Some(keys) = self.peer_keys.get(&peer_ip) else {
             return HashSet::new();
         };
-        keys.keys(None)
-            .filter_map(|key| self.table.get(key))
-            .filter(|dest| dest.received_from(peer_ip).any(|path| path.stale))
-            .map(|dest| dest.key.afi_safi())
+        keys.select(None)
+            .into_iter()
+            .flat_map(FamilyKeys::with_stale)
+            .map(RouteKey::afi_safi)
             .collect()
     }
 
@@ -624,7 +722,8 @@ impl<A: PathIdAllocator> Rib<A> {
     ) -> RouteDelta {
         let mut delta = RouteDelta::new();
         for afi_safi in afi_safis {
-            self.edit_peer(Some(*afi_safi), peer_ip, |dest, path_ids| {
+            let keys = self.stale_keys(peer_ip, afi_safi);
+            self.edit_peer(keys, peer_ip, |dest, path_ids| {
                 let mut stale_ids = Vec::new();
                 dest.received.retain_mut(|path| {
                     if !path.stale || !path.is_from_peer(peer_ip) {
@@ -693,6 +792,7 @@ mod tests {
     use crate::bgp::wire::multiprotocol::Safi;
     use crate::net::{Ipv4Net, Ipv6Net};
     use std::net::Ipv4Addr;
+    use std::time::Instant;
 
     type PathIds = Vec<(RouteKey, Option<PathId>)>;
 
@@ -856,6 +956,30 @@ mod tests {
                 vec![(key(1), Some(PathId::from(1)))],
             ),
             (
+                "mark twice, resend one, mark, sweep",
+                |rib| {
+                    assert_eq!(rib.mark_stale(test_peer_ip(), v4()), 3);
+                    assert_eq!(rib.mark_stale(test_peer_ip(), v4()), 0);
+                    update(rib, vec![announce(1, Some(PathId::from(1)))], true);
+                    assert_eq!(rib.mark_stale(test_peer_ip(), v4()), 1);
+                    rib.sweep_stale(test_peer_ip(), &[v4()]);
+                },
+                vec![],
+                vec![],
+            ),
+            (
+                "mark, withdraw one, resend one, sweep",
+                |rib| {
+                    rib.mark_stale(test_peer_ip(), v4());
+                    let withdraw = PendingRoute::Withdraw((key(1), Some(PathId::from(2))));
+                    update(rib, vec![withdraw, announce(2, None)], true);
+                    rib.sweep_stale(test_peer_ip(), &[v4()]);
+                    assert!(rib.stale_afi_safis(test_peer_ip()).is_empty());
+                },
+                vec![(key(2), None)],
+                vec![(key(2), None)],
+            ),
+            (
                 "retain other families",
                 |rib| {
                     let v6 = AfiSafi::new(Afi::Ipv6, Safi::Unicast);
@@ -903,6 +1027,52 @@ mod tests {
                 "{name}: destinations"
             );
         }
+    }
+
+    /// Marking and sweeping again when there is nothing to do doesn't walk the
+    /// peer's routes.
+    #[test]
+    fn test_repeated_mark_and_sweep() {
+        const ROUTES: u32 = 20_000;
+        const REPEATS: usize = 100;
+        let mut rib = Rib::default();
+        let path = create_test_path(test_peer_ip(), Ipv4Addr::new(192, 0, 2, 1));
+        let mut routes: Vec<PendingRoute> = (0..ROUTES)
+            .map(|index| {
+                PendingRoute::Announce(RoutePath {
+                    key: RouteKey::Prefix(IpNetwork::V4(Ipv4Net {
+                        addr: Ipv4Addr::from(0x0a00_0000 + index),
+                        prefix_length: 32,
+                    })),
+                    path: Arc::clone(&path),
+                })
+            })
+            .collect();
+        rib.apply_update(
+            test_peer_ip(),
+            &mut routes,
+            &HashMap::new(),
+            |_| {},
+            |_, _| true,
+        );
+
+        let start = Instant::now();
+        for _ in 0..REPEATS {
+            assert!(!rib.sweep_stale(test_peer_ip(), &[v4()]).has_changes());
+        }
+        let sweeps = start.elapsed();
+
+        let start = Instant::now();
+        assert_eq!(rib.mark_stale(test_peer_ip(), v4()), ROUTES as usize);
+        let first_mark = start.elapsed();
+
+        let start = Instant::now();
+        for _ in 0..REPEATS {
+            assert_eq!(rib.mark_stale(test_peer_ip(), v4()), 0);
+        }
+        let marks = start.elapsed();
+        assert!(sweeps < first_mark, "{sweeps:?} >= {first_mark:?}");
+        assert!(marks < first_mark, "{marks:?} >= {first_mark:?}");
     }
 
     #[test]
