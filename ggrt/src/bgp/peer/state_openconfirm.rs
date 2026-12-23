@@ -69,6 +69,10 @@ impl Peer {
                 self.eor_received.clear();
                 self.eor_sent.clear();
                 self.cancel_gr_restart_timer();
+                // Without GR, End-of-RIB ends no restart (RFC 4724 Section 4.2).
+                if self.capabilities.graceful_restart.is_none() {
+                    self.gr_state = None;
+                }
                 self.metric(
                     metrics::SESSION_ESTABLISHED_COUNT,
                     1,
@@ -124,6 +128,7 @@ mod tests {
     use crate::bgp::wire::msg_notification::{
         BgpError, CeaseSubcode, NotificationMessage, UpdateMessageError,
     };
+    use crate::bgp::wire::msg_open_types::GracefulRestartCapability;
     use std::collections::{HashMap, HashSet};
     use std::future::pending;
     use tokio::sync::mpsc;
@@ -567,6 +572,11 @@ mod tests {
         peer.fsm.timers.start_keepalive_timer();
         let timer = tokio::spawn(pending::<()>());
         let timer_abort = timer.abort_handle();
+        peer.capabilities.graceful_restart = Some(GracefulRestartCapability {
+            restart_time: 120,
+            restart_state: true,
+            afi_safi_list: vec![],
+        });
         peer.gr_state = Some(GracefulRestartState {
             in_restart: HashMap::new(),
             restart_timer: Some(timer),
