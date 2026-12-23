@@ -31,6 +31,7 @@ use crate::conf::bgp::{
     LargeCommunityActionConfig, MatchOptionConfig, MatchSetRefConfig, MedActionConfig,
     StatementConfig, TunnelEncapActionConfig,
 };
+use crate::conf::language_bgp::parse_community;
 use crate::net::IpNetwork;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -926,7 +927,7 @@ fn add_conditions(
     }
 
     if let Some(ref community_str) = cond.community {
-        let community = parse_community_value(community_str)?;
+        let community = parse_community(community_str)?;
         stmt = stmt.when(Condition::Community(community));
     }
 
@@ -1040,7 +1041,7 @@ fn add_actions(
         let communities = comm_action
             .communities
             .iter()
-            .map(|s| parse_community_value(s))
+            .map(|s| parse_community(s))
             .collect::<Result<Vec<_>, _>>()?;
 
         let action = match comm_action.operation.as_str() {
@@ -1133,30 +1134,6 @@ fn add_actions(
     }
 
     Ok(stmt)
-}
-
-/// Parse community string in format "65000:100" or decimal
-fn parse_community_value(s: &str) -> Result<u32, String> {
-    // Try decimal format first
-    if let Ok(val) = s.parse::<u32>() {
-        return Ok(val);
-    }
-
-    // Try "65000:100" format
-    if let Some((high, low)) = s.split_once(':') {
-        let high_val = high
-            .parse::<u16>()
-            .map_err(|_| format!("invalid high part '{}' in community", high))?;
-        let low_val = low
-            .parse::<u16>()
-            .map_err(|_| format!("invalid low part '{}' in community", low))?;
-        return Ok((high_val as u32) << 16 | (low_val as u32));
-    }
-
-    Err(format!(
-        "invalid community format '{}' (expected '65000:100' or decimal)",
-        s
-    ))
 }
 
 #[cfg(test)]
@@ -1364,23 +1341,6 @@ mod tests {
         let mut path2 = create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)));
         assert!(policy.accept(&prefix_key(other_prefix), &mut path2));
         assert_eq!(path2.local_pref(), Some(100));
-    }
-
-    #[test]
-    fn test_parse_community_value() {
-        // Decimal format
-        assert_eq!(parse_community_value("65536").unwrap(), 65536);
-
-        // AS:NN format
-        assert_eq!(
-            parse_community_value("65000:100").unwrap(),
-            (65000 << 16) | 100
-        );
-
-        // Invalid formats
-        assert!(parse_community_value("invalid").is_err());
-        assert!(parse_community_value("65000:").is_err());
-        assert!(parse_community_value(":100").is_err());
     }
 
     #[test]

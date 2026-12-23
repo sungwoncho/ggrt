@@ -53,6 +53,8 @@ tunnel-set edge-tunnels {
 - `<prefix> exact` - match only the exact masklength.
 - `<prefix> ge N` / `le M` - match masklengths in the given range.
 
+A community is written `65000:100`, as a decimal number, or by its RFC 1997 name: `no-export`, `no-advertise` or `no-export-subconfed`. This goes for `community-set` entries, `match community`, `set community` and `originate`.
+
 A `tunnel-set` is not matched against: it lists the tunnels that `set tunnel-encap` and `originate` attach. Each `tunnel <type>` block names a tunnel type (`ip-in-ip`, `vxlan`, `nvgre`, `gre`, `mpls-in-gre`, `l2tpv3` or `mpls-in-udp`) and takes:
 
 | Line | Tunnel types | Description |

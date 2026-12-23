@@ -519,15 +519,30 @@ fn parse_list<T>(value: &str, parse: impl Fn(&str) -> Option<T>) -> Option<Vec<T
     value.split(',').map(parse).collect()
 }
 
-/// `AA:NN` or a decimal value.
-fn parse_community(value: &str) -> Option<u32> {
-    if let Ok(number) = value.parse::<u32>() {
-        return Some(number);
+/// `AA:NN`, a decimal value or the name of an RFC 1997 well-known community.
+pub(crate) fn parse_community(value: &str) -> Result<u32, String> {
+    match value {
+        "no-export" => return Ok(0xFFFFFF01),
+        "no-advertise" => return Ok(0xFFFFFF02),
+        "no-export-subconfed" => return Ok(0xFFFFFF03),
+        _ => {}
     }
-    let (high, low) = value.split_once(':')?;
-    let high = high.parse::<u16>().ok()?;
-    let low = low.parse::<u16>().ok()?;
-    Some((high as u32) << 16 | low as u32)
+    if let Ok(number) = value.parse::<u32>() {
+        return Ok(number);
+    }
+    value
+        .split_once(':')
+        .and_then(|(high, low)| {
+            let high = high.parse::<u16>().ok()?;
+            let low = low.parse::<u16>().ok()?;
+            Some((high as u32) << 16 | low as u32)
+        })
+        .ok_or_else(|| {
+            format!(
+                "invalid community '{}' (expected '65000:100', decimal, no-export, no-advertise or no-export-subconfed)",
+                value
+            )
+        })
 }
 
 /// `GA:LD1:LD2`.
@@ -3306,7 +3321,8 @@ fn parse_originate_setting(
             "local-pref" => route.local_pref = Some(value.parse().map_err(|_| invalid())?),
             "aggregator" => route.aggregator = Some(parse_aggregator(&value).ok_or_else(invalid)?),
             "community" => {
-                route.communities = parse_list(&value, parse_community).ok_or_else(invalid)?
+                route.communities =
+                    parse_list(&value, |item| parse_community(item).ok()).ok_or_else(invalid)?
             }
             "ext-community" => {
                 route.ext_communities = value.split(',').map(str::to_string).collect()
@@ -5218,6 +5234,25 @@ service bgp {
         for (text, segments) in cases {
             assert_eq!(parse_as_path(text).unwrap(), segments, "{}", text);
             assert_eq!(format_as_path(&segments), text);
+        }
+    }
+
+    #[test]
+    fn test_parse_community() {
+        let cases = [
+            ("65536", Some(65536)),
+            ("65000:100", Some((65000 << 16) | 100)),
+            ("no-export", Some(0xFFFFFF01)),
+            ("no-advertise", Some(0xFFFFFF02)),
+            ("no-export-subconfed", Some(0xFFFFFF03)),
+            ("invalid", None),
+            ("65000:", None),
+            (":100", None),
+            ("65536:1", None),
+            ("4294967296", None),
+        ];
+        for (text, want) in cases {
+            assert_eq!(parse_community(text).ok(), want, "{}", text);
         }
     }
 

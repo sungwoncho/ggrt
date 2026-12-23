@@ -1640,6 +1640,58 @@ async fn test_originate_tunnel_encap() {
     }
 }
 
+/// The RFC 1997 communities can be written by name wherever ggrt.conf takes a
+/// community.
+#[tokio::test]
+async fn test_well_known_community_names() {
+    let config_text = "service bgp {
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr 127.0.0.1:0
+  community-set no-export-communities {
+    65000:100
+    no-export
+  }
+  originate 10.1.0.0/24 nexthop 192.168.1.1 community no-export,65000:1
+  policy names {
+    statement by-name {
+      match community no-export
+      match community-set no-export-communities
+      set community remove no-export
+      set community add no-export-subconfed
+      accept
+    }
+    default reject
+  }
+  peer receiver {
+    addr 127.0.0.3
+    asn 65001
+    passive true
+    family ipv4 unicast {
+      export policy names
+    }
+  }
+}
+";
+    let server = start_test_server(BgpConfig::from_conf_str(config_text).unwrap()).await;
+    let mut receiver = FakePeer::connect_and_handshake(
+        Some("127.0.0.3"),
+        &server,
+        65001,
+        Ipv4Addr::new(3, 3, 3, 3),
+        None,
+    )
+    .await;
+
+    assert_eq!(
+        receiver.read_update().await.communities(),
+        Some(vec![
+            community::from_asn_value(65000, 1),
+            community::NO_EXPORT_SUBCONFED,
+        ])
+    );
+}
+
 /// A peer policy name that isn't defined fails startup and commit, whether
 /// it is mistyped or its policy is removed.
 #[tokio::test]
