@@ -1025,7 +1025,7 @@ impl BgpServer {
                     continue;
                 }
                 let prefixes = prefix_set
-                    .prefixes
+                    .prefixes()
                     .iter()
                     .map(|pm| PrefixMatchConfig {
                         prefix: pm.network.to_string(),

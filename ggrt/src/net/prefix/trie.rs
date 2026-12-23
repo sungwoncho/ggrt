@@ -92,6 +92,7 @@ impl Prefix for Ipv6Net {
     }
 }
 
+#[derive(Debug, Clone)]
 struct TrieNode<K: Prefix, V> {
     prefix: K,
     value: Option<V>,
@@ -99,6 +100,7 @@ struct TrieNode<K: Prefix, V> {
 }
 
 /// Binary Patricia trie for IP prefix lookups.
+#[derive(Debug, Clone)]
 pub struct PrefixTrie<K: Prefix, V> {
     nodes: Vec<TrieNode<K, V>>,
     free_list: Vec<u32>,

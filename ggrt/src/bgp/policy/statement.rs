@@ -622,9 +622,9 @@ impl Condition {
             },
             Condition::PrefixSet(set, match_opt) => match route_key {
                 RouteKey::Prefix(prefix) => match match_opt {
-                    MatchOptionConfig::Any => set.prefixes.iter().any(|pm| pm.contains(prefix)),
-                    MatchOptionConfig::All => set.prefixes.iter().all(|pm| pm.contains(prefix)),
-                    MatchOptionConfig::Invert => !set.prefixes.iter().any(|pm| pm.contains(prefix)),
+                    MatchOptionConfig::Any => set.matches_any(prefix),
+                    MatchOptionConfig::All => set.matches_all(prefix),
+                    MatchOptionConfig::Invert => !set.matches_any(prefix),
                 },
                 RouteKey::LinkState(_) => false,
             },
@@ -828,7 +828,7 @@ fn add_conditions(
             .ok_or_else(|| format!("prefix-set '{}' not found", match_set.set_name))?;
 
         stmt = stmt.when(Condition::PrefixSet(
-            Arc::new(prefix_set.clone()),
+            prefix_set.clone(),
             match_set.match_option,
         ));
     }

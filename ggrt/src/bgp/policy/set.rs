@@ -15,11 +15,13 @@
 use crate::bgp::policy::set_tunnel::TunnelSet;
 use crate::bgp::wire::msg_update_types::LargeCommunity;
 use crate::conf::bgp::{DefinedSetsConfig, PrefixMatchConfig};
-use crate::net::IpNetwork;
+use crate::net::prefix::{Prefix, PrefixTrie};
+use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use regex::Regex;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::sync::Arc;
 
 #[cfg(test)]
 use crate::conf::bgp::{AsPathSetConfig, CommunitySetConfig, NeighborSetConfig, PrefixSetConfig};
@@ -65,7 +67,7 @@ impl DefinedSetType {
 /// Runtime representation of defined sets with compiled regexes and parsed values
 #[derive(Debug, Clone, Default)]
 pub struct DefinedSets {
-    pub prefix_sets: HashMap<String, PrefixSet>,
+    pub prefix_sets: HashMap<String, Arc<PrefixSet>>,
     pub neighbor_sets: HashMap<String, NeighborSet>,
     pub as_path_sets: HashMap<String, AsPathSet>,
     pub community_sets: HashMap<String, CommunitySet>,
@@ -74,10 +76,80 @@ pub struct DefinedSets {
     pub tunnel_sets: HashMap<String, TunnelSet>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct PrefixSet {
     pub name: String,
-    pub prefixes: Vec<PrefixMatch>,
+    prefixes: Vec<PrefixMatch>,
+    ipv4: PrefixTrie<Ipv4Net, Vec<LenRange>>,
+    ipv6: PrefixTrie<Ipv6Net, Vec<LenRange>>,
+}
+
+/// Lowest and highest prefix length an entry matches.
+type LenRange = (u8, u8);
+
+impl PrefixSet {
+    pub fn new(name: String, prefixes: Vec<PrefixMatch>) -> Self {
+        let mut ipv4 = PrefixTrie::new();
+        let mut ipv6 = PrefixTrie::new();
+        for entry in &prefixes {
+            let range = (entry.min_len, entry.max_len);
+            match entry.network {
+                IpNetwork::V4(net) => add_range(&mut ipv4, net, range),
+                IpNetwork::V6(net) => add_range(&mut ipv6, net, range),
+            }
+        }
+        PrefixSet {
+            name,
+            prefixes,
+            ipv4,
+            ipv6,
+        }
+    }
+
+    /// Entries in config order.
+    pub fn prefixes(&self) -> &[PrefixMatch] {
+        &self.prefixes
+    }
+
+    /// Check if any entry matches the prefix.
+    pub fn matches_any(&self, prefix: &IpNetwork) -> bool {
+        match prefix {
+            IpNetwork::V4(net) => any_covering(&self.ipv4, net),
+            IpNetwork::V6(net) => any_covering(&self.ipv6, net),
+        }
+    }
+
+    /// Check if every entry matches the prefix.
+    pub fn matches_all(&self, prefix: &IpNetwork) -> bool {
+        self.prefixes.iter().all(|entry| entry.contains(prefix))
+    }
+}
+
+// The tries are built from `prefixes`.
+impl PartialEq for PrefixSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.prefixes == other.prefixes
+    }
+}
+
+fn add_range<K: Prefix>(trie: &mut PrefixTrie<K, Vec<LenRange>>, network: K, range: LenRange) {
+    // Entries may have host bits set.
+    let key = network.masked(network.prefix_len());
+    match trie.get_mut(&key) {
+        Some(ranges) if ranges.contains(&range) => {}
+        Some(ranges) => ranges.push(range),
+        None => {
+            trie.insert(key, vec![range]);
+        }
+    }
+}
+
+fn any_covering<K: Prefix>(trie: &PrefixTrie<K, Vec<LenRange>>, prefix: &K) -> bool {
+    let len = prefix.prefix_len();
+    trie.covering(prefix)
+        .into_iter()
+        .flat_map(|(_, ranges)| ranges)
+        .any(|(min_len, max_len)| (*min_len..=*max_len).contains(&len))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -189,10 +261,7 @@ impl DefinedSets {
             }
             sets.prefix_sets.insert(
                 prefix_set.name.clone(),
-                PrefixSet {
-                    name: prefix_set.name.clone(),
-                    prefixes,
-                },
+                Arc::new(PrefixSet::new(prefix_set.name.clone(), prefixes)),
             );
         }
 
@@ -423,8 +492,8 @@ fn parse_masklength_range(s: &str, prefix_len: u8, max_len: u8) -> Result<(u8, u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::Ipv4Net;
     use std::net::Ipv4Addr;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn test_parse_community() {
@@ -512,6 +581,109 @@ mod tests {
             prefix_length: 16,
         });
         assert!(!compiled.contains(&outside));
+    }
+
+    fn prefix_set(entries: &[(&str, Option<&str>)]) -> PrefixSet {
+        let prefixes = entries
+            .iter()
+            .map(|(prefix, range)| {
+                PrefixMatch::new(&PrefixMatchConfig {
+                    prefix: prefix.to_string(),
+                    masklength_range: range.map(str::to_string),
+                })
+                .unwrap()
+            })
+            .collect();
+        PrefixSet::new("test-set".to_string(), prefixes)
+    }
+
+    #[test]
+    fn test_prefix_set_matches_any() {
+        let mixed = prefix_set(&[
+            ("10.0.0.0/8", Some("16..24")),
+            ("10.1.0.0/16", None),
+            ("10.1.0.0/16", Some("28..30")),
+            ("10.1.0.0/16", Some("28..30")),
+            ("10.1.2.0/24", Some("26..")),
+            ("172.16.5.9/16", None),
+            ("192.0.2.1/32", None),
+            ("2001:db8::/32", Some("48..64")),
+            ("2001:db8:1::/48", Some("..56")),
+        ]);
+        let default_v4 = prefix_set(&[("0.0.0.0/0", None)]);
+        let up_to_24 = prefix_set(&[("0.0.0.0/0", Some("..24"))]);
+        let empty = prefix_set(&[]);
+
+        let cases = [
+            (&mixed, "10.0.0.0/8", false),
+            (&mixed, "10.0.0.0/15", false),
+            (&mixed, "10.1.0.0/16", true),
+            (&mixed, "10.200.3.0/24", true),
+            (&mixed, "10.200.3.0/25", false),
+            (&mixed, "10.1.2.0/25", false),
+            (&mixed, "10.1.2.128/26", true),
+            (&mixed, "10.1.3.0/26", false),
+            (&mixed, "10.1.3.0/28", true),
+            (&mixed, "10.1.3.1/32", false),
+            (&mixed, "10.1.2.1/32", true),
+            // Host bits in the entry or the route don't matter.
+            (&mixed, "172.16.0.0/16", true),
+            (&mixed, "172.16.1.1/16", true),
+            (&mixed, "172.16.5.0/24", false),
+            (&mixed, "192.0.2.1/32", true),
+            (&mixed, "192.0.2.0/32", false),
+            (&mixed, "0.0.0.0/0", false),
+            (&mixed, "2001:db8::/32", false),
+            (&mixed, "2001:db8:2::/48", true),
+            (&mixed, "2001:db8:1:100::/56", true),
+            (&mixed, "2001:db8::/65", false),
+            (&mixed, "2001:db9::/48", false),
+            (&mixed, "::/0", false),
+            (&default_v4, "0.0.0.0/0", true),
+            (&default_v4, "10.0.0.0/8", false),
+            (&default_v4, "::/0", false),
+            (&up_to_24, "203.0.113.0/24", true),
+            (&up_to_24, "203.0.113.0/25", false),
+            (&empty, "10.0.0.0/8", false),
+        ];
+        for (set, prefix, want) in cases {
+            let network = IpNetwork::from_str(prefix).unwrap();
+            assert_eq!(
+                set.matches_any(&network),
+                want,
+                "{prefix} in {:?}",
+                set.prefixes()
+            );
+        }
+    }
+
+    #[test]
+    fn test_prefix_set_match_time_with_many_entries() {
+        let slash24 = |base: u32, index: u32| {
+            IpNetwork::V4(Ipv4Net {
+                addr: Ipv4Addr::from(base + (index << 8)),
+                prefix_length: 24,
+            })
+        };
+        let listed = u32::from(Ipv4Addr::new(10, 0, 0, 0));
+        let unlisted = u32::from(Ipv4Addr::new(20, 0, 0, 0));
+        let prefixes = (0..50_000)
+            .map(|index| PrefixMatch {
+                network: slash24(listed, index),
+                min_len: 24,
+                max_len: 24,
+            })
+            .collect();
+        let set = PrefixSet::new("long".to_string(), prefixes);
+
+        let start = Instant::now();
+        for index in 0..100_000 {
+            assert_eq!(set.matches_any(&slash24(listed, index)), index < 50_000);
+            assert!(!set.matches_any(&slash24(unlisted, index)));
+        }
+        // A scan of the list takes minutes.
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(20), "took {elapsed:?}");
     }
 
     #[test]
