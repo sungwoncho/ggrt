@@ -187,6 +187,9 @@ routes while it sends them again, then remove the ones it didn't resend.
   from a route refresh are kept.
 - **LLGR** keeps stale routes longer at low preference. When it starts,
   routes tagged NO_LLGR are dropped and the rest are tagged LLGR_STALE.
+  This is recorded per path: routes the peer sent again before another drop
+  are kept as they are until the new restart timer expires, even if import
+  policy runs again.
 - **Route refresh** marks when the peer sends a BoRR and sweeps on EoRR or
   when the stale timer expires.
 

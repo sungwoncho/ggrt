@@ -111,6 +111,8 @@ pub struct Path {
     pub attrs: Interned<PathAttrs>,
     /// Stale in Adj-RIB-In (RFC 4724, RFC 7313) until the peer sends the path again.
     pub stale: bool,
+    /// Stale path in the LLGR phase (RFC 9494 Section 4.2).
+    pub llgr: bool,
     /// RFC 6811: RPKI origin validation state (local metadata, never serialized)
     pub rpki_state: RpkiValidation,
 }
@@ -123,6 +125,7 @@ impl Path {
             remote_path_id: None,
             attrs: attrs.into(),
             stale: false,
+            llgr: false,
             rpki_state: RpkiValidation::NotFound,
         }
     }
