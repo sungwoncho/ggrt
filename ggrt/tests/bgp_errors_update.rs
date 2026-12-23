@@ -2000,29 +2000,30 @@ async fn test_malformed_withdrawn_routes_nlri() {
 /// to use treat-as-withdraw, so session reset applies.
 #[tokio::test]
 async fn test_malformed_nlri_field_session_reset() {
-    let (_server, mut peer) = setup_server_and_fake_peer().await;
+    let origin = attr_origin_igp();
+    let as_path = attr_as_path_empty();
+    let next_hop = attr_next_hop(Ipv4Addr::new(10, 0, 0, 1));
+    let test_cases: [(&str, &[&[u8]]); 2] = [
+        ("with attributes", &[&origin, &as_path, &next_hop]),
+        ("without attributes", &[]),
+    ];
 
-    // prefix_len=33 is invalid for IPv4
-    let bad_nlri = &[33, 10, 11, 12, 0, 0];
-    let msg = build_raw_update(
-        &[],
-        &[
-            &attr_origin_igp(),
-            &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
-        ],
-        bad_nlri,
-        None,
-    );
+    for (name, attrs) in test_cases {
+        let (_server, mut peer) = setup_server_and_fake_peer().await;
 
-    peer.send_raw(&msg).await;
+        // prefix_len=33 is invalid for IPv4
+        let bad_nlri = &[33, 10, 11, 12, 0, 0];
+        peer.send_raw(&build_raw_update(&[], attrs, bad_nlri, None))
+            .await;
 
-    // NLRI can't be parsed -> session reset
-    let notif = peer.read_notification().await;
-    assert_eq!(
-        notif.error(),
-        &BgpError::UpdateMessageError(UpdateMessageError::InvalidNetworkField),
-    );
+        // NLRI can't be parsed -> session reset
+        let notif = peer.read_notification().await;
+        assert_eq!(
+            notif.error(),
+            &BgpError::UpdateMessageError(UpdateMessageError::InvalidNetworkField),
+            "{name}"
+        );
+    }
 }
 
 /// RFC 7606 Section 5.2 negative case: discard-only error with no NLRI should NOT

@@ -907,10 +907,7 @@ impl UpdateMessage {
             read_path_attributes(attrs, format, skip_attrs)?;
         treat_as_withdraw |= attr_treat_as_withdraw;
 
-        let nlri_list: Vec<Nlri> = match total_path_attributes_len {
-            0 => vec![],
-            _ => parse_nlri_list(nlri, ipv4_add_path)?,
-        };
+        let nlri_list = parse_nlri_list(nlri, ipv4_add_path)?;
 
         // RFC 4271 Section 5 + RFC 4760 Section 3: ORIGIN and AS_PATH must
         // be present when advertising routes via either NLRI field or MP_REACH_NLRI.
@@ -974,7 +971,9 @@ impl UpdateMessage {
     /// - IPv4 Unicast: empty UPDATE (no withdrawn, no path attributes, no NLRI)
     /// - Other AFI/SAFI: only MP_UNREACH_NLRI with empty withdrawn routes
     pub fn eor_afi_safi(&self) -> Option<AfiSafi> {
-        if !self.withdrawn_routes.is_empty() || !self.nlri_list.is_empty() {
+        // The length also counts withdrawn multicast prefixes, which the parser
+        // skips.
+        if self.withdrawn_routes_len != 0 || !self.nlri_list.is_empty() {
             return None;
         }
 
@@ -2281,6 +2280,11 @@ mod tests {
                 ),
                 attr_type_code::NEXT_HOP,
             ),
+            (
+                "no attributes at all",
+                build_update_body(&[], NLRI_SINGLE),
+                attr_type_code::ORIGIN,
+            ),
         ];
 
         for (name, input, _expected_missing_type) in test_cases {
@@ -2919,6 +2923,12 @@ mod tests {
         ];
         let msg = UpdateMessage::from_bytes(body, ipv4_only, &[]).unwrap();
         assert!(msg.path_attributes.is_empty());
+        assert_eq!(msg.eor_afi_safi(), None);
+
+        // Withdraw of only 224.0.0.0/4, which the parser skips
+        let body = vec![0x00, 0x02, 0x04, 0xe0, 0x00, 0x00];
+        let msg = UpdateMessage::from_bytes(body, format, &[]).unwrap();
+        assert!(msg.withdrawn_routes.is_empty());
         assert_eq!(msg.eor_afi_safi(), None);
     }
 
