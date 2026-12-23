@@ -404,8 +404,9 @@ impl Server {
         self.call(|response| MgmtOp::GetConfig { response }).await
     }
 
-    /// Replace the whole config. Fails with `Error::Conflict` if the running
-    /// config doesn't have the expected hash. Returns the running config's hash.
+    /// Replace the `service bgp` block. The text may hold no other `service`
+    /// block. Fails with `Error::Conflict` if the running config doesn't have
+    /// the expected hash. Returns the running config's hash.
     pub async fn apply_config(&self, change: ConfigChange) -> Result<String, Error> {
         self.call(|response| MgmtOp::ApplyConfig { change, response })
             .await

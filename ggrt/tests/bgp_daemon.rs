@@ -26,6 +26,7 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 
 // ggbgpd reports its own name.
 #[test]
@@ -151,4 +152,61 @@ async fn test_grpc_without_bgp() {
     assert_eq!(rc, 0, "kill: {}", io::Error::last_os_error());
     assert!(daemon.0.wait().unwrap().success());
     assert!(!socket.exists());
+}
+
+// A config with an unknown or repeated service, or a stray line, stops
+// both daemons at startup with the line of the mistake.
+#[tokio::test]
+async fn test_daemon_refuses_bad_top_level() {
+    const BGP: &str =
+        "service bgp {\n  asn 65000\n  router-id 5.5.5.5\n  listen-addr 127.0.0.1:0\n}\n";
+    let cases = [
+        (
+            format!("{BGP}service ospf {{\n}}\n"),
+            "line 6: unknown service 'ospf'",
+        ),
+        (
+            "service krib {\n}\nservice bgpp {\n}\n".to_string(),
+            "line 3: unknown service 'bgpp'",
+        ),
+        (
+            format!("{BGP}{BGP}"),
+            "line 6: duplicate 'service bgp' block",
+        ),
+        (
+            format!("{BGP}service krib {{\n}}\nservice krib {{\n}}\n"),
+            "line 8: duplicate 'service krib' block",
+        ),
+        (
+            format!("{BGP}foo bar\n"),
+            "line 6: unknown top-level block 'foo'",
+        ),
+    ];
+    for bin in [env!("CARGO_BIN_EXE_ggbgpd"), env!("CARGO_BIN_EXE_ggrtd")] {
+        for (text, expected) in &cases {
+            let dir = TempDir::new().unwrap();
+            let config = dir.path().join("ggrt.conf");
+            fs::write(&config, text).unwrap();
+            let log = dir.path().join("stderr");
+            let child = Command::new(bin)
+                .arg("--config")
+                .arg(&config)
+                .arg("--grpc-socket")
+                .arg(dir.path().join("daemon.sock"))
+                .stdout(Stdio::null())
+                .stderr(File::create(&log).unwrap())
+                .spawn()
+                .unwrap();
+            let daemon = Mutex::new(Daemon(child));
+            poll_until(
+                || async { daemon.lock().unwrap().0.try_wait().unwrap().is_some() },
+                &format!("{bin} kept running: {expected}"),
+            )
+            .await;
+            let status = daemon.lock().unwrap().0.wait().unwrap();
+            assert!(!status.success(), "{bin}: {expected}");
+            let stderr = fs::read_to_string(&log).unwrap();
+            assert!(stderr.contains(expected), "{bin}: {expected}: {stderr}");
+        }
+    }
 }

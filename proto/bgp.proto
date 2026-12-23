@@ -44,6 +44,8 @@ service BgpService {
 
     // Config-mode management (ggsh configure/commit flow)
     rpc GetConfig(ggrt.config.GetConfigRequest) returns (stream ggrt.config.ConfigChunk);
+    // ApplyConfig replaces the `service bgp` block. Text with another `service`
+    // block fails with INVALID_ARGUMENT.
     rpc ApplyConfig(stream ggrt.config.ApplyConfigRequest) returns (ggrt.config.ApplyConfigResponse);
 }
 

@@ -591,4 +591,4 @@ Returns the running `service bgp` block. See [GetConfig](../ggrt/grpc.md#getconf
 
 ### ApplyConfig
 
-Replaces the `service bgp` block. `asn`, `router-id` and `listen-addr` can't change while the daemon runs. See [ApplyConfig](../ggrt/grpc.md#applyconfig).
+Replaces the `service bgp` block. `asn`, `router-id` and `listen-addr` can't change while the daemon runs. Text with another `service` block fails with `INVALID_ARGUMENT`. See [ApplyConfig](../ggrt/grpc.md#applyconfig).
