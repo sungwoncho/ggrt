@@ -521,6 +521,35 @@ CONF
     fi
     echo "  leftovers deleted, others kept"
 
+    # A second daemon, or one with only krib, exits and leaves the routes alone.
+    cat > "$TMPDIR/krib.conf" <<CONF
+service krib {}
+CONF
+    ip netns exec "$NS2" ip monitor route > "$TMPDIR/monitor" &
+    local monitor_pid=$!
+    local second
+    for second in "$BGPD --config $TMPDIR/peer2.conf" "$RTD --config $TMPDIR/peer2.conf" \
+        "$RTD --config $TMPDIR/krib.conf"; do
+        # shellcheck disable=SC2086
+        if ip netns exec "$NS2" timeout 10 $second --grpc-socket "$TMPDIR/second.sock" \
+            > "$TMPDIR/second.log" 2>&1 ||
+            ! grep -q "another daemon already installs routes" "$TMPDIR/second.log"; then
+            echo "Failed: second daemon not refused: $second"
+            cat "$TMPDIR/second.log"
+            kill "$monitor_pid"
+            exit 1
+        fi
+    done
+    # A route of someone else marks the end of the events.
+    ip netns exec "$NS2" ip route add 10.96.0.0/24 via 10.200.0.1 proto static
+    poll_until "no route events" 10 "grep -q 10.96.0.0/24 $TMPDIR/monitor"
+    kill "$monitor_pid"
+    if grep -q 10.99.0.0/24 "$TMPDIR/monitor"; then
+        echo "Failed: a second daemon changed our route"
+        exit 1
+    fi
+    echo "  second daemon refused, route untouched"
+
     # Someone else deletes our route: krib installs it again.
     ip netns exec "$NS2" ip route del 10.99.0.0/24 proto 210 metric "$metric"
     poll_until "route not installed again after someone deleted it" 15 "$installed"

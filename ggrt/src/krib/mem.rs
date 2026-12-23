@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use super::iface::InterfaceInfo;
 use super::kernel::{
@@ -45,6 +45,8 @@ struct MemoryState {
     nh_group_error: Option<KernelError>,
     /// Routes written since the start.
     route_writes: usize,
+    /// Alive while a clone has claimed the routes.
+    claim: Weak<()>,
 }
 
 #[derive(Default)]
@@ -53,10 +55,21 @@ struct MemoryNextHops {
     groups: HashMap<NextHopGroupId, Vec<(NextHopId, Weight)>>,
 }
 
-/// Kernel routes kept in memory. Clones share the same state.
-#[derive(Clone, Default)]
+/// Kernel routes kept in memory. Clones share the same state, but not the
+/// claim on the routes.
+#[derive(Default)]
 pub struct MemoryKernel {
     state: Arc<Mutex<MemoryState>>,
+    claim: Option<Arc<()>>,
+}
+
+impl Clone for MemoryKernel {
+    fn clone(&self) -> Self {
+        MemoryKernel {
+            state: self.state.clone(),
+            claim: None,
+        }
+    }
 }
 
 impl MemoryKernel {
@@ -289,6 +302,21 @@ impl MemoryState {
 }
 
 impl Kernel for MemoryKernel {
+    fn claim_routes(&mut self) -> Result<(), KernelError> {
+        if self.claim.is_some() {
+            return Ok(());
+        }
+        let claim = Arc::new(());
+        let mut state = self.lock();
+        if state.claim.strong_count() > 0 {
+            return Err(KernelError::InUse);
+        }
+        state.claim = Arc::downgrade(&claim);
+        drop(state);
+        self.claim = Some(claim);
+        Ok(())
+    }
+
     async fn add_routes(
         &mut self,
         metric: u32,
