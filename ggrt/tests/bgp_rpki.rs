@@ -29,6 +29,7 @@ use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::future::pending;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::timeout;
 use utils::rtr::{FakeCache, FakeSshCache, FakeTcpCache};
 
 fn vrp4(a: u8, b: u8, c: u8, d: u8, prefix_length: u8, max_length: u8, origin_as: u32) -> Vrp {
@@ -492,6 +493,95 @@ async fn test_rpki_vrp_update_reevaluation() {
         ],
     )])
     .await;
+}
+
+/// Many VRPs on one prefix that covers many routes are applied quickly:
+/// the time doesn't grow with VRPs x routes.
+#[tokio::test]
+async fn test_rpki_many_vrps_on_one_prefix() {
+    let mut cache = FakeTcpCache::listen().await;
+    let mut config = test_config(65001, 1);
+    config.rpki_caches = vec![RpkiCacheConfig {
+        addr: cache.addr(),
+        ..Default::default()
+    }];
+    config
+        .insert_peer(ConfPeerConfig {
+            addr: Some(Ipv4Addr::new(127, 0, 0, 2).into()),
+            passive_mode: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let server = start_test_server(config).await;
+    cache.accept().await;
+    cache.read_reset_query().await;
+    cache.send_vrps(&[]).await;
+
+    let mut fake = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        None,
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    apply_import_accept_all(&server, "127.0.0.2").await;
+
+    let route_count = 900;
+    let nlri: Vec<u8> = (0..route_count as u16)
+        .flat_map(|index| {
+            let [high, low] = index.to_be_bytes();
+            [24, 10, high, low]
+        })
+        .collect();
+    fake.send_raw(&build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &fake.as_path(),
+            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+        ],
+        &nlri,
+        None,
+    ))
+    .await;
+
+    let poll_all = async |state: RpkiValidation| {
+        let message = format!("Timeout waiting for all routes to be {state:?}");
+        let all_in_state = poll_until(
+            || async {
+                let routes = server
+                    .client
+                    .list_routes(ListRoutesRequest::default())
+                    .await
+                    .unwrap();
+                routes.len() == route_count
+                    && routes
+                        .iter()
+                        .all(|route| route.paths[0].rpki_validation == state as i32)
+            },
+            &message,
+        );
+        // Also bounds a list_routes call that waits for a busy server.
+        timeout(Duration::from_secs(5), all_in_state)
+            .await
+            .expect(&message);
+    };
+    poll_all(RpkiValidation::RpkiNotFound).await;
+
+    let vrps: Vec<Vrp> = (0..20_000)
+        .map(|index| vrp4(10, 0, 0, 0, 8, 24, 100_000 + index))
+        .collect();
+    cache.send_notify().await;
+    cache.read_serial_query().await;
+    cache.send_vrps(&vrps).await;
+    poll_all(RpkiValidation::RpkiInvalid).await;
+
+    cache.send_notify().await;
+    cache.read_serial_query().await;
+    cache.send_vrp_withdrawals(&vrps).await;
+    poll_all(RpkiValidation::RpkiNotFound).await;
 }
 
 /// VRP re-evaluation repeats the UPDATE-time checks: a looped path stays

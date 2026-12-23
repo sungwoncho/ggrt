@@ -38,7 +38,7 @@ use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{AddPathSend, MaxPrefixAction, MaxPrefixSetting, PeerConfig};
 use crate::krib::InterfaceInfo;
-use crate::net::IpNetwork;
+use crate::net::prefix::outermost;
 use crate::telemetry::{MetricRecord, Unit};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -1032,21 +1032,21 @@ impl BgpServer {
         self.vrp_table.remove(&removed);
 
         // Includes routes import policy rejected, e.g. as Invalid.
-        let affected: HashSet<IpNetwork> = added
+        let changed = outermost(added.iter().chain(&removed).map(|vrp| vrp.prefix));
+        let keys: Vec<RouteKey> = changed
             .iter()
-            .chain(&removed)
-            .flat_map(|vrp| self.rib.subtree(&vrp.prefix))
+            .flat_map(|prefix| self.rib.subtree(prefix))
+            .map(RouteKey::Prefix)
             .collect();
-        if affected.is_empty() {
+        if keys.is_empty() {
             return;
         }
 
         info!(
-            affected_prefixes = affected.len(),
+            affected_prefixes = keys.len(),
             "re-evaluating routes after VRP change"
         );
 
-        let keys: Vec<RouteKey> = affected.into_iter().map(RouteKey::Prefix).collect();
         let delta = self.reevaluate_routes(Some(&keys));
         if delta.has_changes() {
             self.apply_delta(delta).await;
