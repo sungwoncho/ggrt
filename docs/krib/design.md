@@ -281,7 +281,8 @@ deleted.
 
 - Startup deletes any routes of ours left from a crash, at any metric. If
   we don't have permission to delete them, the daemon exits.
-- Shutdown deletes every route we installed.
+- Shutdown deletes every route we installed. The daemon waits up to 5
+  minutes for it: a full table takes about 20 seconds.
 
 So after a restart we can't forward traffic until BGP has learned its routes
 again. We tell our peers that with the graceful restart capability (RFC 4724
