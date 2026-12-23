@@ -157,6 +157,27 @@ impl Highlighter for TabCompleter {}
 impl Validator for TabCompleter {}
 impl Helper for TabCompleter {}
 
+/// Split a line into words. Double quotes work as in ggrt.conf: a quoted
+/// word can hold spaces, and there is no escape for `"`.
+pub fn split_words(line: &str) -> Result<Vec<&str>, String> {
+    let mut words = Vec::new();
+    let mut rest = line.trim_start();
+    while !rest.is_empty() {
+        let (word, after) = if let Some(quoted) = rest.strip_prefix('"') {
+            quoted.split_once('"').ok_or("unterminated quoted string")?
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            rest.split_at(end)
+        };
+        if word.contains('"') {
+            return Err("'\"' inside a word".to_string());
+        }
+        words.push(word);
+        rest = after.trim_start();
+    }
+    Ok(words)
+}
+
 pub fn parse(tree: &[Node], tokens: &[&str]) -> ParseResult {
     if tokens.is_empty() {
         return ParseResult::Error("no command entered".to_string());
@@ -234,7 +255,9 @@ pub fn parse(tree: &[Node], tokens: &[&str]) -> ParseResult {
 }
 
 pub fn completions(tree: &[Node], input: &str) -> Vec<String> {
-    let tokens: Vec<&str> = input.split_whitespace().collect();
+    let Ok(tokens) = split_words(input) else {
+        return vec![];
+    };
     let completing_next = input.ends_with(' ');
     let mut nodes = tree;
 
@@ -386,6 +409,28 @@ mod tests {
                     ParseResult::Execution { .. } => unreachable!(),
                 }
             ),
+        }
+    }
+
+    #[test]
+    fn test_split_words() {
+        let cases: [(&str, Result<&[&str], &str>); 9] = [
+            ("", Ok(&[])),
+            ("  show \t bgp ", Ok(&["show", "bgp"])),
+            (
+                "sys-descr \"ggrt  edge router\"",
+                Ok(&["sys-descr", "ggrt  edge router"]),
+            ),
+            ("\"my nets\" 10.0.0.0/8", Ok(&["my nets", "10.0.0.0/8"])),
+            ("sys-name \"\"", Ok(&["sys-name", ""])),
+            ("sys-name \"a b\"c", Ok(&["sys-name", "a b", "c"])),
+            ("sys-name a#{b}", Ok(&["sys-name", "a#{b}"])),
+            ("sys-name \"a b", Err("unterminated quoted string")),
+            ("sys-name a\"b c\"", Err("'\"' inside a word")),
+        ];
+        for (line, expected) in cases {
+            let expected = expected.map(<[&str]>::to_vec).map_err(str::to_string);
+            assert_eq!(split_words(line), expected, "{:?}", line);
         }
     }
 
@@ -682,6 +727,15 @@ mod tests {
                 input
             );
         }
+    }
+
+    #[test]
+    fn test_completions_after_quoted_word() {
+        let root = grammar::tree_config_bgp();
+        let peer = completions(&root, "peer edge remote");
+        assert_eq!(peer, vec!["remote-as"]);
+        assert_eq!(completions(&root, "peer \"edge one\" remote"), peer);
+        assert!(completions(&root, "peer \"edge remote").is_empty());
     }
 
     #[test]

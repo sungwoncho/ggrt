@@ -360,6 +360,32 @@ commit
     );
 }
 
+/// Double-quoted values can hold spaces, as in ggrt.conf.
+#[tokio::test]
+async fn configure_quoted_values() {
+    let ggrt = Ggrt::new(SEED_EMPTY).await;
+
+    let out = ggrt.ggsh(
+        "configure
+service bgp
+sys-name \"edge router\"
+sys-descr \"ggrt  # {lab}\"
+prefix-list \"my nets\" 10.0.0.0/8
+prefix-list \"old nets\" 10.0.0.0/8
+unset prefix-list \"old nets\"
+commit
+",
+    );
+
+    for cfg in [ggrt.read_ggrt_conf(), ggrt.running_config().await] {
+        assert_eq!(cfg.sys_name.as_deref(), Some("edge router"), "{}", out);
+        assert_eq!(cfg.sys_descr.as_deref(), Some("ggrt  # {lab}"), "{}", out);
+    }
+    let text = fs::read_to_string(ggrt.config_path()).unwrap();
+    assert!(text.contains("prefix-list \"my nets\" {"), "{}", text);
+    assert!(!text.contains("old nets"), "{}", text);
+}
+
 #[tokio::test]
 async fn configure_exit_discards() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;

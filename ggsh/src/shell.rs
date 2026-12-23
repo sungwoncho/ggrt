@@ -316,8 +316,10 @@ impl Shell {
                         continue;
                     }
                     let _ = editor.add_history_entry(trimmed);
-                    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-                    let result = parser::parse(self.current_tree(), &tokens);
+                    let result = match parser::split_words(trimmed) {
+                        Ok(tokens) => parser::parse(self.current_tree(), &tokens),
+                        Err(err) => ParseResult::Error(err),
+                    };
                     if self.handle_result(result).await == Some(0) {
                         break;
                     }
