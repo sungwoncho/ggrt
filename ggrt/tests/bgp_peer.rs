@@ -1621,6 +1621,59 @@ async fn test_graceful_restart() {
     }
 }
 
+/// With graceful restart disabled for a peer, its routes go when the session
+/// ends, even if the peer advertises GR.
+#[tokio::test]
+async fn test_graceful_restart_disabled_drops_routes() {
+    // (name, the peer comes back on a new connection while Established)
+    let cases = [("connection lost", false), ("peer reconnects", true)];
+
+    for (name, reconnect) in cases {
+        let server = start_test_server(test_config(65001, 1)).await;
+        server
+            .client
+            .add_peer(
+                "127.0.0.2".to_string(),
+                Some(SessionConfig {
+                    passive_mode: Some(true),
+                    graceful_restart: Some(GracefulRestartConfig {
+                        enabled: Some(false),
+                        restart_time_secs: None,
+                    }),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        let connect = || {
+            FakePeer::connect_and_handshake(
+                Some("127.0.0.2"),
+                &server,
+                65002,
+                Ipv4Addr::new(2, 2, 2, 2),
+                Some(vec![build_gr_capability(600, false)]),
+            )
+        };
+        let mut peer = connect().await;
+        poll_peer_established(&server, "127.0.0.2").await;
+        apply_import_accept_all(&server, "127.0.0.2").await;
+        fake_announce_prefix(&server, &mut peer, &[24, 10, 0, 0], "10.0.0.0/24").await;
+
+        let _new_peer = if reconnect {
+            Some(connect().await)
+        } else {
+            drop(peer.stream.take());
+            None
+        };
+        poll_until(
+            || async { !has_route(&server, "10.0.0.0/24").await },
+            &format!("{name}: route should be removed when the session ends"),
+        )
+        .await;
+    }
+}
+
 /// Test BGP Graceful Restart reconnect scenario (RFC 4724)
 ///
 /// Flow:

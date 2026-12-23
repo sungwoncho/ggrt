@@ -113,7 +113,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `max-prefix` | `<N> [action terminate\|discard]` | Prefix limit for families without their own. |
 | `add-path-send` | `all\|disabled` | ADD-PATH send mode for families without their own. |
 
-`graceful-restart { ... }` sets Graceful Restart (RFC 4724): `enabled` (default `true`) and `restart-time` in seconds (default 120, at most 4095).
+`graceful-restart { ... }` sets Graceful Restart (RFC 4724): `enabled` (default `true`) and `restart-time` in seconds (default 120, at most 4095). With `enabled false`, the peer's routes are removed as soon as its session drops, even if the peer supports Graceful Restart.
 
 `llgr { ... }` sets Long-Lived Graceful Restart (RFC 9494): `enabled` (default `true`), `stale-time` in seconds, and one `family <afi> <safi>` line per family. LLGR needs Graceful Restart. An `llgr` block in `service bgp` applies to every peer without its own.
 
