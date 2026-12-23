@@ -59,6 +59,9 @@ A change is checked in full before anything happens. If it's valid, it's
 written to the file and then applied. If it isn't, nothing changes. The
 previous file is kept as `ggrt.conf.prev`.
 
+Routing goes on while a change waits for the disk. The change applies once
+the file is written, and later changes wait for it.
+
 `ggsh configure` edits a copy of the config. If someone else changed the
 config in the meantime, `commit` doesn't overwrite their change: ggsh
 redoes your commands on the new config, shows the diff and asks you to

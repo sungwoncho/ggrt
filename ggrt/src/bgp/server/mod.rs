@@ -17,7 +17,9 @@ mod handle;
 mod krib;
 pub(crate) mod metrics;
 pub use config::build_telemetry_sink;
-use config::{originated_routes, session_effect, validate_values, SessionEffect};
+use config::{
+    finish_change, originated_routes, session_effect, validate_values, PendingChange, SessionEffect,
+};
 pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
 pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
@@ -66,8 +68,8 @@ use crate::telemetry::Telemetry;
 use krib::{wait_until, Krib};
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
-use std::collections::{HashMap, HashSet};
-use std::future::Future;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::{self, Future};
 use std::hash::Hash;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -587,6 +589,10 @@ pub struct BgpServer {
     pub(crate) config_path: Option<PathBuf>,
     /// The running `service bgp` block.
     pub(crate) config_body: BgpServiceBody,
+    /// The config change being written to ggrt.conf.
+    pending_change: Option<PendingChange>,
+    /// Requests to change the config, waiting for `pending_change`.
+    waiting_changes: VecDeque<MgmtOp>,
     /// This server's telemetry. Hot reload swaps the sink through it.
     pub telemetry: Telemetry,
     /// Prometheus scrape listener: its config and task.
@@ -597,6 +603,10 @@ pub struct BgpServer {
 
 /// The `service` block this daemon owns in ggrt.conf.
 pub(crate) const SERVICE_KIND: &str = "bgp";
+
+/// How many management requests wait for the server loop, and how many config
+/// changes wait for the one being written.
+const MGMT_QUEUE_LEN: usize = 100;
 
 /// How often the server emits periodic metrics.
 const METRICS_INTERVAL: Duration = Duration::from_secs(60);
@@ -640,7 +650,7 @@ impl BgpServer {
         })?;
         let local_addr = sock_addr.ip();
 
-        let (mgmt_tx, mgmt_rx) = mpsc::channel(100);
+        let (mgmt_tx, mgmt_rx) = mpsc::channel(MGMT_QUEUE_LEN);
         let (op_tx, op_rx) = mpsc::unbounded_channel();
 
         let telemetry = Telemetry::new(config.router_id.to_string());
@@ -648,6 +658,8 @@ impl BgpServer {
 
         Ok(BgpServer {
             config_body,
+            pending_change: None,
+            waiting_changes: VecDeque::new(),
             peers: HashMap::new(),
             rib: Rib::new(LocRibConfig {
                 max_ls_entries: config.bgp_ls.max_ls_entries,
@@ -827,19 +839,32 @@ impl BgpServer {
         metrics_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
+            if self.pending_change.is_none() {
+                if let Some(req) = self.waiting_changes.pop_front() {
+                    self.handle_mgmt_op(req).await;
+                    continue;
+                }
+            }
             let pending_nh_deadline = self.krib.pending_nh_deadline();
             tokio::select! {
+                written = change_written(&mut self.pending_change) => {
+                    finish_change(&mut self, written).await;
+                }
+
                 // Handle incoming BGP connections
                 Ok((stream, _)) = listener.accept() => {
                     self.accept_peer(stream).await;
                 }
 
                 // Handle management requests. All handles gone means shut down.
-                req = self.mgmt_rx.recv() => match req {
+                req = self.mgmt_rx.recv(), if self.waiting_changes.len() < MGMT_QUEUE_LEN => match req {
                     Some(MgmtOp::Shutdown { response }) => {
                         self.shutdown().await;
                         let _ = response.send(Ok(()));
                         return;
+                    }
+                    Some(req) if self.pending_change.is_some() && req.changes_config() => {
+                        self.waiting_changes.push_back(req);
                     }
                     Some(req) => self.handle_mgmt_op(req).await,
                     None => {
@@ -875,8 +900,8 @@ impl BgpServer {
         }
     }
 
-    /// Send Cease to every peer and wait for the peer tasks to exit, then
-    /// stop BMP, RTR and Prometheus tasks.
+    /// Send Cease to every peer and wait for the peer tasks and a config write
+    /// to finish, then stop BMP, RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
         self.krib.remove_protocol(RouteProtocol::Bgp);
@@ -889,11 +914,20 @@ impl BgpServer {
                 peer_tx.closed().await;
             }
         };
-        if tokio::time::timeout(SHUTDOWN_TIMEOUT, peers_done)
-            .await
-            .is_err()
-        {
+        let write_done = async {
+            if let Some(change) = &mut self.pending_change {
+                let _ = change.written().await;
+            }
+        };
+        let (peers_done, write_done) = tokio::join!(
+            tokio::time::timeout(SHUTDOWN_TIMEOUT, peers_done),
+            tokio::time::timeout(SHUTDOWN_TIMEOUT, write_done),
+        );
+        if peers_done.is_err() {
             warn!("peer tasks did not stop within the shutdown timeout");
+        }
+        if write_done.is_err() {
+            warn!("ggrt.conf was not written within the shutdown timeout");
         }
 
         self.bmp_tasks.clear();
@@ -1495,6 +1529,14 @@ impl BgpServer {
         });
 
         task_tx
+    }
+}
+
+/// Wait until the pending change is written. Never returns without one.
+async fn change_written(pending: &mut Option<PendingChange>) -> Result<(), Error> {
+    match pending {
+        Some(change) => change.written().await,
+        None => future::pending().await,
     }
 }
 
