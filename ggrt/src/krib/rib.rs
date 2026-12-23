@@ -15,7 +15,7 @@
 //! The rib: selects routes, and finds the ones to write to the kernel when
 //! something changes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::mem;
 use std::net::IpAddr;
@@ -57,6 +57,53 @@ pub enum RouteWrite {
     Delete(IpNetwork),
     /// Can't be written: the kernel refused its group.
     Refused(IpNetwork, KernelError),
+    /// Nothing to write: no route, or nothing resolves, and none in the kernel.
+    Nothing(IpNetwork),
+}
+
+impl RouteWrite {
+    pub fn prefix(&self) -> IpNetwork {
+        match self {
+            RouteWrite::Add(route) => route.prefix,
+            RouteWrite::Delete(prefix)
+            | RouteWrite::Refused(prefix, _)
+            | RouteWrite::Nothing(prefix) => *prefix,
+        }
+    }
+}
+
+/// Prefixes to write, each once, oldest first.
+#[derive(Default)]
+struct PendingPrefixes {
+    queue: VecDeque<IpNetwork>,
+    queued: HashSet<IpNetwork>,
+}
+
+impl PendingPrefixes {
+    fn insert(&mut self, prefix: IpNetwork) {
+        if self.queued.insert(prefix) {
+            self.queue.push_back(prefix);
+        }
+    }
+
+    fn extend(&mut self, prefixes: impl IntoIterator<Item = IpNetwork>) {
+        for prefix in prefixes {
+            self.insert(prefix);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    fn take(&mut self, max: usize) -> Vec<IpNetwork> {
+        let count = max.min(self.queue.len());
+        let prefixes: Vec<IpNetwork> = self.queue.drain(..count).collect();
+        for prefix in &prefixes {
+            self.queued.remove(prefix);
+        }
+        prefixes
+    }
 }
 
 #[derive(Default)]
@@ -73,7 +120,7 @@ pub struct Rib {
     /// have to be resolved again.
     to_resolve: HashSet<IpNetwork>,
     /// Prefixes whose route in the kernel may have to be written or deleted.
-    changed_prefixes: HashSet<IpNetwork>,
+    changed_prefixes: PendingPrefixes,
 }
 
 impl Rib {
@@ -438,11 +485,8 @@ impl Rib {
                 return Some(KernelWrites::Groups(groups));
             }
         }
-        while !self.changed_prefixes.is_empty() {
-            let routes = self.take_route_writes(max);
-            if !routes.is_empty() {
-                return Some(KernelWrites::Routes(routes));
-            }
+        if !self.changed_prefixes.is_empty() {
+            return Some(KernelWrites::Routes(self.take_route_writes(max)));
         }
         let unused = self.groups.take_to_delete();
         (!unused.is_empty()).then_some(KernelWrites::DeleteGroups(unused))
@@ -459,27 +503,24 @@ impl Rib {
     }
 
     /// Handles up to `max` changed prefixes. Returns what to write to the kernel
-    /// for them.
+    /// for each.
     fn take_route_writes(&mut self, max: usize) -> Vec<RouteWrite> {
         let prefixes = self.take_changed_prefixes(max).into_iter();
-        prefixes
-            .filter_map(|prefix| self.route_write(prefix))
-            .collect()
+        prefixes.map(|prefix| self.route_write(prefix)).collect()
     }
 
-    /// None if there is nothing to write: no route, and none in the kernel.
-    fn route_write(&mut self, prefix: IpNetwork) -> Option<RouteWrite> {
+    fn route_write(&mut self, prefix: IpNetwork) -> RouteWrite {
         if let Some(route) = self.kernel_route(&prefix) {
-            return Some(RouteWrite::Add(route));
+            return RouteWrite::Add(route);
         }
         if let Some(err) = self.group_error(&prefix) {
-            return Some(RouteWrite::Refused(prefix, err.clone()));
+            return RouteWrite::Refused(prefix, err.clone());
         }
         if self.fib_state(&prefix).is_installed() {
-            return Some(RouteWrite::Delete(prefix));
+            return RouteWrite::Delete(prefix);
         }
         self.set_fib_state(&prefix, FibState::NotInstalled);
-        None
+        RouteWrite::Nothing(prefix)
     }
 
     /// The kernel wrote a group, or refused it.
@@ -499,7 +540,8 @@ impl Rib {
         if self.nh_mode() == NextHopMode::Inline {
             // Each route has the gateways itself, so all of them change.
             for group in groups {
-                self.changed_prefixes.extend(self.groups.routes(group));
+                self.changed_prefixes
+                    .extend(self.groups.routes(group).copied());
             }
             return;
         }
@@ -511,7 +553,7 @@ impl Rib {
                         && (installed.is_none() || dest.fib_state.nh_group() != installed)
                 })
             });
-            self.changed_prefixes.extend(routes);
+            self.changed_prefixes.extend(routes.copied());
         }
     }
 
@@ -543,17 +585,14 @@ impl Rib {
         }
     }
 
-    /// Takes up to `max` of the changed prefixes.
+    /// Whether the prefix waits to be written.
+    pub fn is_changed(&self, prefix: &IpNetwork) -> bool {
+        self.changed_prefixes.queued.contains(prefix)
+    }
+
+    /// Takes up to `max` of the changed prefixes, oldest first.
     pub(super) fn take_changed_prefixes(&mut self, max: usize) -> Vec<IpNetwork> {
-        let prefixes: Vec<IpNetwork> = self.changed_prefixes.iter().take(max).copied().collect();
-        for prefix in &prefixes {
-            self.changed_prefixes.remove(prefix);
-        }
-        if self.changed_prefixes.is_empty() {
-            // Emptied, it keeps its space, which slows each later take.
-            self.changed_prefixes = HashSet::new();
-        }
-        prefixes
+        self.changed_prefixes.take(max)
     }
 
     pub fn fib_state(&self, prefix: &IpNetwork) -> &FibState {

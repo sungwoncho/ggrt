@@ -19,6 +19,8 @@ use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tokio::sync::watch;
+
 use super::iface::InterfaceInfo;
 use super::kernel::{
     fib_route, FibRoute, Gateway, Kernel, KernelError, KernelEvent, KernelEventSender,
@@ -45,6 +47,8 @@ struct MemoryState {
     nh_group_error: Option<KernelError>,
     /// Routes written since the start.
     route_writes: usize,
+    /// Whether adds wait.
+    adds_paused: watch::Sender<bool>,
 }
 
 #[derive(Default)]
@@ -212,6 +216,11 @@ impl MemoryKernel {
         };
     }
 
+    /// Makes adds wait, as a slow kernel does, or lets them go on.
+    pub fn pause_adds(&self, paused: bool) {
+        self.lock().adds_paused.send_replace(paused);
+    }
+
     /// Replaces the interfaces and tells subscribers.
     pub fn set_ifaces(&self, ifaces: Vec<InterfaceInfo>) {
         let mut state = self.lock();
@@ -294,6 +303,8 @@ impl Kernel for MemoryKernel {
         metric: u32,
         routes: &[KernelRoute],
     ) -> Vec<Result<(), KernelError>> {
+        let mut paused = self.lock().adds_paused.subscribe();
+        let _ = paused.wait_for(|paused| !paused).await;
         let mut state = self.lock();
         routes
             .iter()

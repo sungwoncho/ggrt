@@ -14,6 +14,7 @@
 
 pub(crate) mod config;
 mod handle;
+mod installs;
 mod krib;
 pub(crate) mod metrics;
 pub use config::build_telemetry_sink;
@@ -63,6 +64,7 @@ use crate::net::{create_tcp_listener, IpNetwork};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
+use installs::PendingInstalls;
 use krib::{wait_until, Krib};
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
@@ -593,6 +595,8 @@ pub struct BgpServer {
     pub(crate) prometheus_listener: Option<(PrometheusConfig, JoinHandle<()>)>,
     /// The krib client, and what krib sent us.
     krib: Krib,
+    /// Best routes not in the kernel yet.
+    installs: PendingInstalls,
 }
 
 /// The `service` block this daemon owns in ggrt.conf.
@@ -669,6 +673,7 @@ impl BgpServer {
             telemetry,
             prometheus_listener: None,
             krib: Krib::disconnected(),
+            installs: PendingInstalls::default(),
         })
     }
 
@@ -813,6 +818,7 @@ impl BgpServer {
                 .map_err(krib_error)?;
         }
         self.start_nh_tracking();
+        self.installs.follow(&self.krib).await;
         self.init_configured_peers();
         self.init_configured_bmp_servers();
         self.init_configured_rpki_caches();
@@ -858,6 +864,10 @@ impl BgpServer {
                 }
 
                 now = wait_until(pending_nh_deadline) => self.expire_pending_nhs(now).await,
+
+                written = self.installs.next_written() => {
+                    self.handle_written_routes(written).await;
+                }
 
                 _ = metrics_interval.tick() => {
                     let snapshot = self.collect_metrics_snapshot();
@@ -1543,7 +1553,8 @@ mod tests {
     use crate::bgp::wire::multiprotocol::{Afi, Safi};
     use crate::conf::bgp::PeerAddr;
     use crate::conf::testutil::TempDir;
-    use crate::krib::{InterfaceInfo, MemoryKernel};
+    use crate::krib::{InterfaceInfo, KribChange, MemoryKernel, ProtocolRoute};
+    use std::collections::BTreeMap;
     use std::fs;
     use std::future::pending;
     use std::net::{Ipv4Addr, SocketAddrV6};
@@ -1787,22 +1798,78 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_peer_ops_tagged_with_session() {
-        let peer_ip: IpAddr = "10.0.0.1".parse().unwrap();
+    /// A server with one iBGP peer that hasn't established yet, and what the
+    /// peer's task gets.
+    fn server_with_peer(peer_ip: IpAddr) -> (BgpServer, mpsc::UnboundedReceiver<PeerOp>) {
         let mut config = BgpConfig::new(65000, Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:0".parse().unwrap());
         config.peers.push(PeerConfig {
-            addr: Some("10.0.0.1".parse().unwrap()),
+            addr: Some(PeerAddr::new(peer_ip, None).unwrap()),
             ..Default::default()
         });
         let mut server = BgpServer::from_config(config).unwrap();
-        let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
+        let (peer_tx, peer_rx) = mpsc::unbounded_channel();
         let mut peer = PeerInfo::new(false, peer_tx);
         peer.conn.asn = Some(65000);
         peer.conn.capabilities = Some(PeerCapabilities::default());
         server.peers.insert(peer_ip, peer);
         server.refresh_peer_policies(peer_ip);
+        (server, peer_rx)
+    }
+
+    /// The UPDATEs and LocalRibSent the peer's task got, with their session.
+    fn sent_ops(peer_rx: &mut mpsc::UnboundedReceiver<PeerOp>) -> Vec<(&'static str, u64)> {
+        let mut ops = Vec::new();
+        while let Ok(op) = peer_rx.try_recv() {
+            match op {
+                PeerOp::SendUpdate { session, .. } => ops.push(("update", session)),
+                PeerOp::LocalRibSent { session, .. } => ops.push(("loc-rib sent", session)),
+                _ => {}
+            }
+        }
+        ops
+    }
+
+    /// RFC 4724 Section 4: a new peer gets End-of-RIB after the routes that
+    /// were on their way to the kernel.
+    #[tokio::test]
+    async fn test_eor_waits_for_installs() {
+        let peer_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let (mut server, mut peer_rx) = server_with_peer(peer_ip);
+        let route_install = RouteInstall::On { metric: 20 };
+        server.krib.client = start_krib(MemoryKernel::new(), route_install)
+            .await
+            .unwrap();
+        server.installs.follow(&server.krib).await;
+
+        let prefix = "10.1.0.0/24";
+        add_local_route(&mut server, prefix).await;
+        let route = ProtocolRoute {
+            protocol: RouteProtocol::Bgp,
+            prefix: prefix.parse().unwrap(),
+            nhs: BTreeMap::new(),
+        };
+        server
+            .installs
+            .send(&server.krib, vec![KribChange::Set(route)]);
+        server
+            .handle_server_op(ServerOp::PeerStateChanged {
+                peer_ip,
+                state: BgpState::Established,
+                session: 7,
+            })
+            .await;
+        assert_eq!(sent_ops(&mut peer_rx), []);
+
+        let written = server.installs.next_written().await;
+        server.handle_written_routes(written).await;
+        assert_eq!(sent_ops(&mut peer_rx), [("update", 7), ("loc-rib sent", 7)]);
+    }
+
+    #[tokio::test]
+    async fn test_peer_ops_tagged_with_session() {
+        let peer_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let (mut server, mut peer_rx) = server_with_peer(peer_ip);
         let afi_safi = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
 
         // Idle: nothing sent
@@ -1820,16 +1887,8 @@ mod tests {
             .handle_server_op(ServerOp::LocalRibSent { peer_ip, afi_safi })
             .await;
 
-        let mut ops = Vec::new();
-        while let Ok(op) = peer_rx.try_recv() {
-            match op {
-                PeerOp::SendUpdate { session, .. } => ops.push(("update", session)),
-                PeerOp::LocalRibSent { session, .. } => ops.push(("loc-rib sent", session)),
-                _ => {}
-            }
-        }
         assert_eq!(
-            ops,
+            sent_ops(&mut peer_rx),
             [
                 ("update", 7),
                 ("loc-rib sent", 7),

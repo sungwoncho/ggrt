@@ -131,6 +131,11 @@ impl AdjRibOut {
             .collect()
     }
 
+    /// Whether any path for `key` was sent.
+    pub fn contains(&self, key: &RouteKey) -> bool {
+        self.paths.contains_key(key)
+    }
+
     /// Routes of one family, or all.
     pub fn get_routes(&self, afi_safi: Option<AfiSafi>) -> Vec<Route> {
         let matching = PerFamily::matching(afi_safi);

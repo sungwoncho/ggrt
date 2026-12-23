@@ -252,7 +252,7 @@ krib repeats these steps:
 3. Write one batch to the kernel, the first of these that has any:
    1. Next hop groups that changed, up to 1000. Routes point to them, so they
       go first.
-   2. Routes, up to 1000.
+   2. Routes, up to 1000, oldest first.
    3. Deletes of next hop groups that no route uses anymore.
 
 The rib picks the batch, and the task only writes it and reports the results.
@@ -758,7 +758,18 @@ BGP is a client of krib, like every protocol:
 - From krib: events. BGP subscribes to the next hops its peers use, and krib
   sends the state of each one, and sends it again when it changes. krib also
   sends the interfaces when one changes. BGP never reads the kernel.
+- Also from krib: which routes it has written.
 - When a session starts, BGP looks up its interface in krib.
+
+BGP advertises a new best route once krib reports it written (RFC 4271
+Section 9.1.3):
+
+- The report comes after the attempt. So a route the kernel refuses, or one
+  krib doesn't install because its next hop is blackholed, is advertised too.
+- BGP numbers its updates, and krib reports the last one that set the
+  route. A report for an older next hop doesn't count.
+- A new peer's End-of-RIB waits for the routes pending when it came up.
+- Withdrawals don't wait. Without `service krib` nothing does.
 
 How a best path becomes a `ProtocolRoute`:
 

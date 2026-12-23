@@ -22,7 +22,7 @@ use crate::bgp::table::{split_withdrawals, Path, RouteDelta, RouteKey, RoutePath
 use crate::bgp::wire::msg_update::UpdateMessage;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{is_supported_family, PeerConfig};
-use crate::krib::{InterfaceIndex, KribChange, ProtocolRoute, RouteProtocol, Weight};
+use crate::krib::{InterfaceIndex, KribChange, ProtocolRoute, RouteProtocol, Weight, WrittenRoute};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -36,14 +36,29 @@ impl BgpServer {
         }
     }
 
-    /// Installs best route changes and propagates them to peers.
+    /// Sends best route changes to krib and propagates the change to peers.
+    /// With installs, peers get a new best route once the kernel has it.
     pub(crate) async fn apply_delta(&mut self, delta: RouteDelta) {
         self.install_best_routes(&delta.best_changed);
         self.propagate_routes(delta).await;
+        self.installs.send_due_eors();
     }
 
-    /// Tells krib the best routes for `keys`.
-    pub(super) fn install_best_routes(&self, keys: &[RouteKey]) {
+    /// Propagates routes that waited for their write to the kernel. None
+    /// when krib has stopped.
+    pub(super) async fn handle_written_routes(&mut self, written: Option<Vec<WrittenRoute>>) {
+        let keys = self.installs.finish(written);
+        self.propagate_routes(RouteDelta {
+            best_changed: keys.clone(),
+            changed: keys,
+        })
+        .await;
+        self.installs.send_due_eors();
+    }
+
+    /// Tells krib the best routes for `keys`. Those it installs wait for their
+    /// write.
+    pub(super) fn install_best_routes(&mut self, keys: &[RouteKey]) {
         let loc = self.rib.loc();
         let changes: Vec<KribChange> = keys
             .iter()
@@ -56,7 +71,7 @@ impl BgpServer {
             })
             .collect();
         if !changes.is_empty() {
-            self.krib.update(changes);
+            self.installs.send(&self.krib, changes);
         }
     }
 
@@ -69,6 +84,8 @@ impl BgpServer {
     ///
     /// This includes the peer whose UPDATE caused the change: it may need a withdraw
     /// or a replacement path. Split horizon is applied per path on export.
+    ///
+    /// A route not in the kernel yet is only withdrawn (RFC 4271 Section 9.1.3).
     ///
     /// Loops per-AFI/SAFI so ADD-PATH is checked per address family, not globally.
     ///
@@ -133,7 +150,9 @@ impl BgpServer {
             };
 
             let (loc_rib, adj_rib_out) = self.rib.export_tables(*peer_addr);
-            propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out);
+            propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out, |key| {
+                self.installs.contains(key)
+            });
         }
     }
 
@@ -212,18 +231,25 @@ impl BgpServer {
             tunnel_encap_send: peer_cfg.tunnel_encap_send,
         };
 
+        // A route on its way to the kernel follows once written, unless the
+        // peer has it already.
+        let adj_rib_out = self.rib.adj_out(peer_ip);
         let all_keys: Vec<RouteKey> = self
             .rib
             .loc()
             .routes(Some(AfiSafi::new(afi, safi)))
-            .map(|dest| dest.key.clone())
+            .map(|dest| &dest.key)
+            .filter(|key| {
+                !self.installs.contains(key) || adj_rib_out.is_some_and(|sent| sent.contains(key))
+            })
+            .cloned()
             .collect();
         let delta = RouteDelta {
             best_changed: all_keys.clone(),
             changed: all_keys,
         };
         let (loc_rib, adj_rib_out) = self.rib.export_tables(peer_ip);
-        propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out);
+        propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out, |_| false);
 
         info!(%peer_ip, ?afi, "resent routes to peer");
     }

@@ -19,7 +19,7 @@ pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{ListRoutesRequest, RibType, Route, SessionConfig};
 use ggrt::krib::{
-    self, FibNextHop, FibRoute, FibRouteKind, Gateway, InterfaceIndex, InterfaceInfo,
+    self, FibNextHop, FibRoute, FibRouteKind, Gateway, InterfaceIndex, InterfaceInfo, KernelError,
     KernelNextHop, KernelNextHops, KernelRoute, KribChange, MemoryKernel, NextHop, ProtocolRoute,
     RouteInstall, RouteProtocol, Via, Weight,
 };
@@ -131,11 +131,14 @@ async fn test_routes_deleted_once_every_client_is_gone() {
     let krib = krib::start(kernel.clone(), RouteInstall::On { metric: 20 })
         .await
         .unwrap();
-    krib.update(vec![KribChange::Set(ProtocolRoute {
-        protocol: RouteProtocol::Bgp,
-        prefix: "10.0.0.0/24".parse().unwrap(),
-        nhs: BTreeMap::from([(NextHop::Direct("127.0.0.2".parse().unwrap()), Weight::ONE)]),
-    })]);
+    krib.update(
+        0,
+        vec![KribChange::Set(ProtocolRoute {
+            protocol: RouteProtocol::Bgp,
+            prefix: "10.0.0.0/24".parse().unwrap(),
+            nhs: BTreeMap::from([(NextHop::Direct("127.0.0.2".parse().unwrap()), Weight::ONE)]),
+        })],
+    );
     poll_kernel(&kernel, installed(&["10.0.0.0/24"], "127.0.0.2")).await;
 
     // The kernel still has its event sender.
@@ -701,4 +704,66 @@ async fn test_routes_that_need_each_other_settle() {
         "the working route is used",
     )
     .await;
+}
+
+/// Whether we advertise `prefix` to the peer.
+async fn is_advertised(server: &TestServer, peer_addr: &str, prefix: &str) -> bool {
+    routes_of(server, RibType::AdjOut, peer_addr)
+        .await
+        .iter()
+        .any(|route| route_has_prefix(route, prefix))
+}
+
+async fn poll_advertised(server: &TestServer, peer_addr: &str, prefix: &str, expected: bool) {
+    poll_until(
+        || async { is_advertised(server, peer_addr, prefix).await == expected },
+        &format!("{prefix} advertised to {peer_addr}: want {expected}"),
+    )
+    .await;
+}
+
+async fn assert_not_advertised(server: &TestServer, peer_addr: &str, prefix: &str) {
+    poll_while(
+        || async { !is_advertised(server, peer_addr, prefix).await },
+        Duration::from_millis(300),
+        &format!("{prefix} advertised to {peer_addr} before the kernel has it"),
+    )
+    .await;
+}
+
+/// RFC 4271 Section 9.1.3: peers get a route once the kernel has it, and lose
+/// one at once.
+#[tokio::test]
+async fn test_routes_advertised_after_install() {
+    let (first, second) = ("127.0.0.2", "127.0.0.3");
+    let kernel = kernel_with_lo();
+    let (server, mut peers) = setup_peers(&kernel, &[(first, 65002), (second, 65003)]).await;
+
+    // A new route waits, also when the peer asks for a resend.
+    let (nlri, prefix) = ([24, 10, 0, 0], "10.0.0.0/24");
+    kernel.pause_adds(true);
+    announce(&mut peers[0], &nlri, first, vec![65002, 65010], None).await;
+    poll_until(|| has_route(&server, prefix), "route in the Loc-RIB").await;
+    peers[1].send_raw(&build_raw_route_refresh(1, 0, 1)).await;
+    assert_not_advertised(&server, second, prefix).await;
+    kernel.pause_adds(false);
+    poll_advertised(&server, second, prefix, true).await;
+    poll_kernel(&kernel, installed(&[prefix], first)).await;
+
+    // The second peer's shorter path is better. We withdraw ours from it at
+    // once, but the first peer waits for the kernel.
+    kernel.pause_adds(true);
+    fake_announce_prefix(&server, &mut peers[1], &nlri, prefix).await;
+    poll_advertised(&server, second, prefix, false).await;
+    assert_not_advertised(&server, first, prefix).await;
+    kernel.pause_adds(false);
+    poll_advertised(&server, first, prefix, true).await;
+    poll_kernel(&kernel, installed(&[prefix], second)).await;
+
+    // A route the kernel refuses is advertised after the attempt.
+    let refused = "10.0.1.0/24";
+    kernel.set_error(refused.parse().unwrap(), Some(KernelError::Unreachable));
+    fake_announce_prefix(&server, &mut peers[0], &[24, 10, 0, 1], refused).await;
+    poll_advertised(&server, second, refused, true).await;
+    poll_kernel(&kernel, installed(&[prefix], second)).await;
 }

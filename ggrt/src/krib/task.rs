@@ -15,7 +15,7 @@
 //! The krib task: applies ops to the rib and writes selected routes to
 //! the kernel.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use tokio::sync::mpsc;
 use tracing::{error, warn};
@@ -26,7 +26,7 @@ use super::nh::NextHopManager;
 use super::rib::{KernelWrites, Rib, RouteWrite};
 use super::tbl_group::{GroupWrite, NextHopMode};
 use super::tbl_route::FibState;
-use super::{KribClient, KribEvent, KribOp, KribStats, RouteInstall};
+use super::{KribChange, KribClient, KribEvent, KribOp, KribStats, RouteInstall, WrittenRoute};
 use crate::net::IpNetwork;
 
 /// Most groups or routes written to the kernel at once. Ops are handled
@@ -61,6 +61,8 @@ pub async fn start<B: Kernel>(
         ifaces,
         watchers: Vec::new(),
         install_failures: BTreeMap::new(),
+        written_tx: None,
+        unreported: HashMap::new(),
     };
     task.rib.set_up_ifaces(up_ifaces(&task.ifaces));
     tokio::spawn(task.run());
@@ -78,6 +80,11 @@ struct KribTask<B: Kernel> {
     watchers: Vec<mpsc::UnboundedSender<KribEvent>>,
     /// Failed installs since start, per error reason.
     install_failures: BTreeMap<&'static str, u64>,
+    /// Where to report written routes.
+    written_tx: Option<mpsc::UnboundedSender<Vec<WrittenRoute>>>,
+    /// Routes set but not yet reported as written, and the last update that
+    /// set each.
+    unreported: HashMap<IpNetwork, u64>,
 }
 
 impl<B: Kernel> KribTask<B> {
@@ -141,12 +148,66 @@ impl<B: Kernel> KribTask<B> {
                 return true;
             }
             // We install nothing, so we keep no routes.
-            KribOp::BestRouteChange(_) | KribOp::RemoveProtocol(_)
+            KribOp::BestRouteChange(..) | KribOp::RemoveProtocol(_)
                 if self.route_install == RouteInstall::Off => {}
-            KribOp::BestRouteChange(changes) => self.rib.apply(changes),
-            KribOp::RemoveProtocol(protocol) => self.rib.remove_protocol(protocol),
+            KribOp::BestRouteChange(update_id, changes) => self.apply_changes(update_id, changes),
+            KribOp::RemoveProtocol(protocol) => {
+                self.unreported.clear();
+                self.rib.remove_protocol(protocol);
+            }
+            KribOp::ReportWrites(written_tx, reply) => {
+                let installs = self.route_install != RouteInstall::Off;
+                if installs {
+                    self.written_tx = Some(written_tx);
+                }
+                let _ = reply.send(installs);
+            }
         }
         false
+    }
+
+    /// Applies an update to the rib. Routes that need no write are reported
+    /// at once.
+    fn apply_changes(&mut self, update_id: u64, changes: Vec<KribChange>) {
+        if self.written_tx.is_none() {
+            self.rib.apply(changes);
+            return;
+        }
+        let mut set = Vec::new();
+        for change in &changes {
+            match change {
+                KribChange::Set(route) => {
+                    self.unreported.insert(route.prefix, update_id);
+                    set.push(route.prefix);
+                }
+                KribChange::Remove(_, prefix) => {
+                    self.unreported.remove(prefix);
+                }
+            }
+        }
+        self.rib.apply(changes);
+        set.retain(|prefix| !self.rib.is_changed(prefix));
+        self.report_written(&set);
+    }
+
+    /// Reports the routes for these prefixes that weren't reported yet.
+    fn report_written(&mut self, prefixes: &[IpNetwork]) {
+        let written: Vec<WrittenRoute> = prefixes
+            .iter()
+            .filter_map(|prefix| {
+                let update_id = self.unreported.remove(prefix)?;
+                Some(WrittenRoute {
+                    prefix: *prefix,
+                    update_id,
+                })
+            })
+            .collect();
+        if written.is_empty() {
+            return;
+        }
+        if let Some(written_tx) = &self.written_tx {
+            let _ = written_tx.send(written);
+        }
     }
 
     async fn handle_kernel_event(&mut self, event: KernelEvent) {
@@ -261,11 +322,13 @@ impl<B: Kernel> KribTask<B> {
         let mut adds = Vec::new();
         let mut refused = Vec::new();
         let mut deletes = Vec::new();
+        let prefixes: Vec<IpNetwork> = routes.iter().map(RouteWrite::prefix).collect();
         for route in routes {
             match route {
                 RouteWrite::Add(route) => adds.push(route),
                 RouteWrite::Refused(prefix, err) => refused.push((prefix, Err(err))),
                 RouteWrite::Delete(prefix) => deletes.push((prefix, FibState::NotInstalled)),
+                RouteWrite::Nothing(_) => {}
             }
         }
 
@@ -293,6 +356,7 @@ impl<B: Kernel> KribTask<B> {
         }
         failed_installs.log(&self.rib);
         self.delete(deletes).await;
+        self.report_written(&prefixes);
     }
 
     /// Deletes our routes for these prefixes, each then set to its state. A
@@ -382,7 +446,6 @@ fn up_ifaces(ifaces: &[InterfaceInfo]) -> HashSet<InterfaceIndex> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use std::net::IpAddr;
     use std::slice;
 
@@ -393,7 +456,7 @@ mod tests {
     use crate::krib::iface::iface_index;
     use crate::krib::{
         FibNextHop, FibRoute, FibRouteKind, Gateway, KernelNextHop, KernelNextHops, KernelRoute,
-        KribChange, MemoryKernel, NextHop, NextHopState, NextHopUpdate, ProtocolRoute, RouteLookup,
+        MemoryKernel, NextHop, NextHopState, NextHopUpdate, ProtocolRoute, RouteLookup,
         RouteProtocol, Via, Weight,
     };
 
@@ -506,6 +569,8 @@ mod tests {
             ifaces: Vec::new(),
             watchers: Vec::new(),
             install_failures: BTreeMap::new(),
+            written_tx: None,
+            unreported: HashMap::new(),
         };
         task.read_ifaces().await.unwrap();
         task.read_routes().await;
@@ -651,7 +716,7 @@ mod tests {
             }
             let mut task = new_task(&kernel).await;
             for batch in case.batches {
-                task.handle_op(KribOp::BestRouteChange(batch)).await;
+                task.handle_op(KribOp::BestRouteChange(0, batch)).await;
                 write_all(&mut task).await;
             }
             let expected: HashMap<IpNetwork, KernelRoute> = case
@@ -689,7 +754,8 @@ mod tests {
                 prefix: net("2001:db8:100::/48"),
                 nhs: BTreeMap::from([(link_local(key), Weight::ONE)]),
             });
-            task.handle_op(KribOp::BestRouteChange(vec![change])).await;
+            task.handle_op(KribOp::BestRouteChange(0, vec![change]))
+                .await;
             write_all(&mut task).await;
             assert_eq!(
                 kernel.routes().remove(&net("2001:db8:100::/48")),
@@ -712,7 +778,8 @@ mod tests {
             prefix,
             nhs: BTreeMap::from([(link_local(3), Weight::ONE)]),
         });
-        task.handle_op(KribOp::BestRouteChange(vec![change])).await;
+        task.handle_op(KribOp::BestRouteChange(0, vec![change]))
+            .await;
         write_all(&mut task).await;
         assert_eq!(kernel.routes().get(&prefix), None);
 
@@ -770,10 +837,13 @@ mod tests {
             kernel.set_ifaces(vec![eth0.clone(), eth1.clone()]);
             kernel.add_other_route(connected_route("198.51.100.0/24", 3), false);
             let mut task = new_task(&kernel).await;
-            task.handle_op(KribOp::BestRouteChange(vec![
-                set("10.0.0.0/24", "192.0.2.1"),
-                set("10.0.1.0/24", "198.51.100.1"),
-            ]))
+            task.handle_op(KribOp::BestRouteChange(
+                0,
+                vec![
+                    set("10.0.0.0/24", "192.0.2.1"),
+                    set("10.0.1.0/24", "198.51.100.1"),
+                ],
+            ))
             .await;
             write_all(&mut task).await;
 
@@ -813,16 +883,17 @@ mod tests {
     async fn test_recursive_route_follows_its_next_hop() {
         let kernel = connected_kernel();
         let (mut task, _client) = new_task_with_client(&kernel).await;
-        task.handle_op(KribOp::BestRouteChange(vec![KribChange::Set(
-            ProtocolRoute {
+        task.handle_op(KribOp::BestRouteChange(
+            0,
+            vec![KribChange::Set(ProtocolRoute {
                 protocol: RouteProtocol::Bgp,
                 prefix: net("10.0.0.0/24"),
                 nhs: BTreeMap::from([(
                     NextHop::Recursive("10.255.0.1".parse().unwrap()),
                     Weight::ONE,
                 )]),
-            },
-        )]))
+            })],
+        ))
         .await;
         write_all(&mut task).await;
         assert!(kernel.routes().is_empty(), "no route to the next hop");
@@ -901,10 +972,13 @@ mod tests {
                 nhs: BTreeMap::from([(NextHop::Recursive(next_hop.parse().unwrap()), Weight::ONE)]),
             })
         };
-        task.handle_op(KribOp::BestRouteChange(vec![
-            looping("172.18.0.0/16", "172.19.0.1"),
-            looping("172.19.0.0/16", "172.18.0.1"),
-        ]))
+        task.handle_op(KribOp::BestRouteChange(
+            0,
+            vec![
+                looping("172.18.0.0/16", "172.19.0.1"),
+                looping("172.19.0.0/16", "172.18.0.1"),
+            ],
+        ))
         .await;
         for round in 0..3 {
             write_all(&mut task).await;
@@ -917,10 +991,10 @@ mod tests {
         let prefix = net("10.0.0.0/24");
         let kernel = connected_kernel();
         let (mut task, _client) = new_task_with_client(&kernel).await;
-        task.handle_op(KribOp::BestRouteChange(vec![set(
-            "10.0.0.0/24",
-            "192.0.2.1",
-        )]))
+        task.handle_op(KribOp::BestRouteChange(
+            0,
+            vec![set("10.0.0.0/24", "192.0.2.1")],
+        ))
         .await;
         write_all(&mut task).await;
 
@@ -1011,7 +1085,8 @@ mod tests {
                 (link_local(3), Weight::ONE),
             ]),
         });
-        task.handle_op(KribOp::BestRouteChange(vec![change])).await;
+        task.handle_op(KribOp::BestRouteChange(0, vec![change]))
+            .await;
         write_all(&mut task).await;
 
         let global = KernelNextHop {
@@ -1067,7 +1142,7 @@ mod tests {
             .await
             .unwrap();
         // Ours don't count.
-        krib.update(vec![set("10.1.0.0/16", "192.0.2.5")]);
+        krib.update(0, vec![set("10.1.0.0/16", "192.0.2.5")]);
 
         type Step = Box<dyn Fn(&MemoryKernel)>;
         let steps: Vec<(&str, Step, &str)> = vec![
@@ -1263,7 +1338,8 @@ mod tests {
             let writes_before = kernel.route_writes();
             (step.kernel)(&kernel);
             handle_queued_ops(&mut task).await;
-            task.handle_op(KribOp::BestRouteChange(step.changes)).await;
+            task.handle_op(KribOp::BestRouteChange(0, step.changes))
+                .await;
             write_all(&mut task).await;
             let expected: BTreeMap<String, Vec<String>> =
                 ["10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24"]
@@ -1309,7 +1385,7 @@ mod tests {
             via("20.0.2.0/24", "10.255.2.2"),
             via("20.0.3.0/24", "192.0.2.1"),
         ];
-        task.handle_op(KribOp::BestRouteChange(changes)).await;
+        task.handle_op(KribOp::BestRouteChange(0, changes)).await;
 
         // (name, the IGP's gateways for 10.255.1.0/24 and 10.255.2.0/24, route
         // writes, groups in the kernel)
@@ -1394,10 +1470,11 @@ mod tests {
                             prefix: net(&prefix),
                             nhs: nhs.clone(),
                         });
-                        task.handle_op(KribOp::BestRouteChange(vec![change])).await;
+                        task.handle_op(KribOp::BestRouteChange(0, vec![change]))
+                            .await;
                     }
                     4 => {
-                        task.handle_op(KribOp::BestRouteChange(vec![remove(&prefix)]))
+                        task.handle_op(KribOp::BestRouteChange(0, vec![remove(&prefix)]))
                             .await;
                     }
                     5..=6 => kernel.add_other_route(other_route(&igp, 0, &gateway), true),
@@ -1459,7 +1536,8 @@ mod tests {
                 Weight::ONE,
             )]),
         });
-        task.handle_op(KribOp::BestRouteChange(vec![change])).await;
+        task.handle_op(KribOp::BestRouteChange(0, vec![change]))
+            .await;
         write_all(&mut task).await;
         assert_eq!(kernel.routes().len(), 1);
 
@@ -1494,19 +1572,19 @@ mod tests {
         let prefix = net("10.0.0.0/24");
         let kernel = connected_kernel();
         let mut task = new_task(&kernel).await;
-        task.handle_op(KribOp::BestRouteChange(vec![set(
-            "10.0.0.0/24",
-            "192.0.2.1",
-        )]))
+        task.handle_op(KribOp::BestRouteChange(
+            0,
+            vec![set("10.0.0.0/24", "192.0.2.1")],
+        ))
         .await;
         write_all(&mut task).await;
 
         // The kernel keeps the old route when a replace fails.
         kernel.set_error(prefix, Some(KernelError::Unreachable));
-        task.handle_op(KribOp::BestRouteChange(vec![set(
-            "10.0.0.0/24",
-            "198.51.100.1",
-        )]))
+        task.handle_op(KribOp::BestRouteChange(
+            0,
+            vec![set("10.0.0.0/24", "198.51.100.1")],
+        ))
         .await;
         write_all(&mut task).await;
         assert!(kernel.routes().is_empty());
@@ -1523,12 +1601,15 @@ mod tests {
         kernel.set_error(net("10.0.2.0/24"), Some(KernelError::Unreachable));
         kernel.set_error(net("10.0.3.0/24"), Some(KernelError::Exists));
         let mut task = new_task(&kernel).await;
-        task.handle_op(KribOp::BestRouteChange(vec![
-            set("10.0.0.0/24", "192.0.2.1"),
-            set("10.0.1.0/24", "192.0.2.1"),
-            set("10.0.2.0/24", "192.0.2.1"),
-            set("10.0.3.0/24", "192.0.2.1"),
-        ]))
+        task.handle_op(KribOp::BestRouteChange(
+            0,
+            vec![
+                set("10.0.0.0/24", "192.0.2.1"),
+                set("10.0.1.0/24", "192.0.2.1"),
+                set("10.0.2.0/24", "192.0.2.1"),
+                set("10.0.3.0/24", "192.0.2.1"),
+            ],
+        ))
         .await;
         write_all(&mut task).await;
 
@@ -1552,7 +1633,7 @@ mod tests {
             vec![remove("10.0.0.0/24")],
             vec![set("10.0.0.0/24", "192.0.2.2")],
         ] {
-            task.handle_op(KribOp::BestRouteChange(batch)).await;
+            task.handle_op(KribOp::BestRouteChange(0, batch)).await;
         }
         // The failed write shows which route reached the kernel.
         kernel.set_error(net("10.0.0.0/24"), Some(KernelError::Io(libc::EIO)));
@@ -1568,10 +1649,13 @@ mod tests {
     async fn test_remove_protocol_deletes_its_routes() {
         let kernel = connected_kernel();
         let mut task = new_task(&kernel).await;
-        task.handle_op(KribOp::BestRouteChange(vec![
-            set("10.0.0.0/24", "192.0.2.1"),
-            set("10.0.1.0/24", "192.0.2.1"),
-        ]))
+        task.handle_op(KribOp::BestRouteChange(
+            0,
+            vec![
+                set("10.0.0.0/24", "192.0.2.1"),
+                set("10.0.1.0/24", "192.0.2.1"),
+            ],
+        ))
         .await;
         write_all(&mut task).await;
         assert_eq!(kernel.routes().len(), 2);
@@ -1595,10 +1679,10 @@ mod tests {
         krib.shutdown().await;
 
         let mut task = new_task(&kernel).await;
-        task.handle_op(KribOp::BestRouteChange(vec![set(
-            "10.0.0.0/24",
-            "192.0.2.1",
-        )]))
+        task.handle_op(KribOp::BestRouteChange(
+            0,
+            vec![set("10.0.0.0/24", "192.0.2.1")],
+        ))
         .await;
         write_all(&mut task).await;
         assert_eq!(kernel.metric(&net("10.0.0.0/24")), Some(20));
@@ -1627,7 +1711,7 @@ mod tests {
         );
 
         let krib = start(kernel.clone(), RouteInstall::Off).await.unwrap();
-        krib.update(vec![set("10.0.0.0/24", "192.0.2.1")]);
+        krib.update(0, vec![set("10.0.0.0/24", "192.0.2.1")]);
         assert_eq!(krib.stats().await, None);
         krib.shutdown().await;
         assert_eq!(
@@ -1713,5 +1797,87 @@ mod tests {
         let disconnected = KribClient::disconnected();
         assert!(!disconnected.is_connected());
         assert_eq!(disconnected.iface("eth0").await, None);
+    }
+
+    #[tokio::test]
+    async fn test_report_writes() {
+        // Without next hop groups, and with them.
+        for kernel in [connected_kernel(), connect(MemoryKernel::with_nh_groups())] {
+            kernel.set_error(net("10.0.1.0/24"), Some(KernelError::Unreachable));
+            let mut task = new_task(&kernel).await;
+            let (written_tx, mut written_rx) = mpsc::unbounded_channel();
+            let (reply_tx, reply_rx) = oneshot::channel();
+            task.handle_op(KribOp::ReportWrites(written_tx, reply_tx))
+                .await;
+            assert!(reply_rx.await.unwrap());
+
+            // (name, updates before the write, reported before it, reported after)
+            let cases = [
+                (
+                    "installed or refused",
+                    vec![vec![
+                        set("10.0.0.0/24", "192.0.2.1"),
+                        set("10.0.1.0/24", "192.0.2.1"),
+                    ]],
+                    vec![],
+                    vec![("10.0.0.0/24", 0), ("10.0.1.0/24", 0)],
+                ),
+                (
+                    "next hop can't be reached",
+                    vec![vec![set("10.0.2.0/24", "203.0.113.1")]],
+                    vec![],
+                    vec![("10.0.2.0/24", 0)],
+                ),
+                (
+                    "unchanged",
+                    vec![vec![set("10.0.0.0/24", "192.0.2.1")]],
+                    vec![("10.0.0.0/24", 0)],
+                    vec![],
+                ),
+                (
+                    "set twice",
+                    vec![
+                        vec![set("10.0.0.0/24", "192.0.2.2")],
+                        vec![set("10.0.0.0/24", "192.0.2.3")],
+                    ],
+                    vec![],
+                    vec![("10.0.0.0/24", 1)],
+                ),
+                (
+                    "set, then removed",
+                    vec![
+                        vec![set("10.0.0.0/24", "192.0.2.4")],
+                        vec![remove("10.0.0.0/24")],
+                    ],
+                    vec![],
+                    vec![],
+                ),
+            ];
+            for (name, updates, before, after) in cases {
+                let mut reported = || {
+                    let mut routes = Vec::new();
+                    while let Ok(written) = written_rx.try_recv() {
+                        routes.extend(written);
+                    }
+                    routes
+                };
+                let expected = |routes: Vec<(&str, u64)>| -> Vec<WrittenRoute> {
+                    routes
+                        .into_iter()
+                        .map(|(prefix, update_id)| WrittenRoute {
+                            prefix: net(prefix),
+                            update_id,
+                        })
+                        .collect()
+                };
+                for (update_id, changes) in (0..).zip(updates) {
+                    task.handle_op(KribOp::BestRouteChange(update_id, changes))
+                        .await;
+                }
+                assert_eq!(reported(), expected(before), "{}: before", name);
+                write_all(&mut task).await;
+                assert_eq!(reported(), expected(after), "{}: after", name);
+            }
+        }
     }
 }

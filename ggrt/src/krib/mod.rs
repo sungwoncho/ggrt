@@ -255,8 +255,14 @@ impl RouteInstall {
 /// An operation on krib.
 #[derive(Debug)]
 pub enum KribOp {
-    /// Changes to a protocol's best routes.
-    BestRouteChange(Vec<KribChange>),
+    /// Changes to a protocol's best routes, and the update's ID.
+    BestRouteChange(u64, Vec<KribChange>),
+    /// Reports each route given from now on once its write was tried.
+    /// Replies false without installs.
+    ReportWrites(
+        mpsc::UnboundedSender<Vec<WrittenRoute>>,
+        oneshot::Sender<bool>,
+    ),
     /// Removes all routes of a protocol.
     RemoveProtocol(RouteProtocol),
     /// The interface with this name, if any.
@@ -276,6 +282,15 @@ pub enum KribOp {
     Stats(oneshot::Sender<Option<KribStats>>),
     /// Deletes every installed route and stops krib.
     Shutdown(oneshot::Sender<()>),
+}
+
+/// A protocol's route the kernel now has or refused, or whose next hops
+/// can't be reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenRoute {
+    pub prefix: IpNetwork,
+    /// The last update that set the route.
+    pub update_id: u64,
 }
 
 /// Counts for metrics.
@@ -310,9 +325,22 @@ impl KribClient {
         }
     }
 
-    /// Applies changes to protocols' best routes. Does nothing if krib has stopped.
-    pub fn update(&self, changes: Vec<KribChange>) {
-        let _ = self.tx.send(KribOp::BestRouteChange(changes));
+    /// Applies changes to protocols' best routes. `update_id` comes back in
+    /// the report of each route set. Does nothing if krib has stopped.
+    pub fn update(&self, update_id: u64, changes: Vec<KribChange>) {
+        let _ = self.tx.send(KribOp::BestRouteChange(update_id, changes));
+    }
+
+    /// Reports each route set from now on, once its write to the kernel was
+    /// tried. Replaces an earlier receiver. None without installs or if
+    /// krib has stopped.
+    pub async fn report_writes(&self) -> Option<mpsc::UnboundedReceiver<Vec<WrittenRoute>>> {
+        let (written_tx, written_rx) = mpsc::unbounded_channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(KribOp::ReportWrites(written_tx, reply_tx))
+            .ok()?;
+        reply_rx.await.ok()?.then_some(written_rx)
     }
 
     /// Removes all routes of a protocol. Does nothing if krib has stopped.

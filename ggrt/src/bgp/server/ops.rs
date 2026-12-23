@@ -575,13 +575,8 @@ impl BgpServer {
             );
         }
 
-        // Signal that loc-rib has been sent for all negotiated AFI/SAFIs
-        for afi_safi in &negotiated_afi_safis {
-            let _ = peer_tx.send(PeerOp::LocalRibSent {
-                session,
-                afi_safi: *afi_safi,
-            });
-        }
+        self.installs
+            .queue_eor(peer_tx, session, negotiated_afi_safis);
     }
 
     /// Remove every route learned from the peer, stale ones included, and
