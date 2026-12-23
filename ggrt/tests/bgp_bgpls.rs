@@ -20,10 +20,12 @@ pub use utils::*;
 use std::net::Ipv4Addr;
 
 use ggrt::bgp::grpc::proto::{
-    remove_route_request, AfiSafiConfig, BgpState, ListRoutesRequest, LsAttribute, LsLinkAttribute,
-    LsLinkDescriptor, LsNlri, LsNlriType, LsNodeAttribute, LsNodeDescriptor, LsPrefixAttribute,
-    LsPrefixDescriptor, LsProtocolId, LsTlv, RemoveRouteRequest, Route, SessionConfig,
+    remove_route_request, route, AfiSafiConfig, BgpState, ListRoutesRequest, LsAttribute,
+    LsLinkAttribute, LsLinkDescriptor, LsNlri, LsNlriType, LsNodeAttribute, LsNodeDescriptor,
+    LsPrefixAttribute, LsPrefixDescriptor, LsProtocolId, LsTlv, RemoveRouteRequest, Route,
+    SessionConfig,
 };
+use tonic::Code;
 
 fn ls_peer_config() -> PeerConfig {
     PeerConfig {
@@ -546,5 +548,181 @@ async fn test_ls_attribute_non_transitive_accepted() {
             &format!("{name}: LS route not installed"),
         )
         .await;
+    }
+}
+
+/// Routes we can't name or decode are listed with their codes and bytes, so
+/// different NLRIs never look the same.
+#[tokio::test]
+async fn test_ls_list_routes_keeps_nlri_distinct() {
+    // Local node: AS 65010, IGP router ID 10.7.0.1
+    let nlri_body = |protocol_id: u8| {
+        let mut body = vec![protocol_id, 0, 0, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&[1, 0, 0, 16]);
+        body.extend_from_slice(&[2, 0, 0, 4, 0, 0, 0xfd, 0xf2, 2, 3, 0, 4, 10, 7, 0, 1]);
+        body
+    };
+    // BGP Router-ID (516) in place of the IGP router ID
+    let mut unknown_sub_tlv = nlri_body(1);
+    unknown_sub_tlv[22] = 4;
+    let rd = [0, 0, 0xfd, 0xea, 0, 0, 0, 1];
+
+    let local_node = LsNodeDescriptor {
+        as_number: Some(65010),
+        igp_router_id: vec![10, 7, 0, 1],
+        ..Default::default()
+    };
+    let node = LsNlri {
+        nlri_type: LsNlriType::LsNode as i32,
+        protocol_id: LsProtocolId::LsIsisL1 as i32,
+        local_node: Some(local_node.clone()),
+        ..Default::default()
+    };
+    let unknown_protocol = |code| LsNlri {
+        protocol_id: -1,
+        unknown_protocol_id: Some(code),
+        ..node.clone()
+    };
+
+    // (SAFI, NLRI type, NLRI body, listed key)
+    let cases = [
+        (71, 1, nlri_body(1), node.clone()),
+        (71, 1, nlri_body(7), unknown_protocol(7)),
+        (71, 1, nlri_body(227), unknown_protocol(227)),
+        (
+            71,
+            1,
+            unknown_sub_tlv,
+            LsNlri {
+                local_node: Some(LsNodeDescriptor {
+                    igp_router_id: vec![],
+                    unknown: vec![LsTlv {
+                        r#type: 516,
+                        value: vec![10, 7, 0, 1],
+                    }],
+                    ..local_node
+                }),
+                ..node.clone()
+            },
+        ),
+        (
+            71,
+            6,
+            nlri_body(2),
+            LsNlri {
+                nlri_type: -1,
+                protocol_id: -1,
+                unknown_nlri_type: Some(6),
+                raw: nlri_body(2),
+                ..Default::default()
+            },
+        ),
+        (
+            72,
+            1,
+            [&rd[..], &nlri_body(1)].concat(),
+            LsNlri {
+                route_distinguisher: Some(rd.to_vec()),
+                ..node.clone()
+            },
+        ),
+    ];
+
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        300,
+    ))
+    .await;
+    let family = |safi| AfiSafiConfig {
+        afi: 16388,
+        safi,
+        ..Default::default()
+    };
+    let config = SessionConfig {
+        passive_mode: Some(true),
+        afi_safis: vec![family(71), family(72)],
+        ..Default::default()
+    };
+    server
+        .client
+        .add_peer("127.0.0.1".to_string(), Some(config))
+        .await
+        .unwrap();
+    let mut peer = FakePeer::connect_and_handshake(
+        None,
+        &server,
+        65001,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            vec![1, 4, 0x40, 0x04, 0, 71],
+            vec![1, 4, 0x40, 0x04, 0, 72],
+            build_capability_4byte_asn(65001),
+        ]),
+    )
+    .await;
+
+    for (safi, nlri_type, body, _) in &cases {
+        let mut mp_reach = vec![0x40, 0x04, *safi];
+        if *safi == 72 {
+            mp_reach.extend_from_slice(&[12, 0, 0, 0, 0, 0, 0, 0, 0]);
+        } else {
+            mp_reach.push(4);
+        }
+        mp_reach.extend_from_slice(&[127, 0, 0, 2, 0]);
+        mp_reach.extend_from_slice(&[0, *nlri_type, 0, body.len() as u8]);
+        mp_reach.extend_from_slice(body);
+        peer.send_raw(&build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_empty(),
+                &build_attr_bytes(0x80, 14, mp_reach.len() as u8, &mp_reach),
+            ],
+            &[],
+            None,
+        ))
+        .await;
+    }
+
+    let list = || async {
+        server
+            .client
+            .list_routes(ListRoutesRequest::default())
+            .await
+            .unwrap()
+    };
+    poll_until(
+        || async { list().await.len() == cases.len() },
+        "LS routes not installed",
+    )
+    .await;
+
+    let listed: Vec<LsNlri> = list()
+        .await
+        .into_iter()
+        .filter_map(|route| match route.key {
+            Some(route::Key::LsNlri(nlri)) => Some(*nlri),
+            _ => None,
+        })
+        .collect();
+    for (_, _, _, expected) in &cases {
+        assert!(listed.contains(expected), "{expected:?} not in {listed:?}");
+    }
+
+    // A listed key of a route we can't originate names no other route.
+    for nlri in listed {
+        if nlri.route_distinguisher.is_none() && nlri.protocol_id != -1 {
+            continue;
+        }
+        let status = server
+            .client
+            .remove_route(RemoveRouteRequest {
+                key: Some(remove_route_request::Key::LsNlri(Box::new(nlri.clone()))),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument, "{nlri:?}");
     }
 }

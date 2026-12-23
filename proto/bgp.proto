@@ -921,6 +921,7 @@ message LsNodeDescriptor {
     optional uint32 bgp_ls_id = 2;
     optional uint32 ospf_area_id = 3;
     bytes igp_router_id = 4;
+    repeated LsTlv unknown = 5;
 }
 
 message LsTlv {
@@ -954,6 +955,12 @@ message LsNlri {
     optional LsNodeDescriptor remote_node = 5;       // Link NLRI only
     optional LsLinkDescriptor link_descriptors = 6;   // Link NLRI only
     optional LsPrefixDescriptor prefix_descriptors = 7; // Prefix NLRI only
+
+    // Only in listed routes. AddRoute and RemoveRoute refuse them.
+    optional bytes route_distinguisher = 8;   // BGP-LS-VPN only, 8 bytes as on the wire
+    optional uint32 unknown_nlri_type = 9;    // NLRI Type on the wire when nlri_type is -1
+    optional uint32 unknown_protocol_id = 10; // Protocol-ID on the wire when protocol_id is -1
+    bytes raw = 11;                           // NLRI without the RD when it isn't decoded; protocol_id is -1
 }
 
 // Node attributes (RFC 9552 Section 5.3.1)

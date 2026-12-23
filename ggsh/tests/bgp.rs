@@ -21,8 +21,9 @@ use std::time::Duration;
 
 use common::{poll_until_ok, Ggrt};
 use ggrt::bgp::grpc::proto::{
-    add_route_request, extended_community, AddIpRouteRequest, AddRouteRequest, ExtendedCommunity,
-    LargeCommunity, Origin, SessionConfig,
+    add_route_request, extended_community, AddIpRouteRequest, AddLsRouteRequest, AddRouteRequest,
+    ExtendedCommunity, LargeCommunity, LsNlri, LsNlriType, LsNodeDescriptor, LsProtocolId, Origin,
+    SessionConfig,
 };
 use tonic::Code;
 
@@ -159,6 +160,47 @@ async fn show_bgp_routes() {
     // No assertion on content -- empty RIB, just verify the command runs
     // cleanly in every mode (the harness asserts exit 0).
     assert_all_modes(&ggrt, "show bgp routes", &[]);
+}
+
+/// Links from the same router show their far end, and `ls link-state` selects
+/// them.
+#[tokio::test]
+async fn show_bgp_routes_link_state() {
+    let ggrt = Ggrt::new(SEED_EMPTY).await;
+    let node = |last_octet| {
+        Some(LsNodeDescriptor {
+            as_number: Some(65010),
+            igp_router_id: vec![10, 7, 0, last_octet],
+            ..Default::default()
+        })
+    };
+    for far_end in [2, 3] {
+        let request = AddLsRouteRequest {
+            nlri: Some(LsNlri {
+                nlri_type: LsNlriType::LsLink as i32,
+                protocol_id: LsProtocolId::LsOspfv2 as i32,
+                local_node: node(1),
+                remote_node: node(far_end),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        ggrt.client
+            .add_route(AddRouteRequest {
+                route: Some(add_route_request::Route::Ls(Box::new(request))),
+            })
+            .await
+            .unwrap();
+    }
+    assert_all_modes(
+        &ggrt,
+        "show bgp routes ls link-state",
+        &[
+            "LS/Link/OSPFv2 AS65010 10.7.0.1 -> AS65010 10.7.0.2",
+            "LS/Link/OSPFv2 AS65010 10.7.0.1 -> AS65010 10.7.0.3",
+            "Total routes: 2",
+        ],
+    );
 }
 
 /// The Encapsulation extended community shows its tunnel type by name for
