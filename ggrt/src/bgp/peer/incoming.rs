@@ -102,6 +102,7 @@ impl Peer {
             warn!(peer_ip = %self.addr, "UPDATE has NLRI but missing required attributes, skipping announcements");
             return vec![];
         };
+        let path = path.with_peer_asn(self.asn.unwrap_or_default());
 
         let mut announced = Vec::new();
         for entry in &nlri {

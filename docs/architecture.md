@@ -205,6 +205,8 @@ routes while it sends them again, then remove the ones it didn't resend.
   again first, routes still stale from the last restart are removed. The
   server remembers which families a restart marked, so routes stale only
   from a route refresh are kept.
+  Stale routes are checked against the AS of the session they came from, so
+  they stay when the peer comes back in another AS.
 - **LLGR** keeps stale routes longer at low preference. When it starts,
   routes tagged NO_LLGR are dropped and the rest are tagged LLGR_STALE.
 - **Route refresh** marks when the peer sends a BoRR and sweeps on EoRR or

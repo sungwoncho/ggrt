@@ -112,18 +112,21 @@ pub struct Path {
     pub attrs: Interned<PathAttrs>,
     /// Stale in Adj-RIB-In (RFC 4724, RFC 7313) until the peer sends the path again.
     pub stale: bool,
+    /// AS of the peer in the session the path came from, 0 if not from a peer.
+    pub peer_asn: u32,
     /// RFC 6811: RPKI origin validation state (local metadata, never serialized)
     pub rpki_state: RpkiValidation,
 }
 
 impl Path {
-    /// Path with `attrs`, no path IDs, not stale and RPKI NotFound.
+    /// Path with `attrs`, no path IDs, no peer AS, not stale and RPKI NotFound.
     pub fn new(attrs: PathAttrs) -> Self {
         Path {
             local_path_id: None,
             remote_path_id: None,
             attrs: attrs.into(),
             stale: false,
+            peer_asn: 0,
             rpki_state: RpkiValidation::NotFound,
         }
     }
@@ -135,6 +138,11 @@ impl Path {
 
     pub fn with_remote_path_id(mut self, remote_path_id: Option<PathId>) -> Self {
         self.remote_path_id = remote_path_id;
+        self
+    }
+
+    pub fn with_peer_asn(mut self, peer_asn: u32) -> Self {
+        self.peer_asn = peer_asn;
         self
     }
 

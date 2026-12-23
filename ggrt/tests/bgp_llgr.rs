@@ -1132,3 +1132,95 @@ async fn test_import_policy_change_applies_to_stale_routes() {
         .await;
     }
 }
+
+/// RFC 4724 Section 4.2: stale routes of a peer that comes back in another AS
+/// stay when import policy runs again, checked as routes of their old session.
+#[tokio::test]
+async fn test_import_policy_change_keeps_stale_routes_of_old_as() {
+    let originator_id = Ipv4Addr::new(8, 8, 8, 8);
+    // (old AS, new AS, attributes, ORIGINATOR_ID kept)
+    let cases = [
+        (65002, 65003, vec![attr_as_path_2byte(vec![65002])], None),
+        (
+            65001,
+            65002,
+            vec![
+                attr_as_path_empty(),
+                attr_local_pref(100),
+                attr_originator_id(originator_id),
+            ],
+            Some(originator_id.to_string()),
+        ),
+    ];
+
+    for (old_as, new_as, attrs, originator) in cases {
+        let desc = format!("AS {old_as} -> {new_as}");
+        let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+        add_passive_peer(&mut config, "127.0.0.2");
+        config.peers[0].idle_hold_time_secs = Some(0);
+        let server = start_test_server(config).await;
+        apply_permit_all(&server, "127.0.0.2").await;
+        let connect = |asn| {
+            FakePeer::connect_and_handshake(
+                Some("127.0.0.2"),
+                &server,
+                asn,
+                Ipv4Addr::new(2, 2, 2, 2),
+                Some(vec![
+                    build_multiprotocol_capability_ipv4_unicast(),
+                    build_gr_capability(120, true),
+                ]),
+            )
+        };
+        let list = || async {
+            let request = ListRoutesRequest::default();
+            server.client.list_routes(request).await.unwrap()
+        };
+
+        let mut fake = connect(old_as).await;
+        let mut update_attrs = vec![attr_origin_igp(), attr_next_hop(Ipv4Addr::new(10, 0, 0, 2))];
+        update_attrs.extend(attrs);
+        let update_attrs: Vec<&[u8]> = update_attrs.iter().map(Vec::as_slice).collect();
+        fake.send_raw(&build_raw_update(
+            &[],
+            &update_attrs,
+            &[24, 192, 168, 1],
+            None,
+        ))
+        .await;
+        poll_until(|| async { list().await.len() == 1 }, "route learned").await;
+
+        drop(fake);
+        poll_peer_not_established(&server, "127.0.0.2").await;
+        let _fake = connect(new_as).await;
+        poll_peer_established(&server, "127.0.0.2").await;
+
+        let tag = ActionsConfig {
+            add_communities: vec!["65001:1".to_string()],
+            accept: Some(true),
+            ..Default::default()
+        };
+        server
+            .client
+            .add_policy(
+                "tag".to_string(),
+                vec![StatementConfig {
+                    conditions: None,
+                    actions: Some(tag),
+                }],
+            )
+            .await
+            .unwrap();
+        apply_policy_to_common_families(&server, "127.0.0.2", "import", "tag").await;
+
+        let routes = list().await;
+        assert_eq!(routes.len(), 1, "{desc}: stale route dropped");
+        let path = &routes[0].paths[0];
+        assert_eq!(
+            path.communities,
+            [65001 << 16 | 1],
+            "{desc}: policy not run"
+        );
+        assert_eq!(path.originator_id, originator, "{desc}");
+    }
+}
