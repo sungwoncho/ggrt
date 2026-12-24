@@ -175,6 +175,14 @@ pub trait Kernel: Send + 'static {
         &mut self,
     ) -> impl Future<Output = Result<Vec<InterfaceInfo>, KernelError>> + Send;
 
+    /// The index of the interface packets from our address `source` to
+    /// `dest` leave through.
+    fn route_interface(
+        &mut self,
+        source: IpAddr,
+        dest: IpAddr,
+    ) -> impl Future<Output = Result<u32, KernelError>> + Send;
+
     /// Sends `events` each change in the kernel, until krib is gone: to
     /// interfaces, and to routes others make.
     fn subscribe(&mut self, events_tx: UnboundedSender<KernelEvent>) -> Result<(), KernelError>;

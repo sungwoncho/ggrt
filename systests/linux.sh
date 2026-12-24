@@ -285,6 +285,11 @@ test_local_next_hop() {
 
     ip netns add "$NS1"
     ip netns add "$NS2"
+    # NS1's first interface also has its IPv4 address, but isn't towards NS2.
+    ip netns exec "$NS1" ip link add "$VETH3" type dummy
+    ip netns exec "$NS1" ip addr add 10.200.0.1/32 dev "$VETH3"
+    ip netns exec "$NS1" ip -6 addr add 2001:db8:300::1/128 dev "$VETH3" nodad
+    ip netns exec "$NS1" ip link set "$VETH3" up
     ip link add "$VETH1" type veth peer name "$VETH2"
     ip link set "$VETH1" netns "$NS1"
     ip link set "$VETH2" netns "$NS2"

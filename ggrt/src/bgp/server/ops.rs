@@ -367,7 +367,7 @@ impl BgpServer {
     /// The interface a session to `peer_ip` from our `local_addr` runs on.
     /// The peer's interface (`fe80::2%eth1`) comes first: our link-local
     /// address can be on several links. Else the interface that has our
-    /// address.
+    /// address, and with several, the one towards the peer.
     pub(super) async fn find_session_interface(
         &self,
         peer_ip: IpAddr,
@@ -379,7 +379,7 @@ impl BgpServer {
             .and_then(|cfg| cfg.interface())
         {
             Some(name) => self.krib.interface(name).await,
-            None => self.krib.interface_with_addr(local_addr).await,
+            None => self.krib.interface_with_addr(local_addr, peer_ip).await,
         }
     }
 

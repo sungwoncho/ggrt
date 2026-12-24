@@ -18,7 +18,9 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::grpc::proto::SessionConfig;
-use ggrt::krib::{InterfaceInfo, KernelNextHop, KernelRoute, MemoryKernel};
+use ggrt::krib::{
+    FibNextHop, FibRoute, FibRouteKind, InterfaceInfo, KernelNextHop, KernelRoute, MemoryKernel,
+};
 use ggrt::net::IpNetwork;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -104,12 +106,28 @@ async fn test_bgp_shutdown_removes_routes() {
 #[tokio::test]
 async fn test_link_local_next_hop_goes_through_session_interface() {
     let kernel = MemoryKernel::new();
-    kernel.set_interfaces(vec![InterfaceInfo {
-        index: 1,
-        name: "lo".to_string(),
+    // Two tunnels share our session address. The peer is on the second.
+    let tunnel = |index, name: &str| InterfaceInfo {
+        index,
+        name: name.to_string(),
         addrs: vec!["127.0.0.1".parse().unwrap()],
         up: true,
-    }]);
+    };
+    kernel.set_interfaces(vec![tunnel(1, "wg0"), tunnel(2, "wg1")]);
+    kernel.add_other_route(
+        FibRoute {
+            prefix: "127.0.0.2/32".parse().unwrap(),
+            metric: 0,
+            ours: false,
+            kind: FibRouteKind::Unicast,
+            next_hops: vec![FibNextHop {
+                gateway: None,
+                ifindex: Some(2),
+                weight: 1,
+            }],
+        },
+        false,
+    );
     let config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
     let server = start_test_server_with_krib(config, kernel.clone()).await;
     server
@@ -137,7 +155,7 @@ async fn test_link_local_next_hop_goes_through_session_interface() {
     .await;
     poll_peer_established(&server, "127.0.0.2").await;
 
-    // Only a link-local next hop: the session's local address 127.0.0.1 is on lo.
+    // Only a link-local next hop: it is on the session's interface.
     let link_local: Ipv6Addr = "fe80::2".parse().unwrap();
     let mp_reach = attr_mp_reach_ipv6(link_local, &[32, 0x20, 0x01, 0x0d, 0xb9]);
     peer.send_raw(&build_raw_update(
@@ -157,7 +175,7 @@ async fn test_link_local_next_hop_goes_through_session_interface() {
         prefix,
         next_hops: vec![KernelNextHop {
             gateway: IpAddr::V6(link_local),
-            ifindex: Some(1),
+            ifindex: Some(2),
             weight: 1,
         }],
     };

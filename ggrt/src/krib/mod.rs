@@ -134,8 +134,13 @@ pub enum KribOp {
     RemoveProtocol(RouteProtocol),
     /// The interface with this name, if any.
     InterfaceByName(InterfaceName, oneshot::Sender<Option<InterfaceInfo>>),
-    /// The interface that has this address of ours, if any.
-    InterfaceWithAddr(IpAddr, oneshot::Sender<Option<InterfaceInfo>>),
+    /// The interface that has our address `addr`, if any. With several,
+    /// the one packets to `peer` leave through.
+    InterfaceWithAddr {
+        addr: IpAddr,
+        peer: IpAddr,
+        reply: oneshot::Sender<Option<InterfaceInfo>>,
+    },
     /// The route in the kernel this address goes through, skipping ours.
     FibLookup(IpAddr, oneshot::Sender<Option<FibRoute>>),
     /// Counts for metrics. None without installs.
@@ -195,12 +200,13 @@ impl KribClient {
         reply_rx.await.ok()?
     }
 
-    /// The interface that has this address of ours. None if there is none
-    /// or krib has stopped.
-    pub async fn interface_with_addr(&self, addr: IpAddr) -> Option<InterfaceInfo> {
-        let (reply_tx, reply_rx) = oneshot::channel();
+    /// The interface that has our address `addr`. When several have it, the
+    /// one packets to `peer` leave through, else the first. None if there is
+    /// none or krib has stopped.
+    pub async fn interface_with_addr(&self, addr: IpAddr, peer: IpAddr) -> Option<InterfaceInfo> {
+        let (reply, reply_rx) = oneshot::channel();
         self.tx
-            .send(KribOp::InterfaceWithAddr(addr, reply_tx))
+            .send(KribOp::InterfaceWithAddr { addr, peer, reply })
             .ok()?;
         reply_rx.await.ok()?
     }

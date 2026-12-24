@@ -115,13 +115,8 @@ impl<B: Kernel> KribTask<B> {
                     .find(|interface| interface.name == name);
                 let _ = reply.send(found.cloned());
             }
-            KribOp::InterfaceWithAddr(addr, reply) => {
-                let found = self
-                    .current_interfaces()
-                    .await
-                    .iter()
-                    .find(|interface| interface.addrs.contains(&addr));
-                let _ = reply.send(found.cloned());
+            KribOp::InterfaceWithAddr { addr, peer, reply } => {
+                let _ = reply.send(self.interface_with_addr(addr, peer).await);
             }
             KribOp::FibLookup(addr, reply) => {
                 self.handle_queued_kernel_events().await;
@@ -186,6 +181,30 @@ impl<B: Kernel> KribTask<B> {
     async fn current_interfaces(&mut self) -> &[InterfaceInfo] {
         self.handle_queued_kernel_events().await;
         &self.interfaces
+    }
+
+    /// The interface that has our address `addr`. Several can have it, e.g.
+    /// tunnels with one router address: then the one packets to `peer` leave
+    /// through, else the first.
+    async fn interface_with_addr(&mut self, addr: IpAddr, peer: IpAddr) -> Option<InterfaceInfo> {
+        self.handle_queued_kernel_events().await;
+        let with_addr: Vec<&InterfaceInfo> = self
+            .interfaces
+            .iter()
+            .filter(|interface| interface.addrs.contains(&addr))
+            .collect();
+        let first = *with_addr.first()?;
+        if with_addr.len() == 1 {
+            return Some(first.clone());
+        }
+        let found = match self.kernel.route_interface(addr, peer).await {
+            Ok(index) => with_addr.iter().find(|interface| interface.index == index),
+            Err(err) => {
+                debug!(%addr, %peer, %err, "no route to tell which interface the peer is on");
+                None
+            }
+        };
+        Some(found.copied().unwrap_or(first).clone())
     }
 
     /// Reads the kernel's interfaces again, and rewrites routes through
@@ -568,6 +587,21 @@ mod tests {
             next_hops: vec![FibNextHop {
                 gateway: Some(gateway.parse().unwrap()),
                 ifindex: None,
+                weight: 1,
+            }],
+        }
+    }
+
+    /// The kernel's route to a subnet or peer on an interface.
+    fn connected(prefix: &str, ifindex: u32) -> FibRoute {
+        FibRoute {
+            prefix: net(prefix),
+            metric: 0,
+            ours: false,
+            kind: FibRouteKind::Unicast,
+            next_hops: vec![FibNextHop {
+                gateway: None,
+                ifindex: Some(ifindex),
                 weight: 1,
             }],
         }
@@ -1249,7 +1283,18 @@ mod tests {
         kernel.set_interfaces(vec![
             interface(1, "lo", &["127.0.0.1"]),
             interface(2, "eth0", &["10.0.0.1", "fe80::1"]),
+            interface(3, "wg0", &["172.20.0.1", "fd00::1"]),
+            interface(4, "wg1", &["172.20.0.1", "fd00::1"]),
+            interface(5, "wg2", &["172.20.0.1", "fd00::1"]),
         ]);
+        for (prefix, ifindex) in [
+            ("172.20.0.20/32", 3),
+            ("172.20.0.30/32", 4),
+            ("fd00::40/128", 5),
+            ("192.0.2.0/24", 2),
+        ] {
+            kernel.add_other_route(connected(prefix, ifindex), false);
+        }
         let krib = start(kernel.clone(), RunMode::InterfacesOnly)
             .await
             .unwrap();
@@ -1259,13 +1304,26 @@ mod tests {
             let found = krib.interface(name).await.map(|interface| interface.index);
             assert_eq!(found, expected, "{}", name);
         }
-        let with_addr = [("127.0.0.1", Some(1)), ("10.0.0.9", None)];
-        for (addr, expected) in with_addr {
+        // (our address, peer, interface index)
+        let with_addr = [
+            ("127.0.0.1", "127.0.0.2", Some(1)),
+            ("10.0.0.9", "10.0.0.2", None),
+            // On one interface: the route to the peer doesn't matter.
+            ("10.0.0.1", "172.20.0.20", Some(2)),
+            // On three tunnels: the one the peer is on.
+            ("172.20.0.1", "172.20.0.20", Some(3)),
+            ("172.20.0.1", "172.20.0.30", Some(4)),
+            ("fd00::1", "fd00::40", Some(5)),
+            // No route, or one through another interface: the first.
+            ("172.20.0.1", "172.20.0.50", Some(3)),
+            ("172.20.0.1", "192.0.2.1", Some(3)),
+        ];
+        for (addr, peer, expected) in with_addr {
             let found = krib
-                .interface_with_addr(addr.parse().unwrap())
+                .interface_with_addr(addr.parse().unwrap(), peer.parse().unwrap())
                 .await
                 .map(|interface| interface.index);
-            assert_eq!(found, expected, "{}", addr);
+            assert_eq!(found, expected, "{} to {}", addr, peer);
         }
 
         // A change is read again before the next lookup.
