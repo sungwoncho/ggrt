@@ -511,7 +511,9 @@ pub struct PeerConfig {
     /// 255 = directly connected peer, 254 = 1 hop away, etc.
     #[serde(default)]
     pub ttl_min: Option<u8>,
-    /// Source IP of connections to this peer. None lets the OS pick it.
+    /// Our IP for the session: the source of our connections, and the only
+    /// address the peer can connect to. None lets the OS pick the source and
+    /// accepts connections to any address.
     #[serde(default)]
     pub local_addr: Option<IpAddr>,
     /// RFC 9494: Long-Lived Graceful Restart configuration

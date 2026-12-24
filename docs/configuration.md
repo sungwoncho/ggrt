@@ -64,7 +64,7 @@ service bgp {
 }
 ```
 
-`listen-addr` is only where we accept connections. A `listen-addr` of `[::]` accepts both IPv4 and IPv6 peers. To set the source IP of the connections we open, use `local-addr` on the peer.
+`listen-addr` is only where we accept connections. A `listen-addr` of `[::]` accepts both IPv4 and IPv6 peers. To set our IP for the session with a peer, use `local-addr` on the peer.
 
 `asn`, `router-id` and `listen-addr` can't change while the daemon runs, since they affect every session. To change them, stop the daemon, edit `ggrt.conf` and start it again. Everything else can change at runtime.
 
@@ -128,7 +128,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `md5-key-file` | path | TCP MD5 key file (RFC 2385). Mode 600 recommended. |
 | `ttl-min` | u8 | RFC 5082 GTSM minimum TTL. |
 | `hops` | `direct` or `multiple` | How far away the peer is. `direct`: on a subnet of one of our interfaces, and we send with TTL 1. `multiple`: several hops away, TTL 255. Unset: `direct` for eBGP, `multiple` for iBGP. With `ttl-min`, we always send with TTL 255. |
-| `local-addr` | IP | Source IP of our connections to the peer. Unset, the OS picks it. |
+| `local-addr` | IP | Our IP for the session: the source of our connections to the peer, and the only address we accept its connections on. Unset, the OS picks the source and the peer can connect to any of our addresses. |
 | `passive` | bool | Do not initiate connections. |
 | `next-hop-self` | bool | Rewrite NEXT_HOP to self when advertising. |
 | `rr-client` | bool | Treat peer as a route reflector client (RFC 4456). |

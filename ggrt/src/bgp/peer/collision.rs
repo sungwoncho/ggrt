@@ -25,7 +25,8 @@
 //! | OpenSent or OpenConfirm, on an inbound connection       | wait: the peer may have reconnected                   |
 //! | Anything else before Established                        | close it                                              |
 //! | Established, no graceful restart                        | close it with a Cease                                 |
-//! | Established, graceful restart                           | send our OPEN, wait: the peer may have restarted      |
+//! | Established, graceful restart, same local address       | send our OPEN, wait: the peer may have restarted      |
+//! | Established, graceful restart, another local address    | close it with a Cease                                 |
 //!
 //! A held connection ends with the first of:
 //! - Collision: the peer's OPEN on either connection. The connection dialed by
@@ -137,15 +138,28 @@ impl Peer {
                     .graceful_restart
                     .as_ref()
                     .is_some_and(|gr| !gr.afi_safi_list.is_empty());
-                if gr_negotiated {
-                    self.hold_gr_restart(tcp_tx, tcp_rx);
-                } else {
+                if !gr_negotiated {
                     info!(peer_ip = %self.addr, "rejecting connection: session established without GR");
                     Self::reject_connection(tcp_tx, tcp_rx);
+                } else if !self.is_to_session_local_addr(&tcp_tx) {
+                    info!(peer_ip = %self.addr, "rejecting connection: not to the session's local address");
+                    Self::reject_connection(tcp_tx, tcp_rx);
+                } else {
+                    self.hold_gr_restart(tcp_tx, tcp_rx);
                 }
                 false
             }
         }
+    }
+
+    /// True if an accepted connection is to the session's local address. One to
+    /// another address is another peering (RFC 4271 Section 8.2.1).
+    fn is_to_session_local_addr(&self, tcp_tx: &OwnedWriteHalf) -> bool {
+        let session_addr = self.conn.as_ref().and_then(|conn| conn.local_addr);
+        let (Some(session_addr), Ok(accepted_addr)) = (session_addr, tcp_tx.local_addr()) else {
+            return true;
+        };
+        session_addr.ip().to_canonical() == accepted_addr.ip().to_canonical()
     }
 
     /// Hold an accepted connection as a collision.
