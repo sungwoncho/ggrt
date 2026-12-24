@@ -194,7 +194,11 @@ flowchart TD
 
 1. A path arrives from A. It is checked for AS path loops, a next hop that is
    our own address, a wrong first AS and route reflector loops. A path that
-   fails is treated as withdrawn.
+   fails is treated as withdrawn. Our own address is the session's, or any address
+   on our interfaces, also on `lo`. Addresses in 127.0.0.0/8, ::1 and link-local
+   ones count only if the session runs on them, as other routers have them too.
+   If the address later moves to another router, the path comes back when A sends
+   it again.
 2. It is stored in A's Adj-RIB-In as received.
 3. A's import policy accepts, changes or rejects it. The path's RPKI state is
    set first, so that the policy can match it.

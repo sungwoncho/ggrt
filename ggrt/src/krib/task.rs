@@ -18,9 +18,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep_until, Instant};
 use tracing::{debug, error, info, warn};
 
@@ -79,6 +80,7 @@ pub(super) async fn new_task<B: Kernel>(
     let krib = KribClient {
         tx: krib_ops.tx,
         metric: route_install.metric(),
+        own_addrs_rx: task.own_addrs_tx.subscribe(),
     };
     Ok((task, krib))
 }
@@ -104,6 +106,8 @@ pub(super) struct KribTask<B: Kernel> {
     krib_op_rx: mpsc::UnboundedReceiver<KribOp>,
     /// To the protocols that watch krib.
     krib_event_txs: Vec<mpsc::UnboundedSender<KribEvent>>,
+    /// The addresses of our interfaces, for clients that can't wait for us.
+    own_addrs_tx: watch::Sender<Arc<HashSet<IpAddr>>>,
     /// When we last read the kernel's routes, also if it failed.
     last_fib_sync: Instant,
     /// Events were lost since `last_fib_sync`.
@@ -127,6 +131,7 @@ impl<B: Kernel> KribTask<B> {
             metrics: KribMetrics::new(telemetry, route_install.is_on()),
             krib_op_rx,
             krib_event_txs: Vec::new(),
+            own_addrs_tx: watch::Sender::default(),
             last_fib_sync: Instant::now(),
             events_lost: false,
             converged: false,
@@ -184,7 +189,7 @@ impl<B: Kernel> KribTask<B> {
 
     fn init_route_mgr(&mut self, nh_mode: NhMode, ifaces: Vec<IfaceInfo>) {
         self.route_mgr = RouteManager::new(self.route_install.metric(), nh_mode);
-        self.route_mgr.replace_ifaces(ifaces.into());
+        self.set_ifaces(ifaces.into());
     }
 
     /// Our routes in the kernel that the route manager doesn't have as installed.
@@ -519,8 +524,13 @@ impl<B: Kernel> KribTask<B> {
 
     fn replace_ifaces(&mut self, ifaces: IfaceTable) {
         let changed = KribEvent::IfacesChanged(ifaces.to_vec());
-        self.route_mgr.replace_ifaces(ifaces);
+        self.set_ifaces(ifaces);
         self.send_event(changed);
+    }
+
+    fn set_ifaces(&mut self, ifaces: IfaceTable) {
+        self.own_addrs_tx.send_replace(Arc::new(ifaces.addrs()));
+        self.route_mgr.replace_ifaces(ifaces);
     }
 
     /// When to read the kernel's routes again: early if events were lost. None if
@@ -3847,6 +3857,11 @@ mod tests {
             let found = krib.iface(name).await.map(|iface| iface.index.get());
             assert_eq!(found, expected, "{}", name);
         }
+        let addrs = |list: &[&str]| -> HashSet<IpAddr> {
+            list.iter().map(|addr| addr.parse().unwrap()).collect()
+        };
+        let own_addrs = ["127.0.0.1", "10.0.0.1", "fe80::1", "172.20.0.1", "fd00::1"];
+        assert_eq!(*krib.own_addrs(), addrs(&own_addrs));
         // The interface of the session, and the one for our next hops.
         let lookup = |local_addr: &str, peer_addr: &str| {
             let krib = krib.clone();
@@ -3910,10 +3925,12 @@ mod tests {
             krib.iface("eth0").await,
             Some(iface(3, "eth0", &["10.0.0.2"]))
         );
+        assert_eq!(*krib.own_addrs(), addrs(&["10.0.0.2"]));
 
         let disconnected = KribClient::disconnected();
         assert!(!disconnected.is_connected());
         assert_eq!(disconnected.iface("eth0").await, None);
+        assert!(disconnected.own_addrs().is_empty());
     }
 
     /// The writes come one kind at a time, in the order the kernel needs them.

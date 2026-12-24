@@ -65,7 +65,7 @@ flowchart TD
   config -->|"KribOp: retain-fib, fib-sync-interval"| krib["krib task: interfaces, routes"]
   grpc -->|"KribOp: list routes, next hops"| krib
   bgp["BGP (OSPF, static later)"] -->|"KribOp: best routes, next hops to track"| krib
-  krib -->|"KribEvent: next hop states, interfaces"| bgp
+  krib -->|"KribEvent: next hop states, interfaces. Also our addresses"| bgp
   monitor["kernel monitor"] -->|"what the event socket received"| krib
   krib <-->|"write socket: writes, full reads of routes"| kernel["kernel"]
   kernel -->|"event socket: changes by others"| monitor
@@ -76,11 +76,13 @@ flowchart TD
 | `KribOp` | BGP, gRPC, config task | krib task | Requests: best routes to install, next hops to track, routes to list. |
 | `NetlinkEvent`, on FreeBSD `KernelEvent` | kernel monitor | krib task | What the event socket received: changes to interfaces, others' routes and our next hop groups. The monitor only passes it on, so that the socket doesn't overflow while krib is busy. |
 | `KribEvent` | krib task | BGP, one channel per `watch()` | New states of tracked next hops, and all interfaces when one changes. BGP watches only with `service krib`. |
+| Our addresses | krib task | BGP | The addresses of all interfaces, only the latest. BGP reads them for each UPDATE without waiting for krib. |
 | `ConfigOp` | gRPC | config task | Reads and commits of `service krib`. A task of its own, so that a slow disk doesn't hold up routes. |
 | Reply | the task that was asked | whoever asked | One answer. The question carries the channel for it. |
 
-- All but the replies are unbounded, so sending never waits. Only a question waits,
-  for its reply.
+- Sending never waits: our addresses replace the ones from before, a reply has its
+  own channel, and the other channels are unbounded. Only a question waits, for its
+  reply.
 - The sockets are netlink on Linux. FreeBSD has only the event socket, which is a
   routing socket. On both, krib reads interfaces with `getifaddrs`.
 - On Linux, the krib task turns the messages into `KernelEvent`s. It also follows

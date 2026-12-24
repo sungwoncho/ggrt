@@ -89,7 +89,10 @@ struct PeerImportContext {
     peer_ip: IpAddr,
     peer_asn: Asn,
     local_asn: Asn,
+    /// Our address on the session.
     local_addr: Option<IpAddr>,
+    /// Our addresses on every interface.
+    own_addrs: Arc<HashSet<IpAddr>>,
     local_bgp_id: Ipv4Addr,
     cluster_id: Ipv4Addr,
     enforce_first_as: bool,
@@ -103,9 +106,28 @@ impl PeerImportContext {
     fn is_invalid(&self, path: &Path) -> bool {
         let is_ebgp = self.is_ebgp();
         (is_ebgp && self.enforce_first_as && !check_first_as(path, self.peer_asn, self.peer_ip))
-            || is_nh_local(path, self.local_addr)
             || has_as_path_loop(path, self.local_asn)
             || (!is_ebgp && has_route_reflector_loop(path, self.local_bgp_id, self.cluster_id))
+            // Last, as it logs: our own routes that come back fail the loop checks.
+            || self.has_own_nh(path)
+    }
+
+    /// RFC 4271 Section 6.3: NEXT_HOP must not be an address of ours, on the
+    /// session or on any interface.
+    fn has_own_nh(&self, path: &Path) -> bool {
+        let peer_ip = self.peer_ip;
+        let nh = global_nh(&path.attrs.next_hop);
+        let on_iface =
+            nh != peer_ip && !is_loopback_or_link_local(nh) && self.own_addrs.contains(&nh);
+        let is_own = Some(nh) == self.local_addr || on_iface;
+        if is_own {
+            warn!(
+                %peer_ip,
+                next_hop = %nh,
+                "NEXT_HOP is our own address, treat-as-withdraw per RFC 4271 Section 6.3"
+            );
+        }
+        is_own
     }
 
     /// If the peer is eBGP, drop the attributes that are only for iBGP, and set
@@ -157,16 +179,23 @@ fn withdraw_invalid_routes(routes: &mut [PendingRoute], is_invalid: impl Fn(&Pat
     }
 }
 
-/// RFC 4271 5.1.3a: NEXT_HOP must not be local address.
-fn is_nh_local(path: &Path, local_addr: Option<IpAddr>) -> bool {
-    let Some(local_ip) = local_addr else {
-        return false;
-    };
-    match (&path.attrs.next_hop, local_ip) {
-        (NextHopAddr::Ipv4(nh), IpAddr::V4(local)) => nh == &local,
-        (NextHopAddr::Ipv6(nh), IpAddr::V6(local)) => nh == &local,
-        _ => false,
+/// The NEXT_HOP's address, the global one if it has two.
+fn global_nh(nh: &NextHopAddr) -> IpAddr {
+    match *nh {
+        NextHopAddr::Ipv4(addr) => IpAddr::V4(addr),
+        NextHopAddr::Ipv6(addr) | NextHopAddr::Ipv6WithLinkLocal(addr, _) => {
+            IpAddr::V6(addr).to_canonical()
+        }
     }
+}
+
+/// Other hosts can have the same loopback and link-local addresses.
+fn is_loopback_or_link_local(addr: IpAddr) -> bool {
+    let is_link_local = match addr {
+        IpAddr::V4(addr) => addr.is_link_local(),
+        IpAddr::V6(addr) => addr.is_unicast_link_local(),
+    };
+    addr.is_loopback() || is_link_local
 }
 
 /// RFC 4271 9.1.2: AS_PATH must not contain local ASN.
@@ -541,6 +570,7 @@ impl BgpServer {
             peer_asn: session.asn,
             local_asn: self.config.asn,
             local_addr: session.local_addr,
+            own_addrs: self.krib.own_addrs(),
             local_bgp_id: self.config.router_id,
             cluster_id: self.config.cluster_id(),
             enforce_first_as: peer_cfg.enforce_first_as,
@@ -554,6 +584,72 @@ mod tests {
     use crate::bgp::server::test_helpers::{announce, peer_ip};
 
     #[test]
+    fn test_own_nh() {
+        let addr = |addr: &str| addr.parse::<IpAddr>().unwrap();
+        let v4 = |addr: &str| NextHopAddr::Ipv4(addr.parse().unwrap());
+        let v6 = |addr: &str| NextHopAddr::Ipv6(addr.parse().unwrap());
+        let v6_with_link_local = |global: &str, link_local: &str| {
+            NextHopAddr::Ipv6WithLinkLocal(global.parse().unwrap(), link_local.parse().unwrap())
+        };
+        // Our addresses. The peer is on the same host, so its address is there too.
+        let own_addrs = [
+            "192.0.2.1",
+            "192.0.2.2",
+            "192.0.2.20",
+            "127.0.0.1",
+            "169.254.0.1",
+            "2001:db8::2",
+            "fe80::2",
+        ];
+        let own_addrs: Arc<HashSet<IpAddr>> = Arc::new(own_addrs.map(addr).into());
+        // (our address on the session, next hop, whether it is ours)
+        let cases = [
+            ("192.0.2.2", v4("192.0.2.2"), true),
+            ("192.0.2.2", v4("192.0.2.20"), true),
+            ("192.0.2.2", v4("192.0.2.3"), false),
+            ("192.0.2.2", v4("192.0.2.1"), false),
+            ("192.0.2.2", v6("2001:db8::2"), true),
+            ("192.0.2.2", v6("2001:db8::3"), false),
+            ("192.0.2.2", v6("::ffff:192.0.2.20"), true),
+            (
+                "192.0.2.2",
+                v6_with_link_local("2001:db8::2", "fe80::9"),
+                true,
+            ),
+            (
+                "192.0.2.2",
+                v6_with_link_local("2001:db8::3", "fe80::2"),
+                false,
+            ),
+            // Other hosts can have these too: ours only on the session.
+            ("192.0.2.2", v4("127.0.0.1"), false),
+            ("192.0.2.2", v4("169.254.0.1"), false),
+            ("192.0.2.2", v6("fe80::2"), false),
+            ("127.0.0.1", v4("127.0.0.1"), true),
+            ("169.254.0.1", v4("169.254.0.1"), true),
+            ("fe80::2", v6("fe80::2"), true),
+        ];
+        for (local_addr, nh, expected) in cases {
+            let ctx = PeerImportContext {
+                peer_ip: addr("192.0.2.1"),
+                peer_asn: Asn::new(100).unwrap(),
+                local_asn: Asn::new(65000).unwrap(),
+                local_addr: Some(addr(local_addr)),
+                own_addrs: Arc::clone(&own_addrs),
+                local_bgp_id: Ipv4Addr::new(1, 1, 1, 1),
+                cluster_id: Ipv4Addr::new(2, 2, 2, 2),
+                enforce_first_as: true,
+            };
+            let PendingRoute::Announce(mut route_path) = announce("10.1.0.0/24") else {
+                unreachable!();
+            };
+            Arc::make_mut(&mut route_path.path).update_attrs(|attrs| attrs.next_hop = nh);
+            let is_own = ctx.is_invalid(&route_path.path);
+            assert_eq!(is_own, expected, "{nh} on a session from {local_addr}");
+        }
+    }
+
+    #[test]
     fn test_withdraw_invalid_routes() {
         // The announced path has AS_PATH 100 200 and next hop 192.0.2.1.
         let ctx = |local_asn, peer_asn| PeerImportContext {
@@ -561,6 +657,7 @@ mod tests {
             peer_asn,
             local_asn,
             local_addr: None,
+            own_addrs: Arc::default(),
             local_bgp_id: Ipv4Addr::new(1, 1, 1, 1),
             cluster_id: Ipv4Addr::new(2, 2, 2, 2),
             enforce_first_as: true,

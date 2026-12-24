@@ -1153,6 +1153,67 @@ async fn test_best_path_follows_direct_nh() {
     }
 }
 
+/// RFC 4271 Section 6.3: a route whose next hop is an address on any of our
+/// interfaces is treated as withdrawn.
+#[tokio::test]
+async fn test_nh_on_own_iface_rejected() {
+    let kernel = kernel_with_lo();
+    kernel.set_ifaces(vec![
+        iface(1, "lo", &["127.0.0.1"]),
+        iface(2, "eth0", &["192.0.2.2", "192.0.2.20", "2001:db8:1::20"]),
+        iface(3, "dummy0", &["198.51.100.2", "2001:db8:2::2"]),
+    ]);
+    for prefix in [
+        "192.0.2.0/24",
+        "198.51.100.0/24",
+        "2001:db8:1::/64",
+        "2001:db8:2::/64",
+    ] {
+        kernel.add_other_route(other_route(prefix, None), false);
+    }
+    let config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    let server = start_test_server_with_krib(config, kernel.clone()).await;
+    let mut peer = connect_fake_peer(&server, "127.0.0.2", 65002).await;
+    apply_permit_all(&server, "127.0.0.2").await;
+    let routes_via = |ipv4_nh, ipv6_nh| {
+        let mut routes = installed(&["10.0.0.0/24"], ipv4_nh);
+        routes.extend(installed(&["2001:db9::/32"], ipv6_nh));
+        routes
+    };
+
+    let valid = ("192.0.2.1", "2001:db8:1::1");
+    let own_addrs = [
+        ("192.0.2.20", "2001:db8:1::20"),
+        ("198.51.100.2", "2001:db8:2::2"),
+    ];
+    for own in own_addrs {
+        announce_both(&mut peer, valid.0, valid.1).await;
+        poll_kernel(&kernel, routes_via(valid.0, valid.1)).await;
+        announce_both(&mut peer, own.0, own.1).await;
+        poll_kernel(&kernel, HashMap::new()).await;
+    }
+}
+
+/// BGP passes on routes while krib is busy, if their next hop is already
+/// resolved.
+#[tokio::test]
+async fn test_updates_while_krib_is_busy() {
+    let kernel = kernel_with_lo();
+    kernel.add_other_route(other_route("10.255.0.0/16", Some("127.0.0.9")), false);
+    let peers = [("127.0.0.2", 65001), ("127.0.0.4", 65004)];
+    let (server, mut sessions) = setup_peers(&kernel, &peers).await;
+    let nh = "10.255.0.1";
+    announce(&mut sessions[0], &[24, 10, 0, 0], nh, vec![65010], None).await;
+    poll_best(&server, "127.0.0.4", "10.0.0.0/24", Some(65010), "first").await;
+    sessions[1].read_update().await;
+
+    let stalled = kernel.stall().await;
+    announce(&mut sessions[0], &[24, 10, 0, 1], nh, vec![65011], None).await;
+    let update = sessions[1].read_update().await;
+    assert_eq!(update.nlri_list().len(), 1);
+    drop(stalled);
+}
+
 #[tokio::test]
 async fn test_routes_that_need_each_other_settle() {
     let kernel = kernel_with_lo();
