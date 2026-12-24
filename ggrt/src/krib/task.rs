@@ -16,9 +16,12 @@
 //! the kernel.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::pending;
 use std::net::IpAddr;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::time::{sleep_until, Instant};
 use tracing::{debug, error, info, warn};
 
 use super::fib::Fib;
@@ -33,6 +36,9 @@ use crate::net::IpNetwork;
 
 /// Most pending prefixes written to the kernel between channel drains.
 const WRITE_CHUNK: usize = 1000;
+
+/// Wait before reading interfaces and routes again after a failed read.
+const READ_RETRY: Duration = Duration::from_secs(1);
 
 /// Starts the krib task. To install routes, krib first deletes our routes
 /// left in the kernel. Then it reads interfaces and routes, and follows
@@ -53,6 +59,7 @@ pub async fn start<B: Kernel>(mut kernel: B, run_mode: RunMode) -> Result<KribCl
         run_mode,
         events,
         interfaces,
+        retry_read_at: None,
         install_failures: BTreeMap::new(),
     };
     tokio::spawn(task.run(rx));
@@ -68,6 +75,9 @@ struct KribTask<B: Kernel> {
     run_mode: RunMode,
     events: mpsc::UnboundedReceiver<KernelEvent>,
     interfaces: Vec<InterfaceInfo>,
+    /// When to read interfaces and routes again. Set while the last read of
+    /// either failed.
+    retry_read_at: Option<Instant>,
     /// Failed installs since start, per error reason.
     install_failures: BTreeMap<&'static str, u64>,
 }
@@ -76,7 +86,7 @@ impl<B: Kernel> KribTask<B> {
     async fn run(mut self, mut ops: mpsc::UnboundedReceiver<KribOp>) {
         self.resync_fib().await;
         loop {
-            // Nothing to write: wait for an op or a kernel event.
+            // Nothing to write: wait for an op, a kernel event or a retry.
             if !self.rib.has_pending() {
                 tokio::select! {
                     op = ops.recv() => {
@@ -88,7 +98,11 @@ impl<B: Kernel> KribTask<B> {
                         }
                     }
                     Some(event) = self.events.recv() => self.handle_kernel_event(event).await,
+                    () = wait_until(self.retry_read_at) => {}
                 }
+            }
+            if self.retry_read_at.is_some_and(|at| at <= Instant::now()) {
+                self.read_interfaces().await;
             }
             // Handle everything queued, so a burst costs one write, then
             // write one chunk.
@@ -189,17 +203,20 @@ impl<B: Kernel> KribTask<B> {
     }
 
     /// Reads the kernel's interfaces again, and rewrites routes through
-    /// links that came, went, or went up or down. When anything changed,
-    /// also resyncs the fib. On failure, keeps the old interfaces.
+    /// links that came, went, or went up or down. When anything changed, or
+    /// the last read failed, also resyncs the fib. On failure, keeps the old
+    /// interfaces and retries later.
     async fn read_interfaces(&mut self) {
         let interfaces = match self.kernel.interfaces().await {
             Ok(interfaces) => interfaces,
             Err(err) => {
                 warn!(%err, "failed to read interfaces");
+                self.retry_read_at = Some(Instant::now() + READ_RETRY);
                 return;
             }
         };
-        if self.interfaces == interfaces {
+        let last_failed = self.retry_read_at.take().is_some();
+        if self.interfaces == interfaces && !last_failed {
             return;
         }
         let links = changed_links(&self.interfaces, &interfaces);
@@ -214,7 +231,7 @@ impl<B: Kernel> KribTask<B> {
 
     /// Replaces the fib with the kernel's routes. A link going down, or its
     /// last address going away, deletes routes through it without a route
-    /// message. False if the read failed.
+    /// message. False if the read failed: we retry later.
     async fn resync_fib(&mut self) -> bool {
         match self.kernel.routes().await {
             Ok(routes) => {
@@ -224,6 +241,7 @@ impl<B: Kernel> KribTask<B> {
             Err(KernelError::Unsupported) => false,
             Err(err) => {
                 warn!(%err, "failed to read kernel routes");
+                self.retry_read_at = Some(Instant::now() + READ_RETRY);
                 false
             }
         }
@@ -366,6 +384,14 @@ impl<B: Kernel> KribTask<B> {
             .map(|prefix| (prefix, FibState::NotInstalled))
             .collect();
         self.delete(installed).await;
+    }
+}
+
+/// Waits until `deadline`, or forever without one.
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => pending().await,
     }
 }
 
@@ -554,6 +580,7 @@ mod tests {
             run_mode: RunMode::InstallRoutes { metric: 20 },
             events,
             interfaces: Vec::new(),
+            retry_read_at: None,
             install_failures: BTreeMap::new(),
         }
     }

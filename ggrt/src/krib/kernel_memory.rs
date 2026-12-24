@@ -32,6 +32,10 @@ struct MemoryState {
     others: HashMap<(IpNetwork, u32), FibRoute>,
     errors: HashMap<IpNetwork, KernelError>,
     interfaces: Vec<InterfaceInfo>,
+    /// Fails reads of the interfaces.
+    interfaces_error: Option<KernelError>,
+    /// Fails reads of the routes.
+    routes_error: Option<KernelError>,
     subscribers: Vec<UnboundedSender<KernelEvent>>,
 }
 
@@ -111,6 +115,18 @@ impl MemoryKernel {
         };
     }
 
+    /// Fails every read of the interfaces with `error`, or stops failing with
+    /// `None`.
+    pub fn set_interfaces_error(&self, error: Option<KernelError>) {
+        self.lock().interfaces_error = error;
+    }
+
+    /// Fails every read of the routes with `error`, or stops failing with
+    /// `None`.
+    pub fn set_routes_error(&self, error: Option<KernelError>) {
+        self.lock().routes_error = error;
+    }
+
     /// Replaces the interfaces and tells subscribers.
     pub fn set_interfaces(&self, interfaces: Vec<InterfaceInfo>) {
         let mut state = self.lock();
@@ -185,6 +201,9 @@ impl Kernel for MemoryKernel {
 
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
         let state = self.lock();
+        if let Some(error) = &state.routes_error {
+            return Err(error.clone());
+        }
         let ours = state
             .routes
             .values()
@@ -193,7 +212,11 @@ impl Kernel for MemoryKernel {
     }
 
     async fn interfaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
-        Ok(self.lock().interfaces.clone())
+        let state = self.lock();
+        match &state.interfaces_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(state.interfaces.clone()),
+        }
     }
 
     fn subscribe(&mut self, events_tx: UnboundedSender<KernelEvent>) -> Result<(), KernelError> {
