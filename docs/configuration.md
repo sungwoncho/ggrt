@@ -353,6 +353,11 @@ Our routes use kernel protocol 210 and the main table. `ip route show
 proto 210` lists them. The metric is ours: we may replace or delete any
 route at it in the main table. We never change routes at other metrics.
 
+A route that covers its own next hop isn't installed if it would become
+the route to that next hop, like a neighbor announcing its own address.
+We log a warning and keep reaching the neighbor directly. A default route
+is fine when a connected subnet covers its next hop.
+
 Installing routes needs root, or `CAP_NET_ADMIN`, and works on Linux
 only for now. IPv4 routes with an IPv6 next hop (RFC 8950) need Linux
 5.2 or later. The daemon exits at startup if it can't install routes.

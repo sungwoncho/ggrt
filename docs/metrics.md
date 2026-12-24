@@ -110,7 +110,8 @@ Sampled on the server timer every 60 seconds.
 | `KribInstallFailuresTotal` | Cumulative failed route installs, with `service krib` | Count | Reason |
 
 `KribInstallFailuresTotal` `Reason` values: `Unreachable` (the gateway is
-not on a connected subnet), `Permission`, `Unsupported` (the OS can't
+not on a connected subnet), `ResolvesItself` (the route would become the
+route to its own gateway), `Permission`, `Unsupported` (the OS can't
 install routes) and `Io` (any other kernel error), lowercase as Prometheus
 label values.
 

@@ -293,6 +293,18 @@ pub struct KernelNextHop {
   the route is not installed.
   When a link comes, goes, or goes up or down, routes with a link-local
   next hop on it are written again.
+- A next hop that would resolve through the route itself once installed
+  is left out too (RFC 4271 Section 9.1.2.1): the route covers its
+  gateway, and beats every other route in the fib to it, by length, then
+  metric. A neighbor's /128 for its own address is one: with it in the
+  kernel, Linux refuses every other IPv6 route through that neighbor.
+  With none left, the state is `Failed` with `ResolvesItself`. A next hop
+  on a named interface needs no route, so it always stays. If the fib has
+  no other route to the gateway, the kernel decides. krib remembers the
+  routes that cover a next hop of their own, normally few, and checks
+  them again when a kernel route overlapping them changes and after a
+  resync. Routes that resolve each other aren't detected. BGP still
+  selects and advertises the route until next hop tracking.
 - `KernelRoute` has no protocol: every kernel route of ours has protocol
   210, whatever its source.
 - One plain kernel route per prefix, with its next hops, always in
@@ -477,6 +489,7 @@ socket crate.
 ```rust
 pub enum KernelError {
     Unreachable,     // ENETUNREACH: gateway not on a connected subnet
+    ResolvesItself,  // the route would be the route to its own gateway
     Exists,          // EEXIST: someone else's route is in the way
     NotFound,        // ESRCH/ENOENT on delete: treat as success
     Permission,      // EPERM: no CAP_NET_ADMIN / not root

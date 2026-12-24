@@ -29,7 +29,8 @@ use super::{
     KernelNextHop, KernelRoute, KribClient, KribOp, KribStats, ProtocolNextHop, RunMode,
     WeightedNextHop,
 };
-use crate::net::IpNetwork;
+use crate::net::prefix::Prefix;
+use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 
 /// Most pending prefixes written to the kernel between channel drains.
 const WRITE_CHUNK: usize = 1000;
@@ -54,6 +55,7 @@ pub async fn start<B: Kernel>(mut kernel: B, run_mode: RunMode) -> Result<KribCl
         events,
         interfaces,
         install_failures: BTreeMap::new(),
+        over_next_hop: HashSet::new(),
     };
     tokio::spawn(task.run(rx));
     Ok(KribClient { tx })
@@ -70,6 +72,9 @@ struct KribTask<B: Kernel> {
     interfaces: Vec<InterfaceInfo>,
     /// Failed installs since start, per error reason.
     install_failures: BTreeMap<&'static str, u64>,
+    /// Prefixes whose selected route covers a next hop of its own, e.g. a
+    /// default route.
+    over_next_hop: HashSet<IpNetwork>,
 }
 
 impl<B: Kernel> KribTask<B> {
@@ -162,10 +167,12 @@ impl<B: Kernel> KribTask<B> {
                 let prefix = route.prefix;
                 self.fib.add(route);
                 self.repair_route(&prefix);
+                self.recheck_over_next_hop(&prefix);
             }
             KernelEvent::RouteDeleted(route) => {
                 self.fib.delete(&route.prefix, route.metric);
                 self.repair_route(&route.prefix);
+                self.recheck_over_next_hop(&route.prefix);
             }
             KernelEvent::RoutesLost => {
                 if self.resync_fib().await {
@@ -230,8 +237,12 @@ impl<B: Kernel> KribTask<B> {
     }
 
     /// Marks pending our routes missing from the fib and those that failed,
-    /// so the next write installs them again.
+    /// so the next write installs them again. Also those that cover their
+    /// own next hop, which may resolve differently now.
     fn repair_routes(&mut self) {
+        for prefix in &self.over_next_hop {
+            self.rib.mark_pending(*prefix);
+        }
         for prefix in self.rib.written_prefixes() {
             let lost = match self.rib.fib_state(&prefix) {
                 FibState::Installed(installed) => !self.in_fib(installed),
@@ -257,6 +268,29 @@ impl<B: Kernel> KribTask<B> {
         info!(%prefix, "our route is gone from the kernel, writing it again");
         self.rib.set_fib_state(prefix, FibState::NotInstalled);
         self.rib.mark_pending(*prefix);
+    }
+
+    /// Marks pending the routes that cover their own next hop and overlap
+    /// `changed`, a prefix whose kernel route changed.
+    fn recheck_over_next_hop(&mut self, changed: &IpNetwork) {
+        for prefix in &self.over_next_hop {
+            if overlap(prefix, changed) {
+                self.rib.mark_pending(*prefix);
+            }
+        }
+    }
+
+    /// Whether `next_hop` would resolve through our route for `prefix` once
+    /// that is installed (RFC 4271 Section 9.1.2.1). With no other route to
+    /// the next hop, the kernel decides.
+    fn resolves_itself(&self, prefix: &IpNetwork, next_hop: &KernelNextHop, metric: u32) -> bool {
+        if !covers(prefix, next_hop) {
+            return false;
+        }
+        self.fib.lookup(next_hop.gateway).is_some_and(|other| {
+            let (ours, others) = (prefix.prefix_len(), other.prefix.prefix_len());
+            ours > others || (ours == others && metric < other.metric)
+        })
     }
 
     /// Whether the fib has `route` as we wrote it: our marking and metric,
@@ -285,6 +319,8 @@ impl<B: Kernel> KribTask<B> {
         };
         // Each add, and whether it replaces a route of ours.
         let mut adds = Vec::new();
+        // The same for routes left with no next hop but through themselves.
+        let mut self_resolving = Vec::new();
         let mut deletes = Vec::new();
         for prefix in self.rib.take_pending(WRITE_CHUNK) {
             let fib = self.rib.fib_state(&prefix);
@@ -292,15 +328,41 @@ impl<B: Kernel> KribTask<B> {
                 .rib
                 .selected_route(&prefix)
                 .and_then(|selected| resolve(selected, &self.interfaces));
+            let over_next_hop = resolved.as_ref().is_some_and(|route| {
+                route
+                    .next_hops
+                    .iter()
+                    .any(|next_hop| covers(&prefix, next_hop))
+            });
+            if over_next_hop {
+                self.over_next_hop.insert(prefix);
+            } else {
+                self.over_next_hop.remove(&prefix);
+            }
             match resolved {
-                Some(route) => {
+                Some(mut route) => {
+                    let replaces = matches!(fib, FibState::Installed(_));
+                    let usable: Vec<KernelNextHop> = route
+                        .next_hops
+                        .iter()
+                        .filter(|next_hop| !self.resolves_itself(&prefix, next_hop, metric))
+                        .cloned()
+                        .collect();
+                    if usable.is_empty() {
+                        let failed = FibState::Failed(route.clone(), KernelError::ResolvesItself);
+                        if *fib != failed {
+                            self_resolving.push((route, replaces));
+                        }
+                        continue;
+                    }
+                    route.next_hops = usable;
                     let unchanged = match fib {
                         FibState::Installed(installed) => *installed == route,
+                        FibState::Failed(_, KernelError::ResolvesItself) => false,
                         FibState::Failed(failed, _) => *failed == route,
                         FibState::NotInstalled => false,
                     };
                     if !unchanged {
-                        let replaces = matches!(fib, FibState::Installed(_));
                         adds.push((route, replaces));
                     }
                 }
@@ -314,7 +376,10 @@ impl<B: Kernel> KribTask<B> {
         let routes: Vec<KernelRoute> = adds.iter().map(|(route, _)| route.clone()).collect();
         let results = self.kernel.add_routes(metric, &routes).await;
         let mut failed_installs = FailedInstalls::default();
-        for ((route, replaces), result) in adds.into_iter().zip(results) {
+        let refused = self_resolving
+            .into_iter()
+            .map(|route| (route, Err(KernelError::ResolvesItself)));
+        for ((route, replaces), result) in adds.into_iter().zip(results).chain(refused) {
             let prefix = route.prefix;
             match result {
                 Ok(()) => {
@@ -430,6 +495,39 @@ fn resolve_next_hop(
             })
         }
     }
+}
+
+/// Whether `prefix` covers the gateway of `next_hop`. Never for one on a
+/// named interface, which needs no route to its gateway.
+fn covers(prefix: &IpNetwork, next_hop: &KernelNextHop) -> bool {
+    next_hop.ifindex.is_none()
+        && match (prefix, next_hop.gateway) {
+            (IpNetwork::V4(net), IpAddr::V4(addr)) => {
+                let host = Ipv4Net {
+                    addr,
+                    prefix_length: 32,
+                };
+                net.common_prefix_len(&host) == net.prefix_length
+            }
+            (IpNetwork::V6(net), IpAddr::V6(addr)) => {
+                let host = Ipv6Net {
+                    addr,
+                    prefix_length: 128,
+                };
+                net.common_prefix_len(&host) == net.prefix_length
+            }
+            _ => false,
+        }
+}
+
+/// Whether one of the prefixes covers the other.
+fn overlap(left: &IpNetwork, right: &IpNetwork) -> bool {
+    let common = match (left, right) {
+        (IpNetwork::V4(left), IpNetwork::V4(right)) => left.common_prefix_len(right),
+        (IpNetwork::V6(left), IpNetwork::V6(right)) => left.common_prefix_len(right),
+        _ => return false,
+    };
+    common == left.prefix_len().min(right.prefix_len())
 }
 
 /// Failed installs of one write: per error, how many and the first route.
@@ -555,6 +653,7 @@ mod tests {
             events,
             interfaces: Vec::new(),
             install_failures: BTreeMap::new(),
+            over_next_hop: HashSet::new(),
         }
     }
 
@@ -968,6 +1067,209 @@ mod tests {
             assert_eq!(task.rib.has_pending(), rewritten, "{}", name);
             task.write_pending().await;
         }
+    }
+
+    /// A route that would become the route to its own next hop stays out of
+    /// the kernel (RFC 4271 Section 9.1.2.1).
+    #[tokio::test]
+    async fn test_route_through_itself_not_installed() {
+        let lan = || vec![other("2001:db8:1::/64", 256, "::")];
+        let ipv4_lan = || vec![other("192.0.2.0/24", 0, "0.0.0.0")];
+        // (name, others' routes, prefix, gateways, gateways in the kernel)
+        let cases = [
+            (
+                "own address",
+                lan(),
+                "2001:db8:1::2/128",
+                vec!["2001:db8:1::2"],
+                vec![],
+            ),
+            (
+                "half of the LAN",
+                lan(),
+                "2001:db8:1::/65",
+                vec!["2001:db8:1::2"],
+                vec![],
+            ),
+            (
+                "the LAN, with a better metric",
+                lan(),
+                "2001:db8:1::/64",
+                vec!["2001:db8:1::2"],
+                vec![],
+            ),
+            (
+                "own IPv4 address",
+                ipv4_lan(),
+                "192.0.2.2/32",
+                vec!["192.0.2.2"],
+                vec![],
+            ),
+            (
+                "the IPv4 LAN, with a worse metric",
+                ipv4_lan(),
+                "192.0.2.0/24",
+                vec!["192.0.2.2"],
+                vec!["192.0.2.2"],
+            ),
+            (
+                "another neighbor's address",
+                lan(),
+                "2001:db8:1::3/128",
+                vec!["2001:db8:1::2"],
+                vec!["2001:db8:1::2"],
+            ),
+            (
+                "one of two next hops",
+                lan(),
+                "2001:db8:1::2/128",
+                vec!["2001:db8:1::2", "2001:db8:1::3"],
+                vec!["2001:db8:1::3"],
+            ),
+            (
+                "default route",
+                lan(),
+                "::/0",
+                vec!["2001:db8:1::2"],
+                vec!["2001:db8:1::2"],
+            ),
+            (
+                "IPv4 default route",
+                ipv4_lan(),
+                "0.0.0.0/0",
+                vec!["192.0.2.2"],
+                vec!["192.0.2.2"],
+            ),
+            (
+                "no other route to the next hop: up to the kernel",
+                vec![],
+                "2001:db8:1::2/128",
+                vec!["2001:db8:1::2"],
+                vec!["2001:db8:1::2"],
+            ),
+        ];
+        for (name, others, prefix, gateways, expected) in cases {
+            let kernel = MemoryKernel::new();
+            for route in others {
+                kernel.add_other_route(route, false);
+            }
+            let mut task = new_task(&kernel);
+            task.resync_fib().await;
+            let change = KribChange::Set(ProtocolRoute {
+                next_hops: gateways
+                    .iter()
+                    .map(|gateway| {
+                        WeightedNextHop::new(ProtocolNextHop::Global(gateway.parse().unwrap()))
+                    })
+                    .collect(),
+                ..route(prefix, gateways[0])
+            });
+            task.handle_op(KribOp::BestRouteChange(vec![change])).await;
+            task.write_pending().await;
+            let in_kernel = kernel.routes().remove(&net(prefix));
+            if expected.is_empty() {
+                assert_eq!(in_kernel, None, "{}", name);
+                assert_eq!(
+                    task.rib.fib_state(&net(prefix)),
+                    &FibState::Failed(
+                        installed_ecmp(prefix, &gateways),
+                        KernelError::ResolvesItself
+                    ),
+                    "{}",
+                    name
+                );
+            } else {
+                assert_eq!(
+                    in_kernel,
+                    Some(installed_ecmp(prefix, &expected)),
+                    "{}",
+                    name
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_route_through_itself_follows_changes() {
+        type Step = fn(&MemoryKernel) -> Option<KribChange>;
+        const HOST: &str = "2001:db8:1::2/128";
+        // (name, step, the host route's gateway in the kernel)
+        let steps: [(&str, Step, Option<&str>); 9] = [
+            (
+                "through another neighbor",
+                |_| Some(set(HOST, "2001:db8:1::3")),
+                Some("2001:db8:1::3"),
+            ),
+            (
+                "moves to itself",
+                |_| Some(set(HOST, "2001:db8:1::2")),
+                None,
+            ),
+            (
+                "other route to the next hop added",
+                |kernel| {
+                    kernel.add_other_route(other(HOST, 10, "2001:db8:1::9"), true);
+                    None
+                },
+                Some("2001:db8:1::2"),
+            ),
+            (
+                "and deleted",
+                |kernel| {
+                    kernel.delete_other_route(net(HOST), 10, true);
+                    None
+                },
+                None,
+            ),
+            (
+                "added, event lost",
+                |kernel| {
+                    kernel.add_other_route(other(HOST, 10, "2001:db8:1::9"), false);
+                    kernel.lose_route_events();
+                    None
+                },
+                Some("2001:db8:1::2"),
+            ),
+            (
+                "deleted, event lost",
+                |kernel| {
+                    kernel.delete_other_route(net(HOST), 10, false);
+                    kernel.lose_route_events();
+                    None
+                },
+                None,
+            ),
+            (
+                "back through another neighbor",
+                |_| Some(set(HOST, "2001:db8:1::3")),
+                Some("2001:db8:1::3"),
+            ),
+            (
+                "to itself again",
+                |_| Some(set(HOST, "2001:db8:1::2")),
+                None,
+            ),
+            ("withdrawn", |_| Some(remove(HOST)), None),
+        ];
+        let kernel = MemoryKernel::new();
+        kernel.add_other_route(other("2001:db8:1::/64", 256, "::"), false);
+        let mut task = new_task(&kernel);
+        task.resync_fib().await;
+        for (name, step, expected) in steps {
+            if let Some(change) = step(&kernel) {
+                task.handle_op(KribOp::BestRouteChange(vec![change])).await;
+            }
+            task.handle_queued_kernel_events().await;
+            task.write_pending().await;
+            assert_eq!(
+                kernel.routes().remove(&net(HOST)),
+                expected.map(|gateway| installed(HOST, gateway)),
+                "{}",
+                name
+            );
+        }
+        assert!(task.over_next_hop.is_empty());
+        assert_eq!(task.rib.fib_state(&net(HOST)), &FibState::NotInstalled);
     }
 
     #[tokio::test]
