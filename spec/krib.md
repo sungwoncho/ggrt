@@ -407,7 +407,7 @@ pub struct KribClient { /* mpsc sender */ }
 
 impl KribClient {
     pub async fn interface(&self, name: &str) -> Option<InterfaceInfo>;
-    pub async fn interface_with_addr(&self, addr: IpAddr) -> Option<InterfaceInfo>;
+    pub async fn interface_with_addr(&self, addr: IpAddr, peer: IpAddr) -> Option<InterfaceInfo>;
     pub fn update(&self, changes: Vec<KribChange>);
     pub fn remove_protocol(&self, protocol: RouteProtocol);
     pub async fn fib_lookup(&self, addr: IpAddr) -> Option<FibRoute>;
@@ -519,6 +519,8 @@ pub trait Kernel: Send + 'static {
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError>;
     /// Every interface and its addresses.
     async fn interfaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError>;
+    /// The interface packets from `source` to `dest` leave through.
+    async fn route_interface(&mut self, source: IpAddr, dest: IpAddr) -> Result<u32, KernelError>;
     /// Sends `events` each change to interfaces, and to routes others
     /// make, until krib is gone.
     fn subscribe(&mut self, events_tx: UnboundedSender<KernelEvent>) -> Result<(), KernelError>;
@@ -581,7 +583,10 @@ BGP converts each changed best path before it sends it to krib:
   there is no global.
 - The session's interface: when the session comes up, BGP asks krib for
   the peer's interface (`fe80::2%eth1` -> eth1), else the interface that
-  has our session address, and keeps its name. While the session is
+  has our session address, and keeps its name. When several
+  have it (tunnels that share one router address, or VRFs that use the
+  same addresses), it is the one the kernel's route to the peer goes
+  through in the VRF we run in, else the first. While the session is
   down, the peer's configured interface.
 
 ## Config

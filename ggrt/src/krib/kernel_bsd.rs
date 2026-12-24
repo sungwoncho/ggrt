@@ -73,6 +73,14 @@ impl Kernel for BsdKernel {
         read_interfaces().map_err(io_error)
     }
 
+    async fn route_interface(
+        &mut self,
+        _source: IpAddr,
+        _dest: IpAddr,
+    ) -> Result<u32, KernelError> {
+        Err(KernelError::Unsupported)
+    }
+
     fn subscribe(&mut self, events_tx: UnboundedSender<KernelEvent>) -> Result<(), KernelError> {
         let fd = open_route_socket()?;
         tokio::spawn(watch_interfaces(fd, events_tx));

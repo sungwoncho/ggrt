@@ -15,10 +15,12 @@
 //! In-memory kernel, for tests and dry runs.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::fib::Fib;
 use super::interface::InterfaceInfo;
 use super::kernel::{fib_route, FibRoute, Kernel, KernelError, KernelEvent};
 use super::KernelRoute;
@@ -194,6 +196,15 @@ impl Kernel for MemoryKernel {
 
     async fn interfaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
         Ok(self.lock().interfaces.clone())
+    }
+
+    /// By others' routes only.
+    async fn route_interface(&mut self, _source: IpAddr, dest: IpAddr) -> Result<u32, KernelError> {
+        let mut fib = Fib::default();
+        fib.replace_all(self.lock().others.values().cloned().collect());
+        fib.lookup(dest)
+            .and_then(|route| route.next_hops.first()?.ifindex)
+            .ok_or(KernelError::Unreachable)
     }
 
     fn subscribe(&mut self, events_tx: UnboundedSender<KernelEvent>) -> Result<(), KernelError> {
