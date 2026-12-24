@@ -423,6 +423,9 @@ impl From<PeerError> for Error {
 /// RFC 4271 8.1.1: Maximum IdleHoldTime for DampPeerOscillations backoff.
 const MAX_IDLE_HOLD_TIME: Duration = Duration::from_secs(120);
 
+/// Dropped once the Cease is written, or when there is none to write.
+pub type CeaseGuard = mpsc::Sender<()>;
+
 /// Operations that can be sent to a peer task
 pub enum PeerOp {
     /// An UPDATE built for the given session.
@@ -437,7 +440,7 @@ pub enum PeerOp {
     },
     GetStatistics(oneshot::Sender<PeerStatistics>),
     /// Graceful shutdown - sends CEASE NOTIFICATION with given subcode and closes connection
-    Shutdown(CeaseSubcode),
+    Shutdown(CeaseSubcode, Option<CeaseGuard>),
     /// RFC 4271 Event 8: AutomaticStop - sends CEASE and stays down until a manual start,
     /// keeping the task alive
     AutomaticStop(CeaseSubcode),
@@ -447,7 +450,7 @@ pub enum PeerOp {
     /// RFC 4271 Event 1: ManualStart - admin starts the peer connection
     ManualStart,
     /// RFC 4271 Event 2: ManualStop - admin stops the peer connection
-    ManualStop,
+    ManualStop(CeaseGuard),
     /// RFC 4271 Event 3: AutomaticStart - system automatically starts (non-passive)
     AutomaticStart,
     /// RFC 4271 Event 4: ManualStart_with_PassiveTcpEstablishment
@@ -511,7 +514,7 @@ const NOTIFICATION_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 enum Outgoing {
     Message(Vec<u8>),
     /// Drops the messages still queued and is written last.
-    Notification(Vec<u8>),
+    Notification(Vec<u8>, Option<CeaseGuard>),
 }
 
 /// A TCP connection to the peer. Its own tasks read and write the socket, so
@@ -590,9 +593,9 @@ impl PeerConn {
 
     /// Send a NOTIFICATION. The messages still queued are dropped, and it is
     /// written even after the connection is dropped.
-    fn write_notification(&self, bytes: Vec<u8>) -> Result<(), Error> {
+    fn write_notification(&self, bytes: Vec<u8>, guard: Option<CeaseGuard>) -> Result<(), Error> {
         self.msg_tx
-            .send(Outgoing::Notification(bytes))
+            .send(Outgoing::Notification(bytes, guard))
             .map_err(|_| Error::new(ErrorKind::BrokenPipe, "write task ended"))
     }
 }
@@ -606,7 +609,7 @@ async fn write_messages(mut tx: OwnedWriteHalf, mut outgoing: mpsc::UnboundedRec
             Some(bytes) => bytes,
             None => match outgoing.recv().await {
                 Some(Outgoing::Message(bytes)) => bytes,
-                Some(Outgoing::Notification(bytes)) => {
+                Some(Outgoing::Notification(bytes, _guard)) => {
                     let _ = timeout(NOTIFICATION_WRITE_TIMEOUT, tx.write_all(&bytes)).await;
                     return;
                 }
@@ -627,14 +630,14 @@ async fn write_messages(mut tx: OwnedWriteHalf, mut outgoing: mpsc::UnboundedRec
                 }
                 msg = outgoing.recv() => match msg {
                     Some(Outgoing::Message(bytes)) => queue.push_back(bytes),
-                    Some(Outgoing::Notification(bytes)) => break Some(bytes),
+                    Some(Outgoing::Notification(bytes, guard)) => break Some((bytes, guard)),
                     None => return,
                 },
             }
         };
 
         // Finish this message, then the NOTIFICATION.
-        if let Some(notification) = notification {
+        if let Some((notification, _guard)) = notification {
             let start = Instant::now();
             if let Ok(Ok(())) = timeout(NOTIFICATION_WRITE_TIMEOUT, &mut write).await {
                 let left = NOTIFICATION_WRITE_TIMEOUT.saturating_sub(start.elapsed());
@@ -673,6 +676,8 @@ pub struct Peer {
     capabilities_suppressed: bool,
     /// True if ManualStop was received - disables auto-reconnect until ManualStart
     manually_stopped: bool,
+    /// Held by the next NOTIFICATION until it is written.
+    cease_guard: Option<CeaseGuard>,
     /// Timestamp when Established state was entered (for stability-based damping reset)
     established_at: Option<Instant>,
     /// Number of the current or last Established session, counted from 1.
@@ -743,6 +748,7 @@ impl Peer {
             // Admin-down peers must not auto-start or accept connections
             // until an explicit ManualStart.
             manually_stopped: config.admin_down,
+            cease_guard: None,
             config,
             established_at: None,
             session: 0,
@@ -1303,6 +1309,7 @@ pub mod test_helpers {
             consecutive_down_count: 0,
             capabilities_suppressed: false,
             manually_stopped: false,
+            cease_guard: None,
             established_at: None,
             session: 0,
             mrai_interval: Duration::from_secs(0),
@@ -1325,7 +1332,8 @@ pub mod test_helpers {
 mod tests {
     use super::test_helpers::*;
     use super::*;
-    use tokio::net::TcpListener;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
 
     #[test]
@@ -1406,7 +1414,7 @@ mod tests {
                 drop(peer_tx);
             } else {
                 peer_tx
-                    .send(PeerOp::Shutdown(CeaseSubcode::AdministrativeShutdown))
+                    .send(PeerOp::Shutdown(CeaseSubcode::AdministrativeShutdown, None))
                     .unwrap();
             }
             let task = tokio::spawn(peer.run());
@@ -1414,6 +1422,64 @@ mod tests {
                 timeout(Duration::from_secs(10), task).await.is_ok(),
                 "peer task still running in {state:?} (close={close})"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cease_guard_held_until_cease_written() {
+        let removed = CeaseSubcode::PeerDeconfigured;
+        let stopped = CeaseSubcode::AdministrativeShutdown;
+        for (state, subcode) in [
+            (BgpState::OpenSent, &removed),
+            (BgpState::OpenSent, &stopped),
+            (BgpState::Established, &removed),
+            (BgpState::Established, &stopped),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut remote, _) = listener.accept().await.unwrap();
+            let (tcp_rx, tcp_tx) = client.into_split();
+            let mut peer = create_test_peer_with_state(state).await;
+            peer.statistics.open_sent = 1;
+            let (peer_tx, peer_rx) = mpsc::unbounded_channel();
+            peer.peer_rx = peer_rx;
+
+            // More than the socket buffers hold, so the Cease has to wait
+            // until the remote reads.
+            let conn = PeerConn::new(tcp_tx, tcp_rx);
+            conn.write(vec![0; 16 * 1024 * 1024]).unwrap();
+            remote.readable().await.unwrap();
+            peer.conn = Some(conn);
+
+            let (guard, mut ceases) = mpsc::channel(1);
+            let stop = if *subcode == removed {
+                PeerOp::Shutdown(subcode.clone(), Some(guard))
+            } else {
+                PeerOp::ManualStop(guard)
+            };
+            peer_tx.send(stop).unwrap();
+            tokio::spawn(peer.run());
+            assert!(
+                timeout(Duration::from_millis(300), ceases.recv())
+                    .await
+                    .is_err(),
+                "{state:?} {subcode:?}: guard dropped before the Cease was written"
+            );
+
+            let mut received = Vec::new();
+            timeout(Duration::from_secs(10), remote.read_to_end(&mut received))
+                .await
+                .unwrap()
+                .unwrap();
+            let cease = NotificationMessage::new(BgpError::Cease(subcode.clone()), Vec::new());
+            assert!(
+                received.ends_with(&cease.serialize()),
+                "{state:?} {subcode:?}"
+            );
+            let released = timeout(Duration::from_secs(10), ceases.recv()).await;
+            assert_eq!(released, Ok(None), "{state:?} {subcode:?}");
         }
     }
 

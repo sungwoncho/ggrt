@@ -57,14 +57,14 @@ impl Peer {
                             return false;
                         }
                         Some(PeerOp::SetConfig(config)) => self.config = *config,
-                        Some(PeerOp::ManualStop) => {
+                        Some(PeerOp::ManualStop(_)) => {
                             debug!(peer_ip = %self.addr, "ManualStop received");
                             // Re-enter Idle without the IdleHoldTimer
                             self.set_manually_stopped();
                             self.fsm.reset_connect_retry_counter();
                             return false;
                         }
-                        Some(PeerOp::Shutdown(_)) => return true,
+                        Some(PeerOp::Shutdown(..)) => return true,
                         Some(PeerOp::AutomaticStop(_)) => {
                             // Session already gone: only cancel the automatic restart
                             self.set_manually_stopped();
@@ -118,14 +118,14 @@ impl Peer {
                             return false;
                         }
                         Some(PeerOp::SetConfig(config)) => self.config = *config,
-                        Some(PeerOp::ManualStop) => {
+                        Some(PeerOp::ManualStop(_)) => {
                             debug!(peer_ip = %self.addr, "ManualStop received");
                             // Re-enter Idle without the IdleHoldTimer
                             self.set_manually_stopped();
                             self.fsm.reset_connect_retry_counter();
                             return false;
                         }
-                        Some(PeerOp::Shutdown(_)) => return true,
+                        Some(PeerOp::Shutdown(..)) => return true,
                         Some(PeerOp::AutomaticStop(_)) => {
                             // Session already gone: only cancel the automatic restart
                             self.set_manually_stopped();

@@ -443,7 +443,7 @@ impl Peer {
             warn!(peer_ip = %self.addr, error = ?notif_msg.error(), "skipping NOTIFICATION");
             return Ok(());
         };
-        conn.write_notification(notif_msg.serialize())?;
+        conn.write_notification(notif_msg.serialize(), self.cease_guard.clone())?;
         self.statistics.notification_sent += 1;
         self.metric(
             metrics::NOTIFICATION_SENT_COUNT,

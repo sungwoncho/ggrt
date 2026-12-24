@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::fsm::{BgpState, FsmEvent};
-use super::{Peer, PeerError, PeerOp};
+use super::{CeaseGuard, Peer, PeerError, PeerOp};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
 use crate::bgp::server::ops::ServerOp;
@@ -141,7 +141,7 @@ impl Peer {
                             );
 
                             if let Some(conn) = &mut self.conn {
-                                if let Err(e) = conn.write_notification(notif.serialize()) {
+                                if let Err(e) = conn.write_notification(notif.serialize(), None) {
                                     error!(peer_ip = %peer_ip, error = %e,
                                           "failed to send hard reset notification");
                                 } else {
@@ -155,7 +155,8 @@ impl Peer {
                             // Do NOT return true - keep task alive for reconnection
                             return false;
                         }
-                        PeerOp::Shutdown(subcode) => {
+                        PeerOp::Shutdown(subcode, guard) => {
+                            self.cease_guard = guard;
                             info!(peer_ip = %peer_ip, "shutdown requested");
                             let notif = NotificationMessage::new(BgpError::Cease(subcode), Vec::new());
                             let _ = self.send_notification(notif);
@@ -168,9 +169,9 @@ impl Peer {
                             return false;
                         }
                         PeerOp::SetConfig(config) => self.config = *config,
-                        PeerOp::ManualStop => {
+                        PeerOp::ManualStop(guard) => {
                             info!(peer_ip = %peer_ip, "ManualStop received");
-                            self.try_process_event(&FsmEvent::ManualStop).await;
+                            self.manual_stop(guard).await;
                             return false;
                         }
                         PeerOp::ManualStart
@@ -305,6 +306,14 @@ impl Peer {
         self.fsm.timers.stop_connect_retry();
         self.fsm.increment_connect_retry_counter();
         self.stop_session_timers();
+    }
+
+    /// Stop the session and stay down until a manual start. The Cease, if one
+    /// is sent, holds `guard`.
+    pub(super) async fn manual_stop(&mut self, guard: CeaseGuard) {
+        self.cease_guard = Some(guard);
+        self.try_process_event(&FsmEvent::ManualStop).await;
+        self.cease_guard = None;
     }
 
     /// Handle ManualStop event - sends admin shutdown notification and transitions to Idle
@@ -463,6 +472,7 @@ pub(super) mod tests {
             consecutive_down_count: 0,
             capabilities_suppressed: false,
             manually_stopped: false,
+            cease_guard: None,
             established_at: None,
             session: 0,
             mrai_interval: Duration::from_secs(0),

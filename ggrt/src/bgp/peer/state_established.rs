@@ -291,7 +291,8 @@ impl Peer {
                             // Do NOT return true - keep task alive for reconnection
                             return false;
                         }
-                        PeerOp::Shutdown(subcode) => {
+                        PeerOp::Shutdown(subcode, guard) => {
+                            self.cease_guard = guard;
                             info!(peer_ip = %peer_ip, "shutdown requested");
                             let notif = NotificationMessage::new(BgpError::Cease(subcode), Vec::new());
                             let _ = self.send_notification(notif.clone());
@@ -313,9 +314,9 @@ impl Peer {
                             return false;
                         }
                         PeerOp::SetConfig(config) => self.config = *config,
-                        PeerOp::ManualStop => {
+                        PeerOp::ManualStop(guard) => {
                             info!(peer_ip = %peer_ip, "ManualStop received");
-                            self.try_process_event(&FsmEvent::ManualStop).await;
+                            self.manual_stop(guard).await;
                             return false;
                         }
                         PeerOp::LocalRibSent { session, afi_safi } => {
