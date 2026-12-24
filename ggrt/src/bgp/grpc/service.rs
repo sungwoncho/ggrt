@@ -25,8 +25,8 @@ use crate::bgp::wire::msg_update::{
 };
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
-    AddPathSend, AfiSafiConfig, Hops, LlgrConfig, MaxPrefixAction, MaxPrefixSetting, PeerAddr,
-    PeerConfig, RpkiCacheConfig, TransportType,
+    AddPathSend, AfiSafiConfig, DefinedSetConfig, Hops, LlgrConfig, MaxPrefixAction,
+    MaxPrefixSetting, PeerAddr, PeerConfig, RpkiCacheConfig, TransportType,
 };
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -56,6 +56,7 @@ use super::proto::{
     ApplyConfigResponse,
     BgpState as ProtoBgpState,
     ConfigChunk,
+    DefinedSetInfo,
     DisablePeerRequest,
     DisablePeerResponse,
     EnablePeerRequest,
@@ -113,11 +114,11 @@ use super::proto_community::{
 };
 use super::proto_ls;
 use super::proto_policy::{
-    defined_set_config_to_proto, policy_info_to_proto, proto_to_defined_set_config,
-    proto_to_statement_config,
+    defined_set_chunks, defined_set_config_to_proto, policy_info_to_proto,
+    proto_to_defined_set_config, proto_to_statement_config,
 };
 use super::proto_tunnel::tunnel_to_proto;
-use super::{config_chunks, CONFIG_CHUNK_BYTES};
+use super::{config_chunks, CONFIG_CHUNK_BYTES, DEFINED_SET_CHUNK_ENTRIES};
 use thin_vec::ThinVec;
 
 const LOCAL_ROUTE_SOURCE_STR: &str = "127.0.0.1";
@@ -126,6 +127,8 @@ type PeerStream =
     std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<ProtoPeer, Status>> + Send>>;
 type RouteStream =
     std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<ProtoRoute, Status>> + Send>>;
+type DefinedSetStream =
+    std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<DefinedSetInfo, Status>> + Send>>;
 type ConfigStream =
     std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<ConfigChunk, Status>> + Send>>;
 
@@ -724,12 +727,27 @@ impl BgpGrpcService {
     pub fn new(server: Server) -> Self {
         Self { server }
     }
+
+    #[allow(clippy::result_large_err)]
+    async fn defined_sets(
+        &self,
+        req: ListDefinedSetsRequest,
+    ) -> Result<Vec<DefinedSetConfig>, Status> {
+        let set_type = req
+            .set_type
+            .as_deref()
+            .map(DefinedSetType::parse)
+            .transpose()
+            .map_err(Status::invalid_argument)?;
+        Ok(self.server.defined_sets(set_type, req.name).await?)
+    }
 }
 
 #[tonic::async_trait]
 impl BgpService for BgpGrpcService {
     type ListPeersStreamStream = PeerStream;
     type ListRoutesStreamStream = RouteStream;
+    type ListDefinedSetsStreamStream = DefinedSetStream;
     type GetConfigStream = ConfigStream;
 
     async fn add_peer(
@@ -1263,17 +1281,21 @@ impl BgpService for BgpGrpcService {
         &self,
         request: Request<ListDefinedSetsRequest>,
     ) -> Result<Response<ListDefinedSetsResponse>, Status> {
-        let inner = request.into_inner();
-        let set_type = inner
-            .set_type
-            .as_deref()
-            .map(DefinedSetType::parse)
-            .transpose()
-            .map_err(Status::invalid_argument)?;
-        let sets = self.server.defined_sets(set_type, inner.name).await?;
+        let sets = self.defined_sets(request.into_inner()).await?;
         Ok(Response::new(ListDefinedSetsResponse {
             sets: sets.into_iter().map(defined_set_config_to_proto).collect(),
         }))
+    }
+
+    async fn list_defined_sets_stream(
+        &self,
+        request: Request<ListDefinedSetsRequest>,
+    ) -> Result<Response<Self::ListDefinedSetsStreamStream>, Status> {
+        let sets = self.defined_sets(request.into_inner()).await?;
+        let chunks = sets.into_iter().flat_map(|set| {
+            defined_set_chunks(defined_set_config_to_proto(set), DEFINED_SET_CHUNK_ENTRIES)
+        });
+        Ok(Response::new(Box::pin(tokio_stream::iter(chunks).map(Ok))))
     }
 
     async fn add_policy(

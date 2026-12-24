@@ -330,6 +330,46 @@ async fn test_list_defined_sets() {
     assert_eq!(sets_sorted, expected_sorted);
 }
 
+/// The sets are over gRPC's 4 MiB default message limit in total.
+#[tokio::test]
+async fn test_list_defined_sets_stream_large() {
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+    assert_eq!(server.client.list_defined_sets_stream().await.unwrap(), []);
+
+    let mut expected = vec![expected_neighbor_set_info("neighbors", vec!["10.0.0.1"])];
+    server
+        .client
+        .add_defined_set(neighbor_set_config("neighbors", vec!["10.0.0.1"]), false)
+        .await
+        .unwrap();
+    for block in 1..=3 {
+        let name = format!("prefixes{}", block);
+        let prefixes: Vec<String> = (0..50_000)
+            .map(|i| format!("2001:db8:{:x}:{:x}::/64", block, i + 1))
+            .collect();
+        let prefixes: Vec<(&str, Option<&str>)> = prefixes
+            .iter()
+            .map(|prefix| (prefix.as_str(), Some("64..128")))
+            .collect();
+        server
+            .client
+            .add_defined_set(prefix_set_config(&name, prefixes.clone()), false)
+            .await
+            .unwrap();
+        expected.push(expected_prefix_set_info(&name, prefixes));
+    }
+
+    let mut sets = server.client.list_defined_sets_stream().await.unwrap();
+    sets.sort_by(|a, b| a.name.cmp(&b.name));
+    assert!(sets == expected, "listed sets differ from the added ones");
+}
+
 #[tokio::test]
 async fn test_remove_defined_set() {
     let server = start_test_server(bgp_config(
