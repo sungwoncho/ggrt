@@ -856,10 +856,9 @@ impl BgpServer {
     }
 
     /// Send Cease to every peer and wait for the peer tasks to exit, then
-    /// stop BMP, RTR and Prometheus tasks.
+    /// remove our routes from krib and stop BMP, RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
-        self.krib.remove_protocol(RouteProtocol::Bgp);
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
         for peer_tx in &peer_txs {
             let _ = peer_tx.send(PeerOp::Shutdown(CeaseSubcode::AdministrativeShutdown));
@@ -876,6 +875,8 @@ impl BgpServer {
             warn!("peer tasks did not stop within the shutdown timeout");
         }
 
+        // After the Ceases: a session may run over one of these routes.
+        self.krib.remove_protocol(RouteProtocol::Bgp);
         self.bmp_tasks.clear();
         self.rpki_tx = None;
         if let Some((_, task)) = self.prometheus_listener.take() {
@@ -1523,7 +1524,9 @@ mod tests {
     use crate::bgp::wire::multiprotocol::{Afi, Safi};
     use crate::conf::bgp::PeerAddr;
     use crate::conf::testutil::TempDir;
-    use crate::krib::{InterfaceInfo, MemoryKernel};
+    use crate::krib::{
+        InterfaceInfo, KribChange, MemoryKernel, ProtocolNextHop, ProtocolRoute, WeightedNextHop,
+    };
     use std::fs;
     use std::future::pending;
     use std::net::{Ipv4Addr, SocketAddrV6};
@@ -1637,6 +1640,48 @@ mod tests {
                 peer
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_keeps_kernel_routes_until_peers_stop() {
+        let kernel = MemoryKernel::new();
+        let krib = krib::start(kernel.clone(), RunMode::InstallRoutes { metric: 20 })
+            .await
+            .unwrap();
+        let route = ProtocolRoute {
+            protocol: RouteProtocol::Bgp,
+            prefix: IpNetwork::from_str("10.0.0.0/24").unwrap(),
+            next_hops: vec![WeightedNextHop::new(ProtocolNextHop::Global(
+                "192.0.2.1".parse().unwrap(),
+            ))],
+        };
+        krib.update(vec![KribChange::Set(route)]);
+
+        let (mut server, _dir) = make_server();
+        server.set_krib(krib.clone());
+        let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
+        server
+            .peers
+            .insert("192.0.2.1".parse().unwrap(), PeerInfo::new(false, peer_tx));
+
+        let peer_stops = async {
+            let op = peer_rx.recv().await;
+            assert!(matches!(
+                op,
+                Some(PeerOp::Shutdown(CeaseSubcode::AdministrativeShutdown))
+            ));
+            // krib answers the second call after writing what came before
+            // the first.
+            krib.stats().await;
+            krib.stats().await;
+            assert_eq!(kernel.routes().len(), 1);
+            drop(peer_rx);
+        };
+        tokio::join!(server.shutdown(), peer_stops);
+
+        krib.stats().await;
+        krib.stats().await;
+        assert!(kernel.routes().is_empty());
     }
 
     #[tokio::test]

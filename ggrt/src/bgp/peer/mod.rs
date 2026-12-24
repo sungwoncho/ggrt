@@ -34,6 +34,7 @@ use crate::net::{TTL_MAX, TTL_ONE_HOP};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{Error, ErrorKind};
+use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -529,6 +530,7 @@ struct PeerConn {
     /// OPEN we sent on this connection.
     sent_open: Option<OpenMessage>,
     read_task: JoinHandle<()>,
+    write_task: JoinHandle<()>,
 }
 
 /// The write task ends with the connection, unless it is writing a
@@ -572,7 +574,7 @@ impl PeerConn {
         let local_addr = tx.local_addr().ok();
         let remote_addr = tx.peer_addr().ok();
         let (msg_tx, outgoing) = mpsc::unbounded_channel();
-        tokio::spawn(write_messages(tx, outgoing));
+        let write_task = tokio::spawn(write_messages(tx, outgoing));
 
         PeerConn {
             msg_rx,
@@ -581,7 +583,15 @@ impl PeerConn {
             remote_addr,
             sent_open: None,
             read_task,
+            write_task,
         }
+    }
+
+    /// Close the connection once a NOTIFICATION we sent is written.
+    async fn close(mut self) {
+        let (closed_tx, _) = mpsc::unbounded_channel();
+        drop(mem::replace(&mut self.msg_tx, closed_tx));
+        let _ = (&mut self.write_task).await;
     }
 
     /// Queue a message for the write task.
@@ -795,7 +805,7 @@ impl Peer {
     fn flush_pending_routes(&mut self) {
         let _ = self.server_tx.send(ServerOp::PeerUpdate {
             peer_ip: self.addr,
-            routes: std::mem::take(&mut self.pending_routes),
+            routes: mem::take(&mut self.pending_routes),
             permit: self.route_update_permits.clone().try_acquire_owned().ok(),
         });
     }
@@ -811,34 +821,22 @@ impl Peer {
         let peer_ip = self.addr;
         debug!(peer_ip = %peer_ip, "starting peer task");
 
-        loop {
-            match self.fsm.state() {
-                BgpState::Idle => {
-                    if self.handle_idle_state().await {
-                        return; // Shutdown requested
-                    }
-                }
-                BgpState::Connect => {
-                    if self.handle_connect_state().await {
-                        return; // Shutdown requested
-                    }
-                }
-                BgpState::Active => {
-                    if self.handle_active_state().await {
-                        return; // Shutdown requested
-                    }
-                }
-                BgpState::OpenSent | BgpState::OpenConfirm => {
-                    if self.handle_open_states().await {
-                        return; // Shutdown requested
-                    }
-                }
-                BgpState::Established => {
-                    if self.handle_established().await {
-                        return; // Shutdown requested
-                    }
-                }
-            }
+        while !self.handle_state().await {}
+
+        if let Some(conn) = self.conn.take() {
+            conn.close().await;
+        }
+    }
+
+    /// Handle the current state until it changes. Returns true if shutdown
+    /// requested.
+    async fn handle_state(&mut self) -> bool {
+        match self.fsm.state() {
+            BgpState::Idle => self.handle_idle_state().await,
+            BgpState::Connect => self.handle_connect_state().await,
+            BgpState::Active => self.handle_active_state().await,
+            BgpState::OpenSent | BgpState::OpenConfirm => self.handle_open_states().await,
+            BgpState::Established => self.handle_established().await,
         }
     }
 
@@ -1328,7 +1326,8 @@ pub mod test_helpers {
 mod tests {
     use super::test_helpers::*;
     use super::*;
-    use tokio::net::TcpListener;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
 
     #[test]
@@ -1417,6 +1416,51 @@ mod tests {
                 timeout(Duration::from_secs(10), task).await.is_ok(),
                 "peer task still running in {state:?} (close={close})"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_run_writes_cease_before_it_stops() {
+        for state in [BgpState::OpenSent, BgpState::Established] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut remote, _) = listener.accept().await.unwrap();
+            let (tcp_rx, tcp_tx) = client.into_split();
+            let mut peer = create_test_peer_with_state(state).await;
+            peer.statistics.open_sent = 1;
+            let (peer_tx, peer_rx) = mpsc::unbounded_channel();
+            peer.peer_rx = peer_rx;
+
+            // More than the socket buffers hold, so the Cease has to wait
+            // until the remote reads.
+            let conn = PeerConn::new(tcp_tx, tcp_rx);
+            conn.write(vec![0; 16 * 1024 * 1024]).unwrap();
+            remote.readable().await.unwrap();
+            peer.conn = Some(conn);
+
+            let subcode = CeaseSubcode::AdministrativeShutdown;
+            peer_tx.send(PeerOp::Shutdown(subcode.clone())).unwrap();
+            let mut task = tokio::spawn(peer.run());
+            assert!(
+                timeout(Duration::from_millis(300), &mut task)
+                    .await
+                    .is_err(),
+                "{state:?}: stopped before the Cease was written"
+            );
+
+            let mut received = Vec::new();
+            timeout(Duration::from_secs(10), remote.read_to_end(&mut received))
+                .await
+                .unwrap()
+                .unwrap();
+            let cease = NotificationMessage::new(BgpError::Cease(subcode), Vec::new());
+            assert!(received.ends_with(&cease.serialize()), "{state:?}");
+            timeout(Duration::from_secs(10), task)
+                .await
+                .unwrap()
+                .unwrap();
         }
     }
 
