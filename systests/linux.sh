@@ -642,6 +642,24 @@ CONF
         "ip netns exec $NS2 ip -6 route show proto 210 | grep -q '^2001:db8:99::/48 via fe80::1 dev $renamed '"
     echo "  installed again via the renamed interface"
 
+    # The interface is deleted and created again with the same name, so it
+    # has a new index. The session outlives the gap.
+    ip netns exec "$NS2" ip link del "$renamed"
+    ip link add "$VETH1" type veth peer name "$renamed"
+    ip link set "$VETH1" netns "$NS1"
+    ip link set "$renamed" netns "$NS2"
+    ip netns exec "$NS1" ip link set "$VETH1" addrgenmode none
+    ip netns exec "$NS2" ip link set "$renamed" addrgenmode none
+    ip netns exec "$NS1" ip -6 addr add fe80::1/64 dev "$VETH1" nodad
+    ip netns exec "$NS2" ip -6 addr add fe80::2/64 dev "$renamed" nodad
+    ip netns exec "$NS1" ip link set "$VETH1" up
+    ip netns exec "$NS2" ip link set "$renamed" up
+    poll_until "route not installed via the interface created again" 15 \
+        "ip netns exec $NS2 ip -6 route show proto 210 | grep -q '^2001:db8:99::/48 via fe80::1 dev $renamed '"
+    poll_until "IPv4 route not installed via the interface created again" 15 \
+        "ip netns exec $NS2 ip route show proto 210 | grep -q '^10.99.0.0/24 via inet6 fe80::1 dev $renamed '"
+    echo "  installed again via the interface created again"
+
     cleanup
 }
 

@@ -18,11 +18,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 
 use super::fib::Fib;
-use super::interface::InterfaceInfo;
+use super::interface::{InterfaceInfo, InterfaceName};
 use super::kernel::{fib_route, Kernel, KernelError, KernelEvent};
 use super::rib::{FibState, Rib, RibRoute};
 use super::{
@@ -53,6 +53,7 @@ pub async fn start<B: Kernel>(mut kernel: B, run_mode: RunMode) -> Result<KribCl
         run_mode,
         events,
         interfaces,
+        followed: FollowedInterfaces::default(),
         install_failures: BTreeMap::new(),
     };
     tokio::spawn(task.run(rx));
@@ -68,6 +69,8 @@ struct KribTask<B: Kernel> {
     run_mode: RunMode,
     events: mpsc::UnboundedReceiver<KernelEvent>,
     interfaces: Vec<InterfaceInfo>,
+    /// The interfaces our clients looked up.
+    followed: FollowedInterfaces,
     /// Failed installs since start, per error reason.
     install_failures: BTreeMap<&'static str, u64>,
 }
@@ -112,16 +115,18 @@ impl<B: Kernel> KribTask<B> {
                     .current_interfaces()
                     .await
                     .iter()
-                    .find(|interface| interface.name == name);
-                let _ = reply.send(found.cloned());
+                    .find(|interface| interface.name == name)
+                    .cloned();
+                self.reply_interface(found, reply);
             }
             KribOp::InterfaceWithAddr(addr, reply) => {
                 let found = self
                     .current_interfaces()
                     .await
                     .iter()
-                    .find(|interface| interface.addrs.contains(&addr));
-                let _ = reply.send(found.cloned());
+                    .find(|interface| interface.addrs.contains(&addr))
+                    .cloned();
+                self.reply_interface(found, reply);
             }
             KribOp::FibLookup(addr, reply) => {
                 self.handle_queued_kernel_events().await;
@@ -153,6 +158,18 @@ impl<B: Kernel> KribTask<B> {
             KribOp::RemoveProtocol(protocol) => self.rib.remove_protocol(protocol),
         }
         false
+    }
+
+    /// Answers an interface lookup, and follows the interface from now on.
+    fn reply_interface(
+        &mut self,
+        found: Option<InterfaceInfo>,
+        reply: oneshot::Sender<Option<InterfaceInfo>>,
+    ) {
+        if let Some(interface) = &found {
+            self.followed.add(interface);
+        }
+        let _ = reply.send(found);
     }
 
     async fn handle_kernel_event(&mut self, event: KernelEvent) {
@@ -202,7 +219,8 @@ impl<B: Kernel> KribTask<B> {
         if self.interfaces == interfaces {
             return;
         }
-        let links = changed_links(&self.interfaces, &interfaces);
+        let mut links = changed_links(&self.interfaces, &interfaces);
+        self.followed.update(&interfaces, &mut links);
         self.interfaces = interfaces;
         for prefix in self.rib.prefixes_via_link_local(&links) {
             self.rib.mark_pending(prefix);
@@ -291,7 +309,7 @@ impl<B: Kernel> KribTask<B> {
             let resolved = self
                 .rib
                 .selected_route(&prefix)
-                .and_then(|selected| resolve(selected, &self.interfaces));
+                .and_then(|selected| resolve(selected, &self.interfaces, &self.followed));
             match resolved {
                 Some(route) => {
                     let unchanged = match fib {
@@ -369,6 +387,56 @@ impl<B: Kernel> KribTask<B> {
     }
 }
 
+/// The interfaces our clients looked up, by the index we gave them. An
+/// interface keeps its index across a rename, and its name when it is
+/// deleted and created again.
+#[derive(Debug, Default)]
+struct FollowedInterfaces(HashMap<u32, FollowedInterface>);
+
+/// An interface's last index and name.
+#[derive(Debug)]
+struct FollowedInterface {
+    index: u32,
+    name: InterfaceName,
+}
+
+impl FollowedInterfaces {
+    fn add(&mut self, interface: &InterfaceInfo) {
+        self.0.insert(
+            interface.index,
+            FollowedInterface {
+                index: interface.index,
+                name: interface.name.clone(),
+            },
+        );
+    }
+
+    /// The index now of the interface we gave out as `ifindex`.
+    fn current(&self, ifindex: u32) -> u32 {
+        self.0
+            .get(&ifindex)
+            .map_or(ifindex, |followed| followed.index)
+    }
+
+    /// Finds each interface in the kernel's new list. Adds to `links` the
+    /// given indexes whose interface is now another link or is in `links`.
+    fn update(&mut self, interfaces: &[InterfaceInfo], links: &mut HashSet<u32>) {
+        let mut changed = Vec::new();
+        for (given, followed) in &mut self.0 {
+            let before = followed.index;
+            if let Some(same) = interfaces.iter().find(|new| new.index == before) {
+                followed.name.clone_from(&same.name);
+            } else if let Some(again) = interfaces.iter().find(|new| new.name == followed.name) {
+                followed.index = again.index;
+            }
+            if followed.index != before || links.contains(&before) {
+                changed.push(*given);
+            }
+        }
+        links.extend(changed);
+    }
+}
+
 /// Indexes of the links that came, went, or went up or down.
 fn changed_links(old: &[InterfaceInfo], new: &[InterfaceInfo]) -> HashSet<u32> {
     let up = |interfaces: &[InterfaceInfo]| -> HashMap<u32, bool> {
@@ -387,12 +455,16 @@ fn changed_links(old: &[InterfaceInfo], new: &[InterfaceInfo]) -> HashSet<u32> {
 
 /// What to write to the kernel for `route`: its next hops, without the
 /// link-local ones whose interface is gone or down. None if none is left.
-fn resolve(route: &RibRoute, interfaces: &[InterfaceInfo]) -> Option<KernelRoute> {
+fn resolve(
+    route: &RibRoute,
+    interfaces: &[InterfaceInfo],
+    followed: &FollowedInterfaces,
+) -> Option<KernelRoute> {
     let next_hops: Vec<KernelNextHop> = route
         .next_hop_group
         .next_hops
         .iter()
-        .filter_map(|weighted| resolve_next_hop(weighted, interfaces))
+        .filter_map(|weighted| resolve_next_hop(weighted, interfaces, followed))
         .collect();
     if next_hops.is_empty() {
         return None;
@@ -407,6 +479,7 @@ fn resolve(route: &RibRoute, interfaces: &[InterfaceInfo]) -> Option<KernelRoute
 fn resolve_next_hop(
     weighted: &WeightedNextHop,
     interfaces: &[InterfaceInfo],
+    followed: &FollowedInterfaces,
 ) -> Option<KernelNextHop> {
     let weight = weighted.weight;
     match &weighted.next_hop {
@@ -415,17 +488,18 @@ fn resolve_next_hop(
             ifindex: None,
             weight,
         }),
-        ProtocolNextHop::LinkLocal(addr, ifindex) => {
+        ProtocolNextHop::LinkLocal(addr, given) => {
+            let ifindex = followed.current(*given);
             let up = interfaces
                 .iter()
-                .any(|interface| interface.index == *ifindex && interface.up);
+                .any(|interface| interface.index == ifindex && interface.up);
             if !up {
                 debug!(gateway = %addr, ifindex, "interface of next hop not found or down");
                 return None;
             }
             Some(KernelNextHop {
                 gateway: IpAddr::V6(*addr),
-                ifindex: Some(*ifindex),
+                ifindex: Some(ifindex),
                 weight,
             })
         }
@@ -476,8 +550,6 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::slice;
-
-    use tokio::sync::oneshot;
 
     use crate::krib::{
         FibNextHop, FibRoute, FibRouteKind, KribChange, MemoryKernel, ProtocolRoute, RouteProtocol,
@@ -554,6 +626,7 @@ mod tests {
             run_mode: RunMode::InstallRoutes { metric: 20 },
             events,
             interfaces: Vec::new(),
+            followed: FollowedInterfaces::default(),
             install_failures: BTreeMap::new(),
         }
     }
@@ -830,6 +903,64 @@ mod tests {
             assert_eq!(
                 kernel.routes().remove(&prefix),
                 expected.then_some(installed_route),
+                "{}",
+                name
+            );
+        }
+    }
+
+    /// A route given with the index of an interface we looked up.
+    #[tokio::test]
+    async fn test_link_local_route_follows_looked_up_interface() {
+        let prefix = net("2001:db8:100::/48");
+        let kernel = MemoryKernel::new();
+        kernel.set_interfaces(vec![interface(3, "wg0", &["fe80::1"])]);
+        let mut task = new_task(&kernel);
+        task.read_interfaces().await;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        task.handle_op(KribOp::InterfaceByName("wg0".to_string(), reply_tx))
+            .await;
+        assert_eq!(
+            reply_rx.await.unwrap().map(|interface| interface.index),
+            Some(3)
+        );
+        let change = KribChange::Set(ProtocolRoute {
+            protocol: RouteProtocol::Bgp,
+            prefix,
+            next_hops: vec![link_local(3)],
+        });
+        task.handle_op(KribOp::BestRouteChange(vec![change])).await;
+
+        // (name, links, the route's interface in the kernel)
+        let cases = [
+            ("looked up", vec![(3, "wg0")], Some(3)),
+            ("gone, another appears", vec![(4, "wg1")], None),
+            ("created again", vec![(4, "wg1"), (5, "wg0")], Some(5)),
+            ("replaced in one change", vec![(6, "wg0")], Some(6)),
+            ("renamed", vec![(6, "lnkb")], Some(6)),
+            (
+                "old name taken by another",
+                vec![(6, "lnkb"), (7, "wg0")],
+                Some(6),
+            ),
+            (
+                "created again with its new name",
+                vec![(7, "wg0"), (8, "lnkb")],
+                Some(8),
+            ),
+            ("gone for good", vec![(7, "wg0")], None),
+        ];
+        for (name, links, expected) in cases {
+            let interfaces = links
+                .into_iter()
+                .map(|(index, link)| interface(index, link, &["fe80::1"]))
+                .collect();
+            kernel.set_interfaces(interfaces);
+            task.handle_queued_kernel_events().await;
+            task.write_pending().await;
+            assert_eq!(
+                kernel.routes().remove(&prefix),
+                expected.map(|ifindex| installed_on("2001:db8:100::/48", "fe80::2", ifindex)),
                 "{}",
                 name
             );

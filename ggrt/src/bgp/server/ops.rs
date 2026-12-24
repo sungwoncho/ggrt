@@ -348,6 +348,8 @@ impl BgpServer {
     ) {
         let interface = self.find_session_interface(peer_ip, local_addr).await;
         let next_hops = self.session_next_hops(peer_ip, local_addr, interface.as_ref());
+        let interface_index = interface.map(|interface| interface.index);
+        let mut moved = false;
 
         if let Some(peer) = self.peers.get_mut(&peer_ip) {
             peer.conn.bgp_id = Some(received_open.bgp_identifier);
@@ -360,7 +362,21 @@ impl BgpServer {
                 next_hops,
             });
             peer.conn.capabilities = Some(negotiated_capabilities);
-            peer.conn.interface_index = interface.map(|interface| interface.index);
+            moved = interface_index.is_some() && peer.conn.interface_index != interface_index;
+            peer.conn.interface_index = interface_index;
+        }
+
+        // Routes kept from the last session go through the new interface.
+        // The peer sending them again unchanged doesn't tell krib.
+        if moved {
+            let keys: Vec<RouteKey> = self
+                .rib
+                .adj_in(peer_ip)
+                .get_routes(None)
+                .into_iter()
+                .map(|route| route.key)
+                .collect();
+            self.install_best_routes(&keys);
         }
     }
 

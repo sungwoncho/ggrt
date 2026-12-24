@@ -101,15 +101,19 @@ async fn test_bgp_shutdown_removes_routes() {
     poll_kernel(&kernel, HashMap::new()).await;
 }
 
+fn interface(index: u32, name: &str, addrs: &[&str]) -> InterfaceInfo {
+    InterfaceInfo {
+        index,
+        name: name.to_string(),
+        addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
+        up: true,
+    }
+}
+
 #[tokio::test]
 async fn test_link_local_next_hop_goes_through_session_interface() {
     let kernel = MemoryKernel::new();
-    kernel.set_interfaces(vec![InterfaceInfo {
-        index: 1,
-        name: "lo".to_string(),
-        addrs: vec!["127.0.0.1".parse().unwrap()],
-        up: true,
-    }]);
+    kernel.set_interfaces(vec![interface(1, "lo", &["127.0.0.1"])]);
     let config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
     let server = start_test_server_with_krib(config, kernel.clone()).await;
     server
@@ -162,4 +166,113 @@ async fn test_link_local_next_hop_goes_through_session_interface() {
         }],
     };
     poll_kernel(&kernel, HashMap::from([(prefix, route)])).await;
+}
+
+/// Establishes a session with IPv6 unicast and graceful restart, and
+/// announces 2001:db9::/32 with only a link-local next hop.
+async fn announce_link_local_route(server: &TestServer) -> FakePeer {
+    let mut graceful_restart = build_gr_capability(120, false);
+    graceful_restart[5] = 2; // AFI IPv6
+    let mut peer = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            build_multiprotocol_capability_ipv6_unicast(),
+            build_capability_4byte_asn(65002),
+            graceful_restart,
+        ]),
+    )
+    .await;
+    poll_peer_established(server, "127.0.0.2").await;
+    let mp_reach = attr_mp_reach_ipv6("fe80::2".parse().unwrap(), &[32, 0x20, 0x01, 0x0d, 0xb9]);
+    peer.send_raw(&build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_4byte(vec![65002]),
+            &mp_reach,
+        ],
+        &[],
+        None,
+    ))
+    .await;
+    peer
+}
+
+#[tokio::test]
+async fn test_link_local_route_follows_session_interface() {
+    let kernel = MemoryKernel::new();
+    kernel.set_interfaces(vec![interface(1, "wg0", &["127.0.0.1"])]);
+    let config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    let server = start_test_server_with_krib(config, kernel.clone()).await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                afi_safis: vec![afi_safi_ipv6_unicast()],
+                passive_mode: Some(true),
+                ..session_config_with_gr_timer(120)
+            }),
+        )
+        .await
+        .unwrap();
+    apply_permit_all(&server, "127.0.0.2").await;
+
+    let prefix: IpNetwork = "2001:db9::/32".parse().unwrap();
+    let route_on = |ifindex: u32| {
+        let route = KernelRoute {
+            prefix,
+            next_hops: vec![KernelNextHop {
+                gateway: "fe80::2".parse().unwrap(),
+                ifindex: Some(ifindex),
+                weight: 1,
+            }],
+        };
+        HashMap::from([(prefix, route)])
+    };
+    let mut peer = announce_link_local_route(&server).await;
+    poll_kernel(&kernel, route_on(1)).await;
+
+    // (name, whether the session restarts, interfaces after it, the
+    // route's interface)
+    let cases = [
+        (
+            "created again under the session",
+            false,
+            vec![interface(2, "wg0", &["127.0.0.1"])],
+            2,
+        ),
+        (
+            "created again while the peer restarts",
+            true,
+            vec![interface(3, "wg0", &["127.0.0.1"])],
+            3,
+        ),
+        (
+            "peer returns on another interface",
+            true,
+            vec![
+                interface(3, "wg0", &[]),
+                interface(4, "wg1", &["127.0.0.1"]),
+            ],
+            4,
+        ),
+    ];
+    for (name, restarts, interfaces, ifindex) in cases {
+        println!("{}", name);
+        if restarts {
+            drop(peer);
+            poll_peer_not_established(&server, "127.0.0.2").await;
+            kernel.set_interfaces(interfaces);
+            peer = announce_link_local_route(&server).await;
+        } else {
+            kernel.set_interfaces(vec![]);
+            poll_kernel(&kernel, HashMap::new()).await;
+            kernel.set_interfaces(interfaces);
+        }
+        poll_kernel(&kernel, route_on(ifindex)).await;
+    }
 }

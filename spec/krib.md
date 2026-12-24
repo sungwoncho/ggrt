@@ -283,12 +283,16 @@ pub struct KernelNextHop {
 
 - Three forms: what a protocol gave, what the rib keeps (the same, with
   its next hops in a shared group, see "Next hop groups"), and what it
-  resolves to in the kernel. A protocol gives a link-local next hop's interface by kernel
-  index, which a rename keeps. BGP gives the index of the interface the
+  resolves to in the kernel. A protocol gives a link-local next hop's interface by
+  the kernel index it got from krib. BGP gives the index of the interface the
   source peer's last session ran on, so stale routes keep it after the
-  session goes down. If the interface is created again, its index
-  changes and those routes stay out until a new session. krib turns the
-  selected route into a `KernelRoute` when it writes it. A link-local
+  session goes down. When the peer comes back on an interface with another
+  index, BGP gives krib the peer's best routes again.
+- krib follows each interface it gave a protocol. A rename keeps the
+  index. If the interface is deleted and created again, its index changes,
+  and krib finds it by the name it last had, so its routes come back
+  without a new session.
+- krib turns the selected route into a `KernelRoute` when it writes it. A link-local
   next hop whose interface is gone or down is left out; with none left,
   the route is not installed.
   When a link comes, goes, or goes up or down, routes with a link-local
@@ -613,7 +617,7 @@ BGP converts each changed best path before it sends it to krib:
   kernel state and `FibState` out: add, replace next hop, remove,
   unreachable, exists, a coalesced flap, a link going down and up
   (the lost route comes back), a link-local route whose interface goes
-  down and up, our route deleted or changed by someone else (written
+  down and up or is created again, our route deleted or changed by someone else (written
   again) and the echo of our own write (not), and the fib from
   the startup read, events, lost events and an interface change.
 - `Fib` unit tests: longest match skipping ours, lowest metric,
