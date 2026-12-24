@@ -794,77 +794,78 @@ async fn test_adj_rib_out_no_stale_on_best_change() {
 
 /// On an IPv6 socket, the OS reports the server's address on an IPv4 session as
 /// ::ffff:127.0.0.1. The server must treat it as 127.0.0.1: IPv4 routes get
-/// 127.0.0.1 as next hop, IPv6 routes keep their own next hop.
+/// 127.0.0.1 as next hop, IPv6 routes we originate keep their own next hop.
 #[tokio::test]
 async fn test_ebgp_next_hop_with_v4_mapped_local_addr() {
-    let ipv6_next_hop: Ipv6Addr = "2001:db8::1".parse().unwrap();
-    // (attrs after ORIGIN and AS_PATH, IPv4 NLRI, expected next hop at the other peer)
-    let cases = [
-        (
-            attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
-            vec![24, 10, 0, 0],
-            NextHopAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 1)),
-        ),
-        (
-            attr_mp_reach_ipv6(ipv6_next_hop, &[32, 0x20, 0x01, 0x0d, 0xb8]),
-            vec![],
-            NextHopAddr::Ipv6(ipv6_next_hop),
-        ),
-    ];
+    let mut config = test_config(65001, 1);
+    config.listen_addr = "[::ffff:127.0.0.1]:0".to_string();
+    let server = start_test_server(config).await;
 
-    for (next_hop_attr, nlri, expected) in cases {
-        let mut config = test_config(65001, 1);
-        config.listen_addr = "[::ffff:127.0.0.1]:0".to_string();
-        let server = start_test_server(config).await;
-
-        for addr in ["::ffff:127.0.0.2", "::ffff:127.0.0.3"] {
-            server
-                .client
-                .add_peer(
-                    addr.to_string(),
-                    Some(SessionConfig {
-                        afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
-                        ..Default::default()
-                    }),
-                )
-                .await
-                .unwrap();
-            apply_permit_all(&server, addr).await;
-        }
-
-        let mut fakes = Vec::new();
-        for (local_ip, asn, router_id) in [("127.0.0.2", 65002, 2), ("127.0.0.3", 65003, 3)] {
-            fakes.push(
-                FakePeer::connect_and_handshake(
-                    Some(local_ip),
-                    &server,
-                    asn,
-                    Ipv4Addr::new(router_id, router_id, router_id, router_id),
-                    Some(vec![
-                        build_multiprotocol_capability_ipv4_unicast(),
-                        build_multiprotocol_capability_ipv6_unicast(),
-                        build_capability_4byte_asn(asn),
-                    ]),
-                )
-                .await,
-            );
-        }
-
-        let update = build_raw_update(
-            &[],
-            &[
-                &attr_origin_igp(),
-                &attr_as_path_4byte(vec![65002]),
-                &next_hop_attr,
-            ],
-            &nlri,
-            None,
-        );
-        fakes[0].send_raw(&update).await;
-
-        let received = fakes[1].read_update().await;
-        assert_eq!(received.next_hop(), Some(expected));
+    for addr in ["::ffff:127.0.0.2", "::ffff:127.0.0.3"] {
+        server
+            .client
+            .add_peer(
+                addr.to_string(),
+                Some(SessionConfig {
+                    afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        apply_permit_all(&server, addr).await;
     }
+
+    let mut fakes = Vec::new();
+    for (local_ip, asn, router_id) in [("127.0.0.2", 65002, 2), ("127.0.0.3", 65003, 3)] {
+        fakes.push(
+            FakePeer::connect_and_handshake(
+                Some(local_ip),
+                &server,
+                asn,
+                Ipv4Addr::new(router_id, router_id, router_id, router_id),
+                Some(vec![
+                    build_multiprotocol_capability_ipv4_unicast(),
+                    build_multiprotocol_capability_ipv6_unicast(),
+                    build_capability_4byte_asn(asn),
+                ]),
+            )
+            .await,
+        );
+    }
+
+    let update = build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_4byte(vec![65002]),
+            &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+        ],
+        &[24, 10, 0, 0],
+        None,
+    );
+    fakes[0].send_raw(&update).await;
+
+    let received = fakes[1].read_update().await;
+    assert_eq!(
+        received.next_hop(),
+        Some(NextHopAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 1)))
+    );
+
+    announce_route(
+        &server,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "2001:db8::/32".to_string(),
+            next_hop: "2001:db8::1".to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+    let received = fakes[1].read_update().await;
+    assert_eq!(
+        received.next_hop(),
+        Some(NextHopAddr::Ipv6("2001:db8::1".parse().unwrap()))
+    );
 }
 
 /// Test next-hop-self: B rewrites NEXT_HOP to its own address before advertising
@@ -1623,8 +1624,9 @@ async fn test_large_update_is_split() {
     )
     .await;
 
-    // FakePeer reads reject messages over 4096 octets
-    let mut fake = connect_fake_peer(&hub, "127.0.0.3", 65003).await;
+    // FakePeer reads reject messages over 4096 octets. It is an iBGP peer, so
+    // the IPv6 routes keep their next hop.
+    let mut fake = connect_fake_peer(&hub, "127.0.0.3", 65002).await;
 
     // More of each family than fits in one 4096-octet UPDATE
     let ipv4 = (0..1100).map(|i| (format!("10.{}.{}.0/24", i / 256, i % 256), "192.168.1.1"));
@@ -1634,7 +1636,7 @@ async fn test_large_update_is_split() {
         use_4byte_asn: true,
         add_path: AfiSafiMask::NONE,
         afi_safis: AfiSafiMask::ALL,
-        is_ebgp: true,
+        is_ebgp: false,
         enhanced_rr: false,
         extended_next_hop: AfiSafiMask::NONE,
     };
@@ -1668,7 +1670,7 @@ async fn test_large_update_is_split() {
     }
 
     // A new peer gets the table dump: one batch per family, split to fit
-    let mut late = connect_fake_peer(&hub, "127.0.0.4", 65004).await;
+    let mut late = connect_fake_peer(&hub, "127.0.0.4", 65002).await;
     let mut dumped = HashSet::new();
     let mut updates = 0;
     while dumped.len() < prefixes.len() {
