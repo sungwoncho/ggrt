@@ -24,7 +24,7 @@ use libc::{
     RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE,
     RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_GETROUTE, RTM_NEWADDR,
     RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE,
-    RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
+    RTPROT_UNSPEC, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::sleep;
@@ -54,6 +54,10 @@ const RTA_VIA: u16 = 18;
 
 const RECV_BUF_LEN: usize = 64 * 1024;
 
+/// Most dumps in `delete_all_routes`, in case another process keeps adding
+/// routes with our protocol ID.
+const MAX_DELETE_DUMPS: usize = 10;
+
 /// Kernel receive buffer of the event socket, so a burst of others' route
 /// changes fits.
 const EVENT_SOCKET_BUF_LEN: usize = 32 * 1024 * 1024;
@@ -75,8 +79,8 @@ pub struct LinuxKernel {
 
 impl LinuxKernel {
     pub fn new() -> Result<Self, KernelError> {
-        let socket = NetlinkSocket::open(0)?;
-        let port_id = Arc::new(AtomicU32::new(socket.port_id()?));
+        let (socket, port_id) = open_request_socket()?;
+        let port_id = Arc::new(AtomicU32::new(port_id));
         Ok(LinuxKernel {
             socket,
             port_id,
@@ -118,9 +122,7 @@ impl LinuxKernel {
     }
 
     fn reopen(&mut self) {
-        let opened = NetlinkSocket::open(0)
-            .and_then(|socket| socket.port_id().map(|port_id| (socket, port_id)));
-        match opened {
+        match open_request_socket() {
             Ok((socket, port_id)) => {
                 self.socket = socket;
                 self.port_id.store(port_id, Ordering::Relaxed);
@@ -129,17 +131,14 @@ impl LinuxKernel {
         }
     }
 
-    /// Every route in the main table, IPv4 and IPv6.
-    async fn dump_routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
-        let mut message = vec![0u8; NLMSG_HDRLEN + RTMSG_LEN];
-        // Family: AF_UNSPEC dumps every family.
-        message[NLMSG_HDRLEN] = AF_UNSPEC as u8;
-        write_header(
-            &mut message,
-            RTM_GETROUTE,
-            (NLM_F_REQUEST | NLM_F_DUMP) as u16,
-        );
-        self.send(&message).await?;
+    /// The routes in the main table, IPv4 and IPv6, with protocol ID
+    /// `protocol`. `RTPROT_UNSPEC` is every route, and older kernels always
+    /// return every route.
+    ///
+    /// A dump that takes several reads can miss IPv6 routes while others
+    /// change theirs. One that fits in a single read can't.
+    async fn dump_routes(&mut self, protocol: u8) -> Result<Vec<FibRoute>, KernelError> {
+        self.send(&encode_dump(protocol)).await?;
 
         let mut routes = Vec::new();
         loop {
@@ -182,23 +181,28 @@ impl Kernel for LinuxKernel {
     }
 
     async fn delete_all_routes(&mut self) -> Result<(), KernelError> {
-        let ours = self
-            .dump_routes()
-            .await?
-            .into_iter()
-            .filter(|route| route.ours);
-        for FibRoute { prefix, metric, .. } in ours {
-            match self.request(&encode_delete(metric, &prefix)).await {
-                Ok(()) | Err(KernelError::NotFound) => {}
-                Err(KernelError::Permission) => return Err(KernelError::Permission),
-                Err(err) => warn!(%prefix, %err, "failed to delete leftover route"),
+        // A dump can miss routes, so dump until none are left.
+        for _ in 0..MAX_DELETE_DUMPS {
+            let mut deleted = false;
+            let routes = self.dump_routes(RTPROT_GGRT).await?;
+            for route in routes.into_iter().filter(|route| route.ours) {
+                let prefix = route.prefix;
+                match self.request(&encode_delete(route.metric, &prefix)).await {
+                    Ok(()) | Err(KernelError::NotFound) => deleted = true,
+                    Err(KernelError::Permission) => return Err(KernelError::Permission),
+                    Err(err) => warn!(%prefix, %err, "failed to delete leftover route"),
+                }
+            }
+            if !deleted {
+                return Ok(());
             }
         }
+        warn!("leftover routes keep coming back, is another process adding them?");
         Ok(())
     }
 
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
-        self.dump_routes().await
+        self.dump_routes(RTPROT_UNSPEC).await
     }
 
     async fn interfaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
@@ -210,6 +214,14 @@ impl Kernel for LinuxKernel {
         tokio::spawn(watch(socket, self.port_id.clone(), events_tx));
         Ok(())
     }
+}
+
+/// A socket for requests, and its port ID.
+fn open_request_socket() -> Result<(NetlinkSocket, u32), KernelError> {
+    let socket = NetlinkSocket::open(0)?;
+    socket.enable_dump_filters();
+    let port_id = socket.port_id()?;
+    Ok((socket, port_id))
 }
 
 /// A socket for link, address and route events, without those of writes on
@@ -290,6 +302,17 @@ fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
         events.insert(0, KernelEvent::InterfacesChanged);
     }
     events
+}
+
+/// A dump of the main table's routes with protocol ID `protocol`, or of
+/// every route in it with `RTPROT_UNSPEC`.
+fn encode_dump(protocol: u8) -> Vec<u8> {
+    let mut buf = vec![0u8; NLMSG_HDRLEN];
+    // AF_UNSPEC dumps every family.
+    buf.extend_from_slice(&[AF_UNSPEC as u8, 0, 0, 0, RT_TABLE_MAIN, protocol, 0, 0]);
+    buf.extend_from_slice(&0u32.to_ne_bytes());
+    write_header(&mut buf, RTM_GETROUTE, (NLM_F_REQUEST | NLM_F_DUMP) as u16);
+    buf
 }
 
 /// An add or replace of our route with kernel metric `metric`. Its next
@@ -592,6 +615,15 @@ mod tests {
         assert!(!attrs
             .iter()
             .any(|(attr_type, _)| *attr_type == RTA_GATEWAY || *attr_type == RTA_OIF));
+    }
+
+    /// The kernel returns only our routes, so not the ones for the host's own
+    /// addresses.
+    #[tokio::test]
+    async fn test_dump_filters_by_protocol() {
+        let mut kernel = LinuxKernel::new().unwrap();
+        let routes = kernel.dump_routes(RTPROT_GGRT).await.unwrap();
+        assert!(routes.iter().all(|route| route.ours), "{:?}", routes);
     }
 
     #[test]
