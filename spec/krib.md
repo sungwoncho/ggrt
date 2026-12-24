@@ -584,9 +584,10 @@ BGP converts each changed best path before it sends it to krib:
 - The session's interface: when the session comes up, BGP asks krib for
   the peer's interface (`fe80::2%eth1` -> eth1), else the interface that
   has our session address, and keeps its name. When several
-  have it (tunnels that share one router address), it is the one the
-  kernel's route to the peer goes through, else the first. While the
-  session is down, the peer's configured interface.
+  have it (tunnels that share one router address, or VRFs that use the
+  same addresses), it is the one the kernel's route to the peer goes
+  through in the VRF we run in, else the first. While the session is
+  down, the peer's configured interface.
 
 ## Config
 

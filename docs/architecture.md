@@ -295,8 +295,9 @@ link-local and multicast addresses:
 - On an IPv6 session with extended next hop (RFC 8950), IPv4 routes get
   the IPv6 address.
 - If several interfaces have the session's address, e.g. tunnels that share
-  one, we use the one the kernel's route to the peer goes through. On
-  FreeBSD, where we don't look up routes, it is the first one.
+  one, we use the one the kernel's route to the peer goes through, in the VRF
+  we run in (`ip vrf exec`). On FreeBSD, where we don't look up routes, it is
+  the first one.
 - If we have no address in a route's family, eBGP keeps the route's next
   hop, and a `next-hop-self` peer isn't sent the route.
 - A dual-stack listener reports IPv4 sessions as `::ffff:a.b.c.d`. We store

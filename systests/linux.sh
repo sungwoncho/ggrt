@@ -275,9 +275,10 @@ CONF
 
 # Two daemons over a veth link with IPv4 and IPv6 addresses. Peer1 originates
 # PREFIX and advertises it with next-hop-self; peer2 must see it via NEXT_HOP.
-# A1/A2 are the peer addresses as configured.
+# A1/A2 are the peer addresses as configured. With VRF, peer1 and its link are
+# in that VRF, and the default VRF has another link with the same subnet.
 test_local_next_hop() {
-    local desc=$1 listen=$2 a1=$3 a2=$4 family=$5 prefix=$6 originate_nh=$7 next_hop=$8
+    local desc=$1 listen=$2 a1=$3 a2=$4 family=$5 prefix=$6 originate_nh=$7 next_hop=$8 vrf=${9:-}
     echo "=== Local next hop: $desc ==="
     local p1_grpc=unix:$TMPDIR/peer1.sock
     local p2_grpc=unix:$TMPDIR/peer2.sock
@@ -293,6 +294,18 @@ test_local_next_hop() {
     ip link add "$VETH1" type veth peer name "$VETH2"
     ip link set "$VETH1" netns "$NS1"
     ip link set "$VETH2" netns "$NS2"
+    local in_vrf=()
+    if [ -n "$vrf" ]; then
+        if ! ip netns exec "$NS1" ip link add "$vrf" type vrf table 200; then
+            echo "  skipped: the kernel has no VRFs"
+            cleanup
+            return
+        fi
+        ip netns exec "$NS1" ip link set "$vrf" up
+        ip netns exec "$NS1" ip link set "$VETH1" master "$vrf"
+        ip netns exec "$NS1" ip route add 10.200.0.0/24 dev "$VETH3"
+        in_vrf=(ip vrf exec "$vrf")
+    fi
     ip netns exec "$NS1" ip addr add 10.200.0.1/24 dev "$VETH1"
     ip netns exec "$NS2" ip addr add 10.200.0.2/24 dev "$VETH2"
     ip netns exec "$NS1" ip -6 addr add 2001:db8:200::1/64 dev "$VETH1" nodad
@@ -335,7 +348,8 @@ service bgp {
 }
 CONF
 
-    ip netns exec "$NS1" "$BGPD" --config "$TMPDIR/peer1.conf" --grpc-socket "$TMPDIR/peer1.sock" &
+    ip netns exec "$NS1" "${in_vrf[@]}" "$BGPD" \
+        --config "$TMPDIR/peer1.conf" --grpc-socket "$TMPDIR/peer1.sock" &
     PEER1_PID=$!
     ip netns exec "$NS2" "$BGPD" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
     PEER2_PID=$!
@@ -658,6 +672,8 @@ test_local_next_hop "IPv4 route over IPv6 session" "[::]:13179" \
     2001:db8:200::1 2001:db8:200::2 ipv4 10.99.0.0/24 192.168.1.1 10.200.0.1
 test_local_next_hop "IPv4 peers on a dual-stack listener" "[::]:13179" \
     ::ffff:10.200.0.1 ::ffff:10.200.0.2 ipv4 10.99.0.0/24 192.168.1.1 10.200.0.1
+test_local_next_hop "IPv6 route over IPv4 session in a VRF" 0.0.0.0:13179 \
+    10.200.0.1 10.200.0.2 ipv6 2001:db8:99::/48 2001:db8:ffff::1 2001:db8:200::1 bgpgg-vrf
 test_hops "" no
 test_hops multiple yes
 test_krib_install "$RTD" 20 ""

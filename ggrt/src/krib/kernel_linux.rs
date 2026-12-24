@@ -14,17 +14,21 @@
 
 //! Linux kernel: routes and interface events over rtnetlink.
 
+use std::io;
+use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use libc::{
-    AF_INET, AF_INET6, AF_UNSPEC, NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
-    NLM_F_REPLACE, NLM_F_REQUEST, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY,
-    RTA_SRC, RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR,
-    RTMGRP_IPV6_ROUTE, RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED,
-    RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST,
-    RTN_UNREACHABLE, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
+    c_int, socklen_t, AF_INET, AF_INET6, AF_UNSPEC, ENOPROTOOPT, NLMSG_DONE, NLMSG_ERROR,
+    NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_REPLACE, NLM_F_REQUEST, RTA_DST, RTA_GATEWAY,
+    RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY, RTA_SRC, RTA_TABLE, RTMGRP_IPV4_IFADDR,
+    RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE, RTMGRP_LINK, RTM_DELADDR,
+    RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE,
+    RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE,
+    RT_TABLE_MAIN, SOCK_CLOEXEC, SOCK_DGRAM, SOL_SOCKET, SO_BINDTOIFINDEX,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::sleep;
@@ -206,7 +210,9 @@ impl Kernel for LinuxKernel {
     }
 
     async fn route_interface(&mut self, source: IpAddr, dest: IpAddr) -> Result<u32, KernelError> {
-        self.send(&encode_get(source, dest)).await?;
+        // Netlink doesn't follow our VRF, so we name it.
+        let vrf = default_device().map_err(io_error)?;
+        self.send(&encode_get(source, dest, vrf)).await?;
         loop {
             let len = self.recv().await?;
             for reply in parse_nlmsgs(&self.recv_buf[..len]) {
@@ -358,8 +364,42 @@ fn encode_delete(metric: u32, prefix: &IpNetwork) -> Vec<u8> {
     buf
 }
 
-/// A lookup of the route from `source` to `dest`, by the kernel's own rules.
-fn encode_get(source: IpAddr, dest: IpAddr) -> Vec<u8> {
+/// The index of the device our new sockets are bound to: the VRF we were
+/// started in with `ip vrf exec`. None outside a VRF.
+fn default_device() -> io::Result<Option<u32>> {
+    // SAFETY: plain socket(2) call; the fd is owned below.
+    let raw = unsafe { libc::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a fresh fd that nothing else owns.
+    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut index: c_int = 0;
+    let mut len = size_of::<c_int>() as socklen_t;
+    // SAFETY: `index` is a c_int of `len` bytes.
+    let result = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            SOL_SOCKET,
+            SO_BINDTOIFINDEX,
+            (&mut index as *mut c_int).cast(),
+            &mut len,
+        )
+    };
+    if result < 0 {
+        let err = io::Error::last_os_error();
+        // Kernels before 5.1 can't tell.
+        return match err.raw_os_error() {
+            Some(ENOPROTOOPT) => Ok(None),
+            _ => Err(err),
+        };
+    }
+    Ok(u32::try_from(index).ok().filter(|index| *index != 0))
+}
+
+/// A lookup of the route from `source` to `dest`, by the kernel's own rules,
+/// in the VRF with index `vrf` if any.
+fn encode_get(source: IpAddr, dest: IpAddr, vrf: Option<u32>) -> Vec<u8> {
     let octets = |ip: IpAddr| match ip {
         IpAddr::V4(addr) => addr.octets().to_vec(),
         IpAddr::V6(addr) => addr.octets().to_vec(),
@@ -372,6 +412,9 @@ fn encode_get(source: IpAddr, dest: IpAddr) -> Vec<u8> {
     buf[NLMSG_HDRLEN..NLMSG_HDRLEN + 3].copy_from_slice(&[family as u8, host_len, host_len]);
     push_attr(&mut buf, RTA_DST, &octets(dest));
     push_attr(&mut buf, RTA_SRC, &octets(source));
+    if let Some(index) = vrf {
+        push_attr(&mut buf, RTA_OIF, &index.to_ne_bytes());
+    }
     write_header(&mut buf, RTM_GETROUTE, NLM_F_REQUEST as u16);
     buf
 }
