@@ -17,6 +17,7 @@ mod common;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use common::{poll_until_ok, Ggrt};
@@ -288,6 +289,80 @@ async fn test_interactive_exit() {
     drop(pty);
     let _ = drain.join();
     assert!(status.success(), "ggsh exit -> non-zero status: {}", status);
+}
+
+/// Ctrl-D goes up one level and keeps the candidate, Ctrl-C drops the typed
+/// line, a second Tab lists the matches with help text.
+#[tokio::test]
+async fn test_interactive_keys() {
+    // Written when the editor starts reading a line. Keys sent earlier are
+    // handled by the terminal, not by ggsh.
+    const READING: &str = "\x1b[?2004h";
+
+    let ggrt = Ggrt::new(SEED_EMPTY).await;
+    let (mut pty, mut child) = ggrt.ggsh_pty();
+
+    let mut reader = pty.try_clone().expect("dup pty");
+    let (sender, receiver) = mpsc::channel();
+    let drain = std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        while let Ok(len @ 1..) = reader.read(&mut chunk) {
+            if sender.send(chunk[..len].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    // (keys, what ggsh then prints, in order)
+    let steps: [(&str, &[&str]); 11] = [
+        ("", &[READING, "ggsh> "]),
+        ("configure\n", &[READING, "ggsh(config)> "]),
+        ("service bgp\n", &[READING, "ggsh(config-bgp)> "]),
+        ("sys-name kept\n", &[READING, "ggsh(config-bgp)> "]),
+        ("sys-name dropped\x03", &[READING, "ggsh(config-bgp)> "]),
+        ("\x04", &[READING, "ggsh(config)> "]),
+        ("show diff\n", &["sys-name kept", READING, "ggsh(config)> "]),
+        ("\x03", &[READING, "ggsh(config)> "]),
+        ("\x04", &[READING, "ggsh> "]),
+        (
+            "show bgp \t\t",
+            &[
+                "summary              Peer table overview",
+                "routes               Routing table",
+                "ggsh> ",
+            ],
+        ),
+        ("\x03", &[READING, "ggsh> "]),
+    ];
+    for (keys, expected) in steps {
+        pty.write_all(keys.as_bytes()).unwrap();
+        let mut output = Vec::new();
+        loop {
+            let text = String::from_utf8_lossy(&output);
+            let found = expected.iter().try_fold(&text[..], |rest, part| {
+                rest.split_once(part).map(|(_, after)| after)
+            });
+            if found.is_some() {
+                break;
+            }
+            match receiver.recv_timeout(Duration::from_secs(5)) {
+                Ok(chunk) => output.extend(chunk),
+                Err(err) => panic!("{:?}: {}, expected {:?}: {:?}", keys, err, expected, text),
+            }
+        }
+    }
+
+    pty.write_all(b"\x04").unwrap();
+    let status = poll_until_ok::<_, _, _, ()>(Duration::from_secs(5), || {
+        let polled = child.try_wait().ok().flatten().ok_or(());
+        async move { polled }
+    })
+    .await
+    .expect("ggsh did not exit after Ctrl-D");
+
+    drop(pty);
+    let _ = drain.join();
+    assert!(status.success(), "ggsh Ctrl-D -> {}", status);
 }
 
 #[tokio::test]
