@@ -645,6 +645,69 @@ CONF
     cleanup
 }
 
+# Another process adds and deletes IPv6 routes of its own while the daemon
+# starts: our routes left from a crash are still all deleted.
+test_krib_leftovers_while_routes_change() {
+    echo "=== krib deletes all leftover routes while others change theirs ==="
+    mkdir -p "$TMPDIR"
+    ip netns add "$NS2"
+    ip netns exec "$NS2" ip link set lo up
+    ip netns exec "$NS2" ip link add "$VETH2" type dummy
+    ip netns exec "$NS2" ip link set "$VETH2" up
+    ip netns exec "$NS2" ip addr add 2001:db8:200::2/64 dev "$VETH2" nodad
+
+    cat > "$TMPDIR/peer2.conf" <<CONF
+service krib {}
+
+service bgp {
+  asn 65001
+  router-id 2.2.2.2
+  listen-addr [::]:13179
+}
+CONF
+
+    local count=20000 route net attrs i
+    # One batch per protocol: ip mixes them up within a batch.
+    for route in "ffff proto 210 metric 20" "1 proto static"; do
+        read -r net attrs <<<"$route"
+        for i in $(seq 1 $count); do
+            printf "route add 2001:db8:$net:%x::/64 via 2001:db8:200::1 $attrs\n" "$i"
+        done | ip netns exec "$NS2" ip -6 -batch -
+    done
+
+    # Deletes the oldest static route and adds a new one, until killed. They
+    # sort before ours: only such changes make a kernel dump skip ours.
+    ip netns exec "$NS2" ip -6 -batch <(awk -v count="$count" 'BEGIN {
+        for (i = 1; ; i++) {
+            printf "route del 2001:db8:%x:%x::/64 proto static\n", 1 + int(i / 65536), i % 65536
+            j = i + count
+            printf "route add 2001:db8:%x:%x::/64 via 2001:db8:200::1 proto static\n", 1 + int(j / 65536), j % 65536
+        }
+    }' 2>/dev/null) &
+    PEER1_PID=$!
+
+    ip netns exec "$NS2" "$BGPD" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
+    PEER2_PID=$!
+    poll_until "daemon not up" 60 \
+        "ip netns exec $NS2 $GGSH --bgp-addr unix:$TMPDIR/peer2.sock show bgp summary >/dev/null"
+    if ! kill "$PEER1_PID"; then
+        echo "Failed: the other process stopped before the daemon was up"
+        exit 1
+    fi
+    wait "$PEER1_PID" 2>/dev/null || true
+    PEER1_PID=
+
+    local left
+    left=$(ip netns exec "$NS2" ip -6 route show proto 210 | wc -l)
+    if [ "$left" -ne 0 ]; then
+        echo "Failed: $left leftover routes not deleted at startup"
+        exit 1
+    fi
+    echo "  all deleted"
+
+    cleanup
+}
+
 test_link_local_peering
 test_link_local_other_link
 test_local_next_hop "IPv6 route over IPv4 session" 0.0.0.0:13179 \
@@ -660,5 +723,6 @@ test_krib_install "$BGPD" 30 "
   metric 30
 "
 test_krib_link_local_next_hop
+test_krib_leftovers_while_routes_change
 
 echo "All Linux system tests passed"

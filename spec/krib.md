@@ -596,7 +596,10 @@ BGP converts each changed best path before it sends it to krib:
 
 - Startup, before the first install: `delete_all_routes()`, each route
   with the metric it has (it may differ from the configured one).
-  These are leftovers from a crash. Two `ggbgpd` with krib on one host
+  These are leftovers from a crash. A kernel dump that takes several reads
+  can miss IPv6 routes while another process changes its own, so we dump
+  only routes with our protocol, and again until none are left (at most 10
+  times). Two `ggbgpd` with krib on one host
   would delete each other's routes. That is not supported.
 - Clean shutdown: `bgp.shutdown()`, then `KribClient::shutdown()`, which
   deletes every installed route.

@@ -20,11 +20,11 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use libc::{
     c_int, c_void, nlmsghdr, rtattr, sock_filter, sock_fprog, sockaddr_nl, socklen_t, AF_NETLINK,
-    BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, NETLINK_ROUTE, SOCK_CLOEXEC,
-    SOCK_NONBLOCK, SOCK_RAW, SOL_SOCKET, SO_RCVBUF,
+    BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, NETLINK_GET_STRICT_CHK,
+    NETLINK_ROUTE, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_RAW, SOL_NETLINK, SOL_SOCKET, SO_RCVBUF,
 };
 use tokio::io::unix::AsyncFd;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::kernel::KernelError;
 
@@ -101,10 +101,19 @@ impl NetlinkSocket {
     /// CAP_NET_ADMIN; without it we get what the limit allows.
     pub(super) fn set_receive_buffer(&self, len: usize) {
         let len = len as c_int;
-        if self.set_option(SO_RCVBUFFORCE, &len).is_err() {
-            if let Err(err) = self.set_option(SO_RCVBUF, &len) {
+        if self.set_option(SOL_SOCKET, SO_RCVBUFFORCE, &len).is_err() {
+            if let Err(err) = self.set_option(SOL_SOCKET, SO_RCVBUF, &len) {
                 warn!(%err, "failed to set netlink receive buffer");
             }
+        }
+    }
+
+    /// Makes the kernel apply the filters in a dump request's header. Needs
+    /// Linux 4.20; older kernels dump everything.
+    pub(super) fn enable_dump_filters(&self) {
+        let enabled: c_int = 1;
+        if let Err(err) = self.set_option(SOL_NETLINK, NETLINK_GET_STRICT_CHK, &enabled) {
+            debug!(%err, "kernel can't filter dumps");
         }
     }
 
@@ -116,16 +125,16 @@ impl NetlinkSocket {
             len: program.len() as u16,
             filter: program.as_mut_ptr(),
         };
-        self.set_option(SO_ATTACH_FILTER, &filter)
+        self.set_option(SOL_SOCKET, SO_ATTACH_FILTER, &filter)
     }
 
-    fn set_option<T>(&self, option: c_int, value: &T) -> Result<(), KernelError> {
+    fn set_option<T>(&self, level: c_int, option: c_int, value: &T) -> Result<(), KernelError> {
         // SAFETY: `value` is valid for `size_of::<T>()` bytes; the kernel
         // copies it.
         let result = unsafe {
             libc::setsockopt(
                 self.fd.as_raw_fd(),
-                SOL_SOCKET,
+                level,
                 option,
                 (value as *const T).cast::<c_void>(),
                 size_of::<T>() as socklen_t,
