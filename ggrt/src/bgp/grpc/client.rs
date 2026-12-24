@@ -55,6 +55,7 @@ use super::proto::{
     SetPolicyAssignmentRequest,
     StatementConfig,
 };
+use super::proto_policy::push_defined_set_chunk;
 use super::{config_chunks, CONFIG_CHUNK_BYTES};
 use crate::bgp::server::ConfigSnapshot;
 use hyper_util::rt::TokioIo;
@@ -487,6 +488,25 @@ impl BgpClient {
             .await?
             .into_inner()
             .sets)
+    }
+
+    /// List all defined sets using streaming.
+    pub async fn list_defined_sets_stream(&self) -> Result<Vec<DefinedSetInfo>, tonic::Status> {
+        let mut stream = self
+            .inner
+            .clone()
+            .list_defined_sets_stream(ListDefinedSetsRequest {
+                set_type: None,
+                name: None,
+            })
+            .await?
+            .into_inner();
+
+        let mut sets = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            push_defined_set_chunk(&mut sets, chunk?);
+        }
+        Ok(sets)
     }
 
     /// Remove a defined set

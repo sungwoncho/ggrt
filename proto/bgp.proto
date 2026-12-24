@@ -34,6 +34,7 @@ service BgpService {
     rpc AddDefinedSet(AddDefinedSetRequest) returns (AddDefinedSetResponse);
     rpc RemoveDefinedSet(RemoveDefinedSetRequest) returns (RemoveDefinedSetResponse);
     rpc ListDefinedSets(ListDefinedSetsRequest) returns (ListDefinedSetsResponse);
+    rpc ListDefinedSetsStream(ListDefinedSetsRequest) returns (stream DefinedSetInfo);
     rpc AddPolicy(AddPolicyRequest) returns (AddPolicyResponse);
     rpc RemovePolicy(RemovePolicyRequest) returns (RemovePolicyResponse);
     rpc ListPolicies(ListPoliciesRequest) returns (ListPoliciesResponse);
@@ -734,6 +735,8 @@ message ListDefinedSetsResponse {
     repeated DefinedSetInfo sets = 1;
 }
 
+// In ListDefinedSetsStream a large set spans several messages in a row with
+// the same `set_type` and `name`, each with the next part of its entries.
 message DefinedSetInfo {
     string set_type = 1;
     string name = 2;

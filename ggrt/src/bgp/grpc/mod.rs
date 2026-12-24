@@ -34,6 +34,10 @@ pub use service::BgpGrpcService;
 /// 4 MiB default message limit.
 const CONFIG_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Most entries of a defined set in one ListDefinedSetsStream message, well
+/// under gRPC's 4 MiB default message limit.
+const DEFINED_SET_CHUNK_ENTRIES: usize = 1000;
+
 /// Split `text` into chunks of at most `max` bytes, on char boundaries.
 /// Empty text is one empty chunk, so the first chunk can carry the hash.
 fn config_chunks(text: &str, max: usize) -> Vec<&str> {

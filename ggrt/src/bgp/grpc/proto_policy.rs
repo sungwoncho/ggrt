@@ -18,9 +18,10 @@
 //! types and the protobuf Policy/DefinedSet message formats.
 
 use super::proto::{
-    ActionsConfig as ProtoActionsConfig, AsPathSetData, CommunitySetData,
-    ConditionsConfig as ProtoConditionsConfig, DefinedSetConfig as ProtoDefinedSetConfig,
-    DefinedSetInfo, MatchSetRef, NeighborSetData, PolicyInfo, PrefixMatch, PrefixSetData,
+    defined_set_info::SetData, ActionsConfig as ProtoActionsConfig, AsPathSetData,
+    CommunitySetData, ConditionsConfig as ProtoConditionsConfig,
+    DefinedSetConfig as ProtoDefinedSetConfig, DefinedSetInfo, ExtendedCommunitySetData,
+    LargeCommunitySetData, MatchSetRef, NeighborSetData, PolicyInfo, PrefixMatch, PrefixSetData,
     RpkiValidation as ProtoRpkiValidation, StatementInfo,
 };
 use crate::bgp::server::ops_mgmt::PolicyInfoResponse;
@@ -248,6 +249,96 @@ pub(super) fn defined_set_config_to_proto(config: DefinedSetConfig) -> DefinedSe
     }
 }
 
+/// Split `entries` into sets of at most `max` entries. No entries is one
+/// empty set.
+fn chunk_entries<T>(
+    entries: Vec<T>,
+    max: usize,
+    to_set: impl Fn(Vec<T>) -> SetData,
+) -> Vec<SetData> {
+    let mut entries = entries.into_iter();
+    let mut chunks = vec![to_set(entries.by_ref().take(max).collect())];
+    while entries.len() > 0 {
+        chunks.push(to_set(entries.by_ref().take(max).collect()));
+    }
+    chunks
+}
+
+/// Split a set into messages of at most `max` entries.
+pub(super) fn defined_set_chunks(info: DefinedSetInfo, max: usize) -> Vec<DefinedSetInfo> {
+    let DefinedSetInfo {
+        set_type,
+        name,
+        set_data,
+    } = info;
+    let chunks = match set_data {
+        Some(SetData::PrefixSet(set)) => chunk_entries(set.prefixes, max, |prefixes| {
+            SetData::PrefixSet(PrefixSetData { prefixes })
+        }),
+        Some(SetData::AsPathSet(set)) => chunk_entries(set.patterns, max, |patterns| {
+            SetData::AsPathSet(AsPathSetData { patterns })
+        }),
+        Some(SetData::CommunitySet(set)) => chunk_entries(set.communities, max, |communities| {
+            SetData::CommunitySet(CommunitySetData { communities })
+        }),
+        Some(SetData::NeighborSet(set)) => chunk_entries(set.addrs, max, |addrs| {
+            SetData::NeighborSet(NeighborSetData { addrs })
+        }),
+        Some(SetData::LargeCommunitySet(set)) => {
+            chunk_entries(set.large_communities, max, |large_communities| {
+                SetData::LargeCommunitySet(LargeCommunitySetData { large_communities })
+            })
+        }
+        Some(SetData::ExtCommunitySet(set)) => {
+            chunk_entries(set.ext_communities, max, |ext_communities| {
+                SetData::ExtCommunitySet(ExtendedCommunitySetData { ext_communities })
+            })
+        }
+        None => Vec::new(),
+    };
+    chunks
+        .into_iter()
+        .map(|chunk| DefinedSetInfo {
+            set_type: set_type.clone(),
+            name: name.clone(),
+            set_data: Some(chunk),
+        })
+        .collect()
+}
+
+/// Add the next message of a ListDefinedSetsStream reply to `sets`.
+pub(super) fn push_defined_set_chunk(sets: &mut Vec<DefinedSetInfo>, chunk: DefinedSetInfo) {
+    let last = sets
+        .last_mut()
+        .filter(|last| last.set_type == chunk.set_type && last.name == chunk.name);
+    let Some(last) = last else {
+        sets.push(chunk);
+        return;
+    };
+    match (&mut last.set_data, chunk.set_data) {
+        (Some(SetData::PrefixSet(set)), Some(SetData::PrefixSet(more))) => {
+            set.prefixes.extend(more.prefixes)
+        }
+        (Some(SetData::AsPathSet(set)), Some(SetData::AsPathSet(more))) => {
+            set.patterns.extend(more.patterns)
+        }
+        (Some(SetData::CommunitySet(set)), Some(SetData::CommunitySet(more))) => {
+            set.communities.extend(more.communities)
+        }
+        (Some(SetData::NeighborSet(set)), Some(SetData::NeighborSet(more))) => {
+            set.addrs.extend(more.addrs)
+        }
+        (Some(SetData::LargeCommunitySet(set)), Some(SetData::LargeCommunitySet(more))) => {
+            set.large_communities.extend(more.large_communities)
+        }
+        (Some(SetData::ExtCommunitySet(set)), Some(SetData::ExtCommunitySet(more))) => {
+            set.ext_communities.extend(more.ext_communities)
+        }
+        // A set's type is the same in all its messages.
+        _ => {}
+    }
+}
+
 pub(super) fn policy_info_to_proto(info: PolicyInfoResponse) -> PolicyInfo {
     let statements = info
         .statements
@@ -363,5 +454,90 @@ pub(super) fn policy_info_to_proto(info: PolicyInfoResponse) -> PolicyInfo {
     PolicyInfo {
         name: info.name,
         statements,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_of(set_type: &str, entries: &[String]) -> DefinedSetInfo {
+        let entries = entries.to_vec();
+        let set_data = match set_type {
+            "prefix-set" => SetData::PrefixSet(PrefixSetData {
+                prefixes: entries
+                    .into_iter()
+                    .map(|prefix| PrefixMatch {
+                        prefix,
+                        masklength_range: None,
+                    })
+                    .collect(),
+            }),
+            "as-path-set" => SetData::AsPathSet(AsPathSetData { patterns: entries }),
+            "community-set" => SetData::CommunitySet(CommunitySetData {
+                communities: entries,
+            }),
+            "neighbor-set" => SetData::NeighborSet(NeighborSetData { addrs: entries }),
+            "large-community-set" => SetData::LargeCommunitySet(LargeCommunitySetData {
+                large_communities: entries,
+            }),
+            "ext-community-set" => SetData::ExtCommunitySet(ExtendedCommunitySetData {
+                ext_communities: entries,
+            }),
+            other => panic!("unknown set type {}", other),
+        };
+        DefinedSetInfo {
+            set_type: set_type.to_string(),
+            name: "set".to_string(),
+            set_data: Some(set_data),
+        }
+    }
+
+    #[test]
+    fn test_defined_set_chunks() {
+        // (entries, chunk sizes with at most 2 entries each)
+        let cases: [(usize, &[usize]); 5] = [
+            (0, &[0]),
+            (1, &[1]),
+            (2, &[2]),
+            (4, &[2, 2]),
+            (5, &[2, 2, 1]),
+        ];
+        let mut all_sets = Vec::new();
+        let mut merged = Vec::new();
+        for set_type in [
+            "prefix-set",
+            "as-path-set",
+            "community-set",
+            "neighbor-set",
+            "large-community-set",
+            "ext-community-set",
+        ] {
+            for (count, sizes) in cases {
+                let entries: Vec<String> = (0..count).map(|i| i.to_string()).collect();
+                let mut rest = entries.as_slice();
+                let mut expected = Vec::new();
+                for size in sizes {
+                    let (chunk, tail) = rest.split_at(*size);
+                    expected.push(set_of(set_type, chunk));
+                    rest = tail;
+                }
+
+                let set = set_of(set_type, &entries);
+                let mut chunks = defined_set_chunks(set.clone(), 2);
+                assert_eq!(chunks, expected, "{} with {} entries", set_type, count);
+
+                // Sets next to each other stay apart.
+                let name = format!("set{}", count);
+                chunks
+                    .iter_mut()
+                    .for_each(|chunk| chunk.name = name.clone());
+                for chunk in chunks {
+                    push_defined_set_chunk(&mut merged, chunk);
+                }
+                all_sets.push(DefinedSetInfo { name, ..set });
+            }
+        }
+        assert_eq!(merged, all_sets);
     }
 }
