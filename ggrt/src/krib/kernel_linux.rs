@@ -26,6 +26,7 @@ use libc::{
     RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE,
     RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
+use tokio::select;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::sleep;
 use tracing::warn;
@@ -242,7 +243,11 @@ async fn watch(
         }
         // Events lost: read everything again.
         let lost = vec![KernelEvent::InterfacesChanged, KernelEvent::RoutesLost];
-        let batch = match socket.recv(&mut buf).await {
+        let received = select! {
+            received = socket.recv(&mut buf) => received,
+            _ = events_tx.closed() => return,
+        };
+        let batch = match received {
             Ok(len) => decode_events(&buf[..len]),
             Err(KernelError::Io(libc::ENOBUFS)) => lost,
             Err(err) => {

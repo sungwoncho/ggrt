@@ -20,6 +20,7 @@ use ggrt::net::IpNetwork;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
+use tokio::runtime::Handle;
 use tokio::time::{sleep, Instant};
 
 async fn poll_until<F, Fut>(mut check: F, msg: &str)
@@ -123,4 +124,24 @@ async fn test_peer_and_announce() {
     bgp1.shutdown().await.unwrap();
     bgp2.shutdown().await.unwrap();
     assert_eq!(bgp1.peers().await.unwrap_err(), Error::Stopped);
+}
+
+// A stopped server leaves no task behind, on a machine where no interface
+// or route changes.
+#[tokio::test]
+async fn test_stopped_server_leaves_no_tasks() {
+    for shutdown in [true, false] {
+        let bgp = start(65001, Ipv4Addr::LOCALHOST).await;
+        assert!(Handle::current().metrics().num_alive_tasks() > 0);
+        if shutdown {
+            bgp.shutdown().await.unwrap();
+        }
+        drop(bgp);
+
+        poll_until(
+            || async { Handle::current().metrics().num_alive_tasks() == 0 },
+            &format!("tasks left, shutdown: {shutdown}"),
+        )
+        .await;
+    }
 }
