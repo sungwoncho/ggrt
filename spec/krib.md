@@ -599,7 +599,9 @@ BGP converts each changed best path before it sends it to krib:
   These are leftovers from a crash. Two `ggbgpd` with krib on one host
   would delete each other's routes. That is not supported.
 - Clean shutdown: `bgp.shutdown()`, then `KribClient::shutdown()`, which
-  deletes every installed route.
+  deletes every installed route. BGP removes its routes only once its
+  Ceases are written (or after 5 seconds), since a session may run over
+  one of them.
 - Graceful restart: we must keep the F bit clear in our OPEN, since our
   routes don't survive a restart. `peer/messages.rs` always sends R=0
   and F=0 for GR and LLGR. Keep it that way, and keep a test for it.

@@ -69,6 +69,10 @@ Each TCP connection has its own read and write tasks. A NOTIFICATION drops
 the messages still waiting and goes out next. We keep trying to send it for
 10 seconds, even after the session is closed.
 
+On shutdown, every peer is sent a Cease before BGP's routes leave the
+kernel, since a session may run over one of them. A peer that isn't reading
+holds this up for at most 5 seconds.
+
 ## Routes
 
 ### Terms
