@@ -908,6 +908,7 @@ impl BgpServer {
         // Treat-as-withdraw routes that fail a check, so they neither stay in
         // adj-rib-in nor count toward max-prefix
         checks.withdraw_invalid(&mut routes);
+        self.withdraw_own_next_hops(peer_ip, &mut routes).await;
 
         // Store routes in adj-rib-in in arrival order (RFC 4271 3.2:
         // "unprocessed"), scrub eBGP attributes, then apply import policy.
@@ -944,6 +945,36 @@ impl BgpServer {
             let (bmp_announced, bmp_withdrawn) = PendingRoute::split(&routes);
             self.send_bmp_route_monitoring(peer_ip, asn, bgp_id, &bmp_withdrawn, &bmp_announced);
         }
+    }
+
+    /// RFC 4271 Section 6.3 (a): treat-as-withdraw routes whose NEXT_HOP is
+    /// an address on any of our interfaces.
+    async fn withdraw_own_next_hops(&self, peer_ip: IpAddr, routes: &mut [PendingRoute]) {
+        let next_hops: HashSet<IpAddr> = routes
+            .iter()
+            .filter_map(|route| match route {
+                PendingRoute::Announce(route_path) => {
+                    host_specific_next_hop(&route_path.path.attrs.next_hop, peer_ip)
+                }
+                PendingRoute::Withdraw(_) => None,
+            })
+            .collect();
+        if next_hops.is_empty() {
+            return;
+        }
+        let own_next_hops = self.krib.own_addrs(next_hops).await;
+        if own_next_hops.is_empty() {
+            return;
+        }
+        warn!(
+            %peer_ip,
+            next_hops = ?own_next_hops,
+            "NEXT_HOP is our own address, treat-as-withdraw per RFC 4271 Section 6.3"
+        );
+        withdraw_invalid_routes(routes, |path| {
+            host_specific_next_hop(&path.attrs.next_hop, peer_ip)
+                .is_some_and(|next_hop| own_next_hops.contains(&next_hop))
+        });
     }
 
     /// Handle VRP table update from RtrManager. Apply diff to VrpTable and
@@ -1192,6 +1223,22 @@ fn is_next_hop_local(path: &Path, local_addr: Option<IpAddr>) -> bool {
     }
 }
 
+/// The NEXT_HOP's global address. None for the peer's own address, and for
+/// loopback and link-local addresses, which other hosts can have too.
+fn host_specific_next_hop(next_hop: &NextHopAddr, peer_ip: IpAddr) -> Option<IpAddr> {
+    let addr = match *next_hop {
+        NextHopAddr::Ipv4(addr) => IpAddr::V4(addr),
+        NextHopAddr::Ipv6(addr) | NextHopAddr::Ipv6WithLinkLocal(addr, _) => {
+            IpAddr::V6(addr).to_canonical()
+        }
+    };
+    let link_local = match addr {
+        IpAddr::V4(addr) => addr.is_link_local(),
+        IpAddr::V6(addr) => addr.is_unicast_link_local(),
+    };
+    (addr != peer_ip && !addr.is_loopback() && !link_local).then_some(addr)
+}
+
 /// RFC 4271 9.1.2: AS_PATH must not contain local ASN.
 fn has_as_path_loop(path: &Path, local_asn: u32) -> bool {
     path.as_path()
@@ -1280,6 +1327,37 @@ mod tests {
 
     fn addrs(list: &[&str]) -> Vec<IpAddr> {
         list.iter().map(|addr| addr.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn test_host_specific_next_hop() {
+        let peer_ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6 = |addr: &str| addr.parse::<Ipv6Addr>().unwrap();
+        // (next hop, expected)
+        let cases = [
+            (
+                NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 2)),
+                Some("192.0.2.2"),
+            ),
+            (NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)), None),
+            (NextHopAddr::Ipv4(Ipv4Addr::LOCALHOST), None),
+            (NextHopAddr::Ipv4(Ipv4Addr::new(169, 254, 0, 1)), None),
+            (NextHopAddr::Ipv6(v6("2001:db8::2")), Some("2001:db8::2")),
+            (NextHopAddr::Ipv6(v6("::ffff:192.0.2.2")), Some("192.0.2.2")),
+            (NextHopAddr::Ipv6(v6("fe80::2")), None),
+            (
+                NextHopAddr::Ipv6WithLinkLocal(v6("2001:db8::2"), v6("fe80::2")),
+                Some("2001:db8::2"),
+            ),
+        ];
+        for (next_hop, expected) in cases {
+            let expected = expected.map(|addr| addr.parse::<IpAddr>().unwrap());
+            assert_eq!(
+                host_specific_next_hop(&next_hop, peer_ip),
+                expected,
+                "{next_hop}"
+            );
+        }
     }
 
     #[test]

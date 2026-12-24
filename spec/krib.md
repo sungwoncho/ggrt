@@ -99,7 +99,7 @@ the same ggsh:
   interface table) and no calls into krib internals.
 - Every message is plain data that could be serialized to protobuf.
 - A protocol asks krib for an interface, by name or by an address of
-  ours, with a
+  ours, or which of a set of addresses are ours, with a
   request that carries a reply channel. krib answers from its copy. No
   protocol keeps a copy of krib's state.
 

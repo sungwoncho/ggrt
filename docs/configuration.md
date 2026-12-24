@@ -172,7 +172,7 @@ A peer cannot be both `rr-client` and `rs-client`. `rs-client` is also incompati
 | `add-path-send all` | Advertise all available paths (RFC 7911), for IPv4 and IPv6. |
 | `add-path-send disabled` | Send only the best path (default). |
 
-`max-prefix` counts the prefixes kept in the peer's Adj-RIB-In. Routes treated as withdraw (an AS_PATH with our AS, a CLUSTER_LIST with our cluster ID, a failed `enforce-first-as` check, our own address as NEXT_HOP) don't count.
+`max-prefix` counts the prefixes kept in the peer's Adj-RIB-In. Routes treated as withdraw (an AS_PATH with our AS, a CLUSTER_LIST with our cluster ID, a failed `enforce-first-as` check, an address of ours as NEXT_HOP) don't count.
 
 For BGP-LS, enable `family ls link-state` on the peer.
 
