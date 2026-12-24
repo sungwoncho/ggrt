@@ -55,7 +55,7 @@ use crate::net::apply_gtsm;
 use crate::net::apply_tcp_md5;
 #[cfg(target_os = "freebsd")]
 use crate::net::remove_tcp_md5;
-use crate::net::{create_tcp_listener, IpNetwork};
+use crate::net::{create_tcp_listener, local_ip, IpNetwork};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
@@ -704,10 +704,21 @@ impl BgpServer {
         policies
     }
 
-    /// Check if a peer should be accepted (must be pre-configured). A
+    /// Check if a connection from `remote` to our `local_ip` should be accepted
+    /// (the peer must be pre-configured). One to an address other than the
+    /// peer's local-addr is another peering (RFC 4271 Section 8.2.1). A
     /// link-local address names a peer only on the peer's interface.
-    async fn should_accept_peer(&self, remote: SocketAddr) -> bool {
+    async fn should_accept_peer(&self, remote: SocketAddr, local_ip: IpAddr) -> bool {
         if !self.peers.contains_key(&remote.ip()) {
+            return false;
+        }
+        // An unspecified local-addr is any address, as when we connect.
+        let local_addr = self
+            .config
+            .find_peer(remote.ip())
+            .and_then(|cfg| cfg.local_addr)
+            .filter(|addr| !addr.is_unspecified());
+        if local_addr.is_some_and(|addr| addr.to_canonical() != local_ip.to_canonical()) {
             return false;
         }
         let SocketAddr::V6(remote_v6) = remote else {
@@ -1386,6 +1397,10 @@ impl BgpServer {
             error!("failed to get peer address");
             return;
         };
+        let Some(local_ip) = local_ip(&stream) else {
+            error!(peer = %remote, "failed to get local address");
+            return;
+        };
         // A [::] listener reports IPv4 peers as v4-mapped. Keep other IPv6
         // addresses whole: link-local peers need the scope ID.
         let remote = match remote {
@@ -1399,8 +1414,8 @@ impl BgpServer {
 
         info!(peer = %remote, "new peer connection");
 
-        if !self.should_accept_peer(remote).await {
-            info!(peer = %remote, "rejecting unconfigured peer");
+        if !self.should_accept_peer(remote, local_ip).await {
+            info!(peer = %remote, %local_ip, "rejecting connection: no such peering configured");
             Self::send_rejection(stream);
             return;
         }
@@ -1652,11 +1667,13 @@ mod tests {
         let eth0_index = 2;
         let ll_v6: Ipv6Addr = "fe80::1".parse().unwrap();
         let v4: IpAddr = "10.0.0.1".parse().unwrap();
+        let local_ip: IpAddr = "10.0.0.2".parse().unwrap();
         let ll_from = |scope_id| SocketAddr::V6(SocketAddrV6::new(ll_v6, 179, 0, scope_id));
 
         struct TestCase {
             desc: &'static str,
             configured: Option<&'static str>,
+            local_addr: Option<&'static str>,
             remote: SocketAddr,
             expected: bool,
         }
@@ -1664,31 +1681,64 @@ mod tests {
             TestCase {
                 desc: "unconfigured peer",
                 configured: None,
+                local_addr: None,
                 remote: SocketAddr::new(v4, 179),
                 expected: false,
             },
             TestCase {
                 desc: "configured peer",
                 configured: Some("10.0.0.1"),
+                local_addr: None,
                 remote: SocketAddr::new(v4, 179),
                 expected: true,
             },
             TestCase {
                 desc: "link-local peer on its interface",
                 configured: Some("fe80::1%eth0"),
+                local_addr: None,
                 remote: ll_from(eth0_index),
                 expected: true,
             },
             TestCase {
                 desc: "link-local peer address on another interface",
                 configured: Some("fe80::1%eth0"),
+                local_addr: None,
                 remote: ll_from(eth0_index + 1),
                 expected: false,
             },
             TestCase {
                 desc: "link-local peer whose interface is gone",
                 configured: Some("fe80::1%eth1"),
+                local_addr: None,
                 remote: ll_from(eth0_index),
+                expected: false,
+            },
+            TestCase {
+                desc: "connection to the peer's local-addr",
+                configured: Some("10.0.0.1"),
+                local_addr: Some("10.0.0.2"),
+                remote: SocketAddr::new(v4, 179),
+                expected: true,
+            },
+            TestCase {
+                desc: "v4-mapped local-addr",
+                configured: Some("10.0.0.1"),
+                local_addr: Some("::ffff:10.0.0.2"),
+                remote: SocketAddr::new(v4, 179),
+                expected: true,
+            },
+            TestCase {
+                desc: "unspecified local-addr",
+                configured: Some("10.0.0.1"),
+                local_addr: Some("0.0.0.0"),
+                remote: SocketAddr::new(v4, 179),
+                expected: true,
+            },
+            TestCase {
+                desc: "connection to another of our addresses",
+                configured: Some("10.0.0.1"),
+                local_addr: Some("10.0.0.3"),
+                remote: SocketAddr::new(v4, 179),
                 expected: false,
             },
         ];
@@ -1699,13 +1749,12 @@ mod tests {
             if let Some(addr) = tc.configured {
                 let addr: PeerAddr = addr.parse().unwrap();
                 server.peers.insert(addr.ip(), peer_info());
-                server
-                    .config
-                    .insert_peer(PeerConfig::new(addr, 65001))
-                    .unwrap();
+                let mut peer_cfg = PeerConfig::new(addr, 65001);
+                peer_cfg.local_addr = tc.local_addr.map(|local| local.parse().unwrap());
+                server.config.insert_peer(peer_cfg).unwrap();
             }
             assert_eq!(
-                server.should_accept_peer(tc.remote).await,
+                server.should_accept_peer(tc.remote, local_ip).await,
                 tc.expected,
                 "{}",
                 tc.desc

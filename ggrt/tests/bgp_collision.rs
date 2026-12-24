@@ -26,7 +26,6 @@ use ggrt::conf::bgp::PeerConfig;
 use std::net::Ipv4Addr;
 #[cfg(target_os = "linux")]
 use tokio::net::{TcpSocket, TcpStream};
-#[cfg(target_os = "linux")]
 use tokio::time::timeout;
 
 /// Wait until the server emitted a collision metric for the fake peer.
@@ -916,4 +915,71 @@ async fn test_gr_reconnect_candidate() {
     let mut old = fake.stream.take().unwrap();
     assert_closed_without_notification(&mut old).await;
     poll_peer_state(&server, BgpState::Established).await;
+}
+
+/// A connection to another of our addresses belongs to another peering (RFC
+/// 4271 Section 8.2.1). It is refused and the GR session stays. A peer with a
+/// local-addr can't start a session there either.
+#[tokio::test]
+async fn test_connection_to_other_local_addr_refused() {
+    // (listen-addr, local-addr)
+    let cases = [
+        ("0.0.0.0:0", Some("127.0.0.1")),
+        ("[::]:0", Some("127.0.0.1")),
+        ("0.0.0.0:0", None),
+        ("[::]:0", None),
+    ];
+    for (listen_addr, local_addr) in cases {
+        let name = format!("listen-addr {listen_addr}, local-addr {local_addr:?}");
+        let mut config = bgp_config(65001, listen_addr, Ipv4Addr::new(1, 1, 1, 1), 300);
+        config
+            .insert_peer(PeerConfig {
+                addr: Some("127.0.0.1".parse().unwrap()),
+                passive_mode: true,
+                local_addr: local_addr.map(|addr| addr.parse().unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut server = start_test_server(config).await;
+
+        if local_addr.is_some() {
+            server.addr = "127.0.0.2".parse().unwrap();
+            let mut other = FakePeer::connect(Some("127.0.0.1"), &server).await;
+            assert_connection_rejected(&mut other, &name).await;
+        }
+
+        server.addr = "127.0.0.1".parse().unwrap();
+        let mut fake = FakePeer::connect(Some("127.0.0.1"), &server).await;
+        fake.asn = 65002;
+        gr_handshake(&mut fake, &server).await;
+
+        server.addr = "127.0.0.2".parse().unwrap();
+        let mut other = fake.connect_again(&server).await;
+        assert_connection_rejected(&mut other, &name).await;
+        poll_peer_state(&server, BgpState::Established).await;
+
+        // The peer restarts and connects to the session's address.
+        server.addr = "127.0.0.1".parse().unwrap();
+        let mut restarted = fake.connect_again(&server).await;
+        gr_handshake(&mut restarted, &server).await;
+        assert_closed_without_notification(fake.stream.as_mut().unwrap()).await;
+    }
+}
+
+async fn assert_connection_rejected(peer: &mut FakePeer, name: &str) {
+    let stream = peer.stream.as_mut().unwrap();
+    let message = timeout(
+        Duration::from_secs(5),
+        read_bgp_message(stream, PRE_OPEN_FORMAT),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{name}: no answer"));
+    match message {
+        Ok(BgpMessage::Notification(notif)) => assert_eq!(
+            notif.error(),
+            &BgpError::Cease(CeaseSubcode::ConnectionRejected),
+            "{name}"
+        ),
+        other => panic!("{name}: expected a Cease, got {other:?}"),
+    }
 }

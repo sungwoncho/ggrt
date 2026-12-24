@@ -4528,7 +4528,7 @@ impl PeerKey {
             PeerKey::Address => "Peer IP address, with %<interface> for link-local",
             PeerKey::Md5KeyFile => "Path to TCP MD5 key file",
             PeerKey::TtlMin => "Minimum incoming TTL (RFC 5082)",
-            PeerKey::LocalAddr => "Source IP of connections to the peer",
+            PeerKey::LocalAddr => "Our IP for the session with the peer",
             PeerKey::NextHopSelf => "Set self as next-hop on advertisements",
             PeerKey::Passive => "Passive mode (do not initiate connections)",
             PeerKey::RrClient => "Treat peer as a route-reflector client",
