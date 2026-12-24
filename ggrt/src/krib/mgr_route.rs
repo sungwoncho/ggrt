@@ -26,8 +26,8 @@ use tracing::debug;
 
 use super::iface::IfaceTable;
 use super::kernel::{
-    FibSnapshot, IfaceChange, Kernel, KernelError, ObservedNh, ObservedRoute, ObservedRouteKind,
-    RouteOutcome,
+    FibSnapshot, Gateway, IfaceChange, Kernel, KernelError, ObservedNh, ObservedRoute,
+    ObservedRouteKind, RouteOutcome,
 };
 use super::nh::{GroupEvent, GroupState, GroupStateChange, LostGroup, NhMode, ResolvedGroup};
 use super::resolve::{split_weights, Gateways, ResolvedNh, Resolver};
@@ -54,7 +54,7 @@ pub enum KribChange {
 pub enum RouteWrite {
     Add(IntendedRoute),
     Delete(IpNetwork),
-    /// Can't be written: the kernel refused its group.
+    /// Can't be written: the kernel refused its group, or it resolves through itself.
     Refused(IpNetwork, KernelError),
 }
 
@@ -70,6 +70,9 @@ pub struct RouteManager {
     /// Next hops to resolve: new ones, and those that a changed route or
     /// interface can affect.
     to_resolve: HashSet<Nh>,
+    /// Whether the kernel's routes changed since the last `resolve_nhs`. Other routes of
+    /// ours may resolve through themselves now.
+    kernel_routes_changed: bool,
     /// Prefixes where the route we intend and the one in the kernel may differ. Here and
     /// not in `routes`, because the route we intend depends on all the tables.
     to_reconcile: WorkQueue<IpNetwork>,
@@ -282,6 +285,7 @@ impl RouteManager {
         // The routes don't change in here, so its answers stay right.
         let mut resolver = Resolver::new(&self.routes, &self.ifaces);
         let mut changed_groups = Vec::new();
+        let mut changed_gateways = HashSet::new();
         let mut nhs = mem::take(&mut self.to_resolve);
         // If one changes, others may be reached through a route with it. There
         // are far fewer next hops than routes, so we resolve them all.
@@ -300,6 +304,8 @@ impl RouteManager {
             };
             if before.gateways() != resolved.gateways() {
                 changed_groups.extend(self.nhs.groups(&nh).cloned());
+                let gateways = [before.gateways(), resolved.gateways()];
+                changed_gateways.extend(gateways.into_iter().flatten().flat_map(BTreeMap::keys));
             }
         }
         match self.nh_mode {
@@ -315,7 +321,31 @@ impl RouteManager {
                 }
             }
         }
+        if mem::take(&mut self.kernel_routes_changed) {
+            changed_gateways.extend(self.nhs.gateways());
+        }
+        self.reconcile_routes_to(changed_gateways);
         self.nhs.take_changed()
+    }
+
+    /// Finds our routes that cover one of `gateways` and started or stopped resolving
+    /// through themselves: they have to be deleted or written.
+    fn reconcile_routes_to(&mut self, gateways: HashSet<Gateway>) {
+        let addrs: HashSet<IpAddr> = gateways
+            .iter()
+            .filter(|gateway| needs_route(gateway))
+            .map(|gateway| gateway.addr)
+            .collect();
+        let changed: Vec<IpNetwork> = addrs
+            .into_iter()
+            .flat_map(|addr| self.routes.covering(addr))
+            .filter(|(prefix, dest)| {
+                let left_out = dest.install_err == Some(KernelError::ResolvesItself);
+                self.resolves_itself(prefix) != left_out
+            })
+            .map(|(prefix, _)| prefix)
+            .collect();
+        self.to_reconcile.extend(changed);
     }
 
     /// Takes what changed in the groups, for `NhGroupManager`. Next hops have to be
@@ -631,6 +661,7 @@ impl RouteManager {
             self.to_reconcile.insert(prefix);
         }
         if updated {
+            self.kernel_routes_changed = true;
             self.to_resolve.extend(self.nhs.inside(&prefix));
         }
     }
@@ -665,9 +696,9 @@ impl RouteManager {
     }
 
     /// Our routes in the kernel that we don't intend anymore, and that cover one of
-    /// `gateways`: withdrawn, without a next hop that resolves, or for a connected
-    /// subnet. Linux refuses an IPv6 gateway behind another gateway, so these have to
-    /// be deleted first.
+    /// `gateways`: withdrawn, without a next hop that resolves, for a connected
+    /// subnet, or resolving through themselves. Linux refuses an IPv6 gateway behind
+    /// another gateway, so these have to be deleted first.
     pub fn unintended_covering(
         &self,
         gateways: impl Iterator<Item = IpAddr>,
@@ -678,9 +709,13 @@ impl RouteManager {
             .flat_map(|gateway| self.routes.covering(gateway))
             .filter(|(prefix, dest)| match dest.observed {
                 ObservedInstall::Unknown | ObservedInstall::Installed(_) => {
-                    dest.is_connected(&self.ifaces) || self.route_nhs(prefix).is_none()
+                    dest.is_connected(&self.ifaces)
+                        || self.route_nhs(prefix).is_none()
+                        || self.resolves_itself(prefix)
                 }
-                ObservedInstall::Stale(_) => dest.is_connected(&self.ifaces),
+                ObservedInstall::Stale(_) => {
+                    dest.is_connected(&self.ifaces) || self.resolves_itself(prefix)
+                }
                 ObservedInstall::Missing => false,
             })
             .map(|(prefix, _)| prefix)
@@ -696,7 +731,10 @@ impl RouteManager {
     /// Whether there are next hops to resolve, group events to take, or routes to
     /// write.
     pub fn has_work(&self) -> bool {
-        !self.to_resolve.is_empty() || self.groups.has_changes() || self.needs_writing()
+        !self.to_resolve.is_empty()
+            || self.kernel_routes_changed
+            || self.groups.has_changes()
+            || self.needs_writing()
     }
 
     /// Whether there are routes to write to the kernel, or delete from it.
@@ -740,6 +778,9 @@ impl RouteManager {
             return (!observed.matches(&intended)).then_some(RouteWrite::Add(intended));
         }
         if !self.is_connected(&prefix) {
+            if self.resolves_itself(&prefix) {
+                return Some(RouteWrite::Refused(prefix, KernelError::ResolvesItself));
+            }
             if let Some(err) = self.group_error(&prefix) {
                 return Some(RouteWrite::Refused(prefix, err.clone()));
             }
@@ -849,12 +890,13 @@ impl RouteManager {
         });
     }
 
-    /// Why the kernel refused our route for `prefix`, if it did.
+    /// Why the kernel refused our route for `prefix`, or that it resolves through itself.
+    /// None if neither.
     pub fn install_err(&self, prefix: &IpNetwork) -> Option<&KernelError> {
         self.routes.get(prefix)?.install_err.as_ref()
     }
 
-    /// Sets why the kernel refused our route for `prefix`, or None if it didn't.
+    /// Sets the error that `install_err` returns.
     pub fn set_install_err(&mut self, prefix: &IpNetwork, err: Option<KernelError>) {
         let Some(dest) = self.routes.get(prefix) else {
             return;
@@ -871,10 +913,10 @@ impl RouteManager {
     }
 
     /// The route we intend for `prefix`. None if there is no route, nothing
-    /// resolves, the kernel refused its group, or the prefix is a connected
-    /// subnet.
+    /// resolves, it resolves through itself, the kernel refused its group, or the
+    /// prefix is a connected subnet.
     pub fn intended_route(&self, prefix: &IpNetwork) -> Option<IntendedRoute> {
-        if self.is_connected(prefix) {
+        if self.is_connected(prefix) || self.resolves_itself(prefix) {
             return None;
         }
         let (_, group) = self.routes.get(prefix)?.selected()?;
@@ -893,6 +935,33 @@ impl RouteManager {
     pub fn route_nhs(&self, prefix: &IpNetwork) -> Option<Vec<IntendedNh>> {
         let (_, group) = self.routes.get(prefix)?.selected()?;
         Some(resolve_group(&self.nhs, group)?.into_nhs())
+    }
+
+    /// Whether one of the gateways of our route for `prefix` would be reached
+    /// through the route itself (RFC 4271 Section 9.1.2.1).
+    fn resolves_itself(&self, prefix: &IpNetwork) -> bool {
+        let selected = self.routes.get(prefix).and_then(Destination::selected);
+        selected.is_some_and(|(_, group)| {
+            group
+                .nhs
+                .keys()
+                .filter_map(|nh| self.nhs.resolved(nh)?.gateways())
+                .flat_map(BTreeMap::keys)
+                .any(|gateway| self.is_best_to(prefix, gateway))
+        })
+    }
+
+    /// Whether the kernel would use our route for `prefix` to reach `gateway`.
+    fn is_best_to(&self, prefix: &IpNetwork, gateway: &Gateway) -> bool {
+        if !needs_route(gateway) || !prefix.contains(&IpNetwork::host(gateway.addr)) {
+            return false;
+        }
+        // With no other route to the gateway, the kernel decides.
+        self.kernel_lookup(gateway.addr).is_some_and(|other| {
+            let (our_len, other_len) = (prefix.prefix_len(), other.prefix.prefix_len());
+            let wins_tie = self.metric.is_some_and(|metric| metric <= other.metric);
+            our_len > other_len || (our_len == other_len && wins_tie)
+        })
     }
 
     /// How many prefixes with a route there are, ours or the kernel's.
@@ -1032,6 +1101,15 @@ fn resolve_group(nhs: &NhTable, group: &NhGroup) -> Option<ResolvedGroup> {
     })
 }
 
+/// Whether the kernel looks up a route to reach `gateway`.
+fn needs_route(gateway: &Gateway) -> bool {
+    let link_local = match gateway.addr {
+        IpAddr::V4(_) => false,
+        IpAddr::V6(addr) => addr.is_unicast_link_local(),
+    };
+    !gateway.onlink && !link_local
+}
+
 /// Removes `value` from the set of an interface, and the set once empty.
 pub(super) fn unlink<V: Eq + Hash>(
     links: &mut HashMap<IfaceIndex, HashSet<V>>,
@@ -1052,7 +1130,7 @@ mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::{
-        AddrChange, Gateway, KernelError, LinkChange, NhObjectId, ObservedNh, ObservedNhState,
+        AddrChange, KernelError, LinkChange, NhObjectId, ObservedNh, ObservedNhState,
         ObservedRouteKind, Via,
     };
     use crate::krib::{IfaceInfo, MemoryKernel, NhState};

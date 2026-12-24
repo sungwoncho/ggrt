@@ -894,3 +894,43 @@ def test_random_iface_changes(topo: Topo, ignore_linkdown: int) -> None:
             f"step {step}: other routes than the kernel after {changes}",
             10,
         )
+
+
+def test_route_through_itself(topo: Topo) -> None:
+    """r1 sends r2 an eBGP route to its own address, and routes through that
+    address:
+
+    route                                       next hop
+    2001:db8:200::1/128                         2001:db8:200::1, r1
+    2001:db8:990::/48 to 2001:db8:999::/48      2001:db8:200::1, r1
+
+    r2 must leave out the first and install the ten others.
+    """
+    r1, r2 = linked_pair(topo)
+    host = f"{r1.addr_v6}/128"
+    prefixes = [f"2001:db8:{num}::/48" for num in range(990, 1000)]
+    accept_all = block("policy accept-all", "default accept")
+    family = block(
+        "family ipv6 unicast", "import policy accept-all", "export policy accept-all"
+    )
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2", accept_all, peer_conf("r1", r1.addr, family), asn=65002,
+    ))
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1",
+        accept_all,
+        *[f"originate {prefix} nexthop {r1.addr_v6}" for prefix in [host, *prefixes]],
+        peer_conf("r2", r2.addr, family, remote_as=65002),
+    ))
+
+    poll_until(
+        lambda: all(r2.has_our_route(prefix, r1.addr_v6, r2.iface) for prefix in prefixes),
+        "routes through r1 not installed",
+    )
+    poll_until(
+        lambda: r2.krib_shows(
+            f"routes {host}", r"failed: next hop resolves through the route itself$"
+        ),
+        "route through itself not left out",
+    )
+    assert len(r2.our_routes(6)) == len(prefixes), "route through itself installed"

@@ -142,6 +142,20 @@ When a sync corrects something, we log a warning and count it in
 tell which routes are gone, so it removes none. `KribRouteReadCount` counts it as
 `Incomplete`. See [metrics](../ggrt/metrics.md).
 
+## Routes through themselves
+
+A neighbor on eth0, `2001:db8:1::2`, can announce its own address:
+`2001:db8:1::2/128` with next hop `2001:db8:1::2`. We don't install such a
+route: it would become the route to its own next hop, and Linux would then
+refuse other IPv6 routes through that neighbor. We log a warning and keep
+reaching the neighbor directly.
+
+The same goes for a route to a part of the LAN that has its own next hop in
+it, like `2001:db8:1::/65`, and for IPv4. A default route is fine, because the
+LAN's own route to the next hop is more specific.
+
+If a route has several gateways, one like that is enough to leave it out.
+
 ## Show routes and next hops
 
 `show krib routes` in [ggsh](../ggrt/ggsh.md) lists our routes and the
@@ -163,7 +177,7 @@ Total routes: 3
 | `pending` | Not written yet, or about to change |
 | `unreachable` | None of its next hops can be reached. Only for a moment: BGP then withdraws it |
 | `blackhole` | The route to its next hop is a `blackhole` route |
-| `failed` | The kernel refused it, with the kernel's error |
+| `failed` | The kernel refused it, with the kernel's error, or it [resolves through itself](#routes-through-themselves) |
 | `stale` | Ours from before a restart, not sent again yet |
 | `kernel` | From the OS or another program. We only use it to reach next hops |
 | `skipped` | We don't install it, because one of our interfaces is on this subnet. The kernel reaches the subnet directly |

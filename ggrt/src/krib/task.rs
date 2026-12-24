@@ -2128,6 +2128,351 @@ mod tests {
         );
     }
 
+    /// Another program's route straight out of eth0.
+    fn on_link_route(prefix: &str, metric: u32) -> ObservedRoute {
+        ObservedRoute {
+            metric,
+            connected: false,
+            ..connected_route(prefix, 2)
+        }
+    }
+
+    /// A route that would become the route to its own gateway stays out of the
+    /// kernel (RFC 4271 Section 9.1.2.1).
+    #[tokio::test]
+    async fn test_route_through_itself_not_installed() {
+        const SUBNET: &str = "2001:db8:2::/64";
+        const LEAF: &str = "2001:db8:100::/48";
+        // eth0 is on 2001:db8:1::/64 and 192.0.2.0/24.
+        // (name, others' route, prefix, gateways, gateways in the kernel)
+        let cases = [
+            (
+                "own address",
+                None,
+                "2001:db8:1::2/128",
+                vec!["2001:db8:1::2"],
+                vec![],
+            ),
+            (
+                "half of the LAN",
+                None,
+                "2001:db8:1::/65",
+                vec!["2001:db8:1::2"],
+                vec![],
+            ),
+            (
+                "own IPv4 address",
+                None,
+                "192.0.2.2/32",
+                vec!["192.0.2.2"],
+                vec![],
+            ),
+            (
+                "same prefix, better metric than the other route",
+                Some(on_link_route(SUBNET, 256)),
+                SUBNET,
+                vec!["2001:db8:2::2"],
+                vec![],
+            ),
+            (
+                "same prefix and metric",
+                Some(on_link_route(SUBNET, 20)),
+                SUBNET,
+                vec!["2001:db8:2::2"],
+                vec![],
+            ),
+            (
+                "same prefix, worse metric than the other route",
+                Some(on_link_route(SUBNET, 10)),
+                SUBNET,
+                vec!["2001:db8:2::2"],
+                vec!["2001:db8:2::2"],
+            ),
+            (
+                "another neighbor's address",
+                None,
+                "2001:db8:1::3/128",
+                vec!["2001:db8:1::2"],
+                vec!["2001:db8:1::2"],
+            ),
+            (
+                "one of two gateways",
+                None,
+                "2001:db8:1::2/128",
+                vec!["2001:db8:1::2", "2001:db8:1::3"],
+                vec![],
+            ),
+            (
+                "default route",
+                None,
+                "::/0",
+                vec!["2001:db8:1::2"],
+                vec!["2001:db8:1::2"],
+            ),
+            (
+                "IPv4 default route",
+                None,
+                "0.0.0.0/0",
+                vec!["192.0.2.2"],
+                vec!["192.0.2.2"],
+            ),
+        ];
+        for (name, other, prefix, gateways, expected) in cases {
+            for kernel in [MemoryKernel::new(), MemoryKernel::with_nh_groups()] {
+                let kernel = connect(kernel);
+                kernel.add_other_route(connected_route("2001:db8:1::/64", 2), false);
+                if let Some(other) = other.clone() {
+                    kernel.add_other_route(other, false);
+                }
+                let (mut task, _client) = new_task_with_client(&kernel).await;
+                let nhs: BTreeMap<_, _> = gateways
+                    .iter()
+                    .map(|gateway| (Nh::Direct(gateway.parse().unwrap()), Weight::ONE))
+                    .collect();
+                let set_with_nhs = |prefix| {
+                    KribChange::Set(ProtocolRoute {
+                        nhs: nhs.clone(),
+                        ..route(prefix, gateways[0])
+                    })
+                };
+                let changes = vec![set_with_nhs(prefix)];
+                task.handle_op(KribOp::BestRouteChange(changes)).await;
+                write_all(&mut task).await;
+                let in_kernel = route_gateways(&kernel).remove(prefix);
+                if !expected.is_empty() {
+                    let expected = expected.iter().map(|gateway| gateway.to_string());
+                    assert_eq!(in_kernel, Some(expected.collect()), "{}", name);
+                    assert!(task.metrics.install_failures().is_empty(), "{}", name);
+                    continue;
+                }
+                assert_eq!(in_kernel, None, "{}", name);
+                assert_eq!(
+                    install_result(&task, &net(prefix)),
+                    Err(KernelError::ResolvesItself),
+                    "{}",
+                    name
+                );
+
+                // Other routes through the same gateways are installed. A new read
+                // of the kernel's routes doesn't count the failure again.
+                let changes = vec![set_with_nhs(LEAF)];
+                task.handle_op(KribOp::BestRouteChange(changes)).await;
+                task.sync_fib().await;
+                write_all(&mut task).await;
+                assert_eq!(
+                    route_gateways(&kernel),
+                    BTreeMap::from([(
+                        LEAF.to_string(),
+                        gateways.iter().map(|gateway| gateway.to_string()).collect()
+                    )]),
+                    "{}",
+                    name
+                );
+                let failures = vec![("ResolvesItself", 1)];
+                assert_eq!(task.metrics.install_failures(), failures, "{}", name);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_route_through_itself_follows_changes() {
+        type Step = fn(&MemoryKernel) -> Option<KribChange>;
+        const HOST: &str = "2001:db8:1::2/128";
+        const REMOTE: &str = "2001:db8:5::/48";
+        // (name, step, the host route's gateway in the kernel)
+        let steps: [(&str, Step, Option<&str>); 13] = [
+            (
+                "through another neighbor",
+                |_| Some(set(HOST, "2001:db8:1::3")),
+                Some("2001:db8:1::3"),
+            ),
+            (
+                "moves to itself",
+                |_| Some(set(HOST, "2001:db8:1::2")),
+                None,
+            ),
+            (
+                "other route to the gateway added",
+                |kernel| {
+                    kernel.add_other_route(on_link_route(HOST, 10), true);
+                    None
+                },
+                Some("2001:db8:1::2"),
+            ),
+            (
+                "and deleted",
+                |kernel| {
+                    kernel.delete_other_route(net(HOST), 10, true);
+                    None
+                },
+                None,
+            ),
+            (
+                "added, event lost",
+                |kernel| {
+                    kernel.add_other_route(on_link_route(HOST, 10), false);
+                    kernel.lose_events();
+                    None
+                },
+                Some("2001:db8:1::2"),
+            ),
+            (
+                "deleted, event lost",
+                |kernel| {
+                    kernel.delete_other_route(net(HOST), 10, false);
+                    kernel.lose_events();
+                    None
+                },
+                None,
+            ),
+            (
+                "back through another neighbor",
+                |_| Some(set(HOST, "2001:db8:1::3")),
+                Some("2001:db8:1::3"),
+            ),
+            (
+                "to itself again",
+                |_| Some(set(HOST, "2001:db8:1::2")),
+                None,
+            ),
+            (
+                "through a remote next hop",
+                |kernel| {
+                    kernel.add_other_route(other_route(REMOTE, 10, "2001:db8:1::3"), true);
+                    let nh = Nh::Recursive("2001:db8:5::1".parse().unwrap());
+                    Some(KribChange::Set(ProtocolRoute {
+                        nhs: BTreeMap::from([(nh, Weight::ONE)]),
+                        ..route(HOST, "2001:db8:1::3")
+                    }))
+                },
+                Some("2001:db8:1::3"),
+            ),
+            (
+                "whose gateway moves to it",
+                |kernel| {
+                    kernel.add_other_route(other_route(REMOTE, 10, "2001:db8:1::2"), true);
+                    None
+                },
+                None,
+            ),
+            (
+                "and away",
+                |kernel| {
+                    kernel.add_other_route(other_route(REMOTE, 10, "2001:db8:1::3"), true);
+                    None
+                },
+                Some("2001:db8:1::3"),
+            ),
+            (
+                "to itself once more",
+                |_| Some(set(HOST, "2001:db8:1::2")),
+                None,
+            ),
+            ("withdrawn", |_| Some(remove(HOST)), None),
+        ];
+        for kernel in [MemoryKernel::new(), MemoryKernel::with_nh_groups()] {
+            let kernel = connect(kernel);
+            kernel.add_other_route(connected_route("2001:db8:1::/64", 2), false);
+            let (mut task, _client) = new_task_with_client(&kernel).await;
+            for (name, step, expected) in steps {
+                if let Some(change) = step(&kernel) {
+                    task.handle_op(KribOp::BestRouteChange(vec![change])).await;
+                }
+                handle_waiting(&mut task).await;
+                if name.ends_with("event lost") {
+                    task.sync_fib().await;
+                }
+                write_all(&mut task).await;
+                assert_eq!(
+                    route_gateways(&kernel).remove(HOST),
+                    expected.map(|gateway| vec![gateway.to_string()]),
+                    "{}",
+                    name
+                );
+            }
+            assert_eq!(install_result(&task, &net(HOST)), Ok(false));
+            // The kernel never refused a gateway.
+            let failures = task.metrics.install_failures();
+            let reasons: Vec<_> = failures.iter().map(|(reason, _)| *reason).collect();
+            assert_eq!(reasons, vec!["ResolvesItself"]);
+        }
+    }
+
+    /// A host route and another route have the same remote next hop, whose
+    /// gateways change.
+    #[tokio::test]
+    async fn test_route_through_itself_with_ecmp() {
+        const HOST: &str = "2001:db8:1::2/128";
+        const LEAF: &str = "2001:db8:100::/48";
+        const REMOTE: &str = "2001:db8:5::/48";
+        const ROUTER2: &str = "2001:db8:1::2";
+        const ROUTER3: &str = "2001:db8:1::3";
+        const ROUTER4: &str = "2001:db8:1::4";
+        const ROUTER5: &str = "2001:db8:1::5";
+        // (gateways of the next hop, whether the kernel refuses ROUTER3 because of
+        // another program's route, prefixes installed through them)
+        let steps = [
+            (vec![ROUTER3, ROUTER4], false, vec![HOST, LEAF]),
+            (vec![ROUTER2, ROUTER3], false, vec![LEAF]),
+            (vec![ROUTER2, ROUTER5], false, vec![LEAF]),
+            (vec![ROUTER4, ROUTER5], false, vec![HOST, LEAF]),
+            // Refused twice with the same error.
+            (vec![ROUTER2, ROUTER3], true, vec![]),
+            (vec![ROUTER3, ROUTER4], true, vec![]),
+            (vec![ROUTER4, ROUTER5], true, vec![HOST, LEAF]),
+        ];
+        for kernel in [MemoryKernel::new(), MemoryKernel::with_nh_groups()] {
+            let kernel = connect(kernel);
+            kernel.add_other_route(connected_route("2001:db8:1::/64", 2), false);
+            let (mut task, _client) = new_task_with_client(&kernel).await;
+            let nh = Nh::Recursive("2001:db8:5::1".parse().unwrap());
+            let changes = [HOST, LEAF].map(|prefix| {
+                KribChange::Set(ProtocolRoute {
+                    nhs: BTreeMap::from([(nh, Weight::ONE)]),
+                    ..route(prefix, ROUTER3)
+                })
+            });
+            task.handle_op(KribOp::BestRouteChange(changes.to_vec()))
+                .await;
+            for (step, (gateways, refuses, installed)) in steps.iter().enumerate() {
+                if *refuses {
+                    let host_route = other_route("2001:db8:1::3/128", 10, ROUTER4);
+                    kernel.add_other_route(host_route, true);
+                }
+                let nhs = gateways.iter().map(|gateway| {
+                    let route = other_route(REMOTE, 10, gateway);
+                    route.nhs[0].clone()
+                });
+                kernel.add_other_route(
+                    ObservedRoute {
+                        nhs: nhs.collect(),
+                        ..other_route(REMOTE, 10, ROUTER3)
+                    },
+                    true,
+                );
+                handle_waiting(&mut task).await;
+                write_all(&mut task).await;
+                let gateways: Vec<_> = gateways.iter().map(|gateway| gateway.to_string()).collect();
+                let expected: BTreeMap<_, _> = installed
+                    .iter()
+                    .map(|prefix| (prefix.to_string(), gateways.clone()))
+                    .collect();
+                assert_eq!(route_gateways(&kernel), expected, "step {}", step);
+                // The host route's error is the one it has now.
+                let host = install_result(&task, &net(HOST));
+                if !installed.contains(&HOST) {
+                    let itself = gateways.contains(&ROUTER2.to_string());
+                    let err = if itself {
+                        KernelError::ResolvesItself
+                    } else {
+                        KernelError::Unreachable
+                    };
+                    assert_eq!(host, Err(err), "step {}", step);
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_ecmp_route() {
         let prefix = net("2001:db8:100::/48");
@@ -2927,16 +3272,13 @@ mod tests {
                 1,
             ),
             (
-                "its own old route is deleted",
+                "never through itself, once its old route is deleted",
                 vec![
                     (
                         Step::Bgp(vec![set(SUBNET, ROUTER3)]),
                         vec![(SUBNET, ROUTER3)],
                     ),
-                    (
-                        Step::Bgp(vec![set(SUBNET, ROUTER1)]),
-                        vec![(SUBNET, ROUTER1)],
-                    ),
+                    (Step::Bgp(vec![set(SUBNET, ROUTER1)]), vec![]),
                 ],
                 1,
             ),
