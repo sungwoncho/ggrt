@@ -37,7 +37,7 @@ use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{AddPathSend, MaxPrefixAction, MaxPrefixSetting, PeerConfig};
-use crate::krib::InterfaceInfo;
+use crate::krib::{InterfaceInfo, KribClient};
 use crate::net::IpNetwork;
 use crate::telemetry::{MetricRecord, Unit};
 use std::collections::{HashMap, HashSet};
@@ -908,6 +908,7 @@ impl BgpServer {
         // Treat-as-withdraw routes that fail a check, so they neither stay in
         // adj-rib-in nor count toward max-prefix
         checks.withdraw_invalid(&mut routes);
+        mark_self_resolving(peer_ip, &mut routes, &self.krib).await;
 
         // Store routes in adj-rib-in in arrival order (RFC 4271 3.2:
         // "unprocessed"), scrub eBGP attributes, then apply import policy.
@@ -1239,7 +1240,47 @@ fn apply_import(
     if path.attrs.local_pref.is_none() {
         path.update_attrs(|attrs| attrs.local_pref = Some(DEFAULT_LOCAL_PREF));
     }
+    // Policy may have set another next hop.
+    path.resolves_itself &= own_next_hop(route_key, path).is_some();
     accepted
+}
+
+/// The next hop of a host route to that same address.
+fn own_next_hop(route_key: &RouteKey, path: &Path) -> Option<IpAddr> {
+    let RouteKey::Prefix(prefix) = route_key else {
+        return None;
+    };
+    match (prefix, path.next_hop()) {
+        (IpNetwork::V4(net), NextHopAddr::Ipv4(addr))
+            if net.prefix_length == 32 && net.addr == *addr =>
+        {
+            Some(IpAddr::V4(*addr))
+        }
+        (IpNetwork::V6(net), NextHopAddr::Ipv6(addr))
+            if net.prefix_length == 128 && net.addr == *addr =>
+        {
+            Some(IpAddr::V6(*addr))
+        }
+        _ => None,
+    }
+}
+
+/// Mark host routes whose next hop is the host itself and that the kernel
+/// reaches only through our routes: the route would replace the one it needs
+/// (RFC 4271 Section 9.1.2.1).
+async fn mark_self_resolving(peer_ip: IpAddr, routes: &mut [PendingRoute], krib: &KribClient) {
+    for route in routes {
+        let PendingRoute::Announce(route_path) = route else {
+            continue;
+        };
+        let Some(addr) = own_next_hop(&route_path.key, &route_path.path) else {
+            continue;
+        };
+        if krib.only_ours_reach(addr).await {
+            info!(route_key = ?route_path.key, peer_ip = %peer_ip, "route resolves through itself, preferring any other path");
+            Arc::make_mut(&mut route_path.path).resolves_itself = true;
+        }
+    }
 }
 
 /// The first address in `addrs` usable as an IPv6 next hop.
@@ -1296,6 +1337,32 @@ mod tests {
         for (list, expected) in cases {
             let expected = expected.map(|addr| addr.parse::<Ipv4Addr>().unwrap());
             assert_eq!(ipv4_next_hop(&addrs(&list)), expected, "{:?}", list);
+        }
+    }
+
+    #[test]
+    fn test_own_next_hop() {
+        let v4 = |addr: &str| NextHopAddr::Ipv4(addr.parse().unwrap());
+        let v6 = |addr: &str| NextHopAddr::Ipv6(addr.parse().unwrap());
+        let with_link_local = NextHopAddr::Ipv6WithLinkLocal(
+            "2001:db8::1".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+        );
+        let cases = [
+            ("10.0.0.1/32", v4("10.0.0.1"), Some("10.0.0.1")),
+            ("10.0.0.1/32", v4("10.0.0.2"), None),
+            ("10.0.0.0/24", v4("10.0.0.0"), None),
+            ("2001:db8::1/128", v6("2001:db8::1"), Some("2001:db8::1")),
+            ("2001:db8::1/128", v6("2001:db8::2"), None),
+            ("2001:db8::/64", v6("2001:db8::"), None),
+            // Reached over the link.
+            ("2001:db8::1/128", with_link_local, None),
+        ];
+        for (prefix, next_hop, expected) in cases {
+            let key = RouteKey::Prefix(prefix.parse().unwrap());
+            let path = Path::new(PathAttrs::local(next_hop));
+            let expected = expected.map(|addr| addr.parse::<IpAddr>().unwrap());
+            assert_eq!(own_next_hop(&key, &path), expected, "{prefix}");
         }
     }
 

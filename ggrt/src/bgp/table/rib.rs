@@ -79,8 +79,9 @@ impl Destination {
     }
 
     /// Insert or update an accepted path.
-    /// - Same peer path with the same attrs: update rpki_state in place, to
-    ///   keep the Arc (ADD-PATH propagation relies on ptr_eq).
+    /// - Same peer path with the same attrs: update rpki_state and
+    ///   resolves_itself in place, to keep the Arc (ADD-PATH propagation
+    ///   relies on ptr_eq).
     /// - Same peer path, new attrs: replace it, keeping its local_path_id.
     /// - Otherwise: append it with a new local_path_id.
     fn upsert_path(&mut self, mut path: Arc<Path>, path_ids: &mut impl PathIdAllocator) {
@@ -88,6 +89,10 @@ impl Destination {
             Some(existing) if existing.attrs == path.attrs => {
                 if existing.rpki_state != path.rpki_state {
                     Arc::make_mut(existing).rpki_state = path.rpki_state;
+                }
+                if existing.resolves_itself != path.resolves_itself {
+                    Arc::make_mut(existing).resolves_itself = path.resolves_itself;
+                    rank_paths(&mut self.accepted);
                 }
             }
             Some(existing) => {
@@ -969,6 +974,26 @@ mod tests {
         dest.upsert_path(valid, &mut path_ids);
         assert_eq!(dest.accepted[0].rpki_state, RpkiValidation::Valid);
         assert_eq!(before, Arc::as_ptr(&dest.accepted[0]));
+    }
+
+    #[test]
+    fn test_upsert_path_ranks_again_when_resolves_itself_changes() {
+        let mut dest = Destination::new(key(1));
+        let mut path_ids = FakeAllocator::new();
+        let path = |octet: u8, resolves_itself: bool| {
+            let bgp_id = Ipv4Addr::new(192, 0, 2, octet);
+            create_test_path_with(IpAddr::V4(bgp_id), bgp_id, |p| {
+                p.resolves_itself = resolves_itself;
+            })
+        };
+        // The lower BGP Identifier wins, unless its path resolves itself.
+        dest.upsert_path(path(1, false), &mut path_ids);
+        dest.upsert_path(path(2, false), &mut path_ids);
+        for (resolves_itself, best) in [(true, 2), (false, 1)] {
+            dest.upsert_path(path(1, resolves_itself), &mut path_ids);
+            let best_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, best));
+            assert!(dest.accepted[0].is_from_peer(best_ip), "{resolves_itself}");
+        }
     }
 
     #[test]

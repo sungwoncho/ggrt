@@ -23,7 +23,7 @@ use tracing::{debug, error, info, warn};
 
 use super::fib::Fib;
 use super::interface::InterfaceInfo;
-use super::kernel::{fib_route, Kernel, KernelError, KernelEvent};
+use super::kernel::{fib_route, FibRouteKind, Kernel, KernelError, KernelEvent};
 use super::rib::{FibState, Rib, RibRoute};
 use super::{
     KernelNextHop, KernelRoute, KribClient, KribOp, KribStats, ProtocolNextHop, RunMode,
@@ -126,6 +126,14 @@ impl<B: Kernel> KribTask<B> {
             KribOp::FibLookup(addr, reply) => {
                 self.handle_queued_kernel_events().await;
                 let _ = reply.send(self.fib.lookup(addr).cloned());
+            }
+            KribOp::OnlyOursReach(addr, reply) => {
+                self.handle_queued_kernel_events().await;
+                let installs = matches!(self.run_mode, RunMode::InstallRoutes { .. });
+                let others_reach = self.fib.lookup(addr).is_some_and(|route| {
+                    route.kind == FibRouteKind::Unicast && route.prefix.prefix_len() > 0
+                });
+                let _ = reply.send(installs && !others_reach);
             }
             KribOp::Stats(reply) => {
                 let stats = match self.run_mode {
@@ -480,7 +488,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use crate::krib::{
-        FibNextHop, FibRoute, FibRouteKind, KribChange, MemoryKernel, ProtocolRoute, RouteProtocol,
+        FibNextHop, FibRoute, KribChange, MemoryKernel, ProtocolRoute, RouteProtocol,
     };
 
     fn net(s: &str) -> IpNetwork {
@@ -1086,6 +1094,53 @@ mod tests {
         }
         krib.shutdown().await;
         assert_eq!(KribClient::disconnected().fib_lookup(addr).await, None);
+    }
+
+    #[tokio::test]
+    async fn test_only_ours_reach() {
+        let blackhole = FibRoute {
+            kind: FibRouteKind::Blackhole,
+            ..other("10.0.0.0/8", 0, "192.0.2.1")
+        };
+        let installs = RunMode::InstallRoutes { metric: 20 };
+        // (another program's route, run mode, address, expected)
+        let cases = [
+            (None, installs, "10.0.0.1", true),
+            (None, RunMode::InterfacesOnly, "10.0.0.1", false),
+            (
+                Some(other("0.0.0.0/0", 0, "192.0.2.1")),
+                installs,
+                "10.0.0.1",
+                true,
+            ),
+            (
+                Some(other("10.0.0.0/8", 0, "192.0.2.1")),
+                installs,
+                "10.0.0.1",
+                false,
+            ),
+            (Some(blackhole), installs, "10.0.0.1", true),
+            (
+                Some(other("2001:db8::/64", 0, "fe80::1")),
+                installs,
+                "2001:db8::1",
+                false,
+            ),
+        ];
+        for (route, run_mode, addr, expected) in cases {
+            let name = format!("{route:?} {run_mode:?} {addr}");
+            let kernel = MemoryKernel::new();
+            if let Some(route) = route {
+                kernel.add_other_route(route, false);
+            }
+            let krib = start(kernel, run_mode).await.unwrap();
+            // Ours don't count.
+            krib.update(vec![set("10.0.0.1/32", "192.0.2.5")]);
+            let found = krib.only_ours_reach(addr.parse().unwrap()).await;
+            assert_eq!(found, expected, "{name}");
+        }
+        let addr = "10.0.0.1".parse().unwrap();
+        assert!(!KribClient::disconnected().only_ours_reach(addr).await);
     }
 
     #[tokio::test]

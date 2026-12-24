@@ -160,6 +160,12 @@ Paths are ranked by the usual BGP rules (RFC 4271 Section 9.1.2.2). MED is
 only compared between paths from the same neighbor AS, so paths are ranked
 within each neighbor AS first, then merged.
 
+A host route whose next hop is that same host, such as a neighbor's
+loopback announced over the session to that loopback, ranks below every
+other path when krib installs routes and only our own routes reach the
+host. Installing it would replace the route the next hop needs (RFC 4271
+Section 9.1.2.1). Next hops are otherwise not checked.
+
 ### ADD-PATH (RFC 7911)
 
 With ADD-PATH, a peer can send several paths for one prefix, each with a

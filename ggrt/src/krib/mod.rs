@@ -138,6 +138,8 @@ pub enum KribOp {
     InterfaceWithAddr(IpAddr, oneshot::Sender<Option<InterfaceInfo>>),
     /// The route in the kernel this address goes through, skipping ours.
     FibLookup(IpAddr, oneshot::Sender<Option<FibRoute>>),
+    /// Whether only our routes reach this address, default routes aside.
+    OnlyOursReach(IpAddr, oneshot::Sender<bool>),
     /// Counts for metrics. None without installs.
     Stats(oneshot::Sender<Option<KribStats>>),
     /// Deletes every installed route and stops krib.
@@ -212,6 +214,16 @@ impl KribClient {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx.send(KribOp::FibLookup(addr, reply_tx)).ok()?;
         reply_rx.await.ok()?
+    }
+
+    /// Whether the kernel has no route to `addr` but ours and default
+    /// routes. False without installs or if krib has stopped.
+    pub async fn only_ours_reach(&self, addr: IpAddr) -> bool {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self.tx.send(KribOp::OnlyOursReach(addr, reply_tx)).is_err() {
+            return false;
+        }
+        reply_rx.await.unwrap_or(false)
     }
 
     /// Counts for metrics. None without installs or if krib has stopped.

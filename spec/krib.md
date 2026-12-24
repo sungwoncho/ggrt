@@ -186,6 +186,11 @@ who gives BGP no krib gets one started for it, with installs off.
   one of ours: today all ours are BGP's, and a BGP next hop must not
   resolve through a BGP route (RFC 4271 Section 9.1.2.1). Once static or
   OSPF install too, resolution also looks in the rib for their routes.
+- `only_ours_reach(addr)`: whether the fib has no route to an address but
+  ours and default routes. BGP asks it for a host route whose next hop is
+  the host itself. If so, installing it would replace the route the next
+  hop needs, so BGP prefers any other path. Always false with installs
+  off.
 
 ## Data flow
 
@@ -411,6 +416,7 @@ impl KribClient {
     pub fn update(&self, changes: Vec<KribChange>);
     pub fn remove_protocol(&self, protocol: RouteProtocol);
     pub async fn fib_lookup(&self, addr: IpAddr) -> Option<FibRoute>;
+    pub async fn only_ours_reach(&self, addr: IpAddr) -> bool;
     pub async fn shutdown(&self);
 }
 
@@ -798,10 +804,11 @@ route itself, and a route through an interface is resolvable only if the
 interface is up. Step (e) of Section 9.1.2.2 prefers the lowest interior
 cost: the metric to the NEXT_HOP from the routing table.
 
-Today BGP treats every next hop as resolvable. When a link goes down, the
-routes through it stay best and stay advertised until the session itself
-fails. On carrier loss the kernel keeps our routes, so traffic goes into
-the dead link until then.
+Today BGP treats every next hop as resolvable, except that it ranks a
+host route that is its own next hop last (`only_ours_reach`). When a link
+goes down, the routes through it stay best and stay advertised until the
+session itself fails. On carrier loss the kernel keeps our routes, so
+traffic goes into the dead link until then.
 
 ### Who does what
 
