@@ -60,7 +60,7 @@ service bgp {
   cluster-id 1.1.1.1                 # Optional: route reflector cluster ID
   sys-name "ggrt router"            # Optional: BMP system name
   sys-descr "BGP daemon"             # Optional: BMP system description
-  enhanced-rr-stale-ttl 360          # Optional: RFC 7313 stale TTL (seconds)
+  enhanced-rr-stale-ttl 360          # Optional: RFC 7313 stale TTL (seconds, or disabled for no limit)
 }
 ```
 
@@ -140,7 +140,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `tunnel-encap-accept` | bool | Keep the Tunnel Encapsulation attribute and Encapsulation extended community on received routes (default `false`). See [Tunnel Encapsulation](tunnel-encapsulation.md). |
 | `tunnel-encap-send` | bool | Keep them on sent routes (default `false`). |
 | `admin-down` | bool | Administratively disable the peer. |
-| `idle-hold-time-secs` | u64 | Idle hold time before retry. |
+| `idle-hold-time-secs` | u64 or `disabled` | Idle hold time before retry (default 30). `disabled`: after a restart of the daemon or a lost session, the peer stays down until you disable and enable it. |
 | `delay-open-time-secs` | u64 | Delay before sending OPEN. |
 | `damp-peer-oscillations` | bool | Exponential backoff on flaps. |
 | `min-route-advertisement-interval-secs` | u64 | MRAI. |
