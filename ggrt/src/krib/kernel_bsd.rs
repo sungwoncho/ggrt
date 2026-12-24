@@ -20,6 +20,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use libc::{AF_UNSPEC, PF_ROUTE, RTM_DELADDR, RTM_IFINFO, RTM_NEWADDR, SOCK_RAW};
 use tokio::io::unix::AsyncFd;
+use tokio::select;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::sleep;
 use tracing::warn;
@@ -106,7 +107,11 @@ fn open_route_socket() -> Result<AsyncFd<OwnedFd>, KernelError> {
 async fn watch_interfaces(mut fd: AsyncFd<OwnedFd>, events_tx: UnboundedSender<KernelEvent>) {
     let mut buf = vec![0u8; RECV_BUF_LEN];
     loop {
-        match recv(&fd, &mut buf).await {
+        let received = select! {
+            received = recv(&fd, &mut buf) => received,
+            _ = events_tx.closed() => return,
+        };
+        match received {
             Ok(len) if len > RTM_TYPE_OFFSET => {
                 if !is_interface_change(buf[RTM_TYPE_OFFSET]) {
                     continue;
