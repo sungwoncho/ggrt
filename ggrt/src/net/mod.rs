@@ -15,6 +15,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tracing::warn;
 
 use std::os::unix::io::AsRawFd;
 
@@ -225,13 +226,7 @@ pub async fn create_and_bind_tcp_socket(
     ttl_min: Option<u8>,
     if_index: Option<u32>,
 ) -> io::Result<TcpStream> {
-    // For link-local IPv6, set the if_index so the kernel knows which interface to use
-    let remote_addr = match (remote_addr, if_index) {
-        (SocketAddr::V6(v6), Some(idx)) => {
-            SocketAddr::V6(SocketAddrV6::new(*v6.ip(), v6.port(), v6.flowinfo(), idx))
-        }
-        _ => remote_addr,
-    };
+    let remote_addr = scoped_addr(remote_addr, if_index);
 
     // Create appropriate socket based on remote address type
     let socket = if remote_addr.is_ipv4() {
@@ -241,7 +236,16 @@ pub async fn create_and_bind_tcp_socket(
     };
 
     if let Some(ip) = local_ip {
-        socket.bind(SocketAddr::new(ip, 0))?;
+        let local_addr = scoped_addr(SocketAddr::new(ip, 0), if_index);
+        if let Err(e) = socket.bind(local_addr) {
+            warn!(
+                local_addr = %ip,
+                peer_ip = %remote_addr.ip(),
+                error = %e,
+                "cannot connect from local address"
+            );
+            return Err(e);
+        }
     }
 
     // Apply TCP MD5 key before connect
@@ -267,6 +271,17 @@ pub async fn create_and_bind_tcp_socket(
     }
 
     Ok(stream)
+}
+
+/// `addr` with the interface `if_index` as its scope if it is link-local
+/// (RFC 4007 Section 6). Other addresses have no scope.
+fn scoped_addr(addr: SocketAddr, if_index: Option<u32>) -> SocketAddr {
+    match (addr, if_index) {
+        (SocketAddr::V6(v6), Some(index)) if v6.ip().is_unicast_link_local() => {
+            SocketAddr::V6(SocketAddrV6::new(*v6.ip(), v6.port(), v6.flowinfo(), index))
+        }
+        _ => addr,
+    }
 }
 
 /// TCP listener on `addr`. An IPv6 listener also accepts IPv4 connections.
@@ -397,6 +412,22 @@ mod tests {
 
         let client_stream = client.await.unwrap();
         assert_eq!(local_ip(&client_stream), Some(ipv4(127, 0, 0, 1)));
+    }
+
+    #[test]
+    fn test_scoped_addr() {
+        // (address, interface index, result)
+        let cases = [
+            ("[fe80::1]:0", Some(3), "[fe80::1%3]:0"),
+            ("[fe80::1]:179", Some(3), "[fe80::1%3]:179"),
+            ("[fe80::1]:0", None, "[fe80::1]:0"),
+            ("[2001:db8::1]:0", Some(3), "[2001:db8::1]:0"),
+            ("10.0.0.1:0", Some(3), "10.0.0.1:0"),
+        ];
+        for (addr, if_index, expected) in cases {
+            let scoped = scoped_addr(addr.parse().unwrap(), if_index);
+            assert_eq!(scoped, expected.parse().unwrap(), "{addr} {if_index:?}");
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]

@@ -147,15 +147,19 @@ CONF
     poll_until "peer2 gRPC not ready" 10 \
         "ip netns exec $NS2 $GGSH --bgp-addr $p2_grpc show bgp summary"
 
+    # Peer2 is passive, so peer1 must dial from its link-local local-addr.
+    # Peer2 goes first, to know peer1 when it dials.
     echo "Adding peers with link-local addresses..."
-    ggsh_configure "$NS1" "$p1_grpc" \
-        "peer peer2 addr $ll2%$VETH1" \
-        "peer peer2 remote-as 65001" \
-        "peer peer2 port 13179"
     ggsh_configure "$NS2" "$p2_grpc" \
         "peer peer1 addr $ll1%$VETH2" \
         "peer peer1 remote-as 65001" \
-        "peer peer1 port 13179"
+        "peer peer1 port 13179" \
+        "peer peer1 passive true"
+    ggsh_configure "$NS1" "$p1_grpc" \
+        "peer peer2 addr $ll2%$VETH1" \
+        "peer peer2 remote-as 65001" \
+        "peer peer2 port 13179" \
+        "peer peer2 local-addr $ll1"
 
     echo "Waiting for BGP session to establish..."
     poll_until "Link-local peering failed to establish" 30 \
