@@ -358,8 +358,9 @@ only for now. IPv4 routes with an IPv6 next hop (RFC 8950) need Linux
 5.2 or later. The daemon exits at startup if it can't install routes.
 We delete our routes when we stop, and any left from a crash when we
 start. When a link goes down, the kernel deletes our routes through it;
-we install them again when it comes back up. If someone else deletes or
-changes one of our routes, we install it again.
+we install them again when it comes back up, or when an interface with the
+same name is created in its place. If someone else deletes or changes one
+of our routes, we install it again.
 
 When a link loses carrier but stays up, the kernel keeps routes through
 it and still forwards with them, until the BGP session fails. To make

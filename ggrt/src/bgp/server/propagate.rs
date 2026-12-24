@@ -37,9 +37,14 @@ impl BgpServer {
 
     /// Installs best route changes and propagates them to peers.
     pub(crate) async fn apply_delta(&mut self, delta: RouteDelta) {
+        self.install_best_routes(&delta.best_changed);
+        self.propagate_routes(delta).await;
+    }
+
+    /// Gives krib the best routes at `keys`.
+    pub(super) fn install_best_routes(&self, keys: &[RouteKey]) {
         let loc = self.rib.loc();
-        let changes: Vec<KribChange> = delta
-            .best_changed
+        let changes: Vec<KribChange> = keys
             .iter()
             .filter_map(|key| {
                 let best = loc.get_best_path(key);
@@ -52,7 +57,6 @@ impl BgpServer {
         if !changes.is_empty() {
             self.krib.update(changes);
         }
-        self.propagate_routes(delta).await;
     }
 
     /// Kernel index of the interface a peer's last session ran on.

@@ -56,7 +56,8 @@ pub enum ProtocolNextHop {
     /// Not link-local, e.g. `192.0.2.1`. The kernel finds the interface.
     Global(IpAddr),
     /// `fe80::2` on `eth1`. A link-local address names a neighbor only on
-    /// its link. The interface is a kernel index, which a rename keeps.
+    /// its link. The interface is the kernel index krib gave for it, which
+    /// stays good if it is renamed, or created again with the same name.
     LinkLocal(Ipv6Addr, u32),
 }
 
