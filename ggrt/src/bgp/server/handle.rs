@@ -110,7 +110,8 @@ impl Server {
     }
 
     /// Send Cease to all peers and stop the server. Returns once peer tasks
-    /// have exited (or a timeout passed). Calls on any handle fail with
+    /// have exited (or a timeout passed) and the listeners are closed, so a
+    /// new server can use the same addresses. Calls on any handle fail with
     /// `Error::Stopped` afterwards.
     pub async fn shutdown(&self) -> Result<(), Error> {
         self.call(|response| MgmtOp::Shutdown { response }).await

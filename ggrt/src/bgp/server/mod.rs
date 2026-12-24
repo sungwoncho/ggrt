@@ -837,13 +837,13 @@ impl BgpServer {
                 // Handle management requests. All handles gone means shut down.
                 req = self.mgmt_rx.recv() => match req {
                     Some(MgmtOp::Shutdown { response }) => {
-                        self.shutdown().await;
+                        self.shutdown(listener).await;
                         let _ = response.send(Ok(()));
                         return;
                     }
                     Some(req) => self.handle_mgmt_op(req).await,
                     None => {
-                        self.shutdown().await;
+                        self.shutdown(listener).await;
                         return;
                     }
                 },
@@ -875,10 +875,12 @@ impl BgpServer {
         }
     }
 
-    /// Send Cease to every peer and wait for the peer tasks to exit, then
-    /// stop BMP, RTR and Prometheus tasks.
-    async fn shutdown(&mut self) {
+    /// Close the listener, send Cease to every peer and wait for the peer
+    /// tasks to exit, then stop BMP, RTR and Prometheus tasks.
+    async fn shutdown(&mut self, listener: TcpListener) {
         info!("BGP server shutting down");
+        self.listener_fd = None;
+        drop(listener);
         self.krib.remove_protocol(RouteProtocol::Bgp);
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
         for peer_tx in &peer_txs {
@@ -900,6 +902,8 @@ impl BgpServer {
         self.rpki_tx = None;
         if let Some((_, task)) = self.prometheus_listener.take() {
             task.abort();
+            // The listener closes when the task ends.
+            let _ = task.await;
         }
     }
 
