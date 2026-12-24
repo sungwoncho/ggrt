@@ -438,6 +438,10 @@ protocol. Nothing else talks to the kernel.
   hop. A next hop must be on a connected subnet, so single-hop eBGP
   routes install; an iBGP route whose next hop is further away fails and
   is not installed.
+- **Routes through themselves.** A route that would become the route to
+  its own next hop, like a neighbor announcing its own address, isn't
+  installed. Linux would refuse other IPv6 routes through that neighbor.
+  BGP still selects and advertises it.
 - **Our routes in the kernel** all use protocol 210 and one metric (20 by
   default, configurable), in the main table. The metric is ours: we may
   replace or delete any route at it. We never change routes at other

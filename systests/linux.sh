@@ -645,6 +645,85 @@ CONF
     cleanup
 }
 
+# NS1 announces its own address as a /128, and ten routes through that
+# address. NS2's krib leaves the /128 out: with it in the kernel, Linux
+# refuses the other routes.
+test_krib_route_through_itself() {
+    echo "=== krib leaves out a route through itself ==="
+    local p2_grpc=unix:$TMPDIR/peer2.sock
+    mkdir -p "$TMPDIR"
+
+    ip netns add "$NS1"
+    ip netns add "$NS2"
+    ip link add "$VETH1" type veth peer name "$VETH2"
+    ip link set "$VETH1" netns "$NS1"
+    ip link set "$VETH2" netns "$NS2"
+    ip netns exec "$NS1" ip -6 addr add 2001:db8:200::1/64 dev "$VETH1" nodad
+    ip netns exec "$NS2" ip -6 addr add 2001:db8:200::2/64 dev "$VETH2" nodad
+    for ns in "$NS1" "$NS2"; do
+        ip netns exec "$ns" ip link set lo up
+    done
+    ip netns exec "$NS1" ip link set "$VETH1" up
+    ip netns exec "$NS2" ip link set "$VETH2" up
+
+    {
+        cat <<CONF
+service bgp {
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr [::]:13179
+  originate 2001:db8:200::1/128 nexthop 2001:db8:200::1
+CONF
+        for i in $(seq 10); do
+            echo "  originate 2001:db8:99$i::/48 nexthop 2001:db8:200::1"
+        done
+        cat <<CONF
+  peer peer2 {
+    addr 2001:db8:200::2
+    remote-as 65001
+    port 13179
+    family ipv6 unicast {
+    }
+  }
+}
+CONF
+    } > "$TMPDIR/peer1.conf"
+
+    cat > "$TMPDIR/peer2.conf" <<CONF
+service krib {}
+
+service bgp {
+  asn 65001
+  router-id 2.2.2.2
+  listen-addr [::]:13179
+  peer peer1 {
+    addr 2001:db8:200::1
+    remote-as 65001
+    port 13179
+    family ipv6 unicast {
+    }
+  }
+}
+CONF
+
+    ip netns exec "$NS2" "$RTD" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
+    PEER2_PID=$!
+    ip netns exec "$NS1" "$BGPD" --config "$TMPDIR/peer1.conf" --grpc-socket "$TMPDIR/peer1.sock" &
+    PEER1_PID=$!
+
+    poll_until "host route not received" 30 \
+        "ip netns exec $NS2 $GGSH --bgp-addr $p2_grpc show bgp routes ipv6 unicast | grep -q '2001:db8:200::1/128'"
+    poll_until "routes through the neighbor not installed" 15 \
+        "[ \"\$(ip netns exec $NS2 ip -6 route show proto 210 | grep -c '^2001:db8:99.*via 2001:db8:200::1 ')\" = 10 ]"
+    if ip netns exec "$NS2" ip -6 route show proto 210 | grep -q '^2001:db8:200::1 '; then
+        echo "Failed: installed the neighbor's address through itself"
+        exit 1
+    fi
+    echo "  left out, the other routes installed"
+
+    cleanup
+}
+
 test_link_local_peering
 test_link_local_other_link
 test_local_next_hop "IPv6 route over IPv4 session" 0.0.0.0:13179 \
@@ -660,5 +739,6 @@ test_krib_install "$BGPD" 30 "
   metric 30
 "
 test_krib_link_local_next_hop
+test_krib_route_through_itself
 
 echo "All Linux system tests passed"
