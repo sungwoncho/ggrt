@@ -27,6 +27,7 @@ use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code, NextHopAddr,
 use ggrt::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use ggrt::conf::bgp::PeerConfig as ConfPeerConfig;
 use ggrt::conf::language_bgp::OriginateRoute;
+use ggrt::krib::{InterfaceInfo, MemoryKernel};
 use ggrt::net::IpNetwork;
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -1153,6 +1154,61 @@ async fn test_extended_next_hop() {
                 notif.error()
             );
         }
+    }
+}
+
+/// IPv4 routes on an IPv6 session get the interface's IPv4 address as next hop,
+/// a link-local one only if it has no other.
+#[tokio::test]
+async fn test_ipv4_next_hop_on_ipv6_session() {
+    let cases = [
+        (vec!["::1", "169.254.0.1"], Ipv4Addr::new(169, 254, 0, 1)),
+        (
+            vec!["::1", "169.254.0.1", "10.0.0.1"],
+            Ipv4Addr::new(10, 0, 0, 1),
+        ),
+    ];
+    for (addrs, expected) in cases {
+        let kernel = MemoryKernel::new();
+        kernel.set_interfaces(vec![InterfaceInfo {
+            index: 1,
+            name: "lo".to_string(),
+            addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
+            up: true,
+        }]);
+        let mut config = bgp_config(65001, "[::1]:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+        add_passive_peer(&mut config, "::1");
+        let server = start_test_server_with_krib(config, kernel).await;
+        apply_permit_all(&server, "::1").await;
+        let mut peer = FakePeer::connect_and_handshake(
+            Some("::1"),
+            &server,
+            65002,
+            Ipv4Addr::new(2, 2, 2, 2),
+            Some(vec![
+                build_multiprotocol_capability_ipv4_unicast(),
+                build_capability_4byte_asn(65002),
+            ]),
+        )
+        .await;
+
+        announce_route(
+            &server,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: "10.1.0.0/24".to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+        let update = peer.read_update().await;
+        assert_eq!(update.nlri_prefixes(), vec!["10.1.0.0/24".parse().unwrap()]);
+        assert_eq!(
+            update.next_hop(),
+            Some(NextHopAddr::Ipv4(expected)),
+            "{:?}",
+            addrs
+        );
     }
 }
 
