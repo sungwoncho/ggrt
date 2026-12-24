@@ -50,6 +50,17 @@ pub fn set_outgoing_ttl(fd: RawFd, ttl: u8) -> io::Result<()> {
     setsockopt(fd, libc::IPPROTO_IP, libc::IP_TTL, ttl)
 }
 
+/// Sets the TOS / traffic class byte of what a socket sends. An IPv6 socket
+/// gets the IPv4 TOS too, for v4-mapped peers. FreeBSD ignores that one, so
+/// it sends to them unmarked.
+pub(super) fn set_traffic_class(fd: RawFd, traffic_class: u8) -> io::Result<()> {
+    let traffic_class = libc::c_int::from(traffic_class);
+    if socket_is_ipv6(fd)? {
+        setsockopt(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, traffic_class)?;
+    }
+    setsockopt(fd, libc::IPPROTO_IP, libc::IP_TOS, traffic_class)
+}
+
 /// Whether the socket is an IPv6 socket.
 pub(super) fn socket_is_ipv6(fd: RawFd) -> io::Result<bool> {
     let mut addr: libc::sockaddr_storage = unsafe { mem::zeroed() };
