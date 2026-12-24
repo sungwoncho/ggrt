@@ -111,7 +111,7 @@ connect-retry <seconds>
 cluster-id <IPv4>
 sys-name <string>
 sys-descr <string>
-enhanced-rr-stale-ttl <seconds>
+enhanced-rr-stale-ttl <seconds|disabled>
 ```
 
 ### Originate

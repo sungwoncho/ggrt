@@ -335,6 +335,7 @@ pub struct LlgrConfig {
     /// Long-Lived Stale Time in seconds (24-bit max: 16777215)
     pub stale_time: Option<u32>,
     /// AFI/SAFIs to enable LLGR for. None = use default_afi_safis().
+    /// Empty = disabled.
     #[serde(default)]
     pub afi_safis: Option<Vec<AfiSafi>>,
 }
@@ -1624,7 +1625,7 @@ impl BgpConfig {
                 Setting::ClusterId(val) => config.cluster_id = Some(*val),
                 Setting::SysName(val) => config.sys_name = Some(val.clone()),
                 Setting::SysDescr(val) => config.sys_descr = Some(val.clone()),
-                Setting::EnhancedRrStaleTtl(val) => config.enhanced_rr_stale_ttl = Some(*val),
+                Setting::EnhancedRrStaleTtl(val) => config.enhanced_rr_stale_ttl = *val,
                 Setting::Originate(route) => config.originate.push(route.as_ref().clone()),
                 _ => {}
             }
@@ -1788,10 +1789,8 @@ impl BgpConfig {
         if let Some(descr) = &self.sys_descr {
             settings.push(Setting::SysDescr(descr.clone()));
         }
-        if let Some(ttl) = self.enhanced_rr_stale_ttl {
-            if Some(ttl) != default_enhanced_rr_stale_ttl() {
-                settings.push(Setting::EnhancedRrStaleTtl(ttl));
-            }
+        if self.enhanced_rr_stale_ttl != default_enhanced_rr_stale_ttl() {
+            settings.push(Setting::EnhancedRrStaleTtl(self.enhanced_rr_stale_ttl));
         }
         for route in &self.originate {
             settings.push(Setting::Originate(Box::new(route.clone())));
@@ -1963,10 +1962,8 @@ fn peer_settings_from_config(peer: &PeerConfig) -> Vec<Setting> {
     if let Some(v) = peer.delay_open_time_secs {
         out.push(Setting::DelayOpenTimeSecs(v));
     }
-    if let Some(v) = peer.idle_hold_time_secs {
-        if Some(v) != default_idle_hold_time() {
-            out.push(Setting::IdleHoldTimeSecs(v));
-        }
+    if peer.idle_hold_time_secs != default_idle_hold_time() {
+        out.push(Setting::IdleHoldTimeSecs(peer.idle_hold_time_secs));
     }
     if peer.damp_peer_oscillations != default_damp_peer_oscillations() {
         out.push(Setting::DampPeerOscillations(peer.damp_peer_oscillations));
@@ -2241,7 +2238,7 @@ fn peer_config_from_block(peer: &PeerBlock) -> Result<PeerConfig, String> {
             Setting::RsClient(val) => config.rs_client = *val,
             Setting::GracefulShutdown(val) => config.graceful_shutdown = *val,
             Setting::DelayOpenTimeSecs(val) => config.delay_open_time_secs = Some(*val),
-            Setting::IdleHoldTimeSecs(val) => config.idle_hold_time_secs = Some(*val),
+            Setting::IdleHoldTimeSecs(val) => config.idle_hold_time_secs = *val,
             Setting::DampPeerOscillations(val) => config.damp_peer_oscillations = *val,
             Setting::AllowAutomaticStop(val) => config.allow_automatic_stop = *val,
             Setting::SendNotificationWithoutOpen(val) => {
@@ -2958,7 +2955,9 @@ fn graceful_restart_config(block: &GracefulRestartBlock) -> GracefulRestartConfi
 
 fn llgr_block(cfg: &LlgrConfig) -> LlgrBlock {
     let mut stmts = Vec::new();
-    if !cfg.enabled {
+    // A block without families means the default ones.
+    let no_families = cfg.afi_safis.as_ref().is_some_and(Vec::is_empty);
+    if !cfg.enabled || no_families {
         stmts.push(LlgrStmt::Enabled(false));
     }
     if let Some(stale_time) = cfg.stale_time {
@@ -3239,6 +3238,33 @@ service bgp {
         assert_eq!(parsed.tunnel_encap_accept, original.tunnel_encap_accept);
         assert_eq!(parsed.tunnel_encap_send, original.tunnel_encap_send);
         assert_eq!(parsed.hops, original.hops);
+    }
+
+    #[test]
+    fn test_disabled_settings_round_trip() {
+        let no_families = LlgrConfig {
+            enabled: true,
+            stale_time: Some(60),
+            afi_safis: Some(vec![]),
+        };
+        let mut config = BgpConfig::new(65001, Ipv4Addr::new(1, 1, 1, 1));
+        config.enhanced_rr_stale_ttl = None;
+        config.llgr = Some(no_families.clone());
+        config
+            .insert_peer(PeerConfig {
+                idle_hold_time_secs: None,
+                llgr: Some(no_families),
+                ..PeerConfig::new(Ipv4Addr::new(10, 0, 0, 1).into(), 65002)
+            })
+            .unwrap();
+
+        let rendered = config.to_conf_str().unwrap();
+        let reparsed = BgpConfig::from_conf_str(&rendered).unwrap();
+        let peer = &reparsed.peers[0];
+        assert_eq!(reparsed.enhanced_rr_stale_ttl, None, "{}", rendered);
+        assert_eq!(peer.idle_hold_time_secs, None, "{}", rendered);
+        assert_eq!(get_peer_llgr(&reparsed.llgr, &None), None, "{}", rendered);
+        assert_eq!(get_peer_llgr(&None, &peer.llgr), None, "{}", rendered);
     }
 
     #[test]

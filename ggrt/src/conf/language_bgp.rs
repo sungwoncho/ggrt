@@ -247,6 +247,9 @@ impl BgpServiceBody {
     }
 }
 
+/// Value of a timer that is off.
+const DISABLED: &str = "disabled";
+
 /// Typed config setting. Values are parsed at parse time.
 /// Boolean settings (next-hop-self, passive, etc.) take "true" or "false".
 #[derive(Debug, Clone, PartialEq)]
@@ -260,7 +263,8 @@ pub enum Setting {
     ClusterId(Ipv4Addr),
     SysName(String),
     SysDescr(String),
-    EnhancedRrStaleTtl(u64),
+    /// None: disabled.
+    EnhancedRrStaleTtl(Option<u64>),
     Address(String),
     RemoteAs(u32),
     Port(u16),
@@ -274,7 +278,8 @@ pub enum Setting {
     GracefulShutdown(bool),
     Originate(Box<OriginateRoute>),
     DelayOpenTimeSecs(u64),
-    IdleHoldTimeSecs(u64),
+    /// None: disabled.
+    IdleHoldTimeSecs(Option<u64>),
     DampPeerOscillations(bool),
     AllowAutomaticStop(bool),
     SendNotificationWithoutOpen(bool),
@@ -2000,7 +2005,7 @@ impl fmt::Display for Setting {
             Setting::ClusterId(v) => write!(f, "cluster-id {}", v),
             Setting::SysName(v) => write!(f, "sys-name {}", quote_word(v)),
             Setting::SysDescr(v) => write!(f, "sys-descr {}", quote_word(v)),
-            Setting::EnhancedRrStaleTtl(v) => write!(f, "enhanced-rr-stale-ttl {}", v),
+            Setting::EnhancedRrStaleTtl(v) => write_optional_secs(f, "enhanced-rr-stale-ttl", *v),
             Setting::Address(v) => write!(f, "addr {}", quote_word(v)),
             Setting::RemoteAs(v) => write!(f, "remote-as {}", v),
             Setting::Port(v) => write!(f, "port {}", v),
@@ -2014,7 +2019,7 @@ impl fmt::Display for Setting {
             Setting::GracefulShutdown(v) => write!(f, "graceful-shutdown {}", v),
             Setting::Originate(r) => write!(f, "{}", r),
             Setting::DelayOpenTimeSecs(v) => write!(f, "delay-open-time-secs {}", v),
-            Setting::IdleHoldTimeSecs(v) => write!(f, "idle-hold-time-secs {}", v),
+            Setting::IdleHoldTimeSecs(v) => write_optional_secs(f, "idle-hold-time-secs", *v),
             Setting::DampPeerOscillations(v) => write!(f, "damp-peer-oscillations {}", v),
             Setting::AllowAutomaticStop(v) => write!(f, "allow-automatic-stop {}", v),
             Setting::SendNotificationWithoutOpen(v) => {
@@ -2043,6 +2048,13 @@ impl fmt::Display for FamilyDirective {
             FamilyDirective::MaxPrefix { limit, action } => write_max_prefix(f, *limit, *action),
             FamilyDirective::AddPathSend(mode) => write!(f, "add-path-send {}", mode),
         }
+    }
+}
+
+fn write_optional_secs(f: &mut fmt::Formatter<'_>, key: &str, secs: Option<u64>) -> fmt::Result {
+    match secs {
+        Some(secs) => write!(f, "{} {}", key, secs),
+        None => write!(f, "{} {}", key, DISABLED),
     }
 }
 
@@ -2670,7 +2682,9 @@ impl Setting {
             "cluster-id" => Setting::ClusterId(parse_value(key, value)?),
             "sys-name" => Setting::SysName(parse_value(key, value)?),
             "sys-descr" => Setting::SysDescr(parse_value(key, value)?),
-            "enhanced-rr-stale-ttl" => Setting::EnhancedRrStaleTtl(parse_value(key, value)?),
+            "enhanced-rr-stale-ttl" => {
+                Setting::EnhancedRrStaleTtl(parse_optional_secs(key, value)?)
+            }
             "addr" => Setting::Address(parse_value(key, value)?),
             "remote-as" => Setting::RemoteAs(parse_value(key, value)?),
             "port" => Setting::Port(parse_value(key, value)?),
@@ -2688,7 +2702,7 @@ impl Setting {
                 )
             }
             "delay-open-time-secs" => Setting::DelayOpenTimeSecs(parse_value(key, value)?),
-            "idle-hold-time-secs" => Setting::IdleHoldTimeSecs(parse_value(key, value)?),
+            "idle-hold-time-secs" => Setting::IdleHoldTimeSecs(parse_optional_secs(key, value)?),
             "damp-peer-oscillations" => Setting::DampPeerOscillations(parse_value(key, value)?),
             "allow-automatic-stop" => Setting::AllowAutomaticStop(parse_value(key, value)?),
             "send-notification-without-open" => {
@@ -2720,6 +2734,14 @@ where
     let val = value.ok_or_else(|| format!("{} requires a value", key))?;
     val.parse::<T>()
         .map_err(|err| format!("invalid {} '{}': {}", key, val, err))
+}
+
+/// Parse a number of seconds, or `disabled` as None.
+fn parse_optional_secs(key: &str, value: Option<&str>) -> Result<Option<u64>, String> {
+    match value {
+        Some(DISABLED) => Ok(None),
+        _ => parse_value(key, value).map(Some),
+    }
 }
 
 pub(crate) fn parse_bgp_body(
@@ -4231,6 +4253,8 @@ pub enum ValueKind {
     U8,
     U16,
     U64,
+    /// Seconds, or `disabled`.
+    OptionalSecs,
     Transport,
     Hops,
     PolicyName,
@@ -4258,6 +4282,7 @@ impl ValueKind {
             ValueKind::U8 => token.parse::<u8>().is_ok(),
             ValueKind::U16 => token.parse::<u16>().is_ok(),
             ValueKind::U64 => token.parse::<u64>().is_ok(),
+            ValueKind::OptionalSecs => token == DISABLED || token.parse::<u64>().is_ok(),
             ValueKind::Transport => matches!(token, "tcp" | "ssh"),
             ValueKind::Hops => token.parse::<Hops>().is_ok(),
         }
@@ -4339,7 +4364,7 @@ impl TopKey {
             TopKey::ClusterId => ValueKind::Ipv4,
             TopKey::SysName => ValueKind::String,
             TopKey::SysDescr => ValueKind::String,
-            TopKey::EnhancedRrStaleTtl => ValueKind::U64,
+            TopKey::EnhancedRrStaleTtl => ValueKind::OptionalSecs,
         }
     }
 
@@ -4354,7 +4379,7 @@ impl TopKey {
             TopKey::ClusterId => "Route reflector cluster ID (IPv4)",
             TopKey::SysName => "System name advertised in BMP / ops tooling",
             TopKey::SysDescr => "System description string",
-            TopKey::EnhancedRrStaleTtl => "Enhanced route refresh stale TTL (seconds)",
+            TopKey::EnhancedRrStaleTtl => "Enhanced route refresh stale TTL (seconds or disabled)",
         }
     }
 }
@@ -4505,7 +4530,7 @@ impl PeerKey {
             PeerKey::RsClient => ValueKind::Bool,
             PeerKey::GracefulShutdown => ValueKind::Bool,
             PeerKey::DelayOpenTimeSecs => ValueKind::U64,
-            PeerKey::IdleHoldTimeSecs => ValueKind::U64,
+            PeerKey::IdleHoldTimeSecs => ValueKind::OptionalSecs,
             PeerKey::DampPeerOscillations => ValueKind::Bool,
             PeerKey::AllowAutomaticStop => ValueKind::Bool,
             PeerKey::SendNotificationWithoutOpen => ValueKind::Bool,
@@ -4535,7 +4560,7 @@ impl PeerKey {
             PeerKey::RsClient => "Treat peer as a route-server client",
             PeerKey::GracefulShutdown => "Send graceful shutdown community on outbound",
             PeerKey::DelayOpenTimeSecs => "Delay before sending OPEN (seconds)",
-            PeerKey::IdleHoldTimeSecs => "Idle hold time before retry (seconds)",
+            PeerKey::IdleHoldTimeSecs => "Idle hold time before retry (seconds or disabled)",
             PeerKey::DampPeerOscillations => "Damp peer oscillations",
             PeerKey::AllowAutomaticStop => "Allow automatic state transition to Idle",
             PeerKey::SendNotificationWithoutOpen => "Send NOTIFICATION before OPEN exchange",
@@ -5280,6 +5305,21 @@ service bgp {
                 Setting::LocalAddr("2001:db8::1".parse().unwrap()),
             ),
             ("hold-time", Some("90"), Setting::HoldTime(90)),
+            (
+                "idle-hold-time-secs",
+                Some("0"),
+                Setting::IdleHoldTimeSecs(Some(0)),
+            ),
+            (
+                "idle-hold-time-secs",
+                Some("disabled"),
+                Setting::IdleHoldTimeSecs(None),
+            ),
+            (
+                "enhanced-rr-stale-ttl",
+                Some("disabled"),
+                Setting::EnhancedRrStaleTtl(None),
+            ),
             ("next-hop-self", Some("true"), Setting::NextHopSelf(true)),
             ("passive", Some("false"), Setting::Passive(false)),
             ("rr-client", Some("true"), Setting::RrClient(true)),
@@ -5341,6 +5381,16 @@ service bgp {
             ("next-hop-self", None, "next-hop-self requires a value"),
             ("hops", Some("multi"), "invalid hops 'multi'"),
             ("hops", None, "hops requires a value"),
+            (
+                "idle-hold-time-secs",
+                Some("off"),
+                "invalid idle-hold-time-secs 'off'",
+            ),
+            (
+                "idle-hold-time-secs",
+                None,
+                "idle-hold-time-secs requires a value",
+            ),
             ("weird-key", Some("x"), "unknown setting 'weird-key'"),
             ("weird-key", None, "unknown setting 'weird-key'"),
         ];
@@ -6149,6 +6199,7 @@ service bgp {
             ValueKind::U8 => "100",
             ValueKind::U16 => "1179",
             ValueKind::U64 => "90",
+            ValueKind::OptionalSecs => "disabled",
             ValueKind::Bool => "true",
             ValueKind::Transport => "tcp",
             ValueKind::Hops => "multiple",

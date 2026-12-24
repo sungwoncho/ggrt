@@ -20,7 +20,8 @@ use ggrt::net::IpNetwork;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
-use tokio::time::{sleep, Instant};
+use tokio::net::TcpListener;
+use tokio::time::{sleep, timeout, Instant};
 
 async fn poll_until<F, Fut>(mut check: F, msg: &str)
 where
@@ -123,4 +124,42 @@ async fn test_peer_and_announce() {
     bgp1.shutdown().await.unwrap();
     bgp2.shutdown().await.unwrap();
     assert_eq!(bgp1.peers().await.unwrap_err(), Error::Stopped);
+}
+
+// A configured peer without an idle hold time stays down until started by hand
+// (RFC 4271 Section 8.1.1, AllowAutomaticStart).
+#[tokio::test]
+async fn test_no_automatic_start() {
+    let local_ip = Ipv4Addr::new(127, 0, 0, 1);
+    let peer_ip = Ipv4Addr::new(127, 0, 0, 2);
+    let listener = TcpListener::bind((peer_ip, 0)).await.unwrap();
+
+    let mut config =
+        Config::new(65001, local_ip).with_listen_addr(SocketAddr::new(local_ip.into(), 0));
+    config.enhanced_rr_stale_ttl = None;
+    config
+        .insert_peer(PeerConfig {
+            port: listener.local_addr().unwrap().port(),
+            idle_hold_time_secs: None,
+            ..PeerConfig::new(peer_ip.into(), 65002)
+        })
+        .unwrap();
+    let bgp = Server::start(config).await.unwrap();
+
+    let peer = bgp.peer(peer_ip.into()).await.unwrap();
+    assert_eq!(peer.config.idle_hold_time_secs, None);
+    assert!(
+        timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .is_err(),
+        "connected without being started"
+    );
+
+    bgp.disable_peer(peer_ip.into()).await.unwrap();
+    bgp.enable_peer(peer_ip.into()).await.unwrap();
+    timeout(Duration::from_secs(30), listener.accept())
+        .await
+        .expect("Timeout waiting for the connection")
+        .unwrap();
+    bgp.shutdown().await.unwrap();
 }
