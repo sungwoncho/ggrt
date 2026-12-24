@@ -114,6 +114,9 @@ pub struct Path {
     pub stale: bool,
     /// RFC 6811: RPKI origin validation state (local metadata, never serialized)
     pub rpki_state: RpkiValidation,
+    /// RFC 4271 Section 9.1.2.1: the next hop resolves only through this
+    /// route itself (local metadata, never serialized).
+    pub resolves_itself: bool,
 }
 
 impl Path {
@@ -125,6 +128,7 @@ impl Path {
             attrs: attrs.into(),
             stale: false,
             rpki_state: RpkiValidation::NotFound,
+            resolves_itself: false,
         }
     }
 
@@ -376,6 +380,13 @@ impl Path {
     /// Compare two paths per RFC 4271 Section 9.1.2.2. Greater means self is
     /// better. Not a total order across neighbor ASes: use rank_paths.
     fn best_path_cmp(&self, other: &Self) -> Ordering {
+        // RFC 4271 Section 9.1.2.1: installing a route that resolves itself
+        // would cut off its next hop, so any other path is better
+        match other.resolves_itself.cmp(&self.resolves_itself) {
+            Ordering::Equal => {}
+            unequal => return unequal,
+        }
+
         // RFC 9494: LLGR_STALE routes are least preferred
         let self_llgr = self.attrs.communities.contains(&LLGR_STALE);
         let other_llgr = other.attrs.communities.contains(&LLGR_STALE);
@@ -693,6 +704,21 @@ mod tests {
             });
             assert_eq!(path1.best_path_cmp(&path2), expected, "test case: {}", name);
         }
+    }
+
+    #[test]
+    fn test_resolves_itself_ordering() {
+        // Every other path is better, even an LLGR stale one with a lower LOCAL_PREF.
+        let mut itself = make_base_path();
+        itself.resolves_itself = true;
+        let mut other = make_base_path();
+        other.update_attrs(|attrs| {
+            attrs.local_pref = Some(50);
+            attrs.communities = thin_vec![LLGR_STALE];
+        });
+        assert_eq!(itself.best_path_cmp(&other), Ordering::Less);
+        assert_eq!(other.best_path_cmp(&itself), Ordering::Greater);
+        assert_eq!(itself.best_path_cmp(&itself), Ordering::Equal);
     }
 
     #[test]
