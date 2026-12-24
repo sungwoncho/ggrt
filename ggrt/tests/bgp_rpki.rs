@@ -1018,6 +1018,62 @@ async fn test_rpki_cache_tiers() {
     }
 }
 
+/// session_active follows the connection to the cache: false for a cache that
+/// was never reached or has died, even while its VRPs are still in use.
+#[tokio::test]
+async fn test_rpki_session_active() {
+    let unreachable = FakeTcpCache::listen().await;
+    let unreachable_addr = unreachable.addr();
+    drop(unreachable);
+    let mut cache = FakeTcpCache::listen().await;
+    let cache_addr = cache.addr();
+
+    let server = start_test_server(BgpConfig {
+        asn: 65001,
+        listen_addr: "127.0.0.1:0".to_string(),
+        router_id: Ipv4Addr::new(1, 1, 1, 1),
+        rpki_caches: [&unreachable_addr, &cache_addr]
+            .into_iter()
+            .map(|addr| RpkiCacheConfig {
+                addr: addr.clone(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    })
+    .await;
+
+    // (session_active, vrp_count) of the unreachable and the working cache
+    let poll_caches = |want: [(bool, u64); 2], message: &'static str| {
+        let server = &server;
+        let addrs = [&unreachable_addr, &cache_addr];
+        async move {
+            poll_until(
+                || async {
+                    let resp = server.client.list_rpki_caches().await.unwrap();
+                    addrs.iter().zip(want).all(|(addr, want)| {
+                        resp.caches.iter().any(|info| {
+                            info.addr == **addr && (info.session_active, info.vrp_count) == want
+                        })
+                    })
+                },
+                message,
+            )
+            .await
+        }
+    };
+
+    cache.accept().await;
+    cache.read_reset_query().await;
+    poll_caches([(false, 0), (true, 0)], "connected cache not active").await;
+
+    cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
+    poll_caches([(false, 0), (true, 1)], "synced cache not active").await;
+
+    drop(cache);
+    poll_caches([(false, 0), (false, 1)], "dead cache still active").await;
+}
+
 /// RFC 8210 Section 8.4: Cache responds with No Data Available error.
 /// Session stays open, router retries on next refresh.
 #[tokio::test]

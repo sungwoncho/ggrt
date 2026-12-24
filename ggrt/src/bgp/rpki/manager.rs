@@ -70,6 +70,7 @@ pub struct RpkiCacheState {
     pub addr: SocketAddr,
     pub preference: u8,
     pub transport_name: &'static str,
+    /// Whether the connection to the cache is up.
     pub session_active: bool,
     pub vrp_count: usize,
 }
@@ -103,6 +104,8 @@ pub struct VrpBatch {
 
 /// Events sent from CacheSession to RtrManager.
 pub enum CacheEvent {
+    /// TCP connection or SSH channel to the cache is up.
+    Connected(SocketAddr),
     /// Successful sync cycle completed.
     Batch(VrpBatch),
     /// TCP connection lost. Data stays until expire.
@@ -126,6 +129,8 @@ enum SyncState {
 struct CacheSessionHandle {
     config: RtrCacheConfig,
     state: SyncState,
+    /// Whether the connection to the cache is up.
+    connected: bool,
     shutdown_tx: oneshot::Sender<()>,
     /// Held to prevent the spawned task from being detached.
     _join_handle: JoinHandle<()>,
@@ -135,7 +140,7 @@ struct CacheSessionHandle {
 pub struct RtrManager {
     /// Receives commands (AddCache, RemoveCache) from the server.
     command_rx: mpsc::UnboundedReceiver<RpkiOp>,
-    /// Receives events (Batch, Disconnected, Expired) from cache sessions.
+    /// Receives events (Connected, Batch, Disconnected, Expired) from cache sessions.
     event_rx: mpsc::UnboundedReceiver<CacheEvent>,
     /// Cloned to each cache session so they can send events back.
     event_tx: mpsc::UnboundedSender<CacheEvent>,
@@ -188,6 +193,9 @@ impl RtrManager {
                 }
                 event = self.event_rx.recv() => {
                     match event {
+                        Some(CacheEvent::Connected(addr)) => {
+                            self.handle_connected(addr);
+                        }
                         Some(CacheEvent::Batch(batch)) => {
                             self.handle_batch(batch);
                         }
@@ -235,7 +243,10 @@ impl RtrManager {
                     addr,
                     preference: config.preference,
                     transport_name: config.transport.to_str(),
-                    session_active: self.sessions.contains_key(&addr),
+                    session_active: self
+                        .sessions
+                        .get(&addr)
+                        .is_some_and(|handle| handle.connected),
                     vrp_count: self.per_cache_vrps.get(&addr).map_or(0, |s| s.len()),
                 }
             })
@@ -296,10 +307,17 @@ impl RtrManager {
         }
     }
 
+    fn handle_connected(&mut self, addr: SocketAddr) {
+        if let Some(handle) = self.sessions.get_mut(&addr) {
+            handle.connected = true;
+        }
+    }
+
     fn handle_disconnected(&mut self, addr: SocketAddr) {
         info!(%addr, "cache session disconnected");
         if let Some(handle) = self.sessions.get_mut(&addr) {
             handle.state = SyncState::Down;
+            handle.connected = false;
         }
     }
 
@@ -418,6 +436,7 @@ impl RtrManager {
             CacheSessionHandle {
                 config,
                 state: SyncState::Connecting,
+                connected: false,
                 shutdown_tx,
                 _join_handle: join_handle,
             },
@@ -496,6 +515,7 @@ mod tests {
             CacheSessionHandle {
                 config: config(port, preference),
                 state,
+                connected: state == SyncState::Synced,
                 shutdown_tx,
                 _join_handle: tokio::spawn(async {}),
             },
