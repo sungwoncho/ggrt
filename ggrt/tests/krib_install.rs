@@ -18,10 +18,16 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::grpc::proto::SessionConfig;
-use ggrt::krib::{InterfaceInfo, KernelNextHop, KernelRoute, MemoryKernel};
+use ggrt::krib::{
+    self, FibNextHop, FibRoute, FibRouteKind, InterfaceInfo, KernelError, KernelNextHop,
+    KernelRoute, KribChange, MemoryKernel, ProtocolNextHop, ProtocolRoute, RouteProtocol, RunMode,
+    WeightedNextHop,
+};
 use ggrt::net::IpNetwork;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+const OUT_OF_FILES: KernelError = KernelError::Io(libc::EMFILE);
 
 async fn setup() -> (TestServer, FakePeer, MemoryKernel) {
     let kernel = MemoryKernel::new();
@@ -162,4 +168,125 @@ async fn test_link_local_next_hop_goes_through_session_interface() {
         }],
     };
     poll_kernel(&kernel, HashMap::from([(prefix, route)])).await;
+}
+
+#[tokio::test]
+async fn test_failed_read_is_retried() {
+    struct Case {
+        name: &'static str,
+        /// Fail reads of the interfaces, and of the routes.
+        fails: (bool, bool),
+        /// The interfaces after the change. None: only route events are lost.
+        interfaces: Option<Vec<InterfaceInfo>>,
+    }
+    let interface = |index, name: &str| InterfaceInfo {
+        index,
+        name: name.to_string(),
+        addrs: vec![],
+        up: true,
+    };
+    let eth0 = interface(2, "eth0");
+    let cases = [
+        Case {
+            name: "interfaces, link down and up again",
+            fails: (true, false),
+            interfaces: Some(vec![eth0.clone()]),
+        },
+        Case {
+            name: "interfaces, link created again",
+            fails: (true, false),
+            interfaces: Some(vec![interface(3, "eth0")]),
+        },
+        Case {
+            name: "routes, link created again",
+            fails: (false, true),
+            interfaces: Some(vec![interface(3, "eth0")]),
+        },
+        Case {
+            name: "routes, route events lost",
+            fails: (false, true),
+            interfaces: None,
+        },
+        Case {
+            name: "both, link created again",
+            fails: (true, true),
+            interfaces: Some(vec![interface(3, "eth0")]),
+        },
+    ];
+    let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
+    let expected = installed(&["10.0.0.0/24"], "192.0.2.1");
+    for case in cases {
+        let kernel = MemoryKernel::new();
+        kernel.set_interfaces(vec![eth0.clone()]);
+        let krib = krib::start(kernel.clone(), RunMode::InstallRoutes { metric: 20 })
+            .await
+            .unwrap();
+        krib.update(vec![KribChange::Set(ProtocolRoute {
+            protocol: RouteProtocol::Bgp,
+            prefix,
+            next_hops: vec![WeightedNextHop::new(ProtocolNextHop::Global(
+                "192.0.2.1".parse().unwrap(),
+            ))],
+        })]);
+        poll_kernel(&kernel, expected.clone()).await;
+
+        let (interfaces_fail, routes_fail) = case.fails;
+        kernel.set_interfaces_error(interfaces_fail.then_some(OUT_OF_FILES));
+        kernel.set_routes_error(routes_fail.then_some(OUT_OF_FILES));
+        kernel.remove_route(&prefix);
+        let current = match case.interfaces {
+            Some(interfaces) => {
+                kernel.set_interfaces(interfaces.clone());
+                interfaces
+            }
+            None => {
+                kernel.lose_route_events();
+                vec![eth0.clone()]
+            }
+        };
+        // The lookup is answered after the failed read.
+        let _ = krib.interface("eth0").await;
+        assert!(kernel.routes().is_empty(), "{}", case.name);
+
+        kernel.set_interfaces_error(None);
+        kernel.set_routes_error(None);
+        poll_until(
+            || async {
+                kernel.routes() == expected
+                    && krib.interface("eth0").await.as_ref() == current.first()
+            },
+            case.name,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn test_failed_first_route_read_is_retried() {
+    let kernel = MemoryKernel::new();
+    let connected = FibRoute {
+        prefix: "192.0.2.0/24".parse().unwrap(),
+        metric: 0,
+        ours: false,
+        kind: FibRouteKind::Unicast,
+        next_hops: vec![FibNextHop {
+            gateway: None,
+            ifindex: Some(2),
+            weight: 1,
+        }],
+    };
+    kernel.add_other_route(connected.clone(), false);
+    kernel.set_routes_error(Some(OUT_OF_FILES));
+    let krib = krib::start(kernel.clone(), RunMode::InterfacesOnly)
+        .await
+        .unwrap();
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    assert_eq!(krib.fib_lookup(addr).await, None);
+
+    kernel.set_routes_error(None);
+    poll_until(
+        || async { krib.fib_lookup(addr).await.as_ref() == Some(&connected) },
+        "the kernel's routes read again",
+    )
+    .await;
 }

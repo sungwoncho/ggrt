@@ -153,6 +153,10 @@ who gives BGP no krib gets one started for it, with installs off.
   and address socket, which changes rarely.
 - If that socket drops messages (`ENOBUFS`), krib reads links and
   addresses again.
+- If a read fails, e.g. because we are out of file descriptors, krib keeps
+  the old interfaces and tries again every second. Once a read succeeds,
+  it also resyncs the fib: a link may have gone down and come back up in
+  between.
 - A link is up when it is admin up and has carrier. A next hop on a named
   interface that is down counts as gone. A plain gateway route stays in
   the kernel on carrier loss, flagged `linkdown`, and krib leaves it.
@@ -174,7 +178,8 @@ who gives BGP no krib gets one started for it, with installs off.
 - Resync: krib replaces the fib with a fresh read of every route at
   startup, when interfaces change, and when route events are lost
   (`ENOBUFS`). A link going down deletes the routes through it without a
-  route message, so only a fresh read shows what's gone.
+  route message, so only a fresh read shows what's gone. If the read
+  fails, krib tries again every second.
 - Repair: after a resync or a route event, krib checks that the fib still
   has each route we installed. If another process deleted or changed
   one, krib writes ours again. A resync also retries the ones that
@@ -559,11 +564,11 @@ pub trait Kernel: Send + 'static {
   and `RoutesLost`, and krib reads everything again.
 - FreeBSD: interfaces and their events over the routing socket. Route
   calls fail with `Unsupported`.
-- Memory (`MemoryKernel`): a map of routes, with a way to inject
-  errors per prefix, and a shared handle to read the state. Tests add
-  and delete others' routes with or without an event, delete ours as
-  someone else would, and lose route events. For tests, dry
-  runs and platforms without a kernel implementation.
+- Memory (`MemoryKernel`): a map of routes, with a way to inject errors
+  per prefix or fail reads, and a shared handle to read the state. Tests
+  add and delete others' routes with or without an event, delete ours as
+  someone else would, and lose route events. For tests, dry runs and
+  platforms without a kernel implementation.
 - OS code sits behind `cfg(target_os)`, like `src/net/{linux,bsd}.rs`.
 
 ## BGP to krib
