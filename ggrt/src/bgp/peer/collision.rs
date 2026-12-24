@@ -39,6 +39,8 @@
 //!   side of a simultaneous dial closes its connection before that.
 //! - `conn` closes or the dial ends: a held collision or reconnect takes over. A
 //!   GR restart is dropped with the session.
+//! - An OPEN we refuse, or a malformed message, on it: it gets a NOTIFICATION
+//!   if we sent our OPEN on it, and `conn` stays.
 //! - Anything else on the held connection: it is dropped.
 
 use super::fsm::{BgpState, FsmEvent};
@@ -210,9 +212,14 @@ impl Peer {
         &mut self,
         result: Option<Result<Vec<u8>, ParserError>>,
     ) -> bool {
-        let message = match &result {
-            Some(Ok(bytes)) => Self::parse_bgp_message(bytes, PRE_OPEN_FORMAT, &[]).ok(),
-            _ => None,
+        let parsed = match result {
+            Some(Ok(bytes)) => Self::parse_bgp_message(&bytes, PRE_OPEN_FORMAT, &[]).map(Some),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
+        };
+        let (message, mut refusal) = match parsed {
+            Ok(message) => (message, None),
+            Err(e) => (None, NotificationMessage::from_parser_error(&e)),
         };
         match message {
             Some(BgpMessage::Open(open)) => match self.conn_pending {
@@ -229,11 +236,20 @@ impl Peer {
                     return false;
                 }
                 Some(PendingConn::GrRestart {
-                    open: ref mut held @ None,
-                    ..
+                    ref conn,
+                    open: None,
                 }) => {
-                    *held = Some(open);
-                    return false;
+                    let sent = conn.sent_open.as_ref();
+                    let local_capabilities = sent.map(extract_capabilities).unwrap_or_default();
+                    refusal = self.open_error(&self.open_params(&open), &local_capabilities);
+                    if refusal.is_none() {
+                        if let Some(PendingConn::GrRestart { open: held, .. }) =
+                            &mut self.conn_pending
+                        {
+                            *held = Some(open);
+                        }
+                        return false;
+                    }
                 }
                 _ => {}
             },
@@ -251,9 +267,27 @@ impl Peer {
         if self.collision_held() {
             self.collision_event(metrics::COLLISION_CANDIDATE_DROPPED_COUNT);
         }
-        info!(peer_ip = %self.addr, "dropping held connection: unexpected message or close");
+        if let Some(notif) = refusal {
+            self.notify_pending(notif);
+        }
+        info!(peer_ip = %self.addr, "dropping held connection: bad or unexpected message, or close");
         self.conn_pending = None;
         false
+    }
+
+    /// Send a NOTIFICATION on the held connection, if we may
+    /// (RFC 4271 Section 8.2.1.5).
+    fn notify_pending(&mut self, notif: NotificationMessage) {
+        let without_open = self.config.send_notification_without_open;
+        let Some(pending) = &mut self.conn_pending else {
+            return;
+        };
+        let conn = pending.conn_mut();
+        if (conn.sent_open.is_some() || without_open)
+            && conn.write_notification(notif.serialize()).is_ok()
+        {
+            self.notification_sent(&notif);
+        }
     }
 
     /// `conn` closed or failed. Returns true if we continue on a held

@@ -20,7 +20,9 @@ pub use utils::*;
 use ggrt::bgp::grpc::proto::BgpState;
 use ggrt::bgp::metrics;
 use ggrt::bgp::wire::msg::{read_bgp_message, BgpMessage, Message, PRE_OPEN_FORMAT};
-use ggrt::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
+use ggrt::bgp::wire::msg_notification::{
+    BgpError, CeaseSubcode, MessageHeaderError, NotificationMessage, OpenMessageError,
+};
 #[allow(hidden_glob_reexports)]
 use ggrt::conf::bgp::PeerConfig;
 use std::net::Ipv4Addr;
@@ -916,4 +918,168 @@ async fn test_gr_reconnect_candidate() {
     let mut old = fake.stream.take().unwrap();
     assert_closed_without_notification(&mut old).await;
     poll_peer_state(&server, BgpState::Established).await;
+}
+
+/// A new connection while Established with GR gets the matching NOTIFICATION
+/// when its OPEN is bad (RFC 4271 Section 6.2). The session and its routes stay.
+#[tokio::test]
+async fn test_gr_reconnect_bad_open() {
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    config
+        .insert_peer(PeerConfig {
+            addr: Some("127.0.0.1".parse().unwrap()),
+            asn: Some(65002),
+            passive_mode: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let server = start_test_server(config).await;
+    apply_import_accept_all(&server, "127.0.0.1").await;
+
+    let mut fake = FakePeer::connect(None, &server).await;
+    fake.asn = 65002;
+    gr_handshake(&mut fake, &server).await;
+    fake.send_raw(&build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_2byte(vec![65002]),
+            &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+        ],
+        &[24, 10, 1, 0],
+        None,
+    ))
+    .await;
+    poll_until(|| has_route(&server, "10.1.0.0/24"), "route learned").await;
+
+    let router_id = u32::from(Ipv4Addr::new(2, 2, 2, 2));
+    let link_state = vec![1, 4, 0x40, 0x04, 0, 71];
+    // (name, OPEN, expected error)
+    let cases = [
+        (
+            "zero router ID",
+            build_raw_open(65002, 300, 0, RawOpenOptions::default()),
+            BgpError::OpenMessageError(OpenMessageError::BadBgpIdentifier),
+        ),
+        (
+            "hold time 1",
+            build_raw_open(65002, 1, router_id, RawOpenOptions::default()),
+            BgpError::OpenMessageError(OpenMessageError::UnacceptedHoldTime),
+        ),
+        (
+            "version 5",
+            build_raw_open(
+                65002,
+                300,
+                router_id,
+                RawOpenOptions {
+                    version_override: Some(5),
+                    ..Default::default()
+                },
+            ),
+            BgpError::OpenMessageError(OpenMessageError::UnsupportedVersionNumber),
+        ),
+        (
+            "wrong AS",
+            build_raw_open(65003, 300, router_id, RawOpenOptions::default()),
+            BgpError::OpenMessageError(OpenMessageError::BadPeerAs),
+        ),
+        (
+            "no common family",
+            build_raw_open(
+                65002,
+                300,
+                router_id,
+                RawOpenOptions {
+                    capabilities: Some(vec![link_state]),
+                    ..Default::default()
+                },
+            ),
+            BgpError::OpenMessageError(OpenMessageError::UnsupportedCapability),
+        ),
+        (
+            "bad marker",
+            build_raw_open(
+                65002,
+                300,
+                router_id,
+                RawOpenOptions {
+                    marker_override: Some([0; 16]),
+                    ..Default::default()
+                },
+            ),
+            BgpError::MessageHeaderError(MessageHeaderError::ConnectionNotSynchronized),
+        ),
+    ];
+    for (name, open, expected) in cases {
+        let mut candidate = fake.connect_again(&server).await;
+        candidate.read_open().await;
+        candidate.send_raw(&open).await;
+        let notif = candidate.read_notification().await;
+        assert_eq!(notif.error(), &expected, "{name}");
+        assert_conn_closed(candidate.stream.as_mut().unwrap()).await;
+    }
+
+    // The session never went down: it still takes updates, and the route stayed.
+    poll_peer_state(&server, BgpState::Established).await;
+    fake.send_raw(&build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_2byte(vec![65002]),
+            &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+        ],
+        &[24, 10, 2, 0],
+        None,
+    ))
+    .await;
+    poll_until(|| has_route(&server, "10.2.0.0/24"), "session still up").await;
+    assert!(has_route(&server, "10.1.0.0/24").await, "route kept");
+
+    // A valid OPEN and KEEPALIVE still replace the session.
+    let mut restarted = fake.connect_again(&server).await;
+    gr_handshake(&mut restarted, &server).await;
+    let mut old = fake.stream.take().unwrap();
+    assert_closed_without_notification(&mut old).await;
+}
+
+/// A bad OPEN on a connection held before we sent our OPEN on it gets a
+/// NOTIFICATION only with send-notification-without-open (RFC 4271 Section
+/// 8.2.1.5). The first connection goes on either way.
+#[tokio::test]
+async fn test_held_reconnect_bad_open() {
+    for send_notification_without_open in [false, true] {
+        let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+        config
+            .insert_peer(PeerConfig {
+                addr: Some("127.0.0.1".parse().unwrap()),
+                passive_mode: true,
+                send_notification_without_open,
+                ..Default::default()
+            })
+            .unwrap();
+        let server = start_test_server(config).await;
+        let mut earlier = FakePeer::connect(None, &server).await;
+        earlier.asn = 65002;
+        earlier.read_open().await;
+        poll_peer_state(&server, BgpState::OpenSent).await;
+
+        let mut held = earlier.connect_again(&server).await;
+        held.send_open(65002, Ipv4Addr::new(0, 0, 0, 0), 300).await;
+        if send_notification_without_open {
+            let notif = held.read_notification().await;
+            assert_eq!(
+                notif.error(),
+                &BgpError::OpenMessageError(OpenMessageError::BadBgpIdentifier)
+            );
+        }
+        assert_conn_closed(held.stream.as_mut().unwrap()).await;
+
+        earlier
+            .send_open(65002, Ipv4Addr::new(2, 2, 2, 2), 300)
+            .await;
+        earlier.send_keepalive().await;
+        earlier.read_keepalive().await;
+        poll_peer_state(&server, BgpState::Established).await;
+    }
 }
