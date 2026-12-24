@@ -28,6 +28,7 @@ mod netlink;
 mod rib;
 mod task;
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv6Addr};
 
 use tokio::sync::{mpsc, oneshot};
@@ -136,6 +137,8 @@ pub enum KribOp {
     InterfaceByName(InterfaceName, oneshot::Sender<Option<InterfaceInfo>>),
     /// The interface that has this address of ours, if any.
     InterfaceWithAddr(IpAddr, oneshot::Sender<Option<InterfaceInfo>>),
+    /// Which of these addresses are ours, on any interface.
+    OwnAddrs(HashSet<IpAddr>, oneshot::Sender<HashSet<IpAddr>>),
     /// The route in the kernel this address goes through, skipping ours.
     FibLookup(IpAddr, oneshot::Sender<Option<FibRoute>>),
     /// Counts for metrics. None without installs.
@@ -203,6 +206,16 @@ impl KribClient {
             .send(KribOp::InterfaceWithAddr(addr, reply_tx))
             .ok()?;
         reply_rx.await.ok()?
+    }
+
+    /// Which of `addrs` are ours, on any interface. Empty if krib has
+    /// stopped.
+    pub async fn own_addrs(&self, addrs: HashSet<IpAddr>) -> HashSet<IpAddr> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self.tx.send(KribOp::OwnAddrs(addrs, reply_tx)).is_err() {
+            return HashSet::new();
+        }
+        reply_rx.await.unwrap_or_default()
     }
 
     /// The route in the kernel's main table that `addr` goes through,

@@ -123,9 +123,10 @@ routes costs only as much as that peer's table.
 ```
 
 1. A path arrives from A. It is stored in A's Adj-RIB-In as received.
-2. It is checked for AS path loops, a next hop that is our own address, a
-   wrong first AS and route reflector loops. A path that fails is treated
-   as withdrawn.
+2. It is checked for AS path loops, a next hop that is an address on any of
+   our interfaces, a wrong first AS and route reflector loops. A path that
+   fails is treated as withdrawn. If the address later moves to another
+   router, the path comes back when A sends it again.
 3. A's import policy accepts, changes or rejects it.
 4. If accepted, it goes into the Loc-RIB, and the route's paths are ranked
    again.

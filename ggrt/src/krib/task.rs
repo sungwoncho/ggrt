@@ -123,6 +123,15 @@ impl<B: Kernel> KribTask<B> {
                     .find(|interface| interface.addrs.contains(&addr));
                 let _ = reply.send(found.cloned());
             }
+            KribOp::OwnAddrs(mut addrs, reply) => {
+                let interfaces = self.current_interfaces().await;
+                addrs.retain(|addr| {
+                    interfaces
+                        .iter()
+                        .any(|interface| interface.addrs.contains(addr))
+                });
+                let _ = reply.send(addrs);
+            }
             KribOp::FibLookup(addr, reply) => {
                 self.handle_queued_kernel_events().await;
                 let _ = reply.send(self.fib.lookup(addr).cloned());
@@ -1267,6 +1276,14 @@ mod tests {
                 .map(|interface| interface.index);
             assert_eq!(found, expected, "{}", addr);
         }
+        let addrs = |list: &[&str]| -> HashSet<IpAddr> {
+            list.iter().map(|addr| addr.parse().unwrap()).collect()
+        };
+        assert_eq!(
+            krib.own_addrs(addrs(&["127.0.0.1", "10.0.0.1", "10.0.0.9"]))
+                .await,
+            addrs(&["127.0.0.1", "10.0.0.1"])
+        );
 
         // A change is read again before the next lookup.
         kernel.set_interfaces(vec![interface(3, "eth0", &["10.0.0.2"])]);
@@ -1278,5 +1295,9 @@ mod tests {
         let disconnected = KribClient::disconnected();
         assert!(!disconnected.is_connected());
         assert_eq!(disconnected.interface("eth0").await, None);
+        assert_eq!(
+            disconnected.own_addrs(addrs(&["10.0.0.1"])).await,
+            HashSet::new()
+        );
     }
 }
