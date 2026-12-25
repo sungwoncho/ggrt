@@ -76,14 +76,14 @@ fn decode_routes(bytes: &[u8], format: MessageFormat) -> Option<UpdateMessage> {
 mod tests {
     use super::*;
     use crate::bgp::policy::test_helpers::create_path;
-    use crate::bgp::table::{PathAttrs, RouteSource};
+    use crate::bgp::table::RouteSource;
     use crate::bgp::wire::msg_route_refresh::RouteRefreshMessage;
     use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, NextHopAddr};
     use crate::bgp::wire::msg_update_types::make_nlri_list;
     use crate::bgp::wire::multiprotocol::{Afi, Safi};
     use crate::bgp::wire::DEFAULT_FORMAT;
     use crate::net::IpNetwork;
-    use std::sync::Arc;
+    use thin_vec::thin_vec;
 
     #[derive(Clone, Copy)]
     enum Step {
@@ -101,17 +101,16 @@ mod tests {
         match step {
             Step::Announce(list, asn) => {
                 let mut path = create_path(RouteSource::Local);
-                path.attrs = Arc::new(PathAttrs {
-                    as_path: vec![AsPathSegment {
+                path.update_attrs(|attrs| {
+                    attrs.as_path = thin_vec![AsPathSegment {
                         segment_type: AsPathSegmentType::AsSequence,
                         asn_list: vec![asn],
-                    }],
-                    next_hop: if list[0].contains(':') {
+                    }];
+                    attrs.next_hop = if list[0].contains(':') {
                         NextHopAddr::Ipv6("2001:db8::1".parse().unwrap())
                     } else {
                         NextHopAddr::Ipv4("10.0.0.1".parse().unwrap())
-                    },
-                    ..(*path.attrs).clone()
+                    };
                 });
                 UpdateMessage::new(&path, prefixes(list), format).serialize()
             }
