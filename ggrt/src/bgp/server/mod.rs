@@ -404,16 +404,21 @@ pub struct LastSession {
     pub local_addr: Option<IpAddr>,
 }
 
+/// Identifies one run of a timer in `ServerOpTimers`.
+pub type TimerId = u64;
+
 /// Keyed timer map. Each key has at most one running timer that sends a
 /// ServerOp on expiry. Used for LLGR (RFC 9494) and enhanced RR (RFC 7313).
 pub struct ServerOpTimers<K: Eq + Hash + Copy> {
-    timers: HashMap<K, JoinHandle<()>>,
+    timers: HashMap<K, (TimerId, JoinHandle<()>)>,
+    next_id: TimerId,
 }
 
 impl<K: Eq + Hash + Copy> Default for ServerOpTimers<K> {
     fn default() -> Self {
         Self {
             timers: HashMap::new(),
+            next_id: 0,
         }
     }
 }
@@ -423,35 +428,46 @@ impl<K: Eq + Hash + Copy> ServerOpTimers<K> {
         Self::default()
     }
 
-    /// Start a timer that sends `op` after `duration_secs`.
+    /// Start a timer that sends `make_op(id)` after `duration_secs`.
     /// Cancels any existing timer for the same key first.
     pub fn run(
         &mut self,
         key: K,
         duration_secs: u64,
-        op: ServerOp,
+        make_op: impl FnOnce(TimerId) -> ServerOp,
         server_tx: mpsc::UnboundedSender<ServerOp>,
     ) {
         self.cancel(&key);
-        self.timers.insert(
-            key,
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(duration_secs)).await;
-                let _ = server_tx.send(op);
-            }),
-        );
+        let id = self.next_id;
+        self.next_id += 1;
+        let op = make_op(id);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(duration_secs)).await;
+            let _ = server_tx.send(op);
+        });
+        self.timers.insert(key, (id, handle));
+    }
+
+    /// Remove an expired timer. False if it was cancelled or replaced after
+    /// its op was queued.
+    pub fn finish(&mut self, key: &K, id: TimerId) -> bool {
+        let current = self.timers.get(key).is_some_and(|(timer, _)| *timer == id);
+        if current {
+            self.timers.remove(key);
+        }
+        current
     }
 
     /// Cancel a running timer. No-op if not running.
     pub fn cancel(&mut self, key: &K) {
-        if let Some(handle) = self.timers.remove(key) {
+        if let Some((_, handle)) = self.timers.remove(key) {
             handle.abort();
         }
     }
 
     /// Cancel all running timers.
     pub fn cancel_all(&mut self) {
-        for (_, handle) in self.timers.drain() {
+        for (_, (_, handle)) in self.timers.drain() {
             handle.abort();
         }
     }
@@ -1539,7 +1555,10 @@ impl Drop for ServerThread {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::peer::PendingRoute;
     use crate::bgp::policy::{Policy, DEFAULT_DENY_ALL, DEFAULT_PERMIT_ALL};
+    use crate::bgp::table::RoutePath;
+    use crate::bgp::test_helpers::create_test_path_with;
     use crate::bgp::wire::multiprotocol::{Afi, Safi};
     use crate::conf::bgp::PeerAddr;
     use crate::conf::testutil::TempDir;
@@ -1558,6 +1577,17 @@ mod tests {
             .add_local_route(RouteKey::Prefix(prefix), PathAttrs::local(next_hop))
             .unwrap();
         server.apply_delta(delta).await;
+    }
+
+    /// Add 10.1.0.0/24 as received from the peer, not stale.
+    fn learn_route(server: &mut BgpServer, peer_ip: IpAddr) {
+        let mut routes = vec![PendingRoute::Announce(RoutePath {
+            key: RouteKey::Prefix(IpNetwork::from_str("10.1.0.0/24").unwrap()),
+            path: create_test_path_with(peer_ip, Ipv4Addr::new(2, 2, 2, 2), |_| {}),
+        })];
+        server
+            .rib
+            .apply_update(peer_ip, &mut routes, &HashMap::new(), |_| {}, |_, _| true);
     }
 
     fn peer_info() -> PeerInfo {
@@ -1868,9 +1898,10 @@ mod tests {
         let (op_tx, _op_rx) = mpsc::unbounded_channel();
         let ipv4 = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
         let ipv6 = AfiSafi::new(Afi::Ipv6, Safi::Unicast);
-        let op = ServerOp::LlgrTimerExpired {
+        let op = |timer| ServerOp::LlgrTimerExpired {
             peer_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             afi_safi: ipv4,
+            timer,
         };
         let mut timers = ServerOpTimers::new();
 
@@ -1880,6 +1911,79 @@ mod tests {
         assert!(!timers.contains(&ipv6));
         timers.cancel(&ipv4);
         assert!(!timers.contains(&ipv4));
+    }
+
+    /// A timer's expiry that is already queued when the timer is cancelled or
+    /// replaced must not sweep the routes marked stale since.
+    #[tokio::test]
+    async fn test_queued_stale_timer_expiry() {
+        let peer_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let afi_safi = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
+        let borr = || ServerOp::RouteRefreshBoRR {
+            peer_ip,
+            afi: afi_safi.afi,
+            safi: afi_safi.safi,
+        };
+        let disconnect = || ServerOp::PeerDisconnected {
+            peer_ip,
+            reason: PeerDownReason::RemoteNoNotification,
+            gr_afi_safis: vec![afi_safi],
+        };
+        let gr_expired = || ServerOp::GracefulRestartTimerExpired {
+            peer_ip,
+            llgr_afi_safis: vec![(afi_safi, 1)],
+        };
+        let gr_complete = || ServerOp::GracefulRestartComplete { peer_ip, afi_safi };
+
+        // (name, ops before the expiry is queued, ops handled before it,
+        // whether the route is kept)
+        let cases = [
+            ("refresh expires", vec![borr()], vec![], false),
+            (
+                "session drops after refresh expiry",
+                vec![borr()],
+                vec![disconnect()],
+                true,
+            ),
+            (
+                "BoRR after refresh expiry",
+                vec![borr()],
+                vec![borr()],
+                true,
+            ),
+            (
+                "LLGR expires",
+                vec![disconnect(), gr_expired()],
+                vec![],
+                false,
+            ),
+            (
+                "restart completes after LLGR expiry",
+                vec![disconnect(), gr_expired()],
+                vec![gr_complete(), borr()],
+                true,
+            ),
+        ];
+        for (name, start, before_expiry, kept) in cases {
+            let (mut server, _dir) = make_server();
+            server.config.enhanced_rr_stale_ttl = Some(0);
+            server.peers.insert(peer_ip, peer_info());
+
+            learn_route(&mut server, peer_ip);
+            for op in start {
+                server.handle_server_op(op).await;
+            }
+            let expiry = server.op_rx.recv().await.unwrap();
+            // Keeps a new refresh from expiring too
+            server.config.enhanced_rr_stale_ttl = Some(3600);
+            for op in before_expiry {
+                learn_route(&mut server, peer_ip);
+                server.handle_server_op(op).await;
+            }
+            server.handle_server_op(expiry).await;
+
+            assert_eq!(!server.rib.adj_in(peer_ip).is_empty(), kept, "{name}");
+        }
     }
 
     #[test]

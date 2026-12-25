@@ -15,7 +15,7 @@
 use super::metrics::MetricsSnapshot;
 use super::{
     AdminState, BgpServer, BmpOp, BmpPeerIdentity, BmpPeerStats, ConnectionInfo, LastSession,
-    LocalNextHops, PeerInfo,
+    LocalNextHops, PeerInfo, TimerId,
 };
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
@@ -114,11 +114,13 @@ pub enum ServerOp {
     LlgrTimerExpired {
         peer_ip: IpAddr,
         afi_safi: AfiSafi,
+        timer: TimerId,
     },
     /// RFC 7313: Enhanced route refresh stale TTL expired for a peer's AFI/SAFI
     EnhancedRrStaleTimerExpired {
         peer_ip: IpAddr,
         afi_safi: AfiSafi,
+        timer: TimerId,
     },
     /// Graceful Restart completed for a peer (all EORs received)
     GracefulRestartComplete {
@@ -226,12 +228,20 @@ impl BgpServer {
                 info!(%peer_ip, %afi_safi, "Graceful Restart completed for AFI/SAFI");
                 self.clear_stale_afi_safi(peer_ip, afi_safi).await;
             }
-            ServerOp::LlgrTimerExpired { peer_ip, afi_safi } => {
-                info!(%peer_ip, %afi_safi, "LLGR stale timer expired");
-                self.clear_stale_afi_safi(peer_ip, afi_safi).await;
+            ServerOp::LlgrTimerExpired {
+                peer_ip,
+                afi_safi,
+                timer,
+            } => {
+                self.handle_llgr_timer_expired(peer_ip, afi_safi, timer)
+                    .await;
             }
-            ServerOp::EnhancedRrStaleTimerExpired { peer_ip, afi_safi } => {
-                self.handle_enhanced_rr_stale_expired(peer_ip, afi_safi)
+            ServerOp::EnhancedRrStaleTimerExpired {
+                peer_ip,
+                afi_safi,
+                timer,
+            } => {
+                self.handle_enhanced_rr_stale_expired(peer_ip, afi_safi, timer)
                     .await;
             }
             ServerOp::LocalRibSent { peer_ip, afi_safi } => {
@@ -651,11 +661,34 @@ impl BgpServer {
                 peer_info.llgr_timers.run(
                     afi_safi,
                     llst as u64,
-                    ServerOp::LlgrTimerExpired { peer_ip, afi_safi },
+                    |timer| ServerOp::LlgrTimerExpired {
+                        peer_ip,
+                        afi_safi,
+                        timer,
+                    },
                     self.op_tx.clone(),
                 );
             }
         }
+        self.apply_delta(delta).await;
+    }
+
+    /// RFC 9494: LLGR stale time expired. Sweep remaining stale routes.
+    async fn handle_llgr_timer_expired(
+        &mut self,
+        peer_ip: IpAddr,
+        afi_safi: AfiSafi,
+        timer: TimerId,
+    ) {
+        let Some(peer_info) = self.peers.get_mut(&peer_ip) else {
+            return;
+        };
+        if !peer_info.llgr_timers.finish(&afi_safi, timer) {
+            debug!(%peer_ip, %afi_safi, "ignoring expiry of a cancelled LLGR stale timer");
+            return;
+        }
+        info!(%peer_ip, %afi_safi, "LLGR stale timer expired");
+        let delta = self.sweep_stale_routes(peer_ip, &[afi_safi]);
         self.apply_delta(delta).await;
     }
 
@@ -841,7 +874,11 @@ impl BgpServer {
                 peer_info.rr_stale_timers.run(
                     afi_safi,
                     ttl,
-                    ServerOp::EnhancedRrStaleTimerExpired { peer_ip, afi_safi },
+                    |timer| ServerOp::EnhancedRrStaleTimerExpired {
+                        peer_ip,
+                        afi_safi,
+                        timer,
+                    },
                     self.op_tx.clone(),
                 );
             }
@@ -865,7 +902,19 @@ impl BgpServer {
     }
 
     /// RFC 7313: Stale TTL expired without receiving EoRR. Sweep remaining stale routes.
-    async fn handle_enhanced_rr_stale_expired(&mut self, peer_ip: IpAddr, afi_safi: AfiSafi) {
+    async fn handle_enhanced_rr_stale_expired(
+        &mut self,
+        peer_ip: IpAddr,
+        afi_safi: AfiSafi,
+        timer: TimerId,
+    ) {
+        let Some(peer_info) = self.peers.get_mut(&peer_ip) else {
+            return;
+        };
+        if !peer_info.rr_stale_timers.finish(&afi_safi, timer) {
+            debug!(%peer_ip, %afi_safi, "ignoring expiry of a cancelled enhanced RR stale timer");
+            return;
+        }
         info!(%peer_ip, %afi_safi, "enhanced RR stale TTL expired (RFC 7313)");
         let delta = self.sweep_stale_routes(peer_ip, &[afi_safi]);
         self.apply_delta(delta).await;
