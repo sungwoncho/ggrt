@@ -27,6 +27,7 @@ mod netlink;
 mod resolve;
 mod rib;
 mod table_nh;
+mod table_refused;
 mod table_route;
 mod task;
 
@@ -134,6 +135,10 @@ pub struct KernelNextHop {
 }
 
 impl KernelRoute {
+    fn gateways(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.nhs.iter().map(|next_hop| next_hop.neighbor.addr)
+    }
+
     /// Whether the kernel's route has our marking and exactly these next
     /// hops, in any order.
     fn matches(&self, in_kernel: &FibRoute) -> bool {

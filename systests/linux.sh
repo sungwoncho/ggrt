@@ -745,6 +745,83 @@ CONF
     cleanup
 }
 
+# NS2 gets an iBGP route whose next hop is on their link, and then a host
+# route for that next hop from NS1. The kernel refuses an IPv6 gateway behind
+# a gateway, but the route must be there again once the host route goes.
+test_krib_next_hop_behind_gateway() {
+    echo "=== krib keeps a route when a route over its next hop goes ==="
+    local p1_grpc=unix:$TMPDIR/peer1.sock
+    mkdir -p "$TMPDIR"
+
+    ip netns add "$NS1"
+    ip netns add "$NS2"
+    ip link add "$VETH1" type veth peer name "$VETH2"
+    ip link set "$VETH1" netns "$NS1"
+    ip link set "$VETH2" netns "$NS2"
+    ip netns exec "$NS1" ip addr add 10.200.0.1/24 dev "$VETH1"
+    ip netns exec "$NS2" ip addr add 10.200.0.2/24 dev "$VETH2"
+    ip netns exec "$NS1" ip -6 addr add 2001:db8:200::1/64 dev "$VETH1" nodad
+    ip netns exec "$NS2" ip -6 addr add 2001:db8:200::2/64 dev "$VETH2" nodad
+    for ns in "$NS1" "$NS2"; do
+        ip netns exec "$ns" ip link set lo up
+    done
+    ip netns exec "$NS1" ip link set "$VETH1" up
+    ip netns exec "$NS2" ip link set "$VETH2" up
+
+    cat > "$TMPDIR/peer1.conf" <<CONF
+service bgp {
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr 0.0.0.0:13179
+  originate 2001:db8:99::/48 nexthop 2001:db8:200::13
+  peer peer2 {
+    addr 10.200.0.2
+    remote-as 65001
+    port 13179
+    family ipv4 unicast {
+    }
+    family ipv6 unicast {
+    }
+  }
+}
+CONF
+
+    cat > "$TMPDIR/peer2.conf" <<CONF
+service krib {}
+
+service bgp {
+  asn 65001
+  router-id 2.2.2.2
+  listen-addr 0.0.0.0:13179
+  peer peer1 {
+    addr 10.200.0.1
+    remote-as 65001
+    port 13179
+    family ipv4 unicast {
+    }
+    family ipv6 unicast {
+    }
+  }
+}
+CONF
+
+    ip netns exec "$NS2" "$RTD" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
+    PEER2_PID=$!
+    ip netns exec "$NS1" "$BGPD" --config "$TMPDIR/peer1.conf" --grpc-socket "$TMPDIR/peer1.sock" &
+    PEER1_PID=$!
+
+    local via="ip netns exec $NS2 ip -6 route show proto 210 | grep -q '^2001:db8:99::/48 via"
+    poll_until "route not installed via its next hop" 30 "$via 2001:db8:200::13 '"
+    ggsh_configure "$NS1" "$p1_grpc" \
+        "originate 2001:db8:200::13/128 nexthop 2001:db8:200::1"
+    poll_until "route did not move to the host route's gateway" 15 "$via 2001:db8:200::1 '"
+    ggsh_configure "$NS1" "$p1_grpc" "unset originate 2001:db8:200::13/128"
+    poll_until "route not back via its next hop" 15 "$via 2001:db8:200::13 '"
+    echo "  back via its next hop once the host route is gone"
+
+    cleanup
+}
+
 test_link_local_peering
 test_link_local_other_link
 test_local_next_hop "IPv6 route over IPv4 session" 0.0.0.0:13179 \
@@ -761,5 +838,6 @@ test_krib_install "$BGPD" 30 "
 "
 test_krib_link_local_next_hop
 test_krib_recursive_next_hop
+test_krib_next_hop_behind_gateway
 
 echo "All Linux system tests passed"

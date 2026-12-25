@@ -186,14 +186,27 @@ impl<B: Kernel> KribTask<B> {
             return;
         };
         let mut adds = Vec::new();
-        let mut deletes = Vec::new();
+        let mut withdrawn = Vec::new();
         for prefix in self.rib.take_to_write(WRITE_CHUNK) {
             match self.rib.kernel_route(&prefix) {
                 Some(route) => adds.push(route),
-                None if self.rib.fib_state(&prefix) == &FibState::Installed => {
-                    deletes.push((prefix, FibState::NotInstalled));
-                }
-                None => self.rib.set_fib_state(&prefix, FibState::NotInstalled),
+                None => withdrawn.push(prefix),
+            }
+        }
+
+        let covering = self.rib.withdrawn_covering(&adds).into_iter();
+        self.delete(
+            covering
+                .map(|prefix| (prefix, FibState::NotInstalled))
+                .collect(),
+        )
+        .await;
+        let mut deletes = Vec::new();
+        for prefix in withdrawn {
+            if self.rib.fib_state(&prefix) == &FibState::Installed {
+                deletes.push((prefix, FibState::NotInstalled));
+            } else {
+                self.rib.set_fib_state(&prefix, FibState::NotInstalled);
             }
         }
 
@@ -1048,6 +1061,142 @@ mod tests {
             task.rib.fib_state(&prefix),
             &FibState::Failed(KernelError::Unreachable)
         );
+    }
+
+    /// A route blocks the ones with a gateway inside its prefix, as Linux
+    /// refuses an IPv6 gateway that is behind a gateway.
+    #[tokio::test]
+    async fn test_route_installed_once_its_gateway_is_reachable() {
+        let leaf = |next_hop: NextHop| {
+            KribChange::Set(ProtocolRoute {
+                protocol: RouteProtocol::Bgp,
+                prefix: net("2001:db8:100::/48"),
+                nhs: BTreeMap::from([(next_hop, Weight::ONE)]),
+            })
+        };
+        let gateway: IpAddr = "2001:db8:1::13".parse().unwrap();
+        type Step = Box<dyn Fn(&MemoryKernel) -> Vec<KribChange>>;
+        struct Case {
+            name: &'static str,
+            /// Each with the gateway in the kernel after it.
+            steps: Vec<(Step, Option<&'static str>)>,
+            failed_installs: u64,
+        }
+
+        let cases = vec![
+            Case {
+                name: "our route to the next hop is withdrawn",
+                steps: vec![
+                    (
+                        Box::new(move |_| {
+                            vec![
+                                leaf(NextHop::Recursive(gateway)),
+                                set("2001:db8:1::13/128", "2001:db8:1::2"),
+                            ]
+                        }),
+                        Some("2001:db8:1::2"),
+                    ),
+                    (
+                        Box::new(|_| vec![remove("2001:db8:1::13/128")]),
+                        Some("2001:db8:1::13"),
+                    ),
+                ],
+                failed_installs: 0,
+            },
+            Case {
+                name: "our route to a refused gateway is withdrawn",
+                steps: vec![
+                    (
+                        Box::new(|_| vec![set("2001:db8:1::13/128", "2001:db8:1::2")]),
+                        None,
+                    ),
+                    (
+                        Box::new(move |_| vec![leaf(NextHop::Direct(gateway))]),
+                        None,
+                    ),
+                    (
+                        Box::new(|_| vec![remove("2001:db8:1::13/128")]),
+                        Some("2001:db8:1::13"),
+                    ),
+                ],
+                failed_installs: 1,
+            },
+            Case {
+                name: "another program's route to a refused gateway is deleted",
+                steps: vec![
+                    (
+                        Box::new(move |kernel| {
+                            let blocking = other_route("2001:db8:1::13/128", 0, "2001:db8:1::2");
+                            kernel.add_other_route(blocking, true);
+                            vec![leaf(NextHop::Direct(gateway))]
+                        }),
+                        None,
+                    ),
+                    (
+                        Box::new(|kernel| {
+                            kernel.delete_other_route(net("2001:db8:1::13/128"), 0, true);
+                            vec![]
+                        }),
+                        Some("2001:db8:1::13"),
+                    ),
+                ],
+                failed_installs: 1,
+            },
+            Case {
+                name: "the old route covers the new gateway",
+                steps: vec![
+                    (
+                        Box::new(|_| vec![set("2001:db8:1::/65", "2001:db8:1:0:8000::1")]),
+                        None,
+                    ),
+                    (
+                        Box::new(|_| {
+                            vec![
+                                set("2001:db8:1::/65", "2001:db8:1::13"),
+                                set("2001:db8:100::/48", "2001:db8:1:0:8000::1"),
+                            ]
+                        }),
+                        Some("2001:db8:1:0:8000::1"),
+                    ),
+                ],
+                failed_installs: 1,
+            },
+        ];
+        for Case {
+            name,
+            steps,
+            failed_installs,
+        } in cases
+        {
+            let kernel = connected_kernel();
+            kernel.add_other_route(connected_route("2001:db8:1::/64", 2), false);
+            let (mut task, _client) = new_task_with_client(&kernel).await;
+            for (index, (step, expected)) in steps.iter().enumerate() {
+                let changes = step(&kernel);
+                task.handle_op(KribOp::BestRouteChange(changes)).await;
+                handle_queued_ops(&mut task).await;
+                for _ in 0..3 {
+                    task.write_routes().await;
+                }
+                assert!(!task.rib.has_work(), "{} step {}", name, index);
+                assert_eq!(
+                    kernel.routes().remove(&net("2001:db8:100::/48")),
+                    expected.map(|gateway| installed("2001:db8:100::/48", gateway)),
+                    "{} step {}",
+                    name,
+                    index
+                );
+            }
+            let total: u64 = task.install_failures.values().sum();
+            assert_eq!(total, failed_installs, "{}", name);
+            let own = net("2001:db8:1::/65");
+            assert_eq!(
+                kernel.routes().remove(&own),
+                task.rib.kernel_route(&own),
+                "{}",
+                name
+            );
+        }
     }
 
     #[tokio::test]

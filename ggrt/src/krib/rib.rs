@@ -23,9 +23,10 @@ use std::sync::Arc;
 
 use tracing::info;
 
-use super::kernel::FibRoute;
+use super::kernel::{FibRoute, KernelError};
 use super::resolve::{split_weights, Neighbors, Resolved, Resolver};
 use super::table_nh::NextHopTable;
+use super::table_refused::RefusedRoutes;
 use super::table_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
 use super::{
     InterfaceIndex, KernelNextHop, KernelRoute, NextHop, ProtocolRoute, RouteProtocol, Weight,
@@ -56,6 +57,8 @@ pub struct Rib {
     to_resolve: HashSet<IpNetwork>,
     /// Prefixes of our routes to write to the kernel.
     to_write: HashSet<IpNetwork>,
+    /// Routes to write again when a route to their gateway changes.
+    unreachable: RefusedRoutes,
 }
 
 impl Rib {
@@ -366,6 +369,13 @@ impl Rib {
             routes.insert(prefix);
         }
         self.to_resolve.insert(prefix);
+        self.retry_unreachable(&prefix);
+    }
+
+    /// The kernel's route for `changed` is not the same anymore. It may now
+    /// accept the routes it refused with a gateway inside.
+    fn retry_unreachable(&mut self, changed: &IpNetwork) {
+        self.to_write.extend(self.unreachable.through(changed));
     }
 
     /// The kernel's route `addr` goes through, skipping ours: longest match,
@@ -404,10 +414,16 @@ impl Rib {
     }
 
     pub fn set_fib_state(&mut self, prefix: &IpNetwork, state: FibState) {
+        if state == FibState::Failed(KernelError::Unreachable) {
+            self.unreachable.insert(*prefix, self.gateways(prefix));
+        } else {
+            self.unreachable.remove(prefix);
+        }
         let Some(dest) = self.routes.get_mut(prefix) else {
             return;
         };
         let was_refused = dest.is_refused();
+        let was_installed = dest.fib_state == FibState::Installed;
         let installed = state == FibState::Installed;
         dest.fib_state = state;
         // Next hops don't resolve through a refused route.
@@ -420,6 +436,30 @@ impl Rib {
             let metric = self.metric;
             self.update_kernel_routes(*prefix, |dest| dest.remove_kernel(metric));
         }
+        if installed || was_installed {
+            self.retry_unreachable(prefix);
+        }
+    }
+
+    /// Our routes still in the kernel, with nothing to replace them, that
+    /// cover a gateway of `routes`. Linux refuses an IPv6 gateway that is
+    /// itself behind a gateway, so these have to be deleted first.
+    pub fn withdrawn_covering(&self, routes: &[KernelRoute]) -> HashSet<IpNetwork> {
+        let gateways: HashSet<IpAddr> = routes.iter().flat_map(KernelRoute::gateways).collect();
+        gateways
+            .into_iter()
+            .flat_map(|gateway| self.routes.covering(gateway))
+            .filter(|(_, dest)| dest.fib_state == FibState::Installed)
+            .map(|(prefix, _)| prefix)
+            .filter(|prefix| self.kernel_route(prefix).is_none())
+            .collect()
+    }
+
+    fn gateways(&self, prefix: &IpNetwork) -> HashSet<IpAddr> {
+        self.kernel_route(prefix)
+            .iter()
+            .flat_map(KernelRoute::gateways)
+            .collect()
     }
 
     /// What to write to the kernel for `prefix`: the neighbors of its selected
