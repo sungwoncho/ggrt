@@ -30,6 +30,7 @@ struct MemoryState {
     others: HashMap<(IpNetwork, u32), FibRoute>,
     errors: HashMap<IpNetwork, KernelError>,
     interfaces: Vec<InterfaceInfo>,
+    route_reads: usize,
     subscribers: Vec<KernelEventSender>,
 }
 
@@ -56,6 +57,11 @@ impl MemoryKernel {
     /// The metric of the installed route for `prefix`.
     pub fn metric(&self, prefix: &IpNetwork) -> Option<u32> {
         self.lock().routes.get(prefix).map(|(_, metric)| *metric)
+    }
+
+    /// How many times all routes were read.
+    pub fn route_reads(&self) -> usize {
+        self.lock().route_reads
     }
 
     /// Removes our route, as the kernel does when a link goes down: with no
@@ -185,7 +191,8 @@ impl Kernel for MemoryKernel {
     }
 
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
-        let state = self.lock();
+        let mut state = self.lock();
+        state.route_reads += 1;
         let ours = state
             .routes
             .values()

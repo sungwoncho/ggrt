@@ -48,6 +48,7 @@ pub async fn start<B: Kernel>(mut kernel: B, run_mode: RunMode) -> Result<KribCl
         run_mode,
         ops,
         interfaces,
+        routes_outdated: false,
         install_failures: BTreeMap::new(),
     };
     task.rib.set_up_interfaces(up_interfaces(&task.interfaces));
@@ -62,17 +63,19 @@ struct KribTask<B: Kernel> {
     /// From clients, and the kernel's events.
     ops: mpsc::UnboundedReceiver<KribOp>,
     interfaces: Vec<InterfaceInfo>,
+    /// The rib may miss changes to the kernel's routes: read them again.
+    routes_outdated: bool,
     /// Failed installs since start, per error reason.
     install_failures: BTreeMap<&'static str, u64>,
 }
 
 impl<B: Kernel> KribTask<B> {
     /// Handles every op in the queue before each write, so a burst costs one
-    /// write.
+    /// write and at most one read of the kernel's routes.
     async fn run(mut self) {
         self.read_routes().await;
         loop {
-            if self.rib.has_work() && self.ops.is_empty() {
+            if (self.routes_outdated || self.rib.has_work()) && self.ops.is_empty() {
                 self.write_routes().await;
                 continue;
             }
@@ -104,6 +107,7 @@ impl<B: Kernel> KribTask<B> {
                 let _ = reply.send(found.cloned());
             }
             KribOp::FibLookup(addr, reply) => {
+                self.read_outdated_routes().await;
                 let _ = reply.send(self.rib.kernel_lookup(addr));
             }
             KribOp::KernelEvent(event) => self.handle_kernel_event(event).await,
@@ -137,23 +141,22 @@ impl<B: Kernel> KribTask<B> {
 
     async fn handle_kernel_event(&mut self, event: KernelEvent) {
         let known_routes = match event {
-            KernelEvent::InterfacesChanged => {
-                match self.read_interfaces().await {
-                    // A link going down, or its last address going away,
-                    // deletes its routes without an event.
-                    Ok(true) => self.read_routes().await,
-                    Ok(false) => {}
-                    Err(err) => warn!(%err, "failed to read interfaces"),
+            KernelEvent::InterfacesChanged => match self.read_interfaces().await {
+                // A link going down, or its last address going away, deletes
+                // its routes without an event.
+                Ok(changed) => !changed,
+                Err(err) => {
+                    warn!(%err, "failed to read interfaces");
+                    true
                 }
-                true
-            }
+            },
             KernelEvent::RouteAdded(route) => self.rib.kernel_route_added(route),
             KernelEvent::RouteReplaced(route) => self.rib.kernel_route_replaced(route),
             KernelEvent::RouteDeleted(route) => self.rib.kernel_route_deleted(&route),
             KernelEvent::RoutesLost => false,
         };
         if !known_routes {
-            self.read_routes().await;
+            self.routes_outdated = true;
         }
     }
 
@@ -169,8 +172,15 @@ impl<B: Kernel> KribTask<B> {
         Ok(true)
     }
 
+    async fn read_outdated_routes(&mut self) {
+        if self.routes_outdated {
+            self.read_routes().await;
+        }
+    }
+
     /// Reads all the kernel's routes.
     async fn read_routes(&mut self) {
+        self.routes_outdated = false;
         match self.kernel.routes().await {
             Ok(routes) => self.rib.replace_kernel_routes(routes),
             Err(KernelError::Unsupported) => {}
@@ -178,9 +188,10 @@ impl<B: Kernel> KribTask<B> {
         }
     }
 
-    /// Resolves next hops, then writes up to `WRITE_CHUNK` prefixes to
-    /// the kernel.
+    /// Reads outdated routes and resolves next hops, then writes up to
+    /// `WRITE_CHUNK` prefixes to the kernel.
     async fn write_routes(&mut self) {
+        self.read_outdated_routes().await;
         self.rib.resolve_next_hops();
         let RunMode::InstallRoutes { metric } = self.run_mode else {
             return;
@@ -306,6 +317,7 @@ mod tests {
     use std::slice;
 
     use tokio::sync::oneshot;
+    use tokio::task::yield_now;
 
     use crate::krib::interface::interface_index;
     use crate::krib::{
@@ -405,6 +417,7 @@ mod tests {
             run_mode: RunMode::InstallRoutes { metric: 20 },
             ops,
             interfaces: Vec::new(),
+            routes_outdated: false,
             install_failures: BTreeMap::new(),
         };
         task.read_interfaces().await.unwrap();
@@ -783,9 +796,45 @@ mod tests {
         let added = other_route("10.255.0.0/16", 0, "192.0.2.3");
         task.handle_kernel_event(KernelEvent::RouteAdded(added))
             .await;
+        task.write_routes().await;
         assert_eq!(
             task.rib.kernel_lookup(addr),
             Some(other_route("10.255.0.0/16", 0, "192.0.2.2"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_burst_of_events_reads_routes_once() {
+        let kernel = connected_kernel();
+        let moved: Vec<String> = (0..100)
+            .map(|index| format!("10.255.{}.0/24", index))
+            .collect();
+        for prefix in &moved {
+            kernel.add_other_route(other_route(prefix, 0, "192.0.2.1"), false);
+        }
+        let krib = start(kernel.clone(), RunMode::InstallRoutes { metric: 20 })
+            .await
+            .unwrap();
+        let addr = "10.255.0.1".parse().unwrap();
+        krib.fib_lookup(addr).await;
+        let reads_before = kernel.route_reads();
+
+        // Every event is queued before krib handles the first one.
+        kernel.set_interfaces(vec![interface(2, "eth0", &["192.0.2.11"])]);
+        for prefix in &moved {
+            kernel.delete_other_route(net(prefix), 0, true);
+            kernel.add_other_route(other_route(prefix, 0, "192.0.2.2"), true);
+        }
+        kernel.lose_route_events();
+        krib.update(vec![set("10.0.0.0/24", "192.0.2.1")]);
+
+        while kernel.routes().is_empty() {
+            yield_now().await;
+        }
+        assert_eq!(kernel.route_reads(), reads_before + 1);
+        assert_eq!(
+            krib.fib_lookup(addr).await,
+            Some(other_route("10.255.0.0/24", 0, "192.0.2.2"))
         );
     }
 
