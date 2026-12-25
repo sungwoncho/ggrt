@@ -25,7 +25,9 @@ use ggrt::bgp::bmp::utils::PEER_HEADER_SIZE;
 use ggrt::bgp::grpc::proto::{
     remove_route_request, BgpState, ListRoutesRequest, RemoveRouteRequest, SessionConfig,
 };
-use ggrt::bgp::wire::msg::{AfiSafiMask, MessageFormat, BGP_HEADER_SIZE_BYTES, MAX_MESSAGE_SIZE};
+use ggrt::bgp::wire::msg::{
+    AfiSafiMask, MessageFormat, MessageType, BGP_HEADER_SIZE_BYTES, MAX_MESSAGE_SIZE,
+};
 use ggrt::bgp::wire::msg_update::UpdateMessage;
 use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code};
 use ggrt::conf::bgp::BmpConfig;
@@ -253,6 +255,55 @@ async fn test_peer_up_down() {
             }),
         ])
         .await;
+}
+
+/// RFC 7854 Section 4.9: Peer Down reason 3 carries the NOTIFICATION as
+/// received from the peer.
+#[tokio::test]
+async fn test_peer_down_notification_as_received() {
+    let cases: [(u8, u8, &[u8]); 4] = [
+        (4, 1, &[0xde, 0xad]),
+        (5, 1, &[]),
+        (6, 200, &[0x01]),
+        (9, 5, &[0xaa, 0xbb]),
+    ];
+    for (code, subcode, data) in cases {
+        let mut config = test_config(65001, 1);
+        add_passive_peer(&mut config, "127.0.0.1");
+        let mut server = start_test_server(config).await;
+        let mut bmp_server = FakeBmpServer::new().await;
+        setup_bmp_monitoring(&mut server, &mut bmp_server).await;
+
+        let mut peer =
+            FakePeer::connect_and_handshake(None, &server, 65002, Ipv4Addr::new(2, 2, 2, 2), None)
+                .await;
+        bmp_server.read_peer_up().await;
+
+        let notif = build_raw_message(
+            [0xff; 16],
+            None,
+            MessageType::Notification.as_u8(),
+            &[&[code, subcode], data].concat(),
+        );
+        peer.send_raw(&notif).await;
+
+        let body = loop {
+            let (message_type, body) = bmp_server.read_message().await;
+            if message_type == BmpMessageType::PeerDownNotification.as_u8() {
+                break body;
+            }
+        };
+        let expected = [&[3], notif.as_slice()].concat();
+        assert_eq!(body[PEER_HEADER_SIZE..], expected, "{}/{}", code, subcode);
+
+        assert_metric(
+            &server,
+            "NotificationReceivedCount",
+            &[("Peer", &peer.addr), ("Code", &code.to_string())],
+            &[("Subcode", &subcode.to_string())],
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

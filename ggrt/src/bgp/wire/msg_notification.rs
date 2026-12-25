@@ -298,13 +298,22 @@ impl BgpError {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct NotificationMessage {
+    /// Error code on the wire, also when `error` is Unknown.
+    code: u8,
+    /// Error subcode on the wire, also when `error` doesn't carry it.
+    subcode: u8,
     error: BgpError,
     data: Vec<u8>,
 }
 
 impl NotificationMessage {
     pub fn new(error: BgpError, data: Vec<u8>) -> Self {
-        NotificationMessage { error, data }
+        NotificationMessage {
+            code: error.error_code(),
+            subcode: error.error_subcode(),
+            error,
+            data,
+        }
     }
 
     pub fn from_parser_error(error: &ParserError) -> Option<Self> {
@@ -324,10 +333,7 @@ impl NotificationMessage {
                 "Warning: received malformed NOTIFICATION message, len={:?}",
                 bytes.len()
             );
-            return NotificationMessage {
-                error: BgpError::Unknown,
-                data: bytes,
-            };
+            return NotificationMessage::new(BgpError::Unknown, bytes);
         }
 
         let err_code = bytes[0];
@@ -337,9 +343,19 @@ impl NotificationMessage {
         let data = &bytes[2..];
 
         NotificationMessage {
+            code: err_code,
+            subcode: err_sub_code,
             error: bgp_error,
             data: data.to_vec(),
         }
+    }
+
+    pub fn code(&self) -> u8 {
+        self.code
+    }
+
+    pub fn subcode(&self) -> u8 {
+        self.subcode
     }
 
     pub fn error(&self) -> &BgpError {
@@ -366,8 +382,8 @@ impl Message for NotificationMessage {
 
     fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
-        bytes.push(self.error.error_code());
-        bytes.push(self.error.error_subcode());
+        bytes.push(self.code);
+        bytes.push(self.subcode);
         bytes.extend_from_slice(&self.data);
         bytes
     }
@@ -471,12 +487,10 @@ mod tests {
 
         assert_eq!(
             result,
-            NotificationMessage {
-                error: BgpError::UpdateMessageError(
-                    UpdateMessageError::UnrecognizedWellKnownAttribute
-                ),
-                data: vec![0x00, 0xff, 0x01, 0x02],
-            }
+            NotificationMessage::new(
+                BgpError::UpdateMessageError(UpdateMessageError::UnrecognizedWellKnownAttribute),
+                vec![0x00, 0xff, 0x01, 0x02],
+            )
         )
     }
 
@@ -490,10 +504,10 @@ mod tests {
 
         assert_eq!(
             result,
-            NotificationMessage {
-                error: BgpError::OpenMessageError(OpenMessageError::UnsupportedOptionalParameter),
-                data: vec![],
-            }
+            NotificationMessage::new(
+                BgpError::OpenMessageError(OpenMessageError::UnsupportedOptionalParameter),
+                vec![],
+            )
         )
     }
 
@@ -512,6 +526,18 @@ mod tests {
 
         let decoded = NotificationMessage::from_bytes(bytes);
         assert_eq!(decoded, notif);
+    }
+
+    #[test]
+    fn test_notification_message_reencodes_as_received() {
+        for code in 0..=9 {
+            for subcode in [0, 1, 5, 99] {
+                let bytes = vec![code, subcode, 0xde, 0xad];
+                let notif = NotificationMessage::from_bytes(bytes.clone());
+                assert_eq!((notif.code(), notif.subcode()), (code, subcode));
+                assert_eq!(notif.to_bytes(), bytes);
+            }
+        }
     }
 
     #[test]
