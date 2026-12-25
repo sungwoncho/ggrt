@@ -40,6 +40,8 @@ ggsh has three modes, shown in the prompt:
 
 Tab completion and inline help are available at every level. Hitting Tab on a partial command lists valid continuations with help text.
 
+You can paste several lines at once. After you press Enter, each line runs as its own command. If one fails, ggsh prints the error and goes on with the next.
+
 ## Operational Commands
 
 ```

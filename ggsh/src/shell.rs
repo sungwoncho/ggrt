@@ -94,6 +94,14 @@ impl Shell {
         }
     }
 
+    fn prompt(&self) -> &'static str {
+        match self.levels.last() {
+            Some(ShellLevel::Root) | None => "ggsh> ",
+            Some(ShellLevel::Configure) => "ggsh(config)> ",
+            Some(ShellLevel::BgpService) => "ggsh(config-bgp)> ",
+        }
+    }
+
     /// Push a level onto the stack. Validates the current top is the
     /// required parent for the new level.
     pub fn enter_level(&mut self, level: ShellLevel) -> Result<(), String> {
@@ -249,27 +257,29 @@ impl Shell {
 
         println!("ggshell {}\n", env!("CARGO_PKG_VERSION"));
 
-        loop {
-            let prompt = match self.levels.last() {
-                Some(ShellLevel::Root) | None => "ggsh> ",
-                Some(ShellLevel::Configure) => "ggsh(config)> ",
-                Some(ShellLevel::BgpService) => "ggsh(config-bgp)> ",
-            };
+        'session: loop {
             // Refresh completer to match the active mode's grammar.
             editor.set_helper(Some(TabCompleter {
                 tree: self.current_tree().to_vec(),
             }));
-            match editor.readline(prompt) {
-                Ok(line) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let _ = editor.add_history_entry(trimmed);
-                    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-                    let result = parser::parse(self.current_tree(), &tokens);
-                    if self.handle_result(result).await == Some(0) {
-                        break;
+            match editor.readline(self.prompt()) {
+                Ok(input) => {
+                    // A paste can hold several lines, each its own command.
+                    let pasted = input.trim().contains('\n');
+                    for line in input.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if pasted {
+                            println!("{}{}", self.prompt(), trimmed);
+                        }
+                        let _ = editor.add_history_entry(trimmed);
+                        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+                        let result = parser::parse(self.current_tree(), &tokens);
+                        if self.handle_result(result).await == Some(0) {
+                            break 'session;
+                        }
                     }
                 }
                 Err(ReadlineError::Interrupted | ReadlineError::Eof) => break,
