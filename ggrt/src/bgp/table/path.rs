@@ -867,9 +867,9 @@ mod tests {
                 }
             };
             let mut low = make_base_path();
-            low.attrs_mut().source = src(1);
+            low.update_attrs(|attrs| attrs.source = src(1));
             let mut high = make_base_path();
-            high.attrs_mut().source = src(2);
+            high.update_attrs(|attrs| attrs.source = src(2));
             assert_eq!(low.best_path_cmp(&high), Ordering::Greater);
             assert_eq!(high.best_path_cmp(&low), Ordering::Less);
         }
