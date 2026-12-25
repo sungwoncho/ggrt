@@ -350,6 +350,42 @@ commit
     );
 }
 
+/// An IPv6 prefix typed in another spelling names the entry already in the
+/// config (RFC 4291 Section 2.2).
+#[tokio::test]
+async fn configure_prefix_spelling() {
+    let originate = "  originate 2001:db8:7::/64 nexthop 2001:db8::1\n";
+    let prefix_list = "  prefix-list l6 {\n    2001:db8:9::/48\n    2001:db8:a::/48\n  }\n";
+    let seed = SEED_EMPTY.replace("\n}\n", &format!("\n{originate}{prefix_list}}}\n"));
+    let ggrt = Ggrt::new(&seed).await;
+
+    // (edit, text gone from ggrt.conf, text in ggrt.conf)
+    let cases = [
+        (
+            "originate 2001:db8:7:0::/64 nexthop 2001:db8::2",
+            "nexthop 2001:db8::1",
+            "originate 2001:db8:7:0::/64 nexthop 2001:db8::2",
+        ),
+        (
+            "prefix-list l6 2001:DB8:9::/48",
+            "2001:DB8:9::/48",
+            prefix_list,
+        ),
+        ("unset originate 2001:DB8:7::/64", "originate", prefix_list),
+        (
+            "unset prefix-list l6 2001:db8:9:0::/48",
+            "2001:db8:9:",
+            "  prefix-list l6 {\n    2001:db8:a::/48\n  }\n",
+        ),
+    ];
+    for (edit, gone, want) in cases {
+        let output = ggrt.ggsh(&format!("configure\nservice bgp\n{edit}\ncommit\n"));
+        let conf = fs::read_to_string(ggrt.config_path()).unwrap();
+        assert!(!conf.contains(gone), "{edit}: {output}\n{conf}");
+        assert!(conf.contains(want), "{edit}: {output}\n{conf}");
+    }
+}
+
 #[tokio::test]
 async fn configure_exit_discards() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;

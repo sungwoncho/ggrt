@@ -28,6 +28,7 @@ use ggrt::conf::language_bgp::{
     RpkiCacheKey, RpkiCacheStmt, ServerGracefulRestartBlock, ServerGracefulRestartKey,
     ServerGracefulRestartStmt, Setting, TelemetryBlock, TelemetryStmt, TopKey,
 };
+use ggrt::net::IpNetwork;
 use tonic::Code;
 
 use crate::parser::Command;
@@ -345,7 +346,10 @@ pub fn apply_set_prefix_list_entry(
 ) -> Result<(), String> {
     let body = bgp_body_mut(shell)?;
     let plist = prefix_list_mut(body, name)?;
-    if !plist.prefixes().any(|entry| entry.prefix == prefix) {
+    if !plist
+        .prefixes()
+        .any(|entry| is_same_prefix(&entry.prefix, prefix))
+    {
         let entry = PrefixListEntry {
             prefix: prefix.to_string(),
             range: None,
@@ -610,7 +614,9 @@ pub fn apply_unset_prefix_list_entry(
         .prefix_lists_mut()
         .find(|plist| plist.name == name)
         .ok_or_else(|| format!("prefix-list {} not found", name))?;
-    if !remove_stmts(&mut plist.items, |entry| entry.prefix == prefix) {
+    if !remove_stmts(&mut plist.items, |entry| {
+        is_same_prefix(&entry.prefix, prefix)
+    }) {
         return Err(format!("prefix {} not in prefix-list {}", prefix, name));
     }
     Ok(())
@@ -794,7 +800,18 @@ fn bgp_body_mut(shell: &mut Shell) -> Result<&mut BgpServiceBody, String> {
 }
 
 fn is_originate(stmt: &BodyStmt, prefix: &str) -> bool {
-    matches!(stmt, BodyStmt::Setting(Setting::Originate(route)) if route.prefix == prefix)
+    matches!(
+        stmt,
+        BodyStmt::Setting(Setting::Originate(route)) if is_same_prefix(&route.prefix, prefix)
+    )
+}
+
+/// Whether two prefixes are the same, however they are spelled.
+fn is_same_prefix(left: &str, right: &str) -> bool {
+    match (left.parse::<IpNetwork>(), right.parse::<IpNetwork>()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
 }
 
 fn find_peer_mut<'a>(
