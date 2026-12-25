@@ -910,3 +910,53 @@ async fn test_rr_next_hop_self() {
     )])
     .await;
 }
+
+/// RFC 4456 Section 9: reflected copies with the same ORIGINATOR_ID and
+/// CLUSTER_LIST length tie on the BGP Identifier, so the lowest peer address
+/// wins, not the reflector with the lowest BGP Identifier.
+///
+/// Topology: RR1(127.0.0.1, rid=9.9.9.9) -- Client -- RR2(127.0.0.2, rid=1.1.1.1)
+#[tokio::test]
+async fn test_rr_same_originator_prefers_lowest_peer_address() {
+    let rr1_id = Ipv4Addr::new(9, 9, 9, 9);
+    let rr2_id = Ipv4Addr::new(1, 1, 1, 1);
+    let [rr1, rr2, client] = mesh_servers(
+        [
+            start_test_server(bgp_config(65001, "127.0.0.1:0", rr1_id, 90)).await,
+            start_test_server(bgp_config(65001, "127.0.0.2:0", rr2_id, 90)).await,
+            start_test_server(test_config(65001, 3)).await,
+        ],
+        PeerConfig::default(),
+    )
+    .await;
+
+    // RR2's copy arrives first, then RR1's copy must replace it.
+    for (reflector, cluster_id) in [(&rr2, rr2_id), (&rr1, rr1_id)] {
+        announce_route(
+            reflector,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: "10.0.0.0/24".to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                originator_id: Some("5.5.5.5".to_string()),
+                cluster_list: vec![cluster_id.to_string()],
+                ..Default::default()
+            })),
+        )
+        .await;
+        poll_rib(&[(
+            &client,
+            vec![expected_route(
+                "10.0.0.0/24",
+                PathParams {
+                    next_hop: "192.168.1.1".to_string(),
+                    peer_addr: reflector.addr.to_string(),
+                    local_pref: Some(100),
+                    originator_id: Some("5.5.5.5".to_string()),
+                    cluster_list: vec![cluster_id.to_string()],
+                    ..Default::default()
+                },
+            )],
+        )])
+        .await;
+    }
+}
