@@ -25,7 +25,6 @@ use crate::bgp::wire::msg_open_types::{
     AddPathMode, BgpCapabiltyCode, Capability, GracefulRestartFamily, LlgrEntry, OptionalParam,
 };
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
-use crate::bgp::wire::msg_update_types::MAX_2BYTE_ASN;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::LlgrConfig;
 use crate::telemetry::Unit;
@@ -405,28 +404,6 @@ impl Peer {
         // GR is active if peer advertised it (received, not what we sent)
         let gr_active = self.capabilities.graceful_restart.is_some();
         self.fsm.set_graceful_restart_negotiated(gr_active);
-
-        // RFC 6793 Section 4.2.1: Peering between NEW and OLD speakers is only
-        // possible if the NEW speaker has a two-octet AS number
-        let local_asn = self.local_config.asn;
-        if local_asn > MAX_2BYTE_ASN && self.capabilities.four_octet_asn.is_none() {
-            // We have a large ASN but peer doesn't support 4-byte ASNs
-            // This violates RFC 6793 - the session cannot function correctly
-            warn!(local_asn = local_asn,
-                  peer_ip = %self.addr,
-                  "rejecting session: peer does not support 4-byte ASNs but local ASN exceeds 65535");
-
-            let notif = NotificationMessage::new(
-                BgpError::OpenMessageError(OpenMessageError::UnsupportedOptionalParameter),
-                vec![],
-            );
-            self.send_notification(notif)?;
-
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "peer does not support 4-byte ASNs (RFC 6793)",
-            ));
-        }
 
         info!(multiprotocol = ?self.capabilities.multiprotocol,
               route_refresh = self.capabilities.route_refresh,

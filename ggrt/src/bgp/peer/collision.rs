@@ -51,6 +51,7 @@ use crate::bgp::wire::msg::{BgpMessage, Message, PRE_OPEN_FORMAT};
 use crate::bgp::wire::msg_keepalive::KeepaliveMessage;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_open::OpenMessage;
+use crate::bgp::wire::msg_update_types::{AS_TRANS, MAX_2BYTE_ASN};
 use crate::bgp::wire::utils::ParserError;
 use crate::telemetry::Unit;
 use tokio::io::AsyncWriteExt;
@@ -292,10 +293,13 @@ impl Peer {
         if local_id != remote_id {
             return local_id > remote_id;
         }
-        let remote_asn = extract_capabilities(open)
-            .four_octet_asn
-            .unwrap_or(open.asn);
-        self.local_config.asn > remote_asn
+        let local_asn = self.local_config.asn;
+        match extract_capabilities(open).four_octet_asn {
+            Some(remote_asn) => local_asn > remote_asn,
+            // A 2-byte-only peer compares with AS_TRANS (RFC 6793 Section 4.2.1).
+            None if local_asn > MAX_2BYTE_ASN => u32::from(AS_TRANS) > open.asn,
+            None => local_asn > open.asn,
+        }
     }
 
     /// The dialed connection won the collision: drop the held one silently.
@@ -449,34 +453,65 @@ mod tests {
 
     #[tokio::test]
     async fn test_local_wins_collision() {
-        // Local: bgp_id 1.1.1.1, asn 65000 (from create_test_peer_with_state)
-        // (name, remote_bgp_id, remote_asn, local_wins)
+        // Local: bgp_id 1.1.1.1 (from create_test_peer_with_state)
+        // (name, local_asn, remote_bgp_id, remote_asn, local_wins)
         let cases = vec![
-            ("higher remote id", Ipv4Addr::new(2, 2, 2, 2), 65001, false),
-            ("lower remote id", Ipv4Addr::new(0, 0, 0, 1), 65001, true),
+            (
+                "higher remote id",
+                65000,
+                Ipv4Addr::new(2, 2, 2, 2),
+                65001,
+                false,
+            ),
+            (
+                "lower remote id",
+                65000,
+                Ipv4Addr::new(0, 0, 0, 1),
+                65001,
+                true,
+            ),
             // RFC 6286: equal IDs tie-break on AS
             (
                 "equal id, higher remote asn",
+                65000,
                 Ipv4Addr::new(1, 1, 1, 1),
                 65001,
                 false,
             ),
             (
                 "equal id, lower remote asn",
+                65000,
                 Ipv4Addr::new(1, 1, 1, 1),
                 64999,
                 true,
             ),
             (
                 "equal id, equal asn",
+                65000,
                 Ipv4Addr::new(1, 1, 1, 1),
                 65000,
                 false,
             ),
+            // RFC 6793: a 2-byte-only peer sees us as AS_TRANS
+            (
+                "equal id, 2-byte peer above AS_TRANS",
+                4200000001,
+                Ipv4Addr::new(1, 1, 1, 1),
+                65001,
+                false,
+            ),
+            (
+                "equal id, 2-byte peer below AS_TRANS",
+                4200000001,
+                Ipv4Addr::new(1, 1, 1, 1),
+                100,
+                true,
+            ),
         ];
 
-        for (name, remote_id, remote_asn, expected) in cases {
-            let peer = create_test_peer_with_state(BgpState::OpenSent).await;
+        for (name, local_asn, remote_id, remote_asn, expected) in cases {
+            let mut peer = create_test_peer_with_state(BgpState::OpenSent).await;
+            peer.local_config.asn = local_asn;
             let open = OpenMessage::new(remote_asn, 180, u32::from(remote_id));
             assert_eq!(peer.local_wins_collision(&open), expected, "{}", name);
         }

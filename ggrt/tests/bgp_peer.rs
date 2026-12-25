@@ -2258,63 +2258,74 @@ async fn test_large_asn_peering() {
     verify_peers(s2, vec![s1.to_peer(BgpState::Established)]).await;
 }
 
-/// RFC 6793 Section 4.2.1: Peering between NEW and OLD speakers
-/// is only possible if NEW speaker has a two-octet AS number.
-///
-/// Test verifies that when local ASN > 65535, the session is rejected
-/// if peer doesn't support 4-byte ASN capability (detected during OPEN exchange).
+/// RFC 6793 Section 4.2.1: with a 4-byte local ASN we peer with an OLD speaker
+/// as AS_TRANS, and carry the real ASN in AS4_PATH.
 #[tokio::test]
-async fn test_large_asn_requires_4byte_capability() {
-    // Create server with large ASN (> 65535)
+async fn test_large_asn_with_2byte_peer() {
     let large_asn = 4200000001;
-    let server = start_test_server(bgp_config(
-        large_asn,
-        "127.0.0.1:0",
-        Ipv4Addr::new(1, 1, 1, 1),
-        300,
-    ))
-    .await;
+    let mut config = bgp_config(large_asn, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    add_passive_peer(&mut config, "127.0.0.1");
+    let server = start_test_server(config).await;
+    apply_permit_all(&server, "127.0.0.1").await;
 
-    // Add peer as passive so we can connect to it
-    server
+    let mut peer =
+        FakePeer::connect_and_handshake(None, &server, 65002, Ipv4Addr::new(2, 2, 2, 2), None)
+            .await;
+    poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+
+    // The looped route has our ASN in AS4_PATH only. The other one passed
+    // another AS_TRANS AS, and comes second so the looped one has been processed.
+    let origin = attr_origin_igp();
+    let as_path = attr_as_path_2byte(vec![65002, AS_TRANS]);
+    let next_hop = attr_next_hop(Ipv4Addr::new(10, 0, 0, 1));
+    for (as4_asn, nlri) in [
+        (large_asn, [24, 10, 11, 12]),
+        (4200000002, [24, 10, 11, 13]),
+    ] {
+        let mut as4_path = vec![2, 1];
+        as4_path.extend_from_slice(&as4_asn.to_be_bytes());
+        let as4_path = build_attr_bytes(
+            attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+            attr_type_code::AS4_PATH,
+            as4_path.len() as u8,
+            &as4_path,
+        );
+        let attrs: [&[u8]; 4] = [&origin, &as_path, &next_hop, &as4_path];
+        peer.send_raw(&build_raw_update(&[], &attrs, &nlri, None))
+            .await;
+    }
+    poll_until(
+        || async {
+            server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|routes| routes.iter().any(|r| route_has_prefix(r, "10.11.13.0/24")))
+        },
+        "route from the OLD speaker should be installed",
+    )
+    .await;
+    let routes = server
         .client
-        .add_peer(
-            "127.0.0.1".to_string(),
-            Some(SessionConfig {
-                passive_mode: Some(true),
-                ..Default::default()
-            }),
-        )
+        .list_routes(ListRoutesRequest::default())
         .await
         .unwrap();
+    assert_eq!(routes.len(), 1, "looped route should be rejected");
 
-    // OLD speaker connects (FakePeer will send OPEN without capability 65)
-    let mut peer = FakePeer::connect(None, &server).await;
-
-    // Read the server's OPEN message
-    // Server will send AS_TRANS (23456) in wire format but also capability 65 with real ASN
-    let msg = peer.read_open().await;
-    // The parsed OPEN contains the real ASN from capability 65
-    assert_eq!(msg.asn, large_asn);
-
-    // OLD speaker sends OPEN without capability 65 (no optional parameters)
-    // This simulates an OLD BGP speaker that doesn't understand 4-byte ASNs
-    let old_speaker_open = build_raw_open(
-        65002,                                // OLD speaker ASN
-        300,                                  // hold_time
-        u32::from(Ipv4Addr::new(2, 2, 2, 2)), // router_id
-        RawOpenOptions::default(),            // No capabilities for OLD speaker
-    );
-    peer.send_raw(&old_speaker_open).await;
-
-    // Server should reject the session and send NOTIFICATION
-    // RFC 6793: Cannot peer with OLD speaker when local ASN > 65535
-    let notif = peer.read_notification().await;
-    assert_eq!(
-        notif.error(),
-        &BgpError::OpenMessageError(OpenMessageError::UnsupportedOptionalParameter),
-        "Server should reject OLD speaker when local ASN > 65535"
-    );
+    announce_route(
+        &server,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.0.0.0/24".to_string(),
+            next_hop: "192.168.1.1".to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+    let update = peer.read_update().await;
+    let as_path = update.as_path().expect("UPDATE should have AS_PATH");
+    assert_eq!(as_path[0].asn_list, vec![u32::from(AS_TRANS)]);
+    let as4_path = update.as4_path().expect("UPDATE should have AS4_PATH");
+    assert_eq!(as4_path[0].asn_list, vec![large_asn]);
 }
 
 /// Configured peer ASN validates remote ASN during OPEN exchange.
