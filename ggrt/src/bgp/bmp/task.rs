@@ -222,6 +222,7 @@ impl BmpTask {
                 peer_ip,
                 peer_as,
                 peer_bgp_id,
+                received_at,
                 update,
             } => Some(BmpMessage::RouteMonitoring(RouteMonitoringMessage::new(
                 PeerDistinguisher::Global,
@@ -230,7 +231,7 @@ impl BmpTask {
                 *peer_bgp_id,
                 false, // post_policy
                 update.use_4byte_asn(),
-                Some(SystemTime::now()),
+                Some(*received_at),
                 update.clone(),
             ))),
         }

@@ -31,6 +31,7 @@ use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code};
 use ggrt::conf::bgp::BmpConfig;
 use ggrt::net::{IpNetwork, Ipv4Net};
 use std::net::Ipv4Addr;
+use std::time::SystemTime;
 
 #[tokio::test]
 async fn test_add_bmp_server_sends_initiation() {
@@ -658,6 +659,70 @@ async fn test_initial_dump_large_announcement_is_split() {
         announced += update.nlri_prefixes().len();
     }
     assert_eq!(announced, count as usize);
+}
+
+/// RFC 7854 Section 4.2: the table dump to a new collector stamps each route
+/// with the time it was received. Sending the same route again keeps it.
+#[tokio::test]
+async fn test_initial_dump_received_time() {
+    let mut server = setup_server_with_passive_peer().await;
+    let mut peer = FakePeer::connect_and_handshake(
+        None,
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![build_capability_4byte_asn(65002)]),
+    )
+    .await;
+
+    // The first UPDATE has 10.0.0.0/24, the second it again and 10.0.1.0/24.
+    let mut windows = Vec::new();
+    for count in 1..=2 {
+        let start = unix_seconds();
+        peer.send_raw(&same_attr_updates(count, 500).0).await;
+        poll_until(
+            || async {
+                server
+                    .client
+                    .list_routes(ListRoutesRequest::default())
+                    .await
+                    .is_ok_and(|routes| routes.len() == count as usize)
+            },
+            "Timeout waiting for routes",
+        )
+        .await;
+        let end = unix_seconds();
+        windows.push(start..=end);
+        poll_until(
+            || async { unix_seconds() > end + 1 },
+            "Timeout waiting for the clock",
+        )
+        .await;
+    }
+
+    let mut bmp_server = FakeBmpServer::new().await;
+    setup_bmp_monitoring(&mut server, &mut bmp_server).await;
+    bmp_server.read_peer_up().await;
+    for (octet, window) in windows.iter().enumerate() {
+        let msg = bmp_server.read_route_monitoring().await;
+        let prefix = IpNetwork::V4(Ipv4Net {
+            addr: Ipv4Addr::new(10, 0, octet as u8, 0),
+            prefix_length: 24,
+        });
+        assert_eq!(msg.bgp_update().nlri_prefixes(), [prefix]);
+        let timestamp = msg.peer_header().timestamp_seconds;
+        assert!(
+            window.contains(&timestamp),
+            "{prefix}: stamped {timestamp}, received in {window:?}"
+        );
+    }
+}
+
+fn unix_seconds() -> u32 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32
 }
 
 /// BMP mirrors received UPDATEs, but the peer task coalesces back-to-back

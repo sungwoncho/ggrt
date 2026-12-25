@@ -16,6 +16,7 @@ use crate::bgp::log::{info, warn};
 use crate::bgp::table::{Path, RouteKey, RoutePath, RouteSource};
 use crate::bgp::wire::msg_update::{NlriField, UpdateMessage};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use super::{is_multihop, Peer, RouteChanges, SessionType, Withdrawal};
 
@@ -97,11 +98,15 @@ impl Peer {
             return vec![];
         }
         let peer_supports_4byte_asn = self.capabilities.four_octet_asn.is_some();
-        let Some(path) = Path::from_update_msg(update_msg, field, source, peer_supports_4byte_asn)
+        let Some(mut path) =
+            Path::from_update_msg(update_msg, field, source, peer_supports_4byte_asn)
         else {
             warn!(peer_ip = %self.addr, "UPDATE has NLRI but missing required attributes, skipping announcements");
             return vec![];
         };
+        path.received_at = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as u32);
 
         let mut announced = Vec::new();
         for entry in &nlri {

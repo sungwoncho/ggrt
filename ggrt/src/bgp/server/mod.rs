@@ -224,6 +224,8 @@ pub enum BmpOp {
         peer_ip: IpAddr,
         peer_as: u32,
         peer_bgp_id: u32,
+        /// When the routes in `update` were received.
+        received_at: SystemTime,
         update: UpdateMessage,
     },
 }

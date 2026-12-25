@@ -113,6 +113,9 @@ pub struct Path {
     pub stale: bool,
     /// RFC 6811: RPKI origin validation state (local metadata, never serialized)
     pub rpki_state: RpkiValidation,
+    /// Unix time in seconds the peer sent the path with these attributes.
+    /// 0 for paths no peer sent.
+    pub received_at: u32,
 }
 
 impl Path {
@@ -124,6 +127,7 @@ impl Path {
             attrs: attrs.into(),
             stale: false,
             rpki_state: RpkiValidation::NotFound,
+            received_at: 0,
         }
     }
 

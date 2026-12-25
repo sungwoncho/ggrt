@@ -42,8 +42,10 @@ use crate::conf::lang_bgp::{
 use crate::net::IpNetwork;
 
 use crate::conf::fs::config_hash;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -1393,23 +1395,32 @@ pub(super) fn send_initial_bmp_state(
             let format = bmp_route_format(Some(peer_info));
 
             // Build BMP Route Monitoring messages for this peer's routes.
-            let announcements: Vec<RoutePath> = routes
-                .iter()
-                .flat_map(|route| {
-                    route.paths.iter().map(|path| RoutePath {
-                        key: route.key.clone(),
-                        path: Arc::clone(path),
-                    })
-                })
-                .collect();
-            let batches = batch_announcements(&announcements, &format.add_path);
-            for update in batches.iter().flat_map(|batch| batch.to_updates(format)) {
-                let _ = task_tx.send(Arc::new(BmpOp::RouteMonitoring {
-                    peer_ip,
-                    peer_as: asn,
-                    peer_bgp_id: bgp_id,
-                    update,
-                }));
+            // A message has one timestamp, so group them by receive time.
+            let mut announcements: BTreeMap<u32, Vec<RoutePath>> = BTreeMap::new();
+            for route in &routes {
+                for path in &route.paths {
+                    announcements
+                        .entry(path.received_at)
+                        .or_default()
+                        .push(RoutePath {
+                            key: route.key.clone(),
+                            path: Arc::clone(path),
+                        });
+                }
+            }
+            for (received_at, announcements) in announcements {
+                let received_at =
+                    SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(received_at));
+                let batches = batch_announcements(&announcements, &format.add_path);
+                for update in batches.iter().flat_map(|batch| batch.to_updates(format)) {
+                    let _ = task_tx.send(Arc::new(BmpOp::RouteMonitoring {
+                        peer_ip,
+                        peer_as: asn,
+                        peer_bgp_id: bgp_id,
+                        received_at,
+                        update,
+                    }));
+                }
             }
         }
     }
