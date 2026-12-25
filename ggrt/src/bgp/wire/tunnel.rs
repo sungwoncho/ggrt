@@ -690,8 +690,12 @@ fn decode_label_stack(raw: &[u8]) -> Option<Vec<LabelStackEntry>> {
 }
 
 /// RFC 9012 Section 3.7: the value of a BGP Prefix-SID attribute, RFC 8669
-/// Section 3. Other TLVs are ignored.
+/// Section 3: one or more TLVs. Repeated ones (RFC 8669 Section 6) and other
+/// types are ignored.
 fn decode_prefix_sid(raw: &[u8]) -> Option<PrefixSid> {
+    if raw.is_empty() {
+        return None;
+    }
     let mut reader = ByteReader::new(raw);
     let mut prefix_sid = PrefixSid::default();
     while !reader.is_empty() {
@@ -714,15 +718,17 @@ fn decode_prefix_sid(raw: &[u8]) -> Option<PrefixSid> {
                 if ranges.is_empty() {
                     return None;
                 }
-                prefix_sid.srgb = ranges
-                    .iter()
-                    .map(|range| {
-                        (
-                            u32::from_be_bytes([0, range[0], range[1], range[2]]),
-                            u32::from_be_bytes([0, range[3], range[4], range[5]]),
-                        )
-                    })
-                    .collect();
+                if prefix_sid.srgb.is_empty() {
+                    prefix_sid.srgb = ranges
+                        .iter()
+                        .map(|range| {
+                            (
+                                u32::from_be_bytes([0, range[0], range[1], range[2]]),
+                                u32::from_be_bytes([0, range[3], range[4], range[5]]),
+                            )
+                        })
+                        .collect();
+                }
             }
             _ => {}
         }
@@ -1008,6 +1014,26 @@ mod tests {
                         srgb: vec![(16000, 8000)],
                     }),
                 ]],
+            ),
+            (
+                // RFC 8669 Section 6: the first of each TLV counts
+                "repeated prefix-sid TLVs",
+                tlv(
+                    GRE,
+                    &[sub(
+                        sub_tlv_code::PREFIX_SID,
+                        &[
+                            1, 0, 7, 0, 0, 0, 0, 0, 0, 5, //
+                            1, 0, 7, 0, 0, 0, 0, 0, 0, 6, //
+                            3, 0, 8, 0, 0, 0, 0x3e, 0x80, 0, 0x1f, 0x40, //
+                            3, 0, 8, 0, 0, 0, 0xc3, 0x50, 0, 0, 10,
+                        ],
+                    )],
+                ),
+                vec![vec![SubTlvValue::PrefixSid(PrefixSid {
+                    label_index: Some(5),
+                    srgb: vec![(16000, 8000)],
+                })]],
             ),
             (
                 // RFC 9012 Sections 3.2 and 3.3: not used by the type
@@ -1417,6 +1443,11 @@ mod tests {
                 "Section 3.6: label stack of 5 octets",
                 GRE,
                 sub(sub_tlv_code::MPLS_LABEL_STACK, &[0, 1, 0, 0xff, 0]),
+            ),
+            (
+                "Section 3.7: prefix-sid without a TLV",
+                GRE,
+                sub(sub_tlv_code::PREFIX_SID, &[]),
             ),
             (
                 "Section 3.7: label index of 6 octets",
