@@ -167,7 +167,8 @@ krib follows every route in the main table, connected subnets included.
 interfaces change and after lost events. A link going down deletes its
 routes without a message, so only a read shows what's gone. It also reads
 them again when an event doesn't tell which of several routes with the same
-prefix and metric changed.
+prefix and metric changed. Such a read waits until every waiting message is
+handled, so a burst of them costs one read, not one each.
 
 **If someone else deletes or changes our route**, we put it back. Say we
 installed `10.0.0.0/24 via 192.0.2.1 proto 210 metric 20`:
@@ -244,8 +245,9 @@ krib repeats these steps:
 1. Read every message that is waiting: route changes from BGP, and events
    from the kernel. They share one queue and are handled in the order they
    came. Update the table.
-2. Resolve the next hops that those changes affect.
-3. Write up to 1000 of the prefixes in `to_write` to the kernel.
+2. If one of them needs it, read every route from the kernel again.
+3. Resolve the next hops that those changes affect.
+4. Write up to 1000 of the prefixes in `to_write` to the kernel.
 
 Why only 1000: BGP can send a million routes at once, and writing them all
 takes a while. By stopping every 1000, krib sees new changes in between. If
