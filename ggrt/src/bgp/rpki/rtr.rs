@@ -463,6 +463,13 @@ impl RouterKey {
     }
 }
 
+/// Split off a field that starts with its 4-byte length, giving the field
+/// and what follows it. None if `bytes` is too short.
+fn split_length_prefixed(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (length, rest) = bytes.split_first_chunk::<4>()?;
+    rest.split_at_checked(u32::from_be_bytes(*length) as usize)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrorReport {
     pub error_code: ErrorCode,
@@ -492,44 +499,15 @@ impl ErrorReport {
             });
         }
 
-        let body_len = body.len();
-        if body_len < 8 {
-            return Err(ParseError::MalformedErrorReport);
-        }
+        let (erroneous_bytes, rest) =
+            split_length_prefixed(body).ok_or(ParseError::MalformedErrorReport)?;
+        let (text_bytes, _) =
+            split_length_prefixed(rest).ok_or(ParseError::MalformedErrorReport)?;
 
-        let erroneous_pdu_length =
-            u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
-
-        if body_len < 4 + erroneous_pdu_length + 4 {
-            return Err(ParseError::MalformedErrorReport);
-        }
-
-        let erroneous_pdu = if erroneous_pdu_length > 0 {
-            Some(body[4..4 + erroneous_pdu_length].to_vec())
-        } else {
-            None
-        };
-
-        let text_offset = 4 + erroneous_pdu_length;
-        let error_text_length = u32::from_be_bytes([
-            body[text_offset],
-            body[text_offset + 1],
-            body[text_offset + 2],
-            body[text_offset + 3],
-        ]) as usize;
-
-        let text_data_offset = text_offset + 4;
-        if body_len < text_data_offset + error_text_length {
-            return Err(ParseError::MalformedErrorReport);
-        }
-
-        let error_text = if error_text_length > 0 {
-            std::str::from_utf8(&body[text_data_offset..text_data_offset + error_text_length])
-                .map_err(|_| ParseError::InvalidErrorText)?
-                .to_string()
-        } else {
-            String::new()
-        };
+        let erroneous_pdu = (!erroneous_bytes.is_empty()).then(|| erroneous_bytes.to_vec());
+        let error_text = std::str::from_utf8(text_bytes)
+            .map_err(|_| ParseError::InvalidErrorText)?
+            .to_string();
 
         Ok(ErrorReport {
             error_code,
@@ -1160,6 +1138,44 @@ mod tests {
 
         let result = Message::from_bytes(&bytes);
         assert!(matches!(result, Err(ParseError::InvalidErrorText)));
+    }
+
+    #[test]
+    fn test_error_report_lengths_past_the_end() {
+        // The largest lengths wrap around in 32-bit usize arithmetic.
+        // (name, encapsulated PDU length, rest of the body)
+        let cases: [(&str, u32, &[u8]); 7] = [
+            ("PDU length by 1", 1, &[0, 0, 0, 0]),
+            ("PDU length leaves no text length", 5, &[0; 8]),
+            ("PDU length wraps", 0xffff_fff8, &[0; 8]),
+            ("PDU length max", u32::MAX, &[0; 8]),
+            ("text length by 1", 0, &[0, 0, 0, 5, b'a', b'b', b'c', b'd']),
+            (
+                "text length wraps",
+                0,
+                &[0xff, 0xff, 0xff, 0xfc, b'a', b'b', b'c', b'd'],
+            ),
+            (
+                "text length max",
+                0,
+                &[0xff, 0xff, 0xff, 0xff, b'a', b'b', b'c', b'd'],
+            ),
+        ];
+
+        for (name, pdu_length, rest) in cases {
+            let length = (HEADER_SIZE + 4 + rest.len()) as u32;
+            let mut bytes = vec![PROTOCOL_VERSION, MessageType::ErrorReport as u8];
+            bytes.extend_from_slice(&(ErrorCode::CorruptData as u16).to_be_bytes());
+            bytes.extend_from_slice(&length.to_be_bytes());
+            bytes.extend_from_slice(&pdu_length.to_be_bytes());
+            bytes.extend_from_slice(rest);
+
+            let result = Message::from_bytes(&bytes);
+            assert!(
+                matches!(result, Err(ParseError::MalformedErrorReport)),
+                "{name}: {result:?}"
+            );
+        }
     }
 
     #[test]
