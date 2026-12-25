@@ -44,9 +44,10 @@ use ggrt::bgp::grpc::proto::{
 use ggrt::bgp::wire::community;
 use ggrt::bgp::wire::ext_community::*;
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
+use ggrt::bgp::wire::msg_update_types::AsPathSegmentType::{AsConfedSequence, AsSequence};
 use ggrt::bgp::wire::msg_update_types::LargeCommunity;
 use ggrt::bgp::wire::msg_update_types::AS_TRANS;
-use ggrt::conf::bgp::{Afi, AfiSafiConfig, Safi};
+use ggrt::conf::bgp::{Afi, AfiSafiConfig, PeerConfig as ConfPeerConfig, Safi};
 use ggrt::net::IpNetwork;
 use std::net::Ipv4Addr;
 
@@ -2110,6 +2111,104 @@ async fn test_four_octet_asn_malformed_as4_path() {
 
     // AS4_PATH: discarded (was malformed - longer than AS_PATH)
     assert!(update.as4_path().is_none());
+}
+
+/// RFC 6793 Section 4.2.3: a leading AS_CONFED_SEQUENCE survives the merge of
+/// AS_PATH and AS4_PATH, also when both have the same number of ASNs.
+#[tokio::test]
+async fn test_four_octet_asn_merge_keeps_confed_sequence() {
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    for addr in ["127.0.0.1", "127.0.0.2"] {
+        config
+            .insert_peer(ConfPeerConfig {
+                addr: Some(addr.parse().unwrap()),
+                passive_mode: true,
+                rr_client: true,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let server = start_test_server(config).await;
+
+    let mut old_speaker =
+        FakePeer::connect_and_handshake(None, &server, 65001, Ipv4Addr::new(2, 2, 2, 2), None)
+            .await;
+    let mut new_speaker = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65001,
+        Ipv4Addr::new(3, 3, 3, 3),
+        Some(vec![build_capability_4byte_asn(65001)]),
+    )
+    .await;
+
+    // AS_PATH: (65002) 100 AS_TRANS
+    let mut as_path_value = vec![AsConfedSequence as u8, 1];
+    as_path_value.extend_from_slice(&65002u16.to_be_bytes());
+    as_path_value.extend_from_slice(&[AsSequence as u8, 2]);
+    as_path_value.extend_from_slice(&100u16.to_be_bytes());
+    as_path_value.extend_from_slice(&AS_TRANS.to_be_bytes());
+
+    // (name, AS4_PATH, expected AS_SEQUENCE segments)
+    let tests = [
+        (
+            "same length",
+            vec![100u32, 4200000001],
+            vec![vec![100, 4200000001]],
+        ),
+        (
+            "shorter AS4_PATH",
+            vec![4200000001],
+            vec![vec![100], vec![4200000001]],
+        ),
+    ];
+
+    for (name, as4_path, expected_sequences) in tests {
+        let mut as4_path_value = vec![AsSequence as u8, as4_path.len() as u8];
+        for asn in as4_path {
+            as4_path_value.extend_from_slice(&asn.to_be_bytes());
+        }
+
+        old_speaker
+            .send_raw(&build_raw_update(
+                &[],
+                &[
+                    &attr_origin_igp(),
+                    &build_attr_bytes(
+                        attr_flags::TRANSITIVE,
+                        attr_type_code::AS_PATH,
+                        as_path_value.len() as u8,
+                        &as_path_value,
+                    ),
+                    &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+                    &attr_local_pref(100),
+                    &build_attr_bytes(
+                        attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+                        attr_type_code::AS4_PATH,
+                        as4_path_value.len() as u8,
+                        &as4_path_value,
+                    ),
+                ],
+                &[24, 10, 0, 0],
+                None,
+            ))
+            .await;
+
+        let update = new_speaker.read_update().await;
+        let segments: Vec<_> = update
+            .as_path()
+            .expect("UPDATE should have AS_PATH")
+            .into_iter()
+            .map(|segment| (segment.segment_type, segment.asn_list))
+            .collect();
+        let mut expected = vec![(AsConfedSequence, vec![65002])];
+        expected.extend(
+            expected_sequences
+                .into_iter()
+                .map(|asns| (AsSequence, asns)),
+        );
+        assert_eq!(segments, expected, "{name}");
+    }
 }
 
 /// RFC 6793: Test server ignores malformed AS4_AGGREGATOR (invalid length)
