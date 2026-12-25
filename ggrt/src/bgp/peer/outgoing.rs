@@ -14,7 +14,7 @@
 
 //! Route propagation logic for BGP UPDATE messages
 
-use crate::bgp::log::{error, info, warn};
+use crate::bgp::log::{debug, error, info};
 use crate::bgp::peer::PeerCapabilities;
 use crate::bgp::peer::PeerOp;
 use crate::bgp::peer::SessionType;
@@ -453,11 +453,7 @@ fn checked_next_hop(
     next_hop: NextHopAddr,
     ipv6_for_ipv4: bool,
 ) -> Option<NextHopAddr> {
-    if next_hop_fits_prefix(prefix, &next_hop, ipv6_for_ipv4) {
-        return Some(next_hop);
-    }
-    warn!(%prefix, %next_hop, "filtering route: next hop not usable for the route's family");
-    None
+    next_hop_fits_prefix(prefix, &next_hop, ipv6_for_ipv4).then_some(next_hop)
 }
 
 /// eBGP: rewrite to the local address. If it doesn't fit the route's family,
@@ -473,10 +469,6 @@ fn build_ebgp_next_hop(
         return Some(local);
     }
     if path.next_hop().is_unspecified() {
-        warn!(
-            %prefix,
-            "filtering cross-family route without explicit next hop"
-        );
         return None;
     }
     checked_next_hop(prefix, *path.next_hop(), ipv6_for_ipv4)
@@ -486,30 +478,23 @@ fn build_ebgp_next_hop(
 /// use the local address, or filter the route if it is not IPv6.
 // TODO: RFC 2545 Section 3 allows keeping the link-local when the peer and
 // the global next hop share our subnet.
-fn drop_link_local_next_hop(
-    next_hop: &NextHopAddr,
-    local_next_hop: IpAddr,
-    prefix: &IpNetwork,
-) -> Option<NextHopAddr> {
+fn drop_link_local_next_hop(next_hop: &NextHopAddr, local_next_hop: IpAddr) -> Option<NextHopAddr> {
     match next_hop {
         NextHopAddr::Ipv6WithLinkLocal(global, _) if !global.is_unspecified() => {
             Some(NextHopAddr::Ipv6(*global))
         }
-        NextHopAddr::Ipv6WithLinkLocal(_, _) => link_local_replacement(local_next_hop, prefix),
+        NextHopAddr::Ipv6WithLinkLocal(_, _) => link_local_replacement(local_next_hop),
         NextHopAddr::Ipv6(addr) if addr.is_unicast_link_local() => {
-            link_local_replacement(local_next_hop, prefix)
+            link_local_replacement(local_next_hop)
         }
         other => Some(*other),
     }
 }
 
-fn link_local_replacement(local_next_hop: IpAddr, prefix: &IpNetwork) -> Option<NextHopAddr> {
+fn link_local_replacement(local_next_hop: IpAddr) -> Option<NextHopAddr> {
     match local_next_hop {
         IpAddr::V6(addr) => Some(NextHopAddr::Ipv6(addr)),
-        IpAddr::V4(_) => {
-            warn!(%prefix, "filtering route with link-local next hop: no IPv6 local address");
-            None
-        }
+        IpAddr::V4(_) => None,
     }
 }
 
@@ -529,7 +514,7 @@ fn build_ibgp_next_hop(
             *path.next_hop()
         }
     } else {
-        drop_link_local_next_hop(path.next_hop(), local_next_hop, prefix)?
+        drop_link_local_next_hop(path.next_hop(), local_next_hop)?
     };
     checked_next_hop(prefix, next_hop, ipv6_for_ipv4)
 }
@@ -677,8 +662,14 @@ fn compute_export_path(
         return None;
     }
 
+    let Some(attrs) = build_export_attrs(&exported, ctx, route_key) else {
+        debug!(peer_addr = %ctx.peer_addr, ?route_key, next_hop = %exported.next_hop(),
+               "not advertising route: next hop not usable for the peer");
+        return None;
+    };
+
     Some(
-        Path::new(build_export_attrs(&exported, ctx, route_key)?)
+        Path::new(attrs)
             .with_local_path_id(exported.local_path_id)
             .with_remote_path_id(exported.remote_path_id),
     )
@@ -952,6 +943,10 @@ mod tests {
     use crate::bgp::wire::multiprotocol::Safi;
     use crate::bgp::wire::tunnel_encap::TunnelEncap;
     use crate::net::{IpNetwork, Ipv4Net};
+    use std::io::{self, Write};
+    use std::sync::Mutex;
+    use tracing::subscriber::with_default;
+    use tracing::Level;
 
     fn test_ip(last: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, last))
@@ -1306,7 +1301,6 @@ mod tests {
         let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
         let local_v6: IpAddr = "2001:db8::ff".parse().unwrap();
         let local_v4: IpAddr = "10.0.0.1".parse().unwrap();
-        let prefix: IpNetwork = "2001:db8:1::/48".parse().unwrap();
 
         let cases = [
             (
@@ -1343,7 +1337,7 @@ mod tests {
 
         for (name, next_hop, local, expected) in cases {
             assert_eq!(
-                drop_link_local_next_hop(&next_hop, local, &prefix),
+                drop_link_local_next_hop(&next_hop, local),
                 expected,
                 "{}",
                 name
@@ -2802,5 +2796,68 @@ mod tests {
         let ibgp_ctx = make_peer_export_ctx(65001, 65001, false, false, false);
         assert!(!ibgp_ctx.is_ebgp());
         assert!(ibgp_ctx.is_ibgp());
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_unusable_next_hop_logged_at_debug() {
+        let ebgp_learned = RouteSource::Ebgp {
+            peer_ip: test_ip(9),
+            bgp_id: test_bgp_id(9),
+        };
+        let global = NextHopAddr::Ipv6("2001:db8::9".parse().unwrap());
+        let link_local = NextHopAddr::Ipv6("fe80::9".parse().unwrap());
+        let unspecified = NextHopAddr::Ipv4(Ipv4Addr::UNSPECIFIED);
+
+        // (name, prefix, next hop, peer ASN)
+        let test_cases = [
+            ("no extended next hop", "10.1.0.0/24", global, 65001),
+            ("link-local", "2001:db8:1::/48", link_local, 65001),
+            ("cross-family", "2001:db8:1::/48", unspecified, 65002),
+        ];
+
+        for (name, prefix, next_hop, peer_asn) in test_cases {
+            let mut ctx = make_peer_export_ctx(65001, peer_asn, false, false, false);
+            let policies = test_export_policies(vec![Arc::new(
+                Policy::new("permit-all".to_string()).with(Statement::new().accept()),
+            )]);
+            ctx.export_policies = &policies;
+            let route = RoutePath::new(
+                RouteKey::Prefix(prefix.parse().unwrap()),
+                make_path(ebgp_learned, vec![as_seq(vec![65009])], next_hop),
+            );
+
+            let buffer = LogBuffer::default();
+            let writer = buffer.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let routes = with_default(subscriber, || compute_routes_for_peer(&[route], &ctx));
+            assert!(routes.is_empty(), "{name}");
+
+            let log = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(log.lines().count(), 1, "{name}: {log}");
+            assert!(log.contains("DEBUG"), "{name}: {log}");
+            assert!(log.contains("peer_addr=10.0.0.1"), "{name}: {log}");
+            assert!(
+                log.contains(&format!("next_hop={next_hop}")),
+                "{name}: {log}"
+            );
+        }
     }
 }
