@@ -18,7 +18,8 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{ListRoutesRequest, ResetType};
-use ggrt::bgp::wire::msg::BgpMessage;
+use ggrt::bgp::wire::msg::{BgpMessage, MessageType, BGP_MARKER};
+use ggrt::bgp::wire::msg_notification::{BgpError, MessageHeaderError};
 use ggrt::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use ggrt::conf::bgp::PeerConfig as ConfPeerConfig;
 use std::net::Ipv4Addr;
@@ -635,5 +636,31 @@ async fn test_borr_needs_eor_in_session() {
         )
         .await;
         assert!(has_route(&server, "10.0.1.0/24").await, "{name}");
+    }
+}
+
+/// RFC 4271 Section 6.1: the NOTIFICATION for a ROUTE-REFRESH of bad length
+/// carries the message's Length field.
+#[tokio::test]
+async fn test_route_refresh_bad_length_data() {
+    // (body, Length field)
+    let test_cases: Vec<(&[u8], [u8; 2])> = vec![
+        (&[0x00, 0x01, 0x00], [0x00, 0x16]),
+        (&[0x00, 0x01, 0x00, 0x01, 0x00], [0x00, 0x18]),
+    ];
+
+    for (body, length) in test_cases {
+        let (_server, mut fake) = setup_basic_rr_peers(true).await;
+        let msg = build_raw_message(BGP_MARKER, None, MessageType::RouteRefresh.as_u8(), body);
+        fake.send_raw(&msg).await;
+
+        let notif = fake.read_notification().await;
+        assert_eq!(
+            notif.error(),
+            &BgpError::MessageHeaderError(MessageHeaderError::BadMessageLength),
+            "body: {:?}",
+            body
+        );
+        assert_eq!(notif.data(), &length, "body: {:?}", body);
     }
 }

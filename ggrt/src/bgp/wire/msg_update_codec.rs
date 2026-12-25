@@ -30,40 +30,21 @@ use crate::net::IpNetwork;
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
+/// `attr_bytes`: the whole attribute, for NOTIFICATION data (RFC 4271 Section 6.3).
 pub(super) fn validate_attribute_flags(
     flags: u8,
     attr_type: &AttrType,
-    attr_type_code: u8,
-    attr_len: u16,
+    attr_bytes: &[u8],
 ) -> Result<(), ParserError> {
-    let expected = attr_type.expected_flags();
     let mask = PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE;
-
-    // Validate Optional and Transitive bits match the attribute type
-    if (flags & mask) != expected {
-        let mut data = vec![flags, attr_type_code];
-        if flags & PathAttrFlag::EXTENDED_LENGTH != 0 {
-            data.extend_from_slice(&attr_len.to_be_bytes());
-        } else {
-            data.push(attr_len as u8);
-        }
-        return Err(ParserError::BgpError {
-            error: BgpError::UpdateMessageError(UpdateMessageError::AttributeFlagsError),
-            data,
-        });
-    }
-
+    let wrong_type_bits = flags & mask != attr_type.expected_flags();
     // Partial bit must be 0 for well-known attributes
-    if attr_type.is_well_known() && (flags & PathAttrFlag::PARTIAL != 0) {
-        let mut data = vec![flags, attr_type_code];
-        if flags & PathAttrFlag::EXTENDED_LENGTH != 0 {
-            data.extend_from_slice(&attr_len.to_be_bytes());
-        } else {
-            data.push(attr_len as u8);
-        }
+    let wrong_partial = attr_type.is_well_known() && flags & PathAttrFlag::PARTIAL != 0;
+
+    if wrong_type_bits || wrong_partial {
         return Err(ParserError::BgpError {
             error: BgpError::UpdateMessageError(UpdateMessageError::AttributeFlagsError),
-            data,
+            data: attr_bytes.to_vec(),
         });
     }
 
@@ -1028,9 +1009,7 @@ pub(super) fn read_path_attribute(
         Some(attr_type) => {
             // RFC 7606 Section 3(c): flag errors SHOULD use treat-as-withdraw,
             // except ATOMIC_AGGREGATE/AGGREGATOR which use attribute-discard per Section 3(f).
-            if let Err(err) =
-                validate_attribute_flags(attribute_flag.0, &attr_type, attr_type_code, attr_len)
-            {
+            if let Err(err) = validate_attribute_flags(attribute_flag.0, &attr_type, attr_bytes) {
                 warn!(
                     type_code = attr_type_code,
                     attr_hex = %format_bytes_hex(attr_bytes),
