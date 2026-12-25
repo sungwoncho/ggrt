@@ -900,18 +900,20 @@ mod tests {
                         peer_ip: test_ip(last),
                         bgp_id: test_bgp_id(1),
                         rr_client: false,
+                        multihop: false,
                     }
                 } else {
                     RouteSource::Ebgp {
                         peer_ip: test_ip(last),
                         bgp_id: test_bgp_id(1),
+                        multihop: false,
                     }
                 }
             };
             let mut low = make_base_path();
-            low.attrs_mut().source = src(1);
+            low.update_attrs(|attrs| attrs.source = src(1));
             let mut high = make_base_path();
-            high.attrs_mut().source = src(2);
+            high.update_attrs(|attrs| attrs.source = src(2));
             assert_eq!(low.best_path_cmp(&high), Ordering::Greater);
             assert_eq!(high.best_path_cmp(&low), Ordering::Less);
         }
