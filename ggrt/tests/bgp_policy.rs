@@ -1568,6 +1568,7 @@ async fn test_originate_tunnel_encap() {
   asn 65001
   router-id 1.1.1.1
   listen-addr 127.0.0.1:0
+  connect-retry 1
   tunnel-set edge-tunnels {{
     tunnel ip-in-ip {{
       endpoint {endpoint}
@@ -1638,6 +1639,7 @@ async fn test_undefined_peer_policy_rejected() {
   asn 65001
   router-id 1.1.1.1
   listen-addr 127.0.0.1:0
+  connect-retry 1
 {policy_block}
   peer ibgp {{
     addr 127.0.0.2
