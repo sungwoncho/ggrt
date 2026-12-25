@@ -611,7 +611,10 @@ mod tests {
                 nlri(EvpnRoute::IpPrefix {
                     esi: Esi(ESI),
                     ethernet_tag: 100,
-                    prefix: "2001:db8::1/64".parse().unwrap(),
+                    prefix: IpNetwork::V6(Ipv6Net {
+                        addr: "2001:db8::1".parse().unwrap(),
+                        prefix_length: 64,
+                    }),
                     gateway: v6,
                     label: LabelField(1),
                 }),
