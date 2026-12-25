@@ -15,6 +15,7 @@
 use super::byte_reader::ByteReader;
 use super::msg_notification::{BgpError, UpdateMessageError};
 use super::msg_update_types::{Nlri, PathId};
+use crate::bgp::log::warn;
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -93,7 +94,7 @@ pub fn parse_nlri_list(bytes: &[u8], add_path: bool) -> Result<Vec<Nlri>, Parser
 
         // Semantic check: skip multicast prefixes (RFC 4271 Section 6.3)
         if net.is_multicast() {
-            eprintln!("Warning: ignoring multicast NLRI prefix {:?}", net);
+            warn!(prefix = %IpNetwork::V4(net), "ignoring multicast prefix per RFC 4271 Section 6.3");
             continue;
         }
 
