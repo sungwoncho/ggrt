@@ -26,6 +26,9 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
+use tokio::time::timeout;
 
 // ggbgpd reports its own name.
 #[test]
@@ -48,9 +51,9 @@ impl Drop for Daemon {
     }
 }
 
-// Running out of file descriptors while accepting a gRPC client is
-// logged and retried: the daemon keeps running and serves new clients
-// once descriptors are free.
+// Running out of file descriptors while accepting a gRPC client or a BGP
+// connection is logged and retried: the daemon keeps running and serves
+// both once descriptors are free.
 #[tokio::test]
 async fn test_daemon_survives_fd_exhaustion() {
     const FD_LIMIT: libc::rlim_t = 64;
@@ -94,22 +97,37 @@ async fn test_daemon_survives_fd_exhaustion() {
         }
     };
     poll_until(serves, "gRPC never came up").await;
+    let client = BgpClient::connect(url.clone()).await.unwrap();
+    let bgp_port = client.get_server_info().await.unwrap().listen_port;
+    drop(client);
+    let logged = |text: &'static str| {
+        let log = &log;
+        move || async move { fs::read_to_string(log).unwrap().contains(text) }
+    };
 
     // More idle clients than the daemon has descriptors.
     let clients: Vec<UnixStream> = (0..FD_LIMIT + 16)
         .map(|_| UnixStream::connect(&socket).unwrap())
         .collect();
     poll_until(
-        || async {
-            fs::read_to_string(&log)
-                .unwrap()
-                .contains("failed to accept gRPC client")
-        },
-        "accept error never logged",
+        logged("failed to accept gRPC client"),
+        "gRPC accept error never logged",
+    )
+    .await;
+    let mut bgp_conn = TcpStream::connect(("127.0.0.1", bgp_port)).await.unwrap();
+    poll_until(
+        logged("failed to accept BGP connection"),
+        "BGP accept error never logged",
     )
     .await;
 
+    // No gRPC request here: one would wake the server loop.
     drop(clients);
+    let mut header = [0; 19];
+    timeout(Duration::from_secs(20), bgp_conn.read_exact(&mut header))
+        .await
+        .expect("BGP connection not accepted once descriptors were free")
+        .unwrap();
     poll_until(serves, "gRPC never recovered").await;
     assert!(daemon.0.try_wait().unwrap().is_none());
 }
