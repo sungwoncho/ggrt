@@ -19,7 +19,7 @@ use super::{
 };
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
-use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute, SessionType};
+use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rpki::vrp::{Vrp, VrpTable};
 use crate::bgp::table::Interned;
@@ -917,7 +917,7 @@ impl BgpServer {
             peer_ip,
             &mut routes,
             &limits,
-            |routes| checks.scrub(routes),
+            scrub_ebgp_pending_routes,
             |route_key, path| apply_import(vrp_table, local_asn, &import_policies, route_key, path),
         );
 
@@ -1005,7 +1005,7 @@ impl BgpServer {
             keys,
             |routes| {
                 checks.withdraw_invalid(routes);
-                checks.scrub(routes);
+                scrub_ebgp_pending_routes(routes);
             },
             |route_key, path| {
                 if !apply_import(vrp_table, local_asn, import_policies, route_key, path) {
@@ -1037,7 +1037,6 @@ impl BgpServer {
         let peer_cfg = self.config.find_peer(peer_ip).cloned().unwrap_or_default();
         Some(IngressChecks {
             peer_ip,
-            peer_asn: session.asn,
             local_asn: self.config.asn,
             local_addr: session.local_addr,
             local_bgp_id: self.config.router_id,
@@ -1069,9 +1068,11 @@ fn drop_unnegotiated_routes(
     }
 }
 
-/// RFC 4271 Section 6.3: Check first AS in path matches peer ASN. The path
-/// already has AS4_PATH merged (RFC 6793 Section 4.2.3). An empty path fails.
-fn check_first_as(path: &Path, peer_asn: u32, peer_ip: IpAddr) -> bool {
+/// RFC 4271 Section 6.3: Check first AS in path matches the peer ASN of the
+/// session it came from. The path already has AS4_PATH merged (RFC 6793
+/// Section 4.2.3). An empty path fails.
+fn check_first_as(path: &Path, peer_ip: IpAddr) -> bool {
+    let peer_asn = path.peer_asn;
     let leftmost_as = path
         .as_path()
         .first()
@@ -1096,10 +1097,9 @@ fn check_first_as(path: &Path, peer_asn: u32, peer_ip: IpAddr) -> bool {
     true
 }
 
-/// Checks and edits applied to a peer's announcements before import policy.
+/// Checks applied to a peer's announcements before import policy.
 struct IngressChecks {
     peer_ip: IpAddr,
-    peer_asn: u32,
     local_asn: u32,
     local_addr: Option<IpAddr>,
     local_bgp_id: Ipv4Addr,
@@ -1108,40 +1108,32 @@ struct IngressChecks {
 }
 
 impl IngressChecks {
-    fn is_ebgp(&self) -> bool {
-        SessionType::new(self.local_asn, self.peer_asn) == SessionType::Ebgp
-    }
-
     /// Treat-as-withdraw routes that fail a check.
     fn withdraw_invalid(&self, routes: &mut [PendingRoute]) {
-        let is_ebgp = self.is_ebgp();
         withdraw_invalid_routes(routes, |path| {
-            (is_ebgp && self.enforce_first_as && !check_first_as(path, self.peer_asn, self.peer_ip))
+            let is_ebgp = path.source().is_ebgp();
+            (is_ebgp && self.enforce_first_as && !check_first_as(path, self.peer_ip))
                 || is_next_hop_local(path, self.local_addr)
                 || has_as_path_loop(path, self.local_asn)
                 || (!is_ebgp && has_route_reflector_loop(path, self.local_bgp_id, self.cluster_id))
         });
     }
-
-    /// eBGP attribute scrubbing.
-    fn scrub(&self, routes: &mut [PendingRoute]) {
-        if self.is_ebgp() {
-            scrub_ebgp_pending_routes(routes);
-        }
-    }
 }
 
 /// Turn announcements whose path fails `is_invalid` into withdrawals. A batch
 /// can hold several UPDATEs, so each attribute set (shared by one UPDATE's
-/// NLRI) is checked once.
+/// NLRI) is checked once per peer ASN.
 fn withdraw_invalid_routes(routes: &mut [PendingRoute], is_invalid: impl Fn(&Path) -> bool) {
-    let mut verdicts: HashMap<*const PathAttrs, bool> = HashMap::new();
+    let mut verdicts: HashMap<(*const PathAttrs, u32), bool> = HashMap::new();
     for route in routes.iter_mut() {
         let PendingRoute::Announce(route_path) = route else {
             continue;
         };
         let invalid = *verdicts
-            .entry(Interned::as_ptr(&route_path.path.attrs))
+            .entry((
+                Interned::as_ptr(&route_path.path.attrs),
+                route_path.path.peer_asn,
+            ))
             .or_insert_with(|| is_invalid(&route_path.path));
         if invalid {
             *route =
@@ -1150,13 +1142,17 @@ fn withdraw_invalid_routes(routes: &mut [PendingRoute], is_invalid: impl Fn(&Pat
     }
 }
 
-/// RFC 4456/8097/8326: Scrub non-transitive attrs and apply GRACEFUL_SHUTDOWN.
+/// RFC 4456/8097/8326: Scrub non-transitive attrs of eBGP routes and apply
+/// GRACEFUL_SHUTDOWN.
 fn scrub_ebgp_pending_routes(routes: &mut [PendingRoute]) {
     for route in routes {
         let PendingRoute::Announce(route_path) = route else {
             continue;
         };
         let attrs = &route_path.path.attrs;
+        if !attrs.source.is_ebgp() {
+            continue;
+        }
         let graceful_shutdown = attrs.communities.contains(&community::GRACEFUL_SHUTDOWN);
         let scrub = attrs.originator_id.is_some()
             || !attrs.cluster_list.is_empty()
