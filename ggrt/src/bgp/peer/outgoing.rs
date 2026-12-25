@@ -949,7 +949,7 @@ pub fn propagate_routes_to_peer(
 mod tests {
     use super::super::PendingRoute;
     use super::*;
-    use crate::bgp::policy::statement::Condition;
+    use crate::bgp::policy::statement::{Action, Condition};
     use crate::bgp::policy::Statement;
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::table::{ImportDecision, PathAttrs, Rib, RouteKey, RoutePath, RouteSource};
@@ -2199,14 +2199,10 @@ mod tests {
         }];
 
         let set_med = Arc::new(
-            Policy::new("set-med".to_string()).with(
-                Statement::new()
-                    .then(Action::SetMed(Some(50)))
-                    .then(Action::Accept),
-            ),
+            Policy::new("set-med".to_string())
+                .with(Statement::new().then(Action::SetMed(Some(50))).accept()),
         );
-        let accept =
-            Arc::new(Policy::new("accept".to_string()).with(Statement::new().then(Action::Accept)));
+        let accept = Arc::new(Policy::new("accept".to_string()).with(Statement::new().accept()));
 
         for (policy, expected) in [(set_med, Some(50)), (accept, None)] {
             let export_policies = test_export_policies(vec![policy]);
