@@ -277,10 +277,10 @@ pub fn proto_path_to_rib_path(proto_path: &ggrt::bgp::grpc::proto::Path) -> Resu
                 ggrt::bgp::grpc::proto::AsPathSegmentType::AsSequence => {
                     AsPathSegmentType::AsSequence
                 }
-                rogg::bgp::grpc::proto::AsPathSegmentType::AsConfedSequence => {
+                ggrt::bgp::grpc::proto::AsPathSegmentType::AsConfedSequence => {
                     AsPathSegmentType::AsConfedSequence
                 }
-                rogg::bgp::grpc::proto::AsPathSegmentType::AsConfedSet => {
+                ggrt::bgp::grpc::proto::AsPathSegmentType::AsConfedSet => {
                     AsPathSegmentType::AsConfedSet
                 }
             };
