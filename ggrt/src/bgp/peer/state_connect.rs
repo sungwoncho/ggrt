@@ -113,9 +113,7 @@ impl Peer {
                         }
                         // RFC 4271 Section 6.8: keep dialing. The peer may already
                         // see our dial and resolve the collision on it.
-                        Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx })
-                            if self.conn_pending.is_none() =>
-                        {
+                        Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                             self.hold_collision(tcp_tx, tcp_rx);
                         }
                         Some(PeerOp::Shutdown(subcode)) => {

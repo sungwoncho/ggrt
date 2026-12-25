@@ -29,7 +29,8 @@
 //!
 //! A held connection ends with the first of:
 //! - Collision: the peer's OPEN on either connection. The connection dialed by
-//!   the side with the higher BGP ID wins (RFC 4271 Section 6.8, RFC 6286).
+//!   the side with the higher BGP ID wins (RFC 4271 Section 6.8, RFC 6286). A
+//!   newer connection from the peer replaces a held one.
 //! - Reconnect: the peer's OPEN on it before Established. The peer gave up
 //!   its earlier connection, so we close that one and continue on the new one
 //!   (RFC 4271 Section 8.2.2 tracks it until its OPEN). A newer reconnect
@@ -117,9 +118,7 @@ impl Peer {
                 self.connection_ready().await;
                 true
             }
-            BgpState::Connect | BgpState::Active | BgpState::OpenSent
-                if self.conn_dialed && self.conn_pending.is_none() =>
-            {
+            BgpState::Connect | BgpState::Active | BgpState::OpenSent if self.conn_dialed => {
                 self.hold_collision(tcp_tx, tcp_rx);
                 false
             }
@@ -148,8 +147,11 @@ impl Peer {
         }
     }
 
-    /// Hold an accepted connection as a collision.
+    /// Hold an accepted connection as a collision. It replaces one already held.
     pub(super) fn hold_collision(&mut self, tcp_tx: OwnedWriteHalf, tcp_rx: OwnedReadHalf) {
+        if self.collision_held() {
+            self.collision_event(metrics::COLLISION_CANDIDATE_DROPPED_COUNT);
+        }
         debug!(peer_ip = %self.addr, "collision: holding accepted connection");
         self.collision_event(metrics::COLLISION_DETECTED_COUNT);
         self.conn_pending = Some(PendingConn::Collision(PeerConn::new(tcp_tx, tcp_rx)));
