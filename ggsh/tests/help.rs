@@ -1,4 +1,4 @@
-// Copyright 2026 rogg Authors
+// Copyright 2026 ggrt Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +19,7 @@ mod common;
 use std::process::Command;
 
 use common::ggsh_bin_path;
-use rogg::conf::testutil::TempDir;
+use ggrt::conf::testutil::TempDir;
 
 fn run_ggsh(flag: &str) -> (bool, String) {
     let runtime_dir = TempDir::new().unwrap();

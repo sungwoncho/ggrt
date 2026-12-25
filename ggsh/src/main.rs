@@ -46,8 +46,8 @@ Without COMMAND, ggsh starts an interactive shell. With COMMAND, it runs
 that command once and exits, e.g. `ggsh show bgp summary`.
 
 Options:
-      --bgp-addr <addr>    rogg-bgpd gRPC address (default: the user's
-                           rogg-bgpd socket, then /run/rogg/rogg-bgpd.sock)
+      --bgp-addr <addr>    gRPC address of ggrtd or ggbgpd (default: the
+                           user's daemon socket, then the one in /run/ggrt)
   -h, --help               Print this help
   -V, --version            Print version";
 
