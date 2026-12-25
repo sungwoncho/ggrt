@@ -292,8 +292,9 @@ impl Shell {
             tree: grammar::tree(),
         }));
 
-        if let Some(path) = history_path() {
-            let _ = editor.load_history(&path);
+        let history_path = history_path();
+        if let Some(path) = &history_path {
+            let _ = editor.load_history(path);
         }
 
         println!("ggshell {}\n", env!("CARGO_PKG_VERSION"));
@@ -316,6 +317,10 @@ impl Shell {
                         continue;
                     }
                     let _ = editor.add_history_entry(trimmed);
+                    // Save per command: a closed terminal kills the shell.
+                    if let Some(path) = &history_path {
+                        let _ = editor.append_history(path);
+                    }
                     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
                     let result = parser::parse(self.current_tree(), &tokens);
                     if self.handle_result(result).await == Some(0) {
@@ -330,9 +335,6 @@ impl Shell {
             }
         }
 
-        if let Some(path) = history_path() {
-            let _ = editor.save_history(&path);
-        }
         Ok(())
     }
 

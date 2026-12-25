@@ -300,6 +300,39 @@ async fn test_interactive_exit() {
     assert!(status.success(), "ggsh exit -> non-zero status: {}", status);
 }
 
+/// Sessions open at the same time all keep their commands in the history
+/// file, also one that is killed.
+#[tokio::test]
+async fn test_history_concurrent_sessions() {
+    let ggrt = Ggrt::new(SEED_EMPTY).await;
+    let mut sessions = [ggrt.ggsh_spawn(""), ggrt.ggsh_spawn("")];
+
+    let mut expected = String::from("#V2\n");
+    for (session, command) in [
+        (0, "show version"),
+        (1, "show bgp info"),
+        (0, "show bgp peers"),
+    ] {
+        let stdin = sessions[session].stdin.as_mut().unwrap();
+        writeln!(stdin, "{}", command).unwrap();
+        expected += &format!("{}\n", command);
+        poll_until_ok(Duration::from_secs(5), || {
+            let history = fs::read_to_string(ggrt.history_path()).unwrap_or_default();
+            let saved = history == expected;
+            async move { saved.then_some(()).ok_or(history) }
+        })
+        .await
+        .unwrap_or_else(|history| panic!("history after {:?}: {:?}", command, history));
+    }
+
+    let [mut killed, mut exiting] = sessions;
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    drop(exiting.stdin.take());
+    assert!(exiting.wait().unwrap().success());
+    assert_eq!(fs::read_to_string(ggrt.history_path()).unwrap(), expected);
+}
+
 #[tokio::test]
 async fn configure_peer_lifecycle() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;

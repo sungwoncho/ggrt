@@ -94,6 +94,11 @@ impl Ggrt {
         &self.grpc_socket
     }
 
+    /// Command history file of the harness's ggsh sessions.
+    pub fn history_path(&self) -> PathBuf {
+        self.state_dir.join("ggrt").join("ggsh_history")
+    }
+
     /// Pre-built `Command` pointed at the daemon's socket.
     /// `XDG_STATE_HOME` is scoped to the tempdir so each test gets its own
     /// ggsh history file.
