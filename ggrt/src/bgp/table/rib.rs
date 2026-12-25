@@ -65,7 +65,7 @@ impl Destination {
     /// remote path ID.
     fn insert_received(&mut self, peer_ip: IpAddr, path: Arc<Path>) {
         match self.received.iter_mut().find(|existing| {
-            existing.is_from_peer(peer_ip) && existing.remote_path_id == path.remote_path_id
+            existing.remote_path_id == path.remote_path_id && existing.is_from_peer(peer_ip)
         }) {
             Some(existing) => *existing = path,
             None => self.received.push(path),
@@ -75,7 +75,7 @@ impl Destination {
     /// Remove the path `peer_ip` sent with `remote_path_id`.
     fn remove_received(&mut self, peer_ip: IpAddr, remote_path_id: Option<PathId>) {
         self.received
-            .retain(|path| !path.is_from_peer(peer_ip) || path.remote_path_id != remote_path_id);
+            .retain(|path| path.remote_path_id != remote_path_id || !path.is_from_peer(peer_ip));
     }
 
     /// Insert or update an accepted path.
@@ -83,28 +83,30 @@ impl Destination {
     ///   keep the Arc (ADD-PATH propagation relies on ptr_eq).
     /// - Same peer path, new attrs: replace it, keeping its local_path_id.
     /// - Otherwise: append it with a new local_path_id.
-    fn upsert_path(&mut self, mut path: Arc<Path>, path_ids: &mut impl PathIdAllocator) {
+    ///
+    /// Returns true if the accepted paths need ranking.
+    fn upsert_path(&mut self, mut path: Arc<Path>, path_ids: &mut impl PathIdAllocator) -> bool {
         match self.accepted.iter_mut().find(|p| p.matches_remote(&path)) {
             Some(existing) if existing.attrs == path.attrs => {
                 if existing.rpki_state != path.rpki_state {
                     Arc::make_mut(existing).rpki_state = path.rpki_state;
                 }
+                return false;
             }
             Some(existing) => {
                 Arc::make_mut(&mut path).local_path_id = existing.local_path_id;
                 *existing = path;
-                rank_paths(&mut self.accepted);
             }
             None => {
                 Arc::make_mut(&mut path).local_path_id = Some(path_ids.alloc());
                 self.accepted.push(path);
-                rank_paths(&mut self.accepted);
             }
         }
+        true
     }
 
-    /// Remove the accepted paths for which `remove` is true and re-rank the
-    /// rest. Returns true if any was removed.
+    /// Remove the accepted paths for which `remove` is true. Returns true if
+    /// any was removed, so the rest need ranking.
     fn remove_paths(
         &mut self,
         path_ids: &mut impl PathIdAllocator,
@@ -121,7 +123,6 @@ impl Destination {
         if freed.is_empty() {
             return false;
         }
-        rank_paths(&mut self.accepted);
         path_ids.free_all(freed);
         true
     }
@@ -338,10 +339,8 @@ impl<A: PathIdAllocator> Rib<A> {
             local_pref: path_attrs.local_pref.or(Some(DEFAULT_LOCAL_PREF)),
             ..path_attrs
         }));
-        if !self.upsert_path(&key, path) {
-            return Err(LocRibError::MaxLsEntriesReached {
-                limit: self.config.max_ls_entries,
-            });
+        if self.upsert_path(&key, path)? {
+            self.rank(&key);
         }
         Ok(self.delta_at(&key, old_best.as_ref()))
     }
@@ -356,6 +355,7 @@ impl<A: PathIdAllocator> Rib<A> {
         if !removed {
             return RouteDelta::new();
         }
+        self.rank(key);
         self.delta_at(key, old_best.as_ref())
     }
 
@@ -474,28 +474,39 @@ impl<A: PathIdAllocator> Rib<A> {
             .collect();
 
         let mut rejected: HashSet<RouteKey> = HashSet::new();
+        // Ranked once at the end: with ADD-PATH, many routes can share a key.
+        let mut unranked: HashSet<&RouteKey> = HashSet::new();
         for route in routes {
-            match route {
+            let (key, needs_rank) = match route {
                 PendingRoute::Withdraw((key, remote_path_id)) => {
                     info!(route_key = ?key, peer_ip = %peer_ip, "withdrawing route from Loc-RIB");
-                    self.remove_peer_path(key, peer_ip, *remote_path_id);
+                    (key, self.remove_peer_path(key, peer_ip, *remote_path_id))
                 }
                 PendingRoute::Announce(RoutePath {
                     key,
                     path: received,
                 }) => {
                     let mut path = (**received).clone();
-                    if !import(key, &mut path) {
+                    let needs_rank = if !import(key, &mut path) {
                         debug!(route_key = ?key, peer_ip = %peer_ip, "route rejected by import policy");
-                        self.remove_peer_path(key, peer_ip, received.remote_path_id);
-                    } else if self.upsert_path(key, Arc::new(path)) {
+                        self.remove_peer_path(key, peer_ip, received.remote_path_id)
+                    } else if let Ok(needs_rank) = self.upsert_path(key, Arc::new(path)) {
                         info!(route_key = ?key, peer_ip = %peer_ip, "adding route to Loc-RIB");
+                        needs_rank
                     } else {
                         warn!(route_key = ?key, peer_ip = %peer_ip, "route rejected: max LS entries reached");
                         rejected.insert(key.clone());
-                    }
+                        false
+                    };
+                    (key, needs_rank)
                 }
+            };
+            if needs_rank {
+                unranked.insert(key);
             }
+        }
+        for key in unranked {
+            self.rank(key);
         }
 
         let changed: Vec<RouteKey> = affected
@@ -514,9 +525,16 @@ impl<A: PathIdAllocator> Rib<A> {
         }
     }
 
-    /// Insert or update an accepted path. Returns false if the Loc-RIB is at
-    /// its BGP-LS limit.
-    fn upsert_path(&mut self, key: &RouteKey, path: Arc<Path>) -> bool {
+    /// Rank the accepted paths at `key`, best first.
+    fn rank(&mut self, key: &RouteKey) {
+        if let Some(dest) = self.table.get_mut(key) {
+            rank_paths(&mut dest.accepted);
+        }
+    }
+
+    /// Insert or update an accepted path. Returns true if the paths at `key`
+    /// need ranking, or an error if the Loc-RIB is at its BGP-LS limit.
+    fn upsert_path(&mut self, key: &RouteKey, path: Arc<Path>) -> Result<bool, LocRibError> {
         if let RouteKey::LinkState(nlri) = key {
             let limit = self.config.max_ls_entries as usize;
             let family = AfiSafi::new(Afi::LinkState, nlri.safi());
@@ -524,17 +542,19 @@ impl<A: PathIdAllocator> Rib<A> {
                 && !self.loc().contains_key(key)
                 && self.loc().routes(Some(family)).count() >= limit
             {
-                return false;
+                return Err(LocRibError::MaxLsEntriesReached {
+                    limit: self.config.max_ls_entries,
+                });
             }
         }
-        self.edit(key, None, true, |dest, path_ids| {
+        Ok(self.edit(key, None, true, |dest, path_ids| {
             dest.upsert_path(path, path_ids)
-        });
-        true
+        }))
     }
 
     /// Remove the peer's accepted path at `key`, or all of them when
-    /// `remote_path_id` is None. Returns true if one was removed.
+    /// `remote_path_id` is None. Returns true if one was removed, so the
+    /// paths at `key` need ranking.
     fn remove_peer_path(
         &mut self,
         key: &RouteKey,
@@ -543,8 +563,8 @@ impl<A: PathIdAllocator> Rib<A> {
     ) -> bool {
         self.edit(key, None, false, |dest, path_ids| {
             dest.remove_paths(path_ids, |path| {
-                path.is_from_peer(peer_ip)
-                    && remote_path_id.is_none_or(|id| path.remote_path_id == Some(id))
+                remote_path_id.is_none_or(|id| path.remote_path_id == Some(id))
+                    && path.is_from_peer(peer_ip)
             })
         })
     }
@@ -669,6 +689,7 @@ fn remove_peer_paths(
     dest.received.retain(|path| !path.is_from_peer(peer_ip));
     let old_best = dest.accepted.first().cloned();
     if dest.remove_paths(path_ids, |path| path.is_from_peer(peer_ip)) {
+        rank_paths(&mut dest.accepted);
         delta.record(dest, old_best.as_ref());
     }
 }
@@ -693,6 +714,7 @@ mod tests {
     use crate::bgp::wire::multiprotocol::Safi;
     use crate::net::{Ipv4Net, Ipv6Net};
     use std::net::Ipv4Addr;
+    use std::time::Instant;
 
     type PathIds = Vec<(RouteKey, Option<PathId>)>;
 
@@ -1023,5 +1045,55 @@ mod tests {
 
         update(&mut rib, vec![PendingRoute::Withdraw((key(2), None))], true);
         assert_eq!(keys(&rib), vec![key(1)]);
+    }
+
+    /// Many ADD-PATH paths for one prefix in an UPDATE cost about as much as
+    /// one path for each of as many prefixes.
+    #[test]
+    fn test_many_paths_on_one_prefix() {
+        const COUNT: u32 = 2000;
+        const BEST: u32 = 700;
+        let announce_all = |same_prefix: bool| {
+            let mut routes: Vec<PendingRoute> = (1..=COUNT)
+                .map(|id| {
+                    let prefix = if same_prefix { 0 } else { id };
+                    let key = RouteKey::Prefix(IpNetwork::V4(Ipv4Net {
+                        addr: Ipv4Addr::from(0x0a00_0000 + (prefix << 8)),
+                        prefix_length: 24,
+                    }));
+                    let path =
+                        create_test_path_with(test_peer_ip(), Ipv4Addr::new(192, 0, 2, 1), |p| {
+                            p.remote_path_id = Some(PathId::from(id));
+                            let local_pref = if id == BEST { 200 } else { 100 };
+                            p.update_attrs(|attrs| attrs.local_pref = Some(local_pref));
+                        });
+                    PendingRoute::Announce(RoutePath { key, path })
+                })
+                .collect();
+            let mut rib = Rib::default();
+            let start = Instant::now();
+            rib.apply_update(
+                test_peer_ip(),
+                &mut routes,
+                &HashMap::new(),
+                |_| {},
+                |_, _| true,
+            );
+            (start.elapsed(), rib)
+        };
+
+        // The fastest of a few runs, so a busy machine doesn't matter.
+        let fastest = |same_prefix: bool| (0..3).map(|_| announce_all(same_prefix).0).min();
+        let one_prefix = fastest(true).unwrap();
+        let many_prefixes = fastest(false).unwrap();
+        assert!(
+            one_prefix < many_prefixes * 10,
+            "one prefix: {one_prefix:?}, many prefixes: {many_prefixes:?}"
+        );
+
+        let (_, rib) = announce_all(true);
+        let dest = rib.loc().routes(None).next().unwrap();
+        assert_eq!(dest.accepted.len(), COUNT as usize);
+        assert_eq!(dest.accepted[0].remote_path_id, Some(PathId::from(BEST)));
     }
 }

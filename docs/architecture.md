@@ -126,8 +126,8 @@ routes costs only as much as that peer's table.
    wrong first AS and route reflector loops. A path that fails is treated
    as withdrawn.
 3. A's import policy accepts, changes or rejects it.
-4. If accepted, it goes into the Loc-RIB, and the route's paths are ranked
-   again.
+4. If accepted, it goes into the Loc-RIB. Once all routes of the UPDATE are
+   in, each changed route's paths are ranked again.
 5. If the best path changed, each other peer's export policy decides what
    to send it. Its Adj-RIB-Out records what was sent, so we know what to
    withdraw later.

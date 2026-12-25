@@ -226,7 +226,7 @@ impl Path {
 
     /// Same source peer and same remote path ID (ADD-PATH identity).
     pub fn matches_remote(&self, other: &Path) -> bool {
-        self.attrs.source == other.attrs.source && self.remote_path_id == other.remote_path_id
+        self.remote_path_id == other.remote_path_id && self.attrs.source == other.attrs.source
     }
 }
 
