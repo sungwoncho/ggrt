@@ -304,6 +304,8 @@ The `attribute` block takes the node, link and prefix attributes of RFC 9552 Sec
 
 The sub-blocks also take `tlv <type> <hex>` lines, for TLVs without a keyword.
 
+A commit or AddRoute is refused when a route lacks something RFC 9552 requires: `igp-router-id` in each node block (for the named protocols), or an `ip-reachability` of the right address family in a prefix. At startup, a block that lacks one of them is skipped with a warning.
+
 ## Telemetry
 
 Emit operational metrics to a sink. `json` and `cloudwatch-emf` are push sinks

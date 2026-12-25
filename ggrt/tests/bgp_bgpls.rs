@@ -18,12 +18,15 @@ mod utils;
 pub use utils::*;
 
 use std::net::Ipv4Addr;
+use std::slice;
 
 use ggrt::bgp::grpc::proto::{
-    remove_route_request, AfiSafiConfig, BgpState, ListRoutesRequest, LsAttribute, LsLinkAttribute,
-    LsLinkDescriptor, LsNlri, LsNlriType, LsNodeAttribute, LsNodeDescriptor, LsPrefixAttribute,
-    LsPrefixDescriptor, LsProtocolId, LsTlv, RemoveRouteRequest, Route, SessionConfig,
+    add_route_request, remove_route_request, AddLsRouteRequest, AddRouteRequest, AfiSafiConfig,
+    BgpState, ListRoutesRequest, LsAttribute, LsLinkAttribute, LsLinkDescriptor, LsNlri,
+    LsNlriType, LsNodeAttribute, LsNodeDescriptor, LsPrefixAttribute, LsPrefixDescriptor,
+    LsProtocolId, LsTlv, RemoveRouteRequest, Route, SessionConfig,
 };
+use ggrt::conf::bgp::BgpConfig;
 
 fn ls_peer_config() -> PeerConfig {
     PeerConfig {
@@ -547,4 +550,166 @@ async fn test_ls_attribute_non_transitive_accepted() {
         )
         .await;
     }
+}
+
+const LOCAL_NODE: &str = "local-node {\n as 65001\n igp-router-id 0x0a000001\n }\n";
+
+/// `config` as text, with these `originate-ls` blocks added.
+fn conf_with_ls(config: &BgpConfig, blocks: &[String]) -> String {
+    let text = config.to_conf_str().unwrap();
+    let blocks = blocks.concat();
+    text.replacen("service bgp {\n", &format!("service bgp {{\n{blocks}"), 1)
+}
+
+fn originate_ls(kind: &str, body: &str) -> String {
+    format!("originate-ls {kind} {{\n protocol ospfv2\n nexthop 10.0.0.1\n {body}}}\n")
+}
+
+fn originate_ls_prefix(kind: &str, prefix: &str) -> String {
+    originate_ls(kind, &format!("{LOCAL_NODE} prefix {{\n {prefix}\n }}\n"))
+}
+
+/// A commit refuses BGP-LS routes that no peer could accept, and what is
+/// accepted goes out in the form RFC 9552 Section 5.2 asks for.
+#[tokio::test]
+async fn test_ls_originate_block_validation() {
+    let (server1, server2) = setup_two_peered_servers(ls_peer_config()).await;
+    let base = server2.read_conf();
+
+    let cases = [
+        (
+            originate_ls_prefix("prefix-v4", "ip-reachability 2001:db8::/32"),
+            "invalid ip-reachability '2001:db8::/32'",
+        ),
+        (
+            originate_ls_prefix("prefix-v6", "ip-reachability 10.1.0.0/16"),
+            "invalid ip-reachability '10.1.0.0/16'",
+        ),
+        (
+            originate_ls_prefix("prefix-v4", "ip-reachability 0x210a00000000"),
+            "originate-ls prefix-v4: ip-reachability is not a prefix",
+        ),
+        (
+            originate_ls_prefix("prefix-v6", "ip-reachability 0x180a"),
+            "originate-ls prefix-v6: ip-reachability is not a prefix",
+        ),
+        (
+            originate_ls_prefix("prefix-v4", "ip-reachability 0x"),
+            "ip-reachability is not a prefix",
+        ),
+        (
+            originate_ls_prefix(
+                "prefix-v4",
+                "ip-reachability 10.1.0.0/16\n tlv 265 0x100a02",
+            ),
+            "a tlv is repeated",
+        ),
+        (
+            originate_ls("prefix-v4", LOCAL_NODE),
+            "requires an ip-reachability",
+        ),
+        (
+            originate_ls("node", ""),
+            "originate-ls node: local-node requires an igp-router-id",
+        ),
+        (
+            originate_ls("node", "local-node {\n as 65001\n }\n"),
+            "local-node requires an igp-router-id",
+        ),
+        (
+            originate_ls("node", "").replace("ospfv2", "7"),
+            "local-node is missing or empty",
+        ),
+        (
+            originate_ls("link", LOCAL_NODE),
+            "remote-node requires an igp-router-id",
+        ),
+    ];
+    for (block, expected) in cases {
+        let err = server2
+            .apply_config(conf_with_ls(&base, slice::from_ref(&block)))
+            .await
+            .expect_err(&block);
+        assert!(err.message().contains(expected), "{block}: {err:?}");
+    }
+    assert!(get_ls_routes(&server2).await.is_empty());
+
+    // Trailing bits are cleared and node sub-TLVs sorted.
+    let blocks = [
+        originate_ls_prefix("prefix-v4", "ip-reachability 10.1.31.0/20"),
+        originate_ls(
+            "node",
+            "local-node {\n as 65001\n igp-router-id 0x0a000001\n tlv 600 0x01\n tlv 300 0x02\n }\n",
+        ),
+        // RFC 9086 Section 4.1: a BGP node has a BGP Router-ID instead.
+        originate_ls("node", "local-node {\n as 65001\n tlv 516 0x0a000001\n }\n")
+            .replace("ospfv2", "7"),
+    ];
+    server2
+        .apply_config(conf_with_ls(&base, &blocks))
+        .await
+        .unwrap();
+    poll_until(
+        || async { get_ls_routes(&server1).await.len() == 3 },
+        "valid BGP-LS routes not received",
+    )
+    .await;
+    let received = format!("{:?}", get_ls_routes(&server1).await);
+    let reachability = format!("ip_reachability: {:?}", [20, 10, 1, 16]);
+    assert!(received.contains(&reachability), "{received}");
+}
+
+/// AddRoute refuses the same routes.
+#[tokio::test]
+async fn test_ls_add_route_validation() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    let node = make_ls_node_nlri(65001, &[]);
+    let link = LsNlri {
+        remote_node: None,
+        ..make_ls_link_nlri(65001, &[1; 4], 65001, &[2; 4], "10.0.0.1", "10.0.0.2")
+    };
+    let prefix = |bytes: &[u8]| make_ls_prefix_v4_nlri(65001, &[1; 4], bytes);
+    let cases = [
+        (node, "local-node requires an igp-router-id"),
+        (link, "remote-node requires an igp-router-id"),
+        (prefix(&[]), "requires an ip-reachability"),
+        (prefix(&[24, 10]), "ip-reachability is not a prefix"),
+        (
+            prefix(&[64, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0]),
+            "ip-reachability is not a prefix",
+        ),
+    ];
+    for (nlri, expected) in cases {
+        let request = AddRouteRequest {
+            route: Some(add_route_request::Route::Ls(Box::new(AddLsRouteRequest {
+                nlri: Some(nlri),
+                attribute: None,
+                next_hop: None,
+            }))),
+        };
+        let err = server.client.add_route(request).await.expect_err(expected);
+        assert!(err.message().contains(expected), "{expected}: {err:?}");
+    }
+    assert!(get_ls_routes(&server).await.is_empty());
+}
+
+/// An invalid block already in ggrt.conf is skipped at startup: the other
+/// routes are originated and other changes can still be committed.
+#[tokio::test]
+async fn test_ls_invalid_block_skipped_at_startup() {
+    let bad = originate_ls("node", "local-node {\n as 65001\n }\n");
+    let good = originate_ls("node", LOCAL_NODE);
+    let base = test_config(65001, 1);
+    let text = conf_with_ls(&base, &[bad.clone(), good.clone()]);
+    let server = start_test_server(BgpConfig::from_conf_str(&text).unwrap()).await;
+    assert_eq!(get_ls_routes(&server).await.len(), 1);
+
+    let other = good.replace("0x0a000001", "0x0a000002");
+    let loaded = server.read_conf();
+    server
+        .apply_config(conf_with_ls(&loaded, &[other]))
+        .await
+        .unwrap();
+    assert_eq!(get_ls_routes(&server).await.len(), 2);
+    assert_eq!(server.read_conf().originate_ls.len(), 3);
 }
