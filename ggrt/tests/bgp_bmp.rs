@@ -533,6 +533,44 @@ async fn test_bmp_statistics() {
         .await;
 }
 
+/// RFC 7854 Section 4.10: Peer Up carries the OPEN as the peer sent it, with
+/// capabilities we don't know and AS_TRANS for a 2-octet ASN.
+#[tokio::test]
+async fn test_peer_up_received_open_unchanged() {
+    let mut bmp_server = FakeBmpServer::new().await;
+    let mut server = setup_server_with_passive_peer().await;
+    setup_bmp_monitoring(&mut server, &mut bmp_server).await;
+
+    let router_id = Ipv4Addr::new(2, 2, 2, 2);
+    let open = build_raw_open(
+        23456, // AS_TRANS
+        300,
+        u32::from(router_id),
+        RawOpenOptions {
+            capabilities: Some(vec![
+                build_capability_4byte_asn(65002),
+                vec![6, 0],                             // Extended Message
+                vec![73, 5, 3, b'f', b'r', b'r', 0],    // FQDN
+                vec![0x81, 1, 7, 200, 2, 1, 2, 222, 0], // Three in one parameter
+            ]),
+            ..Default::default()
+        },
+    );
+    let mut peer = FakePeer::connect(None, &server).await;
+    peer.read_open().await;
+    peer.send_raw(&open).await;
+    peer.read_keepalive().await;
+    peer.send_keepalive().await;
+
+    let (message_type, body) = bmp_server.read_message().await;
+    assert_eq!(message_type, BmpMessageType::PeerUpNotification.as_u8());
+    // Local Address (16), Local Port (2) and Remote Port (2)
+    let sent_open = &body[PEER_HEADER_SIZE + 20..];
+    let sent_length = u16::from_be_bytes([sent_open[16], sent_open[17]]) as usize;
+    let received_open = &sent_open[sent_length..];
+    assert_eq!(&received_open[..open.len()], open);
+}
+
 #[tokio::test]
 async fn test_configured_bmp_server() {
     let mut bmp_server = FakeBmpServer::new().await;
