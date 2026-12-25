@@ -41,6 +41,22 @@ impl SentPaths {
         }
     }
 
+    fn to_route(&self, key: &RouteKey) -> Route {
+        let paths = self.as_slice().iter().map(|sent| {
+            Arc::new(Path {
+                local_path_id: sent.path_id,
+                remote_path_id: None,
+                attrs: sent.attrs.clone(),
+                stale: false,
+                rpki_state: RpkiValidation::NotFound,
+            })
+        });
+        Route {
+            key: key.clone(),
+            paths: paths.collect(),
+        }
+    }
+
     /// Add `sent`, in place of a path with the same path ID.
     fn insert(&mut self, sent: SentPath) {
         match self {
@@ -137,23 +153,23 @@ impl AdjRibOut {
         self.paths
             .iter()
             .filter(|(key, _)| *matching.of_key(key))
-            .map(|(key, paths)| Route {
-                key: key.clone(),
-                paths: paths
-                    .as_slice()
-                    .iter()
-                    .map(|sent| {
-                        Arc::new(Path {
-                            local_path_id: sent.path_id,
-                            remote_path_id: None,
-                            attrs: sent.attrs.clone(),
-                            stale: false,
-                            rpki_state: RpkiValidation::NotFound,
-                        })
-                    })
-                    .collect(),
-            })
+            .map(|(key, paths)| paths.to_route(key))
             .collect()
+    }
+
+    /// Keys of one family, or all.
+    pub fn keys(&self, afi_safi: Option<AfiSafi>) -> Vec<RouteKey> {
+        let matching = PerFamily::matching(afi_safi);
+        self.paths
+            .keys()
+            .filter(|key| *matching.of_key(key))
+            .cloned()
+            .collect()
+    }
+
+    /// The paths sent at `key`. None if we sent none.
+    pub fn get(&self, key: &RouteKey) -> Option<Route> {
+        self.paths.get(key).map(|paths| paths.to_route(key))
     }
 
     pub fn len(&self) -> usize {

@@ -67,6 +67,11 @@ impl<'a> LocRib<'a> {
             .filter(|dest| !dest.accepted.is_empty())
     }
 
+    /// Keys of one family, or all.
+    pub fn keys(&self, afi_safi: Option<AfiSafi>) -> Vec<RouteKey> {
+        self.routes(afi_safi).map(|dest| dest.key.clone()).collect()
+    }
+
     pub fn get_routes(&self, afi_safi: Option<AfiSafi>) -> Vec<Route> {
         self.routes(afi_safi)
             .map(|dest| Route {

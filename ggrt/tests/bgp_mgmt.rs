@@ -46,6 +46,7 @@ use ggrt::conf::language_bgp::{
     PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, Setting,
 };
 use ggrt::telemetry::CaptureSink;
+use std::collections::HashSet;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -999,6 +1000,55 @@ async fn test_list_routes() {
 #[tokio::test]
 async fn test_list_routes_stream() {
     test_list_routes_impl(true).await;
+}
+
+#[tokio::test]
+async fn test_list_large_tables() {
+    // More routes than one step of a listing
+    let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
+    let prefixes: HashSet<String> = (0..2500)
+        .map(|i| format!("20.{}.{}.0/24", i / 256, i % 256))
+        .collect();
+    let routes = prefixes
+        .iter()
+        .map(|prefix| AddRouteRequest {
+            route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
+                prefix: prefix.clone(),
+                next_hop: "192.168.1.1".to_string(),
+                origin: Origin::Igp as i32,
+                ..Default::default()
+            }))),
+        })
+        .collect();
+    server2.client.add_route_stream(routes).await.unwrap();
+
+    let peer_table = |rib_type: RibType, peer: &TestServer| ListRoutesRequest {
+        rib_type: Some(rib_type as i32),
+        peer_addr: Some(peer.addr.to_string()),
+        ..Default::default()
+    };
+    let cases = [
+        ("loc-rib", &server1, ListRoutesRequest::default()),
+        ("adj-in", &server1, peer_table(RibType::AdjIn, &server2)),
+        ("adj-out", &server2, peer_table(RibType::AdjOut, &server1)),
+    ];
+    for (name, server, request) in cases {
+        poll_until(
+            || async {
+                let routes = server.client.list_routes(request.clone()).await.unwrap();
+                routes.len() == prefixes.len()
+            },
+            &format!("{name}: routes missing"),
+        )
+        .await;
+        let streamed = server.client.list_routes_stream(request).await.unwrap();
+        assert_eq!(streamed.len(), prefixes.len(), "{name}");
+        let streamed: HashSet<String> = streamed
+            .iter()
+            .map(|route| route_prefix(route).to_string())
+            .collect();
+        assert_eq!(streamed, prefixes, "{name}");
+    }
 }
 
 #[tokio::test]

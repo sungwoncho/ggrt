@@ -64,6 +64,14 @@ up, and other peers' routes wait behind at most 4 of its updates.
 Keepalives and timers keep running, and messages left unread still count
 as received for the hold timer.
 
+Listing routes (`ggsh`, gRPC or the library) reads a large table in steps
+of 1000 routes, and the server handles other work in between. While peers'
+updates are waiting, listings get at most half of the server's time. The
+next step is read once the client has taken the last one, so a client that
+stops reading costs only a list of prefixes, and one that disconnects ends
+its listing. A listing isn't a snapshot: routes that change meanwhile show
+up as they are when their step is read, and new ones are left out.
+
 Each TCP connection has its own read and write tasks. A NOTIFICATION drops
 the messages still waiting and goes out next. We keep trying to send it for
 10 seconds, even after the session is closed.

@@ -19,12 +19,12 @@ use super::metrics::STATS_TIMEOUT;
 use super::Error;
 use super::{
     bmp_route_format, AdminState, BgpServer, BmpOp, BmpPeerStats, ConfigSnapshot, GetPeerResponse,
-    GetPeersResponse, PeerInfo, PolicyDirection, ResetType, Table,
+    GetPeersResponse, PeerInfo, PolicyDirection, ResetType,
 };
 use crate::bgp::log::info;
 use crate::bgp::peer::{PeerOp, PeerStatistics};
 use crate::bgp::policy::DefinedSetType;
-use crate::bgp::table::{PathAttrs, Rib, Route, RouteKey};
+use crate::bgp::table::{PathAttrs, Rib, RouteKey};
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
@@ -103,16 +103,6 @@ pub enum MgmtOp {
     GetPeer {
         addr: IpAddr,
         response: oneshot::Sender<Result<GetPeerResponse, Error>>,
-    },
-    GetRoutes {
-        table: Table,
-        afi_safi: Option<AfiSafi>,
-        response: oneshot::Sender<Result<Vec<Route>, Error>>,
-    },
-    GetRoutesStream {
-        table: Table,
-        afi_safi: Option<AfiSafi>,
-        tx: mpsc::UnboundedSender<Route>,
     },
     GetPeersStream {
         tx: mpsc::UnboundedSender<GetPeersResponse>,
@@ -253,26 +243,6 @@ impl BgpServer {
             }
             MgmtOp::GetPeer { addr, response } => {
                 self.handle_get_peer(addr, response);
-            }
-            MgmtOp::GetRoutes {
-                table,
-                afi_safi,
-                response,
-            } => {
-                let _ = response.send(self.get_routes(table, afi_safi));
-            }
-            MgmtOp::GetRoutesStream {
-                table,
-                afi_safi,
-                tx,
-            } => {
-                if let Ok(routes) = self.get_routes(table, afi_safi) {
-                    for route in routes {
-                        if tx.send(route).is_err() {
-                            break;
-                        }
-                    }
-                }
             }
             MgmtOp::GetPeersStream { tx } => {
                 self.handle_get_peers_stream(tx);
@@ -767,14 +737,6 @@ impl BgpServer {
         });
     }
 
-    fn get_routes(&self, table: Table, afi_safi: Option<AfiSafi>) -> Result<Vec<Route>, Error> {
-        match table {
-            Table::Loc => Ok(self.rib.loc().get_routes(afi_safi)),
-            Table::AdjIn(peer_ip) => self.get_adj_rib_in(peer_ip, afi_safi),
-            Table::AdjOut(peer_ip) => self.get_adj_rib_out(peer_ip, afi_safi),
-        }
-    }
-
     fn handle_get_peers_stream(&self, tx: mpsc::UnboundedSender<GetPeersResponse>) {
         for (addr, entry) in self.peers.iter() {
             if tx.send(self.peer_summary(*addr, entry)).is_err() {
@@ -1266,38 +1228,6 @@ impl BgpServer {
             .filter(|(_, peer_info)| peer_info.established_conn().is_some())
             .map(|(peer_ip, peer_info)| (*peer_ip, peer_info))
             .collect()
-    }
-
-    fn get_adj_rib_in(
-        &self,
-        peer_addr: IpAddr,
-        afi_safi: Option<AfiSafi>,
-    ) -> Result<Vec<Route>, Error> {
-        let peer_info = self
-            .peers
-            .get(&peer_addr)
-            .ok_or(Error::PeerNotFound(peer_addr))?;
-
-        if peer_info.established_conn().is_none() {
-            return Err(Error::PeerNotEstablished(peer_addr));
-        }
-
-        Ok(self.rib.adj_in(peer_addr).get_routes(afi_safi))
-    }
-
-    fn get_adj_rib_out(
-        &self,
-        peer_addr: IpAddr,
-        afi_safi: Option<AfiSafi>,
-    ) -> Result<Vec<Route>, Error> {
-        if !self.peers.contains_key(&peer_addr) {
-            return Err(Error::PeerNotFound(peer_addr));
-        }
-        Ok(self
-            .rib
-            .adj_out(peer_addr)
-            .map(|adj_rib_out| adj_rib_out.get_routes(afi_safi))
-            .unwrap_or_default())
     }
 
     /// Check if a policy references a specific defined set
