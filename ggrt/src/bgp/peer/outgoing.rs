@@ -681,7 +681,7 @@ fn compute_export_path(
     if path.communities().contains(&community::LLGR_STALE)
         && !exported.communities().contains(&community::LLGR_STALE)
     {
-        exported.attrs_mut().communities.push(community::LLGR_STALE);
+        exported.update_attrs(|attrs| attrs.communities.push(community::LLGR_STALE));
     }
 
     Some(
