@@ -507,7 +507,6 @@ pub(super) mod tests {
             last_update_sent: None,
             send_queue: Vec::new(),
             sent_open: None,
-            received_open: None,
             capabilities: PeerCapabilities::default(),
             gr_state: None,
             pending_routes: Vec::new(),

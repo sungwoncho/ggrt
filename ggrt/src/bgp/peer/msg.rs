@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::fsm::FsmEvent;
-use super::{BgpOpenParams, PeerCapabilities, PendingRoute, QueuedMessage};
+use super::fsm::{BgpState, FsmEvent};
+use super::{BgpOpenParams, PeerCapabilities, PeerDownReason, PendingRoute, QueuedMessage};
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::peer::SessionNum;
@@ -307,6 +307,28 @@ impl Peer {
         }
     }
 
+    /// Whether our OPEN on the current connection had capabilities. None if no
+    /// OPEN went out on it.
+    pub(super) fn sent_open_has_capabilities(&self) -> Option<bool> {
+        let open = self.conn.as_ref()?.sent_open.as_ref()?;
+        Some(!open.optional_params.is_empty())
+    }
+
+    /// Whether the peer answered our OPEN on the current connection, which ends
+    /// for `reason`: with its own OPEN, or by refusing ours.
+    pub(super) fn open_answered(&self, reason: &PeerDownReason) -> bool {
+        let refused = matches!(
+            reason,
+            PeerDownReason::RemoteNotification(notif)
+                if matches!(notif.error(), BgpError::OpenMessageError(_))
+        );
+        let received_open = self
+            .conn
+            .as_ref()
+            .is_some_and(|conn| conn.received_open.is_some());
+        refused || received_open
+    }
+
     /// Send OPEN message to peer, unless one already went out on this
     /// connection.
     pub(super) fn send_open(&mut self) -> Result<(), io::Error> {
@@ -571,11 +593,14 @@ impl Peer {
                     &[&["Peer"], &["Code"], &["Peer", "Code"]],
                     &[("Subcode", &notif.error().error_subcode())],
                 );
-                // RFC 5492: if peer doesn't understand capabilities, suppress them on retry.
+                // RFC 5492 Section 3: the peer refused the capabilities in our OPEN,
+                // suppress them on retry.
                 if matches!(
                     notif.error(),
                     BgpError::OpenMessageError(OpenMessageError::UnsupportedOptionalParameter)
-                ) {
+                ) && self.fsm.state() != BgpState::Established
+                    && self.sent_open_has_capabilities() == Some(true)
+                {
                     info!(peer_ip = %self.addr, "peer does not support capabilities, suppressing on retry");
                     self.capabilities_suppressed = true;
                 }
@@ -598,8 +623,9 @@ impl Peer {
         // Process FSM event
         match &message {
             BgpMessage::Open(open_msg) => {
-                // Store received OPEN for BMP PeerUp
-                self.received_open = Some(open_msg.clone());
+                if let Some(conn) = self.conn.as_mut() {
+                    conn.received_open = Some(open_msg.clone());
+                }
                 // Store peer's BGP Router ID
                 self.bgp_id = Some(std::net::Ipv4Addr::from(
                     open_msg.bgp_identifier.to_be_bytes(),
@@ -755,7 +781,6 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::peer::fsm::BgpState;
     use crate::bgp::peer::states::tests::create_test_peer_with_state;
     use crate::bgp::table::{Path, PathAttrs, RouteSource};
     use crate::bgp::wire::msg_notification::CeaseSubcode;
