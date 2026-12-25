@@ -1840,11 +1840,15 @@ async fn test_commit_validation_failure_changes_nothing() {
     // too, instead of being persisted but never applied.
     let mut hold_change = before.clone();
     hold_change.hold_time_secs = before.hold_time_secs + 30;
-    let result = server.apply_config(hold_change.to_conf_str().unwrap()).await;
+    let result = server
+        .apply_config(hold_change.to_conf_str().unwrap())
+        .await;
     assert!(result.is_err(), "commit with changed hold-time must fail");
     let mut cluster_change = before.clone();
     cluster_change.cluster_id = Some(Ipv4Addr::new(10, 9, 9, 9));
-    let result = server.apply_config(cluster_change.to_conf_str().unwrap()).await;
+    let result = server
+        .apply_config(cluster_change.to_conf_str().unwrap())
+        .await;
     assert!(result.is_err(), "commit with changed cluster-id must fail");
 
     // ggrt.conf and ggrt.conf.prev unchanged.
