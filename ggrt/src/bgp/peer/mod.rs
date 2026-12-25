@@ -671,7 +671,8 @@ pub struct Peer {
     /// Consecutive disconnect count for DampPeerOscillations backoff (RFC 4271 8.1.1)
     consecutive_down_count: u32,
     /// RFC 5492: peer rejected capabilities (NOTIFICATION code 2 subcode 4).
-    /// When true, OPEN messages are sent without capabilities.
+    /// When true, OPEN messages are sent without capabilities. Cleared when a
+    /// connection with such an OPEN ends.
     capabilities_suppressed: bool,
     /// True if ManualStop was received - disables auto-reconnect until ManualStart
     manually_stopped: bool,
@@ -989,6 +990,12 @@ impl Peer {
         } else {
             vec![]
         };
+
+        // The bare OPEN had its turn: offer capabilities again on the next
+        // connection.
+        if self.sent_capabilities() == Some(false) {
+            self.capabilities_suppressed = false;
+        }
 
         self.conn = None;
         self.conn_pending = None;
