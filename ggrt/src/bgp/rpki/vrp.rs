@@ -193,6 +193,7 @@ mod tests {
     use crate::bgp::test_helpers::create_test_path_with;
     use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use thin_vec::thin_vec;
 
     fn v4(a: u8, b: u8, c: u8, d: u8, len: u8) -> IpNetwork {
         IpNetwork::V4(Ipv4Net {
@@ -554,16 +555,18 @@ mod tests {
                 IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
                 Ipv4Addr::new(1, 1, 1, 1),
                 |p| {
-                    p.attrs_mut().as_path = vec![
-                        AsPathSegment {
-                            segment_type: AsPathSegmentType::AsSequence,
-                            asn_list: vec![65002],
-                        },
-                        AsPathSegment {
-                            segment_type: seg_type,
-                            asn_list: asns,
-                        },
-                    ];
+                    p.update_attrs(|attrs| {
+                        attrs.as_path = thin_vec![
+                            AsPathSegment {
+                                segment_type: AsPathSegmentType::AsSequence,
+                                asn_list: vec![65002],
+                            },
+                            AsPathSegment {
+                                segment_type: seg_type,
+                                asn_list: asns,
+                            },
+                        ];
+                    });
                 },
             )
         };
