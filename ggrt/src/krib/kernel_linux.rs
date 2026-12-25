@@ -14,6 +14,7 @@
 
 //! Linux kernel: routes and interface events over rtnetlink.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -64,6 +65,9 @@ const EVENT_SOCKET_BUF_LEN: usize = 32 * 1024 * 1024;
 const EVENT_GROUPS: u32 =
     (RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE)
         as u32;
+
+/// Most reads of all routes in a row, while IPv6 routes keep being deleted.
+const MAX_READS: usize = 5;
 
 /// Routes in the main table over netlink, and interfaces. One request at
 /// a time: we read a request's replies before sending the next.
@@ -199,8 +203,20 @@ impl Kernel for LinuxKernel {
         Ok(())
     }
 
+    /// The kernel resumes a long IPv6 dump by counting routes, so a delete
+    /// meanwhile makes it skip others. It doesn't flag such a dump, so we
+    /// watch for deletes, and read again.
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
-        self.dump_routes().await
+        let deletes = NetlinkSocket::open(RTMGRP_IPV6_ROUTE as u32)?;
+        let mut routes = Vec::new();
+        for _ in 0..MAX_READS {
+            let read = self.dump_routes().await?;
+            if !saw_delete(&deletes, &mut self.recv_buf)? {
+                return Ok(read);
+            }
+            routes = merge_reads(routes, read);
+        }
+        Ok(routes)
     }
 
     async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
@@ -212,6 +228,38 @@ impl Kernel for LinuxKernel {
         tokio::spawn(watch(socket, self.port_id.clone(), events_tx));
         Ok(())
     }
+}
+
+/// Whether a route was deleted, from the events waiting on `socket`.
+fn saw_delete(socket: &NetlinkSocket, buf: &mut [u8]) -> Result<bool, KernelError> {
+    let mut deleted = false;
+    loop {
+        match socket.try_recv(buf) {
+            Ok(Some(len)) => {
+                deleted |= parse_nlmsgs(&buf[..len])
+                    .iter()
+                    .any(|message| message.msg_type == RTM_DELROUTE);
+            }
+            Ok(None) => return Ok(deleted),
+            // Events lost: one may have been a delete.
+            Err(KernelError::Io(libc::ENOBUFS)) => deleted = true,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// `newer`, and the IPv6 routes only `older` has: skipped in `newer`, or
+/// deleted since, and then the event is still to come. IPv4 reads skip
+/// nothing, and some IPv4 deletes have no event.
+fn merge_reads(older: Vec<FibRoute>, mut newer: Vec<FibRoute>) -> Vec<FibRoute> {
+    let read: HashSet<(IpNetwork, u32)> = newer
+        .iter()
+        .map(|route| (route.prefix, route.metric))
+        .collect();
+    newer.extend(older.into_iter().filter(|route| {
+        matches!(route.prefix, IpNetwork::V6(_)) && !read.contains(&(route.prefix, route.metric))
+    }));
+    newer
 }
 
 /// A socket for link, address and route events, without those of writes on
@@ -812,6 +860,51 @@ mod tests {
         ];
         for (name, messages, expected) in cases {
             assert_eq!(decode_events(&messages.concat()), expected, "{}", name);
+        }
+    }
+
+    #[test]
+    fn test_merge_reads() {
+        let read = |routes: &[(&str, u32, &str)]| -> Vec<FibRoute> {
+            routes
+                .iter()
+                .map(|(prefix, metric, gateway)| fib_route(&route(prefix, gateway, 2), *metric))
+                .collect()
+        };
+        let cases = [
+            (
+                "skipped IPv6 route is kept",
+                read(&[("2001:db8::/32", 20, "fe80::1")]),
+                read(&[("2001:db8:1::/48", 20, "fe80::1")]),
+                read(&[
+                    ("2001:db8:1::/48", 20, "fe80::1"),
+                    ("2001:db8::/32", 20, "fe80::1"),
+                ]),
+            ),
+            (
+                "newer next hop wins",
+                read(&[("2001:db8::/32", 20, "fe80::1")]),
+                read(&[("2001:db8::/32", 20, "fe80::2")]),
+                read(&[("2001:db8::/32", 20, "fe80::2")]),
+            ),
+            (
+                "another metric is another route",
+                read(&[("2001:db8::/32", 20, "fe80::1")]),
+                read(&[("2001:db8::/32", 30, "fe80::1")]),
+                read(&[
+                    ("2001:db8::/32", 30, "fe80::1"),
+                    ("2001:db8::/32", 20, "fe80::1"),
+                ]),
+            ),
+            (
+                "missing IPv4 route is gone",
+                read(&[("10.0.0.0/24", 20, "192.0.2.1")]),
+                read(&[]),
+                read(&[]),
+            ),
+        ];
+        for (name, older, newer, expected) in cases {
+            assert_eq!(merge_reads(older, newer), expected, "{}", name);
         }
     }
 

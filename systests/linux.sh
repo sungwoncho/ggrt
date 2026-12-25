@@ -747,6 +747,111 @@ CONF
     cleanup
 }
 
+# Other IPv6 routes come and go while an interface changes. The kernel's list
+# of routes then skips some that never changed. We must neither delete ours nor
+# write them again.
+test_krib_other_routes_change() {
+    echo "=== krib keeps IPv6 routes while others change ==="
+    local p1_grpc=unix:$TMPDIR/peer1.sock
+    mkdir -p "$TMPDIR"
+
+    ip netns add "$NS1"
+    ip netns add "$NS2"
+    ip link add "$VETH1" type veth peer name "$VETH2"
+    ip link set "$VETH1" netns "$NS1"
+    ip link set "$VETH2" netns "$NS2"
+    ip netns exec "$NS1" ip addr add 2001:db8:200::1/64 dev "$VETH1" nodad
+    ip netns exec "$NS2" ip addr add 2001:db8:200::2/64 dev "$VETH2" nodad
+    for ns in "$NS1" "$NS2"; do
+        ip netns exec "$ns" ip link set lo up
+    done
+    ip netns exec "$NS1" ip link set "$VETH1" up
+    ip netns exec "$NS2" ip link set "$VETH2" up
+    ip netns exec "$NS2" ip link add dummy1 type dummy
+    ip netns exec "$NS2" ip route add 2001:db8:ffff::/64 via 2001:db8:200::3
+
+    local i originates=
+    for i in $(seq 1000 1999); do
+        originates+="  originate 2001:db8:$i::/48 nexthop 2001:db8:ffff::1"$'\n'
+    done
+    cat > "$TMPDIR/peer1.conf" <<CONF
+service bgp {
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr [::]:13179
+$originates
+  peer peer2 {
+    addr 2001:db8:200::2
+    remote-as 65001
+    port 13179
+    family ipv6 unicast {
+    }
+  }
+}
+CONF
+
+    cat > "$TMPDIR/peer2.conf" <<CONF
+service krib {}
+
+service bgp {
+  asn 65001
+  router-id 2.2.2.2
+  listen-addr [::]:13179
+  peer peer1 {
+    addr 2001:db8:200::1
+    remote-as 65001
+    port 13179
+    family ipv6 unicast {
+    }
+  }
+}
+CONF
+
+    ip netns exec "$NS2" "$BGPD" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
+    PEER2_PID=$!
+    ip netns exec "$NS1" "$BGPD" --config "$TMPDIR/peer1.conf" --grpc-socket "$TMPDIR/peer1.sock" &
+    PEER1_PID=$!
+
+    local installed="ip netns exec $NS2 ip -6 route show proto 210 | grep -c"
+    poll_until "routes not installed" 30 "[ \$($installed 'via 2001:db8:200::3 ') -eq 1000 ]"
+
+    # Another program moves its routes from before ours in the kernel's list
+    # to after them, and back, while an interface goes up and down.
+    local gateway=2001:db8:200::3
+    for i in $(seq 1 6000); do
+        echo "route add 1000:$i::/48 via $gateway"
+    done > "$TMPDIR/add.batch"
+    for i in $(seq 1 6000); do
+        echo "route del 1000:$i::/48 via $gateway"
+        echo "route add 3000:$i::/48 via $gateway"
+        [ "$i" -eq 1000 ] && echo "link set dummy1 up"
+    done > "$TMPDIR/move.batch"
+    sed -e 's/ 1000:/ x:/; s/ 3000:/ 1000:/; s/ x:/ 3000:/; s/ up$/ down/' "$TMPDIR/move.batch" > "$TMPDIR/back.batch"
+
+    ip netns exec "$NS2" ip -batch "$TMPDIR/add.batch"
+    ip netns exec "$NS2" ip -rcvbuf 33554432 monitor route > "$TMPDIR/monitor.log" &
+    local monitor_pid=$!
+    for i in $(seq 1 10); do
+        ip netns exec "$NS2" ip -batch "$TMPDIR/move.batch"
+        ip netns exec "$NS2" ip -batch "$TMPDIR/back.batch"
+    done
+
+    # krib is done with every change once it follows a new one.
+    ip netns exec "$NS2" ip route add 2001:db8:ffff::1/128 via 2001:db8:200::4
+    poll_until "routes did not move" 30 "[ \$($installed 'via 2001:db8:200::4 ') -eq 1000 ]"
+    kill "$monitor_pid"
+    wait "$monitor_pid" 2>/dev/null || true
+    local stray
+    stray=$(grep 'proto 210' "$TMPDIR/monitor.log" | grep -vc 'via 2001:db8:200::4 ' || true)
+    if [ "$stray" -ne 0 ]; then
+        echo "Failed: $stray changes to our routes while their next hop stayed"
+        return 1
+    fi
+    echo "  neither deleted nor written again"
+
+    cleanup
+}
+
 test_link_local_peering
 test_link_local_other_link
 test_local_next_hop "IPv6 route over IPv4 session" 0.0.0.0:13179 \
@@ -763,5 +868,6 @@ test_krib_install "$BGPD" 30 "
 "
 test_krib_link_local_next_hop
 test_krib_recursive_next_hop
+test_krib_other_routes_change
 
 echo "All Linux system tests passed"
