@@ -21,7 +21,7 @@ bgp = [
 ggsh = ["bgp", "dep:rustyline"]
 # jemalloc as ggbgpd's allocator. It returns freed memory to the OS.
 jemalloc = ["dep:tikv-jemallocator"]
-krib = []
+krib = ["telemetry"]
 # The gRPC services that ggsh talks to.
 grpc = ["dep:prost", "dep:tokio-stream", "dep:tonic"]
 telemetry = ["dep:chrono", "dep:http-body-util", "dep:hyper", "dep:hyper-util"]
@@ -65,6 +65,7 @@ tikv-jemallocator = { version = "0.6", optional = true }
 
 [dev-dependencies]
 rand = "0.8"
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [build-dependencies]

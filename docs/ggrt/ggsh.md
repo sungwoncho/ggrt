@@ -221,7 +221,8 @@ In `(config-krib)`:
 ```
 metric <u32>
 retain-fib <bool>
-unset <metric|retain-fib>
+fib-sync-interval <seconds>
+unset <metric|retain-fib|fib-sync-interval>
 ```
 
 See [krib](../krib/configuration.md) for what they do.

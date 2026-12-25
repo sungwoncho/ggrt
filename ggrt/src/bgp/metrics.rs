@@ -73,7 +73,10 @@ pub const MESSAGES_SENT_TOTAL: &str = "MessagesSentTotal";
 
 // krib, with `service krib`
 pub const KRIB_ROUTES_INSTALLED: &str = "KribRoutesInstalled";
+// Counters for Prometheus only. The sinks get krib's event metrics instead.
 pub const KRIB_INSTALL_FAILURES_TOTAL: &str = "KribInstallFailuresTotal";
+pub const KRIB_ROUTE_READS_TOTAL: &str = "KribRouteReadsTotal";
+pub const KRIB_ROUTE_REPAIRS_TOTAL: &str = "KribRouteRepairsTotal";
 
 /// Prometheus exposition name: snake_case with the daemon prefix,
 /// e.g. "PeerCount" -> "bgpgg_peer_count".

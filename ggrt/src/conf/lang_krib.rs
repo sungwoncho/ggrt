@@ -15,6 +15,7 @@
 //! The `service krib { ... }` block.
 
 use std::fmt;
+use std::time::Duration;
 
 use crate::conf::lang::{
     expect_word, finish_statement, parse_err, parse_items, stmts, write_block, Item, ParseError,
@@ -24,6 +25,11 @@ use crate::conf::lang_bgp::ValueKind;
 
 /// Kernel metric of our routes when `metric` isn't set.
 pub const DEFAULT_METRIC: u32 = 20;
+/// How often we read all of the kernel's routes to correct our copy, when
+/// `fib-sync-interval` isn't set.
+pub const DEFAULT_FIB_SYNC_INTERVAL: Duration = Duration::from_secs(600);
+/// Minimum `fib-sync-interval`. Reading a big table takes seconds.
+const MIN_FIB_SYNC_SECS: u32 = 60;
 
 /// Body of `service krib { ... }`.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -38,6 +44,8 @@ pub enum KribStmt {
     Metric(u32),
     /// Whether our routes stay in the kernel when we stop.
     RetainFib(bool),
+    /// Seconds between reads of all the kernel's routes. 0 for never.
+    FibSyncInterval(u32),
 }
 
 impl KribServiceBody {
@@ -45,7 +53,7 @@ impl KribServiceBody {
         stmts(&self.items)
             .find_map(|stmt| match stmt {
                 KribStmt::Metric(metric) => Some(*metric),
-                KribStmt::RetainFib(_) => None,
+                KribStmt::RetainFib(_) | KribStmt::FibSyncInterval(_) => None,
             })
             .unwrap_or(DEFAULT_METRIC)
     }
@@ -54,9 +62,22 @@ impl KribServiceBody {
         stmts(&self.items)
             .find_map(|stmt| match stmt {
                 KribStmt::RetainFib(retain) => Some(*retain),
-                KribStmt::Metric(_) => None,
+                KribStmt::Metric(_) | KribStmt::FibSyncInterval(_) => None,
             })
             .unwrap_or(true)
+    }
+
+    /// Time between reads of all the kernel's routes. None for never.
+    pub fn fib_sync_interval(&self) -> Option<Duration> {
+        let secs = stmts(&self.items).find_map(|stmt| match stmt {
+            KribStmt::FibSyncInterval(secs) => Some(*secs),
+            KribStmt::Metric(_) | KribStmt::RetainFib(_) => None,
+        });
+        match secs {
+            Some(0) => None,
+            Some(secs) => Some(Duration::from_secs(secs.into())),
+            None => Some(DEFAULT_FIB_SYNC_INTERVAL),
+        }
     }
 }
 
@@ -71,6 +92,7 @@ impl fmt::Display for KribStmt {
         match self {
             KribStmt::Metric(metric) => write!(f, "metric {}", metric),
             KribStmt::RetainFib(retain) => write!(f, "retain-fib {}", retain),
+            KribStmt::FibSyncInterval(secs) => write!(f, "fib-sync-interval {}", secs),
         }
     }
 }
@@ -80,17 +102,23 @@ impl fmt::Display for KribStmt {
 pub enum KribKey {
     Metric,
     RetainFib,
+    FibSyncInterval,
 }
 
 impl KribKey {
     pub fn all() -> &'static [KribKey] {
-        &[KribKey::Metric, KribKey::RetainFib]
+        &[
+            KribKey::Metric,
+            KribKey::RetainFib,
+            KribKey::FibSyncInterval,
+        ]
     }
 
     pub fn as_str(&self) -> &'static str {
         match self {
             KribKey::Metric => "metric",
             KribKey::RetainFib => "retain-fib",
+            KribKey::FibSyncInterval => "fib-sync-interval",
         }
     }
 
@@ -98,12 +126,15 @@ impl KribKey {
         match self {
             KribKey::Metric => "Kernel metric of our routes",
             KribKey::RetainFib => "Keep our routes in the kernel when we stop",
+            KribKey::FibSyncInterval => {
+                "Seconds between reads of all the kernel's routes, 0 for never"
+            }
         }
     }
 
     pub fn value_kind(&self) -> ValueKind {
         match self {
-            KribKey::Metric => ValueKind::U32,
+            KribKey::Metric | KribKey::FibSyncInterval => ValueKind::U32,
             KribKey::RetainFib => ValueKind::Bool,
         }
     }
@@ -114,6 +145,7 @@ impl KribStmt {
         match self {
             KribStmt::Metric(_) => KribKey::Metric,
             KribStmt::RetainFib(_) => KribKey::RetainFib,
+            KribStmt::FibSyncInterval(_) => KribKey::FibSyncInterval,
         }
     }
 
@@ -126,6 +158,18 @@ impl KribStmt {
                 .filter(|metric| *metric != 0)
                 .map(KribStmt::Metric),
             KribKey::RetainFib => value.parse().ok().map(KribStmt::RetainFib),
+            KribKey::FibSyncInterval => {
+                let secs = value.parse().ok();
+                return secs
+                    .filter(|secs| *secs == 0 || *secs >= MIN_FIB_SYNC_SECS)
+                    .map(KribStmt::FibSyncInterval)
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid fib-sync-interval '{}': must be 0 or at least {} seconds",
+                            value, MIN_FIB_SYNC_SECS
+                        )
+                    });
+            }
         };
         stmt.ok_or_else(|| format!("invalid {} '{}'", key.as_str(), value))
     }
@@ -148,7 +192,7 @@ pub(crate) fn parse_krib_body(
         seen.push(key);
         let (value, _) = expect_word(tokens, pos).map_err(|_| {
             let expected = match key {
-                KribKey::Metric => "a number",
+                KribKey::Metric | KribKey::FibSyncInterval => "a number",
                 KribKey::RetainFib => "true or false",
             };
             parse_err(line, format!("{} requires {}", word, expected))
@@ -212,6 +256,40 @@ mod tests {
                     assert_eq!(parsed, expected, "{:?}", input);
                     assert!(root.bgp().is_none(), "{:?}", input);
                     assert_eq!(root.to_string(), input, "{:?}", input);
+                }
+                (Err(err), Err(message)) => {
+                    assert!(err.message.contains(message), "{:?}: {}", input, err)
+                }
+                (result, _) => panic!("{:?}: unexpected {:?}", input, result),
+            }
+        }
+    }
+
+    #[test]
+    fn test_fib_sync_interval() {
+        // (setting, seconds between checks)
+        let cases = [
+            ("", Ok(Some(600))),
+            ("fib-sync-interval 0", Ok(None)),
+            ("fib-sync-interval 60", Ok(Some(60))),
+            (
+                "fib-sync-interval 59",
+                Err("invalid fib-sync-interval '59': must be 0 or at least 60 seconds"),
+            ),
+            ("fib-sync-interval 1", Err("must be 0 or at least 60")),
+            ("fib-sync-interval -1", Err("must be 0 or at least 60")),
+            (
+                "fib-sync-interval",
+                Err("fib-sync-interval requires a number"),
+            ),
+        ];
+        for (setting, expected) in cases {
+            let input = format!("service krib {{\n  {}\n}}\n", setting);
+            match (parse(&input), expected) {
+                (Ok(root), Ok(expected)) => {
+                    let interval = root.krib().unwrap().fib_sync_interval();
+                    assert_eq!(interval.map(|interval| interval.as_secs()), expected);
+                    assert!(root.to_string().contains(setting), "{}", setting);
                 }
                 (Err(err), Err(message)) => {
                     assert!(err.message.contains(message), "{:?}: {}", input, err)

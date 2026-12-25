@@ -23,7 +23,7 @@ use crate::bgp::wire::mp::AfiSafi;
 use crate::bgp::wire::msg::{MessageFormat, PRE_OPEN_FORMAT};
 use crate::bgp::wire::msg_open::OpenMessage;
 use crate::conf::bgp::Asn;
-use crate::krib::InterfaceIndex;
+use crate::krib::IfaceIndex;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -186,7 +186,7 @@ pub struct PeerInfo {
     pub last_session: Option<LastSession>,
     /// The interface of the last session. Kept when it drops, for its stale
     /// routes. None once the interface is gone, or if we can't tell which it is.
-    pub last_iface: Option<InterfaceIndex>,
+    pub last_iface: Option<IfaceIndex>,
 }
 
 /// Peer ASN and local address of a peer's last established session.

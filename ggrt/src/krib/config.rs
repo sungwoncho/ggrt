@@ -132,8 +132,13 @@ impl ConfigTask {
         };
         let saved = snapshot(Some(new));
         self.write(saved.text).await?;
-        info!(retain_fib = new.retain_fib(), "krib config changed");
+        info!(
+            retain_fib = new.retain_fib(),
+            fib_sync_interval = ?new.fib_sync_interval(),
+            "krib config changed"
+        );
         self.krib.set_retain_fib(new.retain_fib());
+        self.krib.set_fib_sync_interval(new.fib_sync_interval());
         self.body = Some(new.clone());
         Ok(saved.hash)
     }
@@ -157,7 +162,8 @@ fn snapshot(body: Option<&KribServiceBody>) -> ConfigSnapshot {
     ConfigSnapshot::new(body.map_or_else(String::new, |body| format!("{}\n", body)))
 }
 
-/// Rejects changes that need a daemon restart: everything but `retain-fib`.
+/// Rejects changes that need a daemon restart: everything but `retain-fib`
+/// and `fib-sync-interval`.
 fn validate_changes(
     old: Option<&KribServiceBody>,
     new: Option<&KribServiceBody>,
@@ -175,11 +181,49 @@ fn validate_changes(
 mod tests {
     use super::*;
     use std::fs;
+    use std::time::Duration;
+
+    use tokio::time::sleep;
 
     use crate::conf::testutil::TempDir;
     use crate::krib::{self, MemoryKernel, RouteInstall};
+    use crate::telemetry::Telemetry;
 
     const BGP: &str = "service bgp {\n  asn 1\n}\n";
+
+    /// A new `fib-sync-interval` counts from the last read.
+    #[tokio::test(start_paused = true)]
+    async fn test_apply_fib_sync_interval() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ggrt.conf");
+        let body = |interval| format!("service krib {{\n  fib-sync-interval {}\n}}\n", interval);
+        fs::write(&path, body(0)).unwrap();
+        let running = parse(&body(0)).unwrap().krib().unwrap().clone();
+        let route_install = RouteInstall::On {
+            metric: running.metric(),
+            retain_fib: running.retain_fib(),
+            fib_sync_interval: running.fib_sync_interval(),
+        };
+        let krib = krib::start(MemoryKernel::new(), route_install, Telemetry::default())
+            .await
+            .unwrap();
+        let config = ConfigClient::start(path, Some(running), krib.clone());
+        let mut reads = Vec::new();
+        for interval in [None, Some(60), Some(0)] {
+            if let Some(interval) = interval {
+                let change = ConfigChange {
+                    text: body(interval),
+                    expected_hash: None,
+                    check_only: false,
+                };
+                config.apply_config(change).await.unwrap();
+            }
+            sleep(Duration::from_secs(150)).await;
+            reads.push(krib.stats().await.unwrap().route_reads);
+        }
+        // At the start, then at once and every 60 s.
+        assert_eq!(reads, [1, 4, 4].map(|count| vec![("Complete", count)]));
+    }
 
     #[tokio::test]
     async fn test_apply_config() {
@@ -253,10 +297,11 @@ mod tests {
                 Some(body) => RouteInstall::On {
                     metric: body.metric(),
                     retain_fib: body.retain_fib(),
+                    fib_sync_interval: body.fib_sync_interval(),
                 },
                 None => RouteInstall::Off,
             };
-            let krib = krib::start(MemoryKernel::new(), route_install)
+            let krib = krib::start(MemoryKernel::new(), route_install, Telemetry::default())
                 .await
                 .unwrap();
             let config = ConfigClient::start(path.clone(), body, krib.clone());

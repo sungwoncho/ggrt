@@ -24,7 +24,7 @@ use tracing::debug;
 use super::resolve::ResolvedNextHop;
 use super::rib::unlink;
 use super::tbl_route::NextHopGroup;
-use super::{InterfaceIndex, NextHop, NextHopInfo, NextHopUpdate};
+use super::{IfaceIndex, NextHop, NextHopInfo, NextHopUpdate};
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net, PrefixTrie};
 
 /// A next hop in use.
@@ -47,7 +47,7 @@ pub struct NextHopTable {
     ipv4: PrefixTrie<Ipv4Net, ()>,
     ipv6: PrefixTrie<Ipv6Net, ()>,
     /// By interface index, link-local next hops on it.
-    link_local: HashMap<InterfaceIndex, HashSet<NextHop>>,
+    link_local: HashMap<IfaceIndex, HashSet<NextHop>>,
     /// Next hops to resolve that are new, or whose interface went up or
     /// down.
     to_resolve: HashSet<NextHop>,
@@ -152,7 +152,7 @@ impl NextHopTable {
 
     /// An interface went up or down: link-local next hops on it have to be
     /// resolved again.
-    pub fn iface_changed(&mut self, ifindex: &InterfaceIndex) {
+    pub fn iface_changed(&mut self, ifindex: &IfaceIndex) {
         if let Some(nhs) = self.link_local.get(ifindex) {
             self.to_resolve.extend(nhs);
         }
@@ -233,7 +233,7 @@ impl NextHopTable {
         context: &str,
     ) {
         let mut expected: HashMap<NextHop, HashSet<Arc<NextHopGroup>>> = HashMap::new();
-        let mut link_local: HashMap<InterfaceIndex, HashSet<NextHop>> = HashMap::new();
+        let mut link_local: HashMap<IfaceIndex, HashSet<NextHop>> = HashMap::new();
         let mut hosts = HashSet::new();
         for nh in &self.tracked {
             expected.entry(*nh).or_default();

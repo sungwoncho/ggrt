@@ -23,14 +23,19 @@ use std::sync::Arc;
 
 use tracing::{debug, info};
 
-use super::kernel::{FibNextHop, FibRoute, FibRouteKind, KernelError, NextHopGroupId, Via};
+use super::kernel::{
+    FibNextHop, FibRoute, FibRouteKind, FibSnapshot, IfaceChange, Kernel, KernelError, KernelEvent,
+    NextHopGroupId, NextHopOutcome, Via,
+};
 use super::resolve::{split_weights, Gateways, ResolvedNextHop, Resolver};
 use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, ResolvedGroup};
 use super::tbl_nh::NextHopTable;
-use super::tbl_route::{Destination, InstallState, NextHopGroup, Route, RouteTable};
+use super::tbl_route::{
+    Destination, InstallState, KernelRouteInfo, NextHopGroup, Route, RouteTable,
+};
 use super::{
-    InterfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopInfo,
-    NextHopUpdate, ProtocolRoute, RouteFamilies, RouteInfo, RouteProtocol, RouteState, Weight,
+    IfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopInfo, NextHopUpdate,
+    ProtocolRoute, RouteFamilies, RouteInfo, RouteProtocol, RouteState, Weight,
 };
 use crate::net::IpNetwork;
 
@@ -40,6 +45,40 @@ pub enum KribChange {
     Set(ProtocolRoute),
     /// Removes a protocol's route for a prefix.
     Remove(RouteProtocol, IpNetwork),
+}
+
+/// What events that we haven't handled yet are about.
+#[derive(Default)]
+pub struct WaitingEvents {
+    prefixes: HashSet<IpNetwork>,
+    ifaces: HashSet<IfaceIndex>,
+}
+
+impl WaitingEvents {
+    pub fn new(events: &[KernelEvent]) -> Self {
+        let mut waiting = Self::default();
+        for event in events {
+            match event {
+                KernelEvent::RouteAdded(route)
+                | KernelEvent::RouteReplaced(route)
+                | KernelEvent::RouteDeleted(route) => {
+                    waiting.prefixes.insert(route.prefix);
+                }
+                KernelEvent::IfaceChanged(ifindex, change) => {
+                    if change.needs_nh_update() {
+                        waiting.ifaces.insert(*ifindex);
+                    }
+                }
+                KernelEvent::EventsLost | KernelEvent::NextHopGroupsChanged => {}
+            }
+        }
+        waiting
+    }
+
+    /// Whether a route for `prefix` through `ifaces` may have changed.
+    pub fn explain(&self, prefix: &IpNetwork, ifaces: &HashSet<IfaceIndex>) -> bool {
+        self.prefixes.contains(prefix) || !self.ifaces.is_disjoint(ifaces)
+    }
 }
 
 /// What to write to the kernel next.
@@ -68,8 +107,8 @@ pub struct Rib {
     groups: GroupTable,
     /// By interface index, prefixes of the kernel's routes and our stale ones
     /// through it.
-    iface_routes: HashMap<InterfaceIndex, HashSet<IpNetwork>>,
-    up_ifaces: HashSet<InterfaceIndex>,
+    iface_routes: HashMap<IfaceIndex, HashSet<IpNetwork>>,
+    up_ifaces: HashSet<IfaceIndex>,
     /// Prefixes whose routes changed, ours or others': next hops inside them
     /// have to be resolved again.
     to_resolve: HashSet<IpNetwork>,
@@ -89,15 +128,14 @@ impl Rib {
         }
     }
 
-    /// Keeps our routes and next hop groups left from the last run until
-    /// `delete_stale`. If a protocol sends the same route again, there is
-    /// nothing to write.
-    pub fn add_stale(
-        &mut self,
-        routes: Vec<FibRoute>,
-        groups: HashMap<NextHopGroupId, ResolvedGroup>,
-    ) {
+    /// Keeps our next hop groups left from the last run until `delete_stale`.
+    pub fn add_stale_groups(&mut self, groups: HashMap<NextHopGroupId, ResolvedGroup>) {
         self.groups.add_stale(groups);
+    }
+
+    /// Keeps our routes left from the last run until `delete_stale`. If a
+    /// protocol sends the same route again, there is nothing to write.
+    pub fn add_stale_routes(&mut self, routes: Vec<FibRoute>) {
         for route in routes {
             let prefix = route.prefix;
             self.routes.get_or_insert(prefix);
@@ -108,9 +146,9 @@ impl Rib {
 
     /// The state of a prefix with this route left from the last run.
     fn stale_state(&self, mut route: FibRoute) -> InstallState {
-        if let Some(id) = route.nh_group {
+        if let Some(id) = route.nh_id {
             // The kernel's route has only the group's id, not its gateways.
-            route.nhs = self.group_nhs(id);
+            route.nhs = self.group_nhs(id.into());
         }
         InstallState::Stale(Box::new(route))
     }
@@ -122,11 +160,12 @@ impl Rib {
         };
         let gateways = resolved.gateways.iter();
         gateways
-            .map(|(gateway, weight)| FibNextHop {
-                via: Via::Gateway(*gateway),
-                weight: *weight,
-            })
+            .map(|(gateway, weight)| FibNextHop::new(Via::Gateway(*gateway), *weight))
             .collect()
+    }
+
+    pub fn has_stale_routes(&self) -> bool {
+        self.routes.iter().any(|(_, dest)| dest.has_stale_route())
     }
 
     /// Families of the stale routes.
@@ -330,7 +369,7 @@ impl Rib {
 
     /// Replaces the set of interfaces that are up. Our routes whose prefix
     /// becomes or stops being a connected subnet have to be written.
-    pub fn replace_up_ifaces(&mut self, up_ifaces: HashSet<InterfaceIndex>) {
+    pub fn replace_up_ifaces(&mut self, up_ifaces: HashSet<IfaceIndex>) {
         let before = mem::replace(&mut self.up_ifaces, up_ifaces);
         for ifindex in &before ^ &self.up_ifaces {
             if let Some(routes) = self.iface_routes.get(&ifindex) {
@@ -347,37 +386,80 @@ impl Rib {
         }
     }
 
-    /// A route was added to the kernel. Returns false if we can't tell which
-    /// routes are left: read all of them again.
-    pub fn kernel_route_added(&mut self, route: FibRoute) -> bool {
-        self.kernel_route_changed(route, false)
+    /// Does to the kernel's routes what the kernel does when an interface changes.
+    /// It sends no event for them.
+    pub fn iface_changed<K: Kernel>(&mut self, ifindex: IfaceIndex, change: IfaceChange) {
+        if !change.needs_nh_update() {
+            return;
+        }
+        let prefixes = self.iface_routes.get(&ifindex).cloned();
+        for prefix in prefixes.unwrap_or_default() {
+            self.update_kernel_routes(prefix, |dest| {
+                dest.apply_iface_change::<K>(&prefix, ifindex, change)
+            });
+        }
+        self.write_again_through::<K>(ifindex, change);
+    }
+
+    /// Finds our routes through an interface that the kernel may have deleted, or
+    /// may accept now. Those it deleted stay installed until then: one that we
+    /// got wrong is replaced or deleted like any other.
+    fn write_again_through<K: Kernel>(&mut self, ifindex: IfaceIndex, change: IfaceChange) {
+        // Routes with a group go with it: we read the groups again.
+        let has_groups = self.nh_mode() == NextHopMode::Group;
+        let nhs = self.next_hops.iter().filter(|nh| {
+            let resolved = self.next_hops.resolved(nh);
+            let gateways = resolved.and_then(ResolvedNextHop::gateways);
+            gateways.is_some_and(|gateways| gateways.keys().any(|gw| gw.ifindex == ifindex))
+        });
+        let groups: HashSet<_> = nhs.flat_map(|nh| self.next_hops.groups(nh)).collect();
+        let routes = groups
+            .into_iter()
+            .flat_map(|group| self.groups.routes(group));
+        let affected = routes.filter(|prefix| {
+            let state = self.install_state(prefix);
+            match K::nh_outcome(change, prefix, None) {
+                NextHopOutcome::None | NextHopOutcome::LostCarrier | NextHopOutcome::GotCarrier => {
+                    false
+                }
+                NextHopOutcome::MarkedLive => matches!(state, InstallState::Failed(_)),
+                NextHopOutcome::MarkedDead
+                | NextHopOutcome::Removed
+                | NextHopOutcome::RouteDeleted => {
+                    !has_groups && matches!(state, InstallState::Installed(_))
+                }
+            }
+        });
+        let affected: Vec<IpNetwork> = affected.copied().collect();
+        self.changed_prefixes.extend(affected);
+    }
+
+    /// A route was added to the kernel.
+    pub fn kernel_route_added(&mut self, route: FibRoute) {
+        self.kernel_route_changed(route, false);
     }
 
     /// A route in the kernel took the place of one with its prefix and metric.
-    /// Returns false like `kernel_route_added`.
-    pub fn kernel_route_replaced(&mut self, route: FibRoute) -> bool {
-        self.kernel_route_changed(route, true)
+    pub fn kernel_route_replaced(&mut self, route: FibRoute) {
+        self.kernel_route_changed(route, true);
     }
 
-    fn kernel_route_changed(&mut self, route: FibRoute, replaces: bool) -> bool {
-        let mut known_routes = true;
+    fn kernel_route_changed(&mut self, route: FibRoute, replaces: bool) {
         let prefix = route.prefix;
         let metric = route.metric;
         let at_our_metric = metric == self.metric;
         if !route.ours {
-            let route = Route::from(route);
-            let existing = self.kernel_routes_at(&prefix, metric);
-            let known = existing.contains(&&route);
-            match existing.len() {
-                0 => self.update_kernel_routes(prefix, |dest| dest.insert(route)),
-                1 if known => {}
-                1 if replaces => self.update_kernel_routes(prefix, |dest| {
-                    dest.remove_kernel(metric);
-                    dest.insert(route)
-                }),
-                _ if known && !replaces => {}
-                _ => known_routes = false,
-            }
+            let route = KernelRouteInfo::from(route);
+            self.update_kernel_routes(prefix, |dest| {
+                // With several, the event doesn't tell which one is gone.
+                if replaces && dest.kernel_routes_at(metric).count() == 1 {
+                    dest.replace_kernel_route(route)
+                } else if matches!(prefix, IpNetwork::V6(_)) {
+                    dest.insert_ipv6(route)
+                } else {
+                    dest.insert_kernel(route)
+                }
+            });
             if at_our_metric {
                 self.write_again_if_lost(prefix, None);
             }
@@ -385,32 +467,23 @@ impl Rib {
             self.update_kernel_routes(prefix, |dest| dest.remove_kernel(route.metric));
             self.write_again_if_lost(prefix, Some(&route));
         }
-        known_routes
     }
 
-    /// A route was deleted from the kernel. Returns false like
-    /// `kernel_route_added`.
-    pub fn kernel_route_deleted(&mut self, route: &FibRoute) -> bool {
-        let mut known_routes = true;
+    /// A route was deleted from the kernel, or for IPv6 some of its next hops.
+    pub fn kernel_route_deleted(&mut self, route: &FibRoute) {
         if !route.ours {
-            let deleted = Route::from(route.clone());
-            match self.kernel_routes_at(&route.prefix, route.metric)[..] {
-                [] => {}
-                [existing] if *existing == deleted => {
-                    self.update_kernel_routes(route.prefix, |dest| dest.remove_kernel(route.metric))
-                }
-                _ => known_routes = false,
-            }
+            let deleted = KernelRouteInfo::from(route.clone());
+            let is_ipv6 = matches!(route.prefix, IpNetwork::V6(_));
+            self.update_kernel_routes(route.prefix, |dest| {
+                dest.remove_kernel_route(&deleted)
+                    || is_ipv6
+                        && (dest.remove_ipv6_with_other_attrs(&deleted)
+                            || dest.remove_nhs(&deleted))
+            });
         }
         if route.metric == self.metric {
             self.write_again_if_lost(route.prefix, None);
         }
-        known_routes
-    }
-
-    fn kernel_routes_at(&self, prefix: &IpNetwork, metric: u32) -> Vec<&Route> {
-        let dest = self.routes.get(prefix);
-        dest.map_or_else(Vec::new, |dest| dest.kernel_routes_at(metric))
     }
 
     fn write_again_if_lost(&mut self, prefix: IpNetwork, in_kernel: Option<&FibRoute>) {
@@ -450,35 +523,69 @@ impl Rib {
         true
     }
 
-    /// Replaces the kernel's routes with a fresh read of all of them. Ours
-    /// that are missing, different or refused have to be written.
-    pub fn replace_kernel_routes(&mut self, routes: Vec<FibRoute>) {
+    /// Applies a fresh read of the kernel's routes. Ours that are different or
+    /// refused have to be written. A route missing from a complete read is gone,
+    /// but we keep one missing from an incomplete read. Returns the prefixes
+    /// where we were wrong: they differ, and no event in `waiting` tells why.
+    pub fn apply_snapshot(
+        &mut self,
+        snapshot: FibSnapshot,
+        waiting: &WaitingEvents,
+    ) -> Vec<IpNetwork> {
+        let FibSnapshot { routes, complete } = snapshot;
+        let mut wrong = Vec::new();
         let mut ours = HashSet::new();
         let mut others: HashMap<IpNetwork, Destination> = HashMap::new();
         for route in routes {
             if !route.ours {
                 let dest = others.entry(route.prefix).or_default();
-                dest.insert(Route::from(route));
+                dest.insert_kernel(KernelRouteInfo::from(route));
             } else if route.metric == self.metric {
-                self.check_installed(route.prefix, Some(&route));
+                if self.check_installed(route.prefix, Some(&route)) {
+                    wrong.push(route.prefix);
+                }
                 ours.insert(route.prefix);
             }
         }
-        for prefix in self.prefixes(|dest| dest.install_state.is_installed()) {
-            if !ours.contains(&prefix) {
-                self.check_installed(prefix, None);
+        if complete {
+            for prefix in self.installed_prefixes() {
+                if !ours.contains(&prefix) && self.check_installed(prefix, None) {
+                    wrong.push(prefix);
+                }
             }
         }
+        wrong.retain(|prefix| !waiting.explain(prefix, &self.route_ifaces(prefix)));
         // Still refused until the kernel accepts them.
         self.changed_prefixes
             .extend(self.prefixes(Destination::is_refused));
         for prefix in self.prefixes(|dest| dest.kernel_routes().next().is_some()) {
-            let read = others.remove(&prefix).unwrap_or_default();
+            others.entry(prefix).or_default();
+        }
+        for (prefix, mut read) in others {
+            let dest = self.routes.get_or_insert(prefix);
+            if !complete {
+                // After those in the read with its metric: they are current.
+                read.insert_missing(dest);
+            }
+            if matches!(prefix, IpNetwork::V6(_)) {
+                read.keep_dead_nhs(dest);
+            }
+            if !dest.has_same_kernel_routes(&read) {
+                let mut ifaces = dest.ifaces();
+                ifaces.extend(read.ifaces());
+                if !waiting.explain(&prefix, &ifaces) {
+                    wrong.push(prefix);
+                }
+            }
             self.update_kernel_routes(prefix, |dest| dest.replace_kernel(read));
         }
-        for (prefix, read) in others {
-            self.update_kernel_routes(prefix, |dest| dest.replace_kernel(read));
-        }
+        wrong
+    }
+
+    /// The interfaces that our route for `prefix` goes through.
+    fn route_ifaces(&self, prefix: &IpNetwork) -> HashSet<IfaceIndex> {
+        let nhs = self.route_nhs(prefix).unwrap_or_default();
+        nhs.iter().map(|nh| nh.gateway.ifindex).collect()
     }
 
     /// Changes the kernel's routes for a prefix with `update`, which returns
@@ -863,17 +970,22 @@ impl Rib {
                 state,
             });
         }
-        let in_kernel = |metric, kind, gateways: &[FibNextHop], state| RouteInfo {
+        let in_kernel = |metric, kind, gateways: Vec<FibNextHop>, state| RouteInfo {
             prefix: *prefix,
             protocol: None,
             metric,
             kind,
             nhs: Vec::new(),
-            gateways: gateways.to_vec(),
+            gateways,
             state,
         };
         if let Some(stale) = dest.install_state.stale() {
-            let info = in_kernel(stale.metric, stale.kind, &stale.nhs, RouteState::Stale);
+            let info = in_kernel(
+                stale.metric,
+                stale.kind,
+                stale.nhs_not_dead().cloned().collect(),
+                RouteState::Stale,
+            );
             infos.push(info);
         }
         for route in dest.kernel_routes() {
@@ -881,7 +993,7 @@ impl Rib {
                 infos.push(in_kernel(
                     info.metric,
                     info.kind,
-                    &info.nhs,
+                    info.nhs_not_dead().cloned().collect(),
                     RouteState::Kernel,
                 ));
             }
@@ -943,8 +1055,8 @@ fn resolve_group(nhs: &NextHopTable, group: &NextHopGroup) -> Option<ResolvedGro
 
 /// Removes `value` from the set of an interface, and the set once empty.
 pub(super) fn unlink<V: Eq + Hash>(
-    links: &mut HashMap<InterfaceIndex, HashSet<V>>,
-    ifindex: &InterfaceIndex,
+    links: &mut HashMap<IfaceIndex, HashSet<V>>,
+    ifindex: &IfaceIndex,
     value: &V,
 ) {
     let Some(values) = links.get_mut(ifindex) else {
@@ -960,13 +1072,20 @@ pub(super) fn unlink<V: Eq + Hash>(
 mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
-    use crate::krib::kernel::{fib_route, FibNextHop, FibRouteKind, Gateway, KernelError, Via};
-    use crate::krib::NextHopState;
+    use crate::krib::kernel::{
+        fib_route, AddrChange, FibNextHop, FibNextHopState, FibRouteKind, Gateway, KernelError,
+        LinkChange, NextHopObjectId, Via,
+    };
+    use crate::krib::{MemoryKernel, NextHopState};
     use crate::net::{Ipv4Net, Prefix};
     use rand::rngs::StdRng;
     use rand::seq::SliceRandom;
     use rand::{Rng, SeedableRng};
     use std::net::Ipv4Addr;
+    use AddrChange::{Ipv4Added, NoIpv4Left};
+    use FibNextHopState::{Dead, Live, NoCarrier};
+    use IfaceChange::{Addr, Link};
+    use LinkChange::{CarrierDown, CarrierUp, Deleted, Down, Up};
     use RouteProtocol::Bgp;
 
     fn net(s: &str) -> IpNetwork {
@@ -1018,6 +1137,15 @@ mod tests {
         })
     }
 
+    /// Applies a complete read of the kernel's routes.
+    fn read_all(rib: &mut Rib, routes: Vec<FibRoute>) {
+        let snapshot = FibSnapshot {
+            routes,
+            complete: true,
+        };
+        rib.apply_snapshot(snapshot, &WaitingEvents::default());
+    }
+
     /// A rib with interfaces 1 and 2 up, and 192.0.2.0/24 on 1.
     fn rib() -> Rib {
         let mut rib = Rib::new(20, NextHopMode::Inline);
@@ -1036,17 +1164,17 @@ mod tests {
             ours: false,
             connected: gateway.is_none(),
             kind: FibRouteKind::Unicast,
-            nhs: vec![FibNextHop {
-                via: gateway.map_or(Via::Interface(ifindex), |gateway| {
+            nhs: vec![FibNextHop::new(
+                gateway.map_or(Via::Iface(ifindex), |gateway| {
                     Via::Gateway(Gateway {
                         addr: gateway.parse().unwrap(),
                         ifindex,
                         onlink: false,
                     })
                 }),
-                weight: Weight::ONE,
-            }],
-            nh_group: None,
+                Weight::ONE,
+            )],
+            nh_id: None,
             other_attrs: Box::default(),
         }
     }
@@ -1074,7 +1202,7 @@ mod tests {
     /// that every next hop has the result a fresh resolve gives.
     fn assert_consistent(rib: &Rib, context: &str) {
         let mut group_routes: HashMap<Arc<NextHopGroup>, HashSet<IpNetwork>> = HashMap::new();
-        let mut iface_routes: HashMap<InterfaceIndex, HashSet<IpNetwork>> = HashMap::new();
+        let mut iface_routes: HashMap<IfaceIndex, HashSet<IpNetwork>> = HashMap::new();
         for (prefix, dest) in rib.routes.iter() {
             for (_, group) in dest.protocol_routes() {
                 let routes = group_routes.entry(Arc::clone(group)).or_default();
@@ -1547,19 +1675,22 @@ mod tests {
             ),
             (
                 "a fresh read has ours",
-                Box::new(move |rib| rib.replace_kernel_routes(vec![our_route(rib, prefix)])),
+                Box::new(move |rib| {
+                    let route = our_route(rib, prefix);
+                    read_all(rib, vec![route])
+                }),
                 false,
                 InstallState::Installed(None),
             ),
             (
                 "a fresh read has another program's route in its place",
-                Box::new(move |rib| rib.replace_kernel_routes(vec![other(20)])),
+                Box::new(move |rib| read_all(rib, vec![other(20)])),
                 true,
                 InstallState::NotInstalled,
             ),
             (
                 "a fresh read misses it",
-                Box::new(|rib| rib.replace_kernel_routes(vec![])),
+                Box::new(|rib| read_all(rib, vec![])),
                 true,
                 InstallState::NotInstalled,
             ),
@@ -1577,9 +1708,9 @@ mod tests {
             // Ours replaces any other route at our metric.
             rib.set_install_state(&net(prefix), InstallState::Installed(None));
             rib.resolve_nhs();
-            let routes = rib.routes.get(&net(prefix)).unwrap().routes();
-            let at_our_metric = |route: &&Route| route.metric() == 20;
-            assert_eq!(routes.iter().filter(at_our_metric).count(), 1, "{}", name);
+            let routes = rib.routes.get(&net(prefix)).unwrap().routes_to_resolve();
+            let at_our_metric = routes.filter(|route| route.metric() == 20);
+            assert_eq!(at_our_metric.count(), 1, "{}", name);
             assert_consistent(&rib, name);
         }
     }
@@ -1606,14 +1737,14 @@ mod tests {
         let mut rib = Rib::new(20, NextHopMode::Inline);
         rib.replace_up_ifaces(HashSet::from([iface_index(2)]));
         rib.track_nhs(&[nh]);
-        rib.add_stale(vec![stale("192.0.2.1")], HashMap::new());
+        rib.add_stale_routes(vec![stale("192.0.2.1")]);
         assert_eq!(gateway_of(&mut rib), first);
         assert_consistent(&rib, "kept");
 
         // A fresh read, without and with a change.
-        rib.replace_kernel_routes(vec![stale("192.0.2.1")]);
+        read_all(&mut rib, vec![stale("192.0.2.1")]);
         assert_eq!(gateway_of(&mut rib), first);
-        rib.replace_kernel_routes(vec![stale("192.0.2.2")]);
+        read_all(&mut rib, vec![stale("192.0.2.2")]);
         assert_eq!(gateway_of(&mut rib), second);
         assert_consistent(&rib, "changed");
 
@@ -1660,7 +1791,7 @@ mod tests {
         ];
         for (name, up, expected) in cases {
             let mut rib = rib();
-            rib.replace_kernel_routes(vec![on(1), on(2)]);
+            read_all(&mut rib, vec![on(1), on(2)]);
             rib.replace_up_ifaces(up.into_iter().map(iface_index).collect());
             rib.apply(vec![set(Bgp, "10.0.0.0/24", "192.0.2.1")]);
             rib.resolve_nhs();
@@ -1719,7 +1850,7 @@ mod tests {
         for (name, ifindexes, to_write, subnet_gateway, inside_gateway) in steps {
             let mut kernel_routes = vec![kernel_route("192.0.2.0/24", 0, None, 1)];
             kernel_routes.extend(ifindexes.into_iter().map(on));
-            rib.replace_kernel_routes(kernel_routes);
+            read_all(&mut rib, kernel_routes);
             assert_eq!(take_changed_prefixes(&mut rib), to_write, "{}", name);
             for (prefix, expected) in [(subnet, subnet_gateway), ("20.0.0.0/24", inside_gateway)] {
                 let expected: Vec<_> = expected
@@ -1746,7 +1877,7 @@ mod tests {
             ]
         };
         let mut rib = rib();
-        rib.replace_kernel_routes(kernel_routes());
+        read_all(&mut rib, kernel_routes());
         rib.apply(vec![
             set(Bgp, "10.5.0.0/16", "192.0.2.5"),
             KribChange::Set(ProtocolRoute {
@@ -1760,7 +1891,7 @@ mod tests {
         let broader = vec![("192.0.2.254".to_string(), 1)];
         assert_eq!(gateways(&rib, "20.0.0.0/24"), broader);
 
-        rib.replace_kernel_routes(kernel_routes());
+        read_all(&mut rib, kernel_routes());
         assert_eq!(take_changed_prefixes(&mut rib), vec!["10.5.0.0/16"]);
         assert_eq!(gateways(&rib, "20.0.0.0/24"), broader);
 
@@ -1768,6 +1899,311 @@ mod tests {
         assert_eq!(take_changed_prefixes(&mut rib), vec!["20.0.0.0/24"]);
         let through_it = vec![("192.0.2.5".to_string(), 1)];
         assert_eq!(gateways(&rib, "20.0.0.0/24"), through_it);
+    }
+
+    /// Gateways and interfaces of others' routes for a prefix, one list per
+    /// route.
+    fn gateways_per_route(rib: &Rib, prefix: &str) -> Vec<Vec<(String, u32)>> {
+        let infos = rib.route_infos(&net(prefix)).into_iter();
+        let via = |nh: &FibNextHop| match nh.via {
+            Via::Gateway(gateway) => (gateway.addr.to_string(), gateway.ifindex.get()),
+            Via::Iface(ifindex) => ("-".to_string(), ifindex.get()),
+        };
+        infos
+            .map(|info| info.gateways.iter().map(via).collect())
+            .collect()
+    }
+
+    /// Another program's route through each of `gateways`, on interface 1, 2, ...
+    fn multipath_route(prefix: &str, gateways: &[&str]) -> FibRoute {
+        let nhs = gateways
+            .iter()
+            .zip(1..)
+            .flat_map(|(gateway, ifindex)| kernel_route(prefix, 100, Some(gateway), ifindex).nhs);
+        FibRoute {
+            nhs: nhs.collect(),
+            ..kernel_route(prefix, 100, Some(gateways[0]), 1)
+        }
+    }
+
+    /// What Linux does to a route through interfaces 1 and 2, or only 1.
+    #[test]
+    fn test_iface_changes_delete_routes() {
+        const V4: (&str, &[&str]) = ("10.1.0.0/16", &["192.0.2.1", "192.0.3.1"]);
+        const V4_ONE: (&str, &[&str]) = ("10.1.0.0/16", &["192.0.2.1"]);
+        // An IPv4 route can have IPv6 gateways, on links without IPv4.
+        const V4_VIA_V6: (&str, &[&str]) = ("10.1.0.0/16", &["fe80::1"]);
+        const V6: (&str, &[&str]) = ("2001:db8::/32", &["fe80::1", "fe80::2"]);
+        const V6_ONE: (&str, &[&str]) = ("2001:db8::/32", &["fe80::1"]);
+
+        // (route, whether it uses a next hop object, changes of an interface and
+        // the interfaces of its next hops that aren't dead after each: None if it is gone)
+        type Step = (u32, IfaceChange, Option<Vec<u32>>);
+        type Case = ((&'static str, &'static [&'static str]), bool, Vec<Step>);
+        let cases: Vec<Case> = vec![
+            (V4_ONE, false, vec![(1, Link(CarrierDown), Some(vec![1]))]),
+            (V4_ONE, false, vec![(2, Link(Down), Some(vec![1]))]),
+            (
+                V4_ONE,
+                false,
+                vec![(1, Link(Down), None), (1, Link(Up), None)],
+            ),
+            (V4_ONE, false, vec![(1, Addr(NoIpv4Left), None)]),
+            (V4_VIA_V6, false, vec![(1, Link(Up), Some(vec![1]))]),
+            (V4_VIA_V6, false, vec![(1, Addr(NoIpv4Left), None)]),
+            (V6_ONE, false, vec![(1, Link(Down), None)]),
+            (V6_ONE, false, vec![(1, Addr(NoIpv4Left), Some(vec![1]))]),
+            (V6_ONE, false, vec![(1, Link(CarrierDown), Some(vec![1]))]),
+            // Dead next hops come back.
+            (
+                V4,
+                false,
+                vec![
+                    (2, Link(Down), Some(vec![1])),
+                    (2, Link(Up), Some(vec![1, 2])),
+                    (1, Addr(NoIpv4Left), Some(vec![2])),
+                    (1, Addr(Ipv4Added), Some(vec![1, 2])),
+                    (1, Link(Down), Some(vec![2])),
+                    (2, Addr(NoIpv4Left), None),
+                ],
+            ),
+            (
+                V6,
+                false,
+                vec![
+                    (2, Link(Down), Some(vec![1])),
+                    (2, Addr(Ipv4Added), Some(vec![1])),
+                    (2, Link(Up), Some(vec![1, 2])),
+                    (1, Link(Down), Some(vec![2])),
+                    (2, Link(Down), None),
+                ],
+            ),
+            // A deleted interface takes the whole IPv4 route with it.
+            (
+                V4,
+                false,
+                vec![(2, Link(Down), Some(vec![1])), (2, Link(Deleted), None)],
+            ),
+            (
+                V6,
+                false,
+                vec![
+                    (2, Link(Deleted), Some(vec![1])),
+                    (2, Link(Up), Some(vec![1])),
+                ],
+            ),
+            // Next hop objects are gone for good, also without carrier.
+            (
+                V4,
+                true,
+                vec![
+                    (1, Addr(NoIpv4Left), Some(vec![1, 2])),
+                    (1, Link(CarrierDown), Some(vec![2])),
+                    (1, Link(Up), Some(vec![2])),
+                    (2, Link(Down), None),
+                ],
+            ),
+            (V6, true, vec![(1, Link(Deleted), Some(vec![2]))]),
+        ];
+        for ((prefix, gateways_of_route), by_id, steps) in cases {
+            let mut rib = rib();
+            rib.kernel_route_added(FibRoute {
+                nh_id: NextHopObjectId::new(by_id.into()),
+                ..multipath_route(prefix, gateways_of_route)
+            });
+            for (step, (ifindex, change, expected)) in steps.into_iter().enumerate() {
+                rib.iface_changed::<MemoryKernel>(iface_index(ifindex), change);
+                rib.resolve_nhs();
+                let context = format!("{} by id {} step {} {:?}", prefix, by_id, step, change);
+                let found: Vec<Vec<u32>> = gateways_per_route(&rib, prefix)
+                    .iter()
+                    .map(|nhs| nhs.iter().map(|(_, ifindex)| *ifindex).collect())
+                    .collect();
+                let expected: Vec<Vec<u32>> = expected.into_iter().collect();
+                assert_eq!(found, expected, "{}", context);
+                assert_consistent(&rib, &context);
+            }
+        }
+    }
+
+    /// Without carrier we don't use a next hop, but the route stays.
+    #[test]
+    fn test_carrier_changes() {
+        const V4: &str = "10.1.0.0/16";
+        const V6: &str = "2001:db8::/32";
+        // (gateways on interfaces 1 and 2, changes of an interface and the states of
+        // the next hops after each: None if the route is gone)
+        type Step = (u32, IfaceChange, Option<Vec<FibNextHopState>>);
+        let one: &[&str] = &["fe80::1"];
+        let two: &[&str] = &["fe80::1", "fe80::2"];
+        let cases: Vec<(&[&str], Vec<Step>)> = vec![
+            (
+                one,
+                vec![
+                    (1, Link(CarrierDown), Some(vec![NoCarrier])),
+                    (1, Link(CarrierUp), Some(vec![Live])),
+                    (1, Link(CarrierDown), Some(vec![NoCarrier])),
+                    (1, Link(Down), None),
+                ],
+            ),
+            (
+                two,
+                vec![
+                    (1, Link(CarrierDown), Some(vec![NoCarrier, Live])),
+                    (2, Link(Down), Some(vec![NoCarrier, Dead])),
+                    // It is dead, so only setting it up makes it live.
+                    (2, Link(CarrierUp), Some(vec![NoCarrier, Dead])),
+                    (1, Link(CarrierUp), Some(vec![Live, Dead])),
+                    (2, Link(Up), Some(vec![Live, Live])),
+                    (2, Link(CarrierDown), Some(vec![Live, NoCarrier])),
+                    (1, Link(Down), Some(vec![Dead, NoCarrier])),
+                    (2, Link(Down), None),
+                ],
+            ),
+        ];
+        for prefix in [V4, V6] {
+            for (gateways, steps) in &cases {
+                let mut rib = rib();
+                rib.kernel_route_added(multipath_route(prefix, gateways));
+                for (step, (ifindex, change, expected)) in steps.iter().enumerate() {
+                    rib.iface_changed::<MemoryKernel>(iface_index(*ifindex), *change);
+                    let dest = rib.routes.get(&net(prefix));
+                    let info = dest.and_then(|dest| dest.kernel_infos().next());
+                    let found: Option<Vec<FibNextHopState>> =
+                        info.map(|info| info.nhs.iter().map(|nh| nh.state).collect());
+                    assert_eq!(found, *expected, "{} step {} {:?}", prefix, step, change);
+                }
+            }
+        }
+    }
+
+    /// The kernel sends an IPv6 multipath route with all its next hops when some
+    /// are added, but only those deleted when it still has others.
+    #[test]
+    fn test_ipv6_multipath_events() {
+        const PREFIX: &str = "2001:db8::/32";
+        let nh = |gateway: &str, ifindex| {
+            let route = kernel_route(PREFIX, 100, Some(gateway), ifindex);
+            route.nhs[0].clone()
+        };
+        let route = |nhs: &[&FibNextHop]| FibRoute {
+            nhs: nhs.iter().map(|&nh| nh.clone()).collect(),
+            ..kernel_route(PREFIX, 100, Some("fe80::1"), 1)
+        };
+        let [nh1, nh2, nh3] = [nh("fe80::1", 1), nh("fe80::2", 2), nh("fe80::3", 2)];
+        let vias = |nhs: &[&FibNextHop]| -> Vec<Vec<(String, u32)>> {
+            let nhs = nhs.iter().map(|nh| match nh.via {
+                Via::Gateway(gateway) => (gateway.addr.to_string(), gateway.ifindex.get()),
+                Via::Iface(_) => unreachable!(),
+            });
+            let mut nhs: Vec<_> = nhs.collect();
+            nhs.sort();
+            vec![nhs]
+        };
+        let dead = |nh: &FibNextHop| FibNextHop {
+            state: Dead,
+            ..nh.clone()
+        };
+        let mut rib = rib();
+        rib.kernel_route_added(route(&[&nh1]));
+        // The new one comes first.
+        rib.kernel_route_added(route(&[&nh2, &nh1]));
+        assert_eq!(gateways_per_route(&rib, PREFIX), vias(&[&nh1, &nh2]));
+        // Interface 2 goes down, then another next hop is added.
+        rib.iface_changed::<MemoryKernel>(iface_index(2), Link(Down));
+        rib.kernel_route_added(route(&[&nh("fe80::4", 1), &nh1]));
+        rib.iface_changed::<MemoryKernel>(iface_index(2), Link(Up));
+        assert_eq!(
+            gateways_per_route(&rib, PREFIX),
+            vias(&[&nh1, &nh("fe80::4", 1), &nh2])
+        );
+        rib.kernel_route_deleted(&route(&[&nh("fe80::4", 1)]));
+        rib.kernel_route_added(route(&[&nh3, &nh1, &nh2]));
+        assert_eq!(gateways_per_route(&rib, PREFIX), vias(&[&nh1, &nh2, &nh3]));
+        // Not one we know.
+        rib.kernel_route_deleted(&route(&[&nh("fe80::9", 1)]));
+        rib.kernel_route_deleted(&route(&[&nh2]));
+        assert_eq!(gateways_per_route(&rib, PREFIX), vias(&[&nh1, &nh3]));
+        // Deleted while its interface is down, so it doesn't come back.
+        rib.iface_changed::<MemoryKernel>(iface_index(2), Link(Down));
+        rib.kernel_route_deleted(&route(&[&dead(&nh3)]));
+        rib.iface_changed::<MemoryKernel>(iface_index(2), Link(Up));
+        assert_eq!(gateways_per_route(&rib, PREFIX), vias(&[&nh1]));
+        // Only a dead one is left. The route stays, but no lookup uses it.
+        rib.kernel_route_added(route(&[&nh1, &nh2]));
+        rib.iface_changed::<MemoryKernel>(iface_index(2), Link(Down));
+        rib.kernel_route_deleted(&route(&[&nh1]));
+        assert_eq!(rib.kernel_lookup("2001:db8::1".parse().unwrap()), None);
+        rib.iface_changed::<MemoryKernel>(iface_index(2), Link(Up));
+        assert_eq!(gateways_per_route(&rib, PREFIX), vias(&[&nh2]));
+        rib.kernel_route_added(route(&[&nh1, &nh2]));
+        rib.iface_changed::<MemoryKernel>(iface_index(2), Link(Down));
+        rib.kernel_route_deleted(&route(&[&nh1]));
+        rib.kernel_route_added(route(&[&nh1]));
+        assert_eq!(gateways_per_route(&rib, PREFIX), vias(&[&nh1]));
+        rib.iface_changed::<MemoryKernel>(iface_index(2), Link(Deleted));
+        rib.kernel_route_deleted(&route(&[&nh1]));
+        assert_eq!(rib.route_infos(&net(PREFIX)), []);
+        assert_consistent(&rib, "deleted");
+    }
+
+    /// The kernel can call next hops dead in a delete event that are live for us, and
+    /// an IPv6 route can have lost its source address by then.
+    #[test]
+    fn test_deleted_route_looks_different() {
+        const V4: &str = "10.1.0.0/16";
+        const V6: &str = "2001:db8::/32";
+        let live = |prefix: &str| kernel_route(prefix, 100, Some("fe80::1"), 1);
+        let dead = |prefix: &str| {
+            let mut route = live(prefix);
+            route.nhs[0].state = Dead;
+            route
+        };
+        let with_src = |prefix: &str, src: u8| FibRoute {
+            other_attrs: Box::new([src]),
+            ..live(prefix)
+        };
+        let other_nh = kernel_route(V6, 100, Some("fe80::2"), 1);
+        // (name, routes, the deleted one, how many are left)
+        let cases = [
+            ("no carrier", vec![live(V4)], dead(V4), 0),
+            ("no carrier, IPv6", vec![live(V6)], dead(V6), 0),
+            ("source gone", vec![with_src(V6, 1)], live(V6), 0),
+            (
+                "source gone, no carrier",
+                vec![with_src(V6, 1)],
+                dead(V6),
+                0,
+            ),
+            (
+                "source gone, several fit",
+                vec![with_src(V6, 1), with_src(V6, 2)],
+                live(V6),
+                2,
+            ),
+            (
+                "source gone, other next hop",
+                vec![with_src(V6, 1)],
+                other_nh,
+                1,
+            ),
+            (
+                "IPv4 routes keep their source",
+                vec![with_src(V4, 1)],
+                live(V4),
+                1,
+            ),
+        ];
+        for (name, routes, deleted, left) in cases {
+            let mut rib = rib();
+            for route in routes {
+                let dest = rib.routes.get_or_insert(route.prefix);
+                dest.insert(Route::from(route));
+            }
+            rib.kernel_route_deleted(&deleted);
+            let infos = rib.route_infos(&deleted.prefix);
+            assert_eq!(infos.len(), left, "{}", name);
+        }
     }
 
     /// Random changes on a few overlapping prefixes, with many loops: after
@@ -1838,21 +2274,25 @@ mod tests {
                     let in_place = kernel
                         .iter()
                         .position(|other| other.prefix == prefix && other.metric == metric);
-                    let known = match (kind, in_place) {
-                        (5, _) if kernel.contains(&route) => true,
+                    let with_metric = kernel
+                        .iter()
+                        .filter(|other| other.prefix == prefix && other.metric == metric);
+                    let ambiguous = with_metric.count() > 1;
+                    match (kind, in_place) {
+                        (5, _) if kernel.contains(&route) => {}
                         (5, Some(position)) if random.gen_bool(0.5) => {
                             kernel[position] = route.clone();
-                            rib.kernel_route_replaced(route)
+                            rib.kernel_route_replaced(route);
+                            if ambiguous {
+                                read_all(&mut rib, kernel.clone());
+                            }
                         }
                         (5, _) => {
                             kernel.push(route.clone());
                             rib.kernel_route_added(route)
                         }
                         (_, Some(position)) => rib.kernel_route_deleted(&kernel.remove(position)),
-                        (_, None) => true,
-                    };
-                    if !known {
-                        rib.replace_kernel_routes(kernel.clone());
+                        (_, None) => {}
                     }
                 }
                 7 => {
@@ -1891,8 +2331,10 @@ mod tests {
                     .sum();
                 assert_eq!(kept, kernel.len(), "step {}", step);
                 for other in &kernel {
-                    let kept = rib.kernel_routes_at(&other.prefix, other.metric);
-                    assert!(kept.contains(&&Route::from(other.clone())), "step {}", step);
+                    let dest = rib.routes.get(&other.prefix).unwrap();
+                    let mut kept = dest.kernel_routes();
+                    let other = Route::from(other.clone());
+                    assert!(kept.any(|route| *route == other), "step {}", step);
                 }
             }
         }
@@ -1904,7 +2346,7 @@ mod tests {
         for prefix in rib.take_changed_prefixes(usize::MAX) {
             rib.set_install_state(&prefix, InstallState::NotInstalled);
         }
-        rib.replace_kernel_routes(vec![]);
+        read_all(&mut rib, vec![]);
         rib.resolve_nhs();
         assert_consistent(&rib, "all removed");
         assert_eq!(rib.routes.iter().count(), 0);

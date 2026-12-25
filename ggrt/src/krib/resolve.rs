@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use super::kernel::{FibNextHop, FibRouteKind, Gateway, Via};
 use super::tbl_route::{Destination, NextHopGroup, Route, RouteTable};
-use super::{InterfaceIndex, NextHop, NextHopState, RouteLookup, Weight};
+use super::{IfaceIndex, NextHop, NextHopState, RouteLookup, Weight};
 
 /// Most gateways of a route. The kernel has no limit of its own, but a route
 /// must fit in one netlink message: about 1000 IPv6 gateways.
@@ -100,12 +100,12 @@ impl ResolvedNextHop {
 /// for as long as the routes and interfaces stay the same.
 pub struct Resolver<'a> {
     routes: &'a RouteTable,
-    up_ifaces: &'a HashSet<InterfaceIndex>,
+    up_ifaces: &'a HashSet<IfaceIndex>,
     answers: HashMap<NextHop, ResolvedNextHop>,
 }
 
 impl<'a> Resolver<'a> {
-    pub fn new(routes: &'a RouteTable, up_ifaces: &'a HashSet<InterfaceIndex>) -> Self {
+    pub fn new(routes: &'a RouteTable, up_ifaces: &'a HashSet<IfaceIndex>) -> Self {
         Resolver {
             routes,
             up_ifaces,
@@ -171,7 +171,10 @@ impl<'a> Resolver<'a> {
                 let resolved = match route.as_ref() {
                     Route::Protocol { group, .. } => self.through_group(lookup, group)?,
                     Route::Kernel(info) => match info.kind {
-                        FibRouteKind::Unicast => self.through_kernel_route(lookup, &info.nhs),
+                        FibRouteKind::Unicast => {
+                            let nhs: Vec<&FibNextHop> = info.live_nhs().collect();
+                            self.through_kernel_route(lookup, &nhs)
+                        }
                         FibRouteKind::Blackhole => ResolvedNextHop::Blackhole {
                             metric: lookup.metric,
                             lookups: vec![lookup],
@@ -241,12 +244,12 @@ impl<'a> Resolver<'a> {
 
     /// What a next hop resolves to if `lookup` matched a kernel route with
     /// `nhs`.
-    fn through_kernel_route(&self, lookup: RouteLookup, nhs: &[FibNextHop]) -> ResolvedNextHop {
+    fn through_kernel_route(&self, lookup: RouteLookup, nhs: &[&FibNextHop]) -> ResolvedNextHop {
         let mut shares = BTreeMap::new();
         for nh in nhs {
             let gateway = match nh.via {
                 Via::Gateway(gateway) => gateway,
-                Via::Interface(ifindex) => Gateway {
+                Via::Iface(ifindex) => Gateway {
                     addr: lookup.addr,
                     ifindex,
                     onlink: false,
@@ -259,7 +262,7 @@ impl<'a> Resolver<'a> {
         if shares.is_empty() {
             return ResolvedNextHop::Unreachable;
         }
-        let connected = nhs.iter().all(|nh| matches!(nh.via, Via::Interface(_)));
+        let connected = nhs.iter().all(|nh| matches!(nh.via, Via::Iface(_)));
         ResolvedNextHop::Reachable {
             gateways: to_weights(shares),
             metric: if connected { 0 } else { lookup.metric },
@@ -275,7 +278,7 @@ fn can_resolve(
     dest: &Destination,
     route: &Route,
     nh: &NextHop,
-    up_ifaces: &HashSet<InterfaceIndex>,
+    up_ifaces: &HashSet<IfaceIndex>,
 ) -> bool {
     match route {
         Route::Kernel(_) => true,
@@ -361,7 +364,7 @@ fn lcm(left: u64, right: u64) -> u64 {
     left / gcd(left, right) * right
 }
 
-fn on_iface(addr: IpAddr, ifindex: Option<InterfaceIndex>) -> ResolvedNextHop {
+fn on_iface(addr: IpAddr, ifindex: Option<IfaceIndex>) -> ResolvedNextHop {
     match ifindex {
         Some(ifindex) => {
             let gateway = Gateway {
@@ -383,21 +386,17 @@ fn on_iface(addr: IpAddr, ifindex: Option<InterfaceIndex>) -> ResolvedNextHop {
 /// with no gateway and its interface up, never the default route.
 fn connected_iface(
     routes: &RouteTable,
-    up_ifaces: &HashSet<InterfaceIndex>,
+    up_ifaces: &HashSet<IfaceIndex>,
     addr: IpAddr,
-) -> Option<InterfaceIndex> {
+) -> Option<IfaceIndex> {
     let nh_prefixes = routes.covering(addr);
     let mut specific = nh_prefixes.filter(|(prefix, _)| prefix.prefix_len() > 0);
     specific.find_map(|(_, dest)| {
-        dest.routes()
-            .iter()
-            .flat_map(|route| match route {
-                Route::Kernel(info) => info.nhs.as_slice(),
-                // Never through ours.
-                Route::Protocol { .. } => &[],
-            })
+        // Never through ours.
+        dest.kernel_infos()
+            .flat_map(|info| info.live_nhs())
             .filter_map(|nh| match nh.via {
-                Via::Interface(ifindex) => Some(ifindex),
+                Via::Iface(ifindex) => Some(ifindex),
                 Via::Gateway(..) => None,
             })
             .find(|ifindex| up_ifaces.contains(ifindex))
@@ -409,10 +408,10 @@ mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::{FibRoute, KernelError};
-    use crate::krib::rib::Rib;
+    use crate::krib::rib::{Rib, WaitingEvents};
     use crate::krib::tbl_group::NextHopMode;
     use crate::krib::tbl_route::InstallState;
-    use crate::krib::{KribChange, ProtocolRoute, RouteProtocol};
+    use crate::krib::{FibSnapshot, KribChange, ProtocolRoute, RouteProtocol};
 
     fn recursive(addr: &str) -> NextHop {
         NextHop::Recursive(addr.parse().unwrap())
@@ -436,17 +435,17 @@ mod tests {
             ours: false,
             connected: gateway.is_none(),
             kind: FibRouteKind::Unicast,
-            nhs: vec![FibNextHop {
-                via: gateway.map_or(Via::Interface(ifindex), |gateway| {
+            nhs: vec![FibNextHop::new(
+                gateway.map_or(Via::Iface(ifindex), |gateway| {
                     Via::Gateway(Gateway {
                         addr: gateway.parse().unwrap(),
                         ifindex,
                         onlink: false,
                     })
                 }),
-                weight: Weight::ONE,
-            }],
-            nh_group: None,
+                Weight::ONE,
+            )],
+            nh_id: None,
             other_attrs: Box::default(),
         }
     }
@@ -455,7 +454,11 @@ mod tests {
     fn rib(kernel_routes: Vec<FibRoute>) -> Rib {
         let mut rib = Rib::new(20, NextHopMode::Inline);
         rib.replace_up_ifaces(HashSet::from([1, 3].map(iface_index)));
-        rib.replace_kernel_routes(kernel_routes);
+        let snapshot = FibSnapshot {
+            routes: kernel_routes,
+            complete: true,
+        };
+        rib.apply_snapshot(snapshot, &WaitingEvents::default());
         rib
     }
 
@@ -895,13 +898,15 @@ mod tests {
             rib.kernel_route_replaced(FibRoute {
                 nhs: gateways
                     .iter()
-                    .map(|(gateway, share)| FibNextHop {
-                        via: Via::Gateway(Gateway {
-                            addr: gateway.parse().unwrap(),
-                            ifindex: iface_index(1),
-                            onlink: false,
-                        }),
-                        weight: weight(*share),
+                    .map(|(gateway, share)| {
+                        FibNextHop::new(
+                            Via::Gateway(Gateway {
+                                addr: gateway.parse().unwrap(),
+                                ifindex: iface_index(1),
+                                onlink: false,
+                            }),
+                            weight(*share),
+                        )
                     })
                     .collect(),
                 ..fib_route("10.255.0.0/16", None, 1)
@@ -931,14 +936,14 @@ mod tests {
         rib.take_group_writes(usize::MAX);
         rib.take_changed_prefixes(usize::MAX);
         let mut other_weights = fib_route("10.255.0.0/16", Some("192.0.2.1"), 1);
-        other_weights.nhs.push(FibNextHop {
-            via: Via::Gateway(Gateway {
+        other_weights.nhs.push(FibNextHop::new(
+            Via::Gateway(Gateway {
                 addr: "192.0.2.2".parse().unwrap(),
                 ifindex: iface_index(1),
                 onlink: false,
             }),
-            weight: weight(2),
-        });
+            weight(2),
+        ));
         rib.kernel_route_replaced(other_weights);
         rib.resolve_nhs();
         rib.take_group_writes(usize::MAX);

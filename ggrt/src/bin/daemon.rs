@@ -29,6 +29,7 @@ use ggrt::krib::BsdKernel;
 #[cfg(target_os = "linux")]
 use ggrt::krib::LinuxKernel;
 use ggrt::krib::{self, KribClient, RouteInstall};
+use ggrt::telemetry::Telemetry;
 use std::error::Error;
 use std::ffi::c_char;
 use std::fs;
@@ -152,10 +153,12 @@ async fn serve(
         Some(body) => RouteInstall::On {
             metric: body.metric(),
             retain_fib: body.retain_fib(),
+            fib_sync_interval: body.fib_sync_interval(),
         },
         None => RouteInstall::Off,
     };
-    let krib = start_krib(route_install).await?;
+    let telemetry = server.as_ref().map(|server| server.telemetry.clone());
+    let krib = start_krib(route_install, telemetry.unwrap_or_default()).await?;
     info!(?route_install, "krib started");
 
     let mut sigterm = signal(SignalKind::terminate())?;
@@ -320,21 +323,31 @@ fn read_krib_config(path: &Path) -> Result<Option<KribServiceBody>, String> {
 }
 
 #[cfg(target_os = "linux")]
-async fn start_krib(route_install: RouteInstall) -> Result<KribClient, String> {
+async fn start_krib(
+    route_install: RouteInstall,
+    telemetry: Telemetry,
+) -> Result<KribClient, String> {
     let krib_error = |e| format!("krib: {}", e);
     let kernel = LinuxKernel::new().map_err(krib_error)?;
-    krib::start(kernel, route_install).await.map_err(krib_error)
+    krib::start(kernel, route_install, telemetry)
+        .await
+        .map_err(krib_error)
 }
 
 /// Starts krib. Installing routes isn't supported here yet.
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
-async fn start_krib(route_install: RouteInstall) -> Result<KribClient, String> {
+async fn start_krib(
+    route_install: RouteInstall,
+    telemetry: Telemetry,
+) -> Result<KribClient, String> {
     if route_install != RouteInstall::Off {
         return Err("krib: installing routes is only supported on Linux for now".to_string());
     }
     let krib_error = |e| format!("krib: {}", e);
     let kernel = BsdKernel::new().map_err(krib_error)?;
-    krib::start(kernel, route_install).await.map_err(krib_error)
+    krib::start(kernel, route_install, telemetry)
+        .await
+        .map_err(krib_error)
 }
 
 #[cfg(test)]

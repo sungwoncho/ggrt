@@ -19,21 +19,18 @@ use std::mem::{self, size_of};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use libc::{
-    c_int, c_void, nlmsghdr, rtattr, sock_filter, sock_fprog, sockaddr_nl, socklen_t, AF_NETLINK,
-    BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, NETLINK_ROUTE, NLMSG_ERROR,
-    NLM_F_ACK, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_RAW, SOL_SOCKET, SO_RCVBUF,
+    c_int, c_void, nlmsghdr, rtattr, sockaddr_nl, socklen_t, AF_NETLINK, NETLINK_ROUTE,
+    NLMSG_ERROR, NLM_F_ACK, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_RAW, SOL_SOCKET, SO_RCVBUF,
 };
 use tokio::io::unix::AsyncFd;
 use tracing::warn;
 
 use super::kernel::KernelError;
+use super::linux_bpf::{port_filter, route_loss_filter, set_filter};
 
 pub(super) const NLMSG_HDRLEN: usize = size_of::<nlmsghdr>();
 const RTA_HDRLEN: usize = size_of::<rtattr>();
-/// Offset of `nlmsg_pid` in `struct nlmsghdr`.
-const NLMSG_PID_OFFSET: u32 = 12;
 /// Missing from libc, the same on every architecture we build for.
-const SO_ATTACH_FILTER: c_int = 26;
 const SO_RCVBUFFORCE: c_int = 33;
 
 /// A `NETLINK_ROUTE` socket.
@@ -101,40 +98,23 @@ impl NetlinkSocket {
     /// CAP_NET_ADMIN; without it we get what the limit allows.
     pub(super) fn set_receive_buffer(&self, len: usize) {
         let len = len as c_int;
-        if self.set_option(SO_RCVBUFFORCE, &len).is_err() {
-            if let Err(err) = self.set_option(SO_RCVBUF, &len) {
+        if set_option(&self.fd, SO_RCVBUFFORCE, &len).is_err() {
+            if let Err(err) = set_option(&self.fd, SO_RCVBUF, &len) {
                 warn!(%err, "failed to set netlink receive buffer");
             }
         }
     }
 
     /// Drops, in the kernel, messages caused by writes on the socket with
-    /// port ID `port_id`.
-    pub(super) fn drop_messages_from(&self, port_id: u32) -> Result<(), KernelError> {
-        let mut program = port_filter(port_id);
-        let filter = sock_fprog {
-            len: program.len() as u16,
-            filter: program.as_mut_ptr(),
-        };
-        self.set_option(SO_ATTACH_FILTER, &filter)
+    /// port ID `port_id`. Replaces the current filter.
+    pub(super) fn set_port_filter(&self, port_id: u32) -> Result<(), KernelError> {
+        set_filter(&self.fd, &mut port_filter(port_id))
     }
 
-    fn set_option<T>(&self, option: c_int, value: &T) -> Result<(), KernelError> {
-        // SAFETY: `value` is valid for `size_of::<T>()` bytes; the kernel
-        // copies it.
-        let result = unsafe {
-            libc::setsockopt(
-                self.fd.as_raw_fd(),
-                SOL_SOCKET,
-                option,
-                (value as *const T).cast::<c_void>(),
-                size_of::<T>() as socklen_t,
-            )
-        };
-        if result < 0 {
-            return Err(io_error(io::Error::last_os_error()));
-        }
-        Ok(())
+    /// Receives only messages of changes that can take routes out of the main
+    /// table. The kernel drops the others. Replaces the current filter.
+    pub(super) fn set_route_loss_filter(&self) -> Result<(), KernelError> {
+        set_filter(&self.fd, &mut route_loss_filter())
     }
 
     pub(super) async fn send(&self, buf: &[u8]) -> Result<(), KernelError> {
@@ -160,46 +140,54 @@ impl NetlinkSocket {
     pub(super) async fn recv(&self, buf: &mut [u8]) -> Result<usize, KernelError> {
         loop {
             let mut guard = self.fd.readable().await.map_err(io_error)?;
-            let result = guard.try_io(|inner| {
-                // SAFETY: `buf` is valid for `buf.len()` bytes.
-                let len =
-                    unsafe { libc::recv(inner.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-                if len < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(len as usize)
-                }
-            });
-            match result {
+            match guard.try_io(|inner| recv_nonblocking(inner.get_ref(), buf)) {
                 Ok(result) => return result.map_err(io_error),
                 Err(_would_block) => continue,
             }
         }
     }
+
+    /// Receives a datagram if one is waiting.
+    pub(super) fn try_recv(&self, buf: &mut [u8]) -> Result<Option<usize>, KernelError> {
+        match recv_nonblocking(self.fd.get_ref(), buf) {
+            Ok(len) => Ok(Some(len)),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(io_error(err)),
+        }
+    }
 }
 
-/// A socket filter that drops messages whose `nlmsg_pid` is `port_id`.
-fn port_filter(port_id: u32) -> [sock_filter; 4] {
-    // Absolute loads read big-endian; netlink headers are in host order.
-    let port_id = u32::from_be_bytes(port_id.to_ne_bytes());
-    let statement = |code: u32, k: u32| sock_filter {
-        code: code as u16,
-        jt: 0,
-        jf: 0,
-        k,
+/// Sets a `SOL_SOCKET` option.
+pub(super) fn set_option<T>(
+    socket: &impl AsRawFd,
+    option: c_int,
+    value: &T,
+) -> Result<(), KernelError> {
+    // SAFETY: `value` is valid for `size_of::<T>()` bytes; the kernel copies
+    // it.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            SOL_SOCKET,
+            option,
+            (value as *const T).cast::<c_void>(),
+            size_of::<T>() as socklen_t,
+        )
     };
-    [
-        statement(BPF_LD | BPF_W | BPF_ABS, NLMSG_PID_OFFSET),
-        // Equal: next, drop. Else: skip to keep.
-        sock_filter {
-            code: (BPF_JMP | BPF_JEQ | BPF_K) as u16,
-            jt: 0,
-            jf: 1,
-            k: port_id,
-        },
-        statement(BPF_RET | BPF_K, 0),
-        statement(BPF_RET | BPF_K, u32::MAX),
-    ]
+    if result < 0 {
+        return Err(io_error(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn recv_nonblocking(fd: &OwnedFd, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: `buf` is valid for `buf.len()` bytes.
+    let len = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+    if len < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(len as usize)
+    }
 }
 
 /// Fills in the netlink header at the start of `buf`.
@@ -337,14 +325,6 @@ pub(super) fn read_u32(buf: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_port_filter() {
-        let filter = port_filter(0x01020304);
-        assert_eq!(filter[0].k, NLMSG_PID_OFFSET);
-        assert_eq!(filter[1].k.to_be_bytes(), 0x01020304u32.to_ne_bytes());
-        assert_eq!((filter[2].k, filter[3].k), (0, u32::MAX));
-    }
 
     #[test]
     fn test_parse_nlmsgs() {

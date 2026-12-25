@@ -635,7 +635,7 @@ fn parse_link_descriptor(
         desc.link_local_id = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
         desc.link_remote_id = Some(u32::from_be_bytes([val[4], val[5], val[6], val[7]]));
     }
-    if let Some(tlvs) = tlv_map.get(&(LsTlvType::Ipv4InterfaceAddr as u16)) {
+    if let Some(tlvs) = tlv_map.get(&(LsTlvType::Ipv4IfaceAddr as u16)) {
         let val = &tlvs[0].value;
         if val.len() != 4 {
             return Err(LsNlriError::InvalidLength {
@@ -657,7 +657,7 @@ fn parse_link_descriptor(
         }
         desc.ipv4_neighbor_addr = Some([val[0], val[1], val[2], val[3]]);
     }
-    if let Some(tlvs) = tlv_map.get(&(LsTlvType::Ipv6InterfaceAddr as u16)) {
+    if let Some(tlvs) = tlv_map.get(&(LsTlvType::Ipv6IfaceAddr as u16)) {
         let val = &tlvs[0].value;
         if val.len() != 16 {
             return Err(LsNlriError::InvalidLength {
@@ -886,13 +886,13 @@ fn write_link_descriptor_tlvs(buf: &mut Vec<u8>, desc: &LinkDescriptor) {
         write_tlv(buf, LsTlvType::LinkLocalRemoteId, &val);
     }
     if let Some(addr) = desc.ipv4_interface_addr {
-        write_tlv(buf, LsTlvType::Ipv4InterfaceAddr, &addr);
+        write_tlv(buf, LsTlvType::Ipv4IfaceAddr, &addr);
     }
     if let Some(addr) = desc.ipv4_neighbor_addr {
         write_tlv(buf, LsTlvType::Ipv4NeighborAddr, &addr);
     }
     if let Some(addr) = desc.ipv6_interface_addr {
-        write_tlv(buf, LsTlvType::Ipv6InterfaceAddr, &addr);
+        write_tlv(buf, LsTlvType::Ipv6IfaceAddr, &addr);
     }
     if let Some(addr) = desc.ipv6_neighbor_addr {
         write_tlv(buf, LsTlvType::Ipv6NeighborAddr, &addr);
@@ -1617,7 +1617,7 @@ mod tests {
             (
                 "IPv4 Interface Address wrong length",
                 LsNlriType::Link,
-                link_body_with_descriptor(LsTlvType::Ipv4InterfaceAddr, &[0x01; 3]),
+                link_body_with_descriptor(LsTlvType::Ipv4IfaceAddr, &[0x01; 3]),
             ),
             (
                 "IPv4 Neighbor Address wrong length",
@@ -1627,7 +1627,7 @@ mod tests {
             (
                 "IPv6 Interface Address wrong length",
                 LsNlriType::Link,
-                link_body_with_descriptor(LsTlvType::Ipv6InterfaceAddr, &[0x01; 15]),
+                link_body_with_descriptor(LsTlvType::Ipv6IfaceAddr, &[0x01; 15]),
             ),
             (
                 "IPv6 Neighbor Address wrong length",

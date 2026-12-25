@@ -458,23 +458,23 @@ mod tests {
         announce, make_server, peer_info, peer_ip, received_prefixes,
     };
     use crate::conf::bgp::{Asn, PeerAddr};
-    use crate::krib::{
-        start as start_krib, InterfaceIndex, InterfaceInfo, MemoryKernel, RouteInstall,
-    };
-    use crate::telemetry::{CaptureSink, MetricRecord, Unit};
+    use crate::krib::{start as start_krib, IfaceIndex, IfaceInfo, MemoryKernel, RouteInstall};
+    use crate::telemetry::{CaptureSink, MetricRecord, Telemetry, Unit};
     use std::net::{Ipv6Addr, SocketAddrV6};
     use std::sync::Arc;
 
     #[tokio::test]
     async fn test_should_accept_peer() {
         let kernel = MemoryKernel::new();
-        kernel.set_ifaces(vec![InterfaceInfo {
-            index: InterfaceIndex::new(2).unwrap(),
+        kernel.set_ifaces(vec![IfaceInfo {
+            index: IfaceIndex::new(2).unwrap(),
             name: "eth0".to_string(),
             addrs: vec![],
             up: true,
         }]);
-        let krib = start_krib(kernel, RouteInstall::Off).await.unwrap();
+        let krib = start_krib(kernel, RouteInstall::Off, Telemetry::default())
+            .await
+            .unwrap();
         let eth0_index = 2;
         let ll_v6: Ipv6Addr = "fe80::1".parse().unwrap();
         let v4: IpAddr = "10.0.0.1".parse().unwrap();

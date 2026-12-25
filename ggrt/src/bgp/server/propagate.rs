@@ -23,7 +23,7 @@ use crate::bgp::table::{
 };
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{is_supported_family, Asn, PeerConfig};
-use crate::krib::{InterfaceIndex, KribChange, ProtocolRoute, RouteProtocol, Weight};
+use crate::krib::{IfaceIndex, KribChange, ProtocolRoute, RouteProtocol, Weight};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -63,7 +63,7 @@ impl BgpServer {
     }
 
     /// Kernel index of the interface a peer's last session ran on.
-    pub(super) fn session_iface(&self, peer_ip: IpAddr) -> Option<InterfaceIndex> {
+    pub(super) fn session_iface(&self, peer_ip: IpAddr) -> Option<IfaceIndex> {
         self.peers.get(&peer_ip)?.last_iface
     }
 
@@ -320,7 +320,7 @@ fn local_nhs(
 fn krib_change(
     key: &RouteKey,
     best: Option<&Arc<Path>>,
-    iface: Option<InterfaceIndex>,
+    iface: Option<IfaceIndex>,
 ) -> Option<KribChange> {
     let RouteKey::Prefix(prefix) = *key else {
         return None;
@@ -350,8 +350,8 @@ mod tests {
         let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
         let global: Ipv6Addr = "2001:db8::1".parse().unwrap();
         let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
-        let eth1 = || InterfaceIndex::new(3);
-        let on_eth1 = NextHop::LinkLocal(link_local, InterfaceIndex::new(3).unwrap());
+        let eth1 = || IfaceIndex::new(3);
+        let on_eth1 = NextHop::LinkLocal(link_local, IfaceIndex::new(3).unwrap());
         let path = |nh, multihop| {
             let peer_ip = "192.0.2.9".parse().unwrap();
             let bgp_id = Ipv4Addr::new(192, 0, 2, 9);

@@ -45,8 +45,11 @@ write tests is in [Testing](testing.md).
 - Name channel ends after the message: `peer_op_tx`, not `peer_tx`.
 - Don't repeat the directory in a file name: `bgp/wire/ls.rs`, not
   `bgp/wire/bgpls.rs`.
-- Spell out type names: `NextHopGroup`, not `NhGroup`. Also spell out what users
-  see: config keywords, ggsh commands, metrics, log keys and proto fields.
+- Names of types and enum variants can use `Iface`, `Attr`, `Stmt`, `Stats`, `Addr`,
+  `Ls` and `Mp`: `IfaceIndex`, not `InterfaceIndex`. Spell out the rest:
+  `NextHopGroup`, not `NhGroup`.
+- Spell out what users see: config keywords, ggsh commands, metrics, log keys and
+  proto fields.
 - No single-letter variable names like `s = server()`.
 - Use a newtype for ids, not a bare `u32`, and an enum instead of several fields
   of which only one is set.

@@ -245,9 +245,10 @@ mod tests {
     use crate::bgp::wire::msg_update::NextHopAddr;
     use crate::conf::bgp::{Asn, RestartTime};
     use crate::krib::{
-        self, Gateway, InterfaceIndex, Kernel, KernelNextHop, KernelNextHops, KernelRoute,
+        self, Gateway, IfaceIndex, Kernel, KernelNextHop, KernelNextHops, KernelRoute,
         MemoryKernel, RouteInstall, Weight,
     };
+    use crate::telemetry::Telemetry;
     use std::net::Ipv4Addr;
     use tokio::sync::mpsc;
 
@@ -259,7 +260,7 @@ mod tests {
             nhs: KernelNextHops::Inline(vec![KernelNextHop {
                 gateway: Gateway {
                     addr: "192.0.2.9".parse().unwrap(),
-                    ifindex: InterfaceIndex::new(1).unwrap(),
+                    ifindex: IfaceIndex::new(1).unwrap(),
                     onlink: false,
                 },
                 weight: Weight::ONE,
@@ -271,7 +272,9 @@ mod tests {
             RouteInstall::On {
                 metric: 20,
                 retain_fib: false,
+                fib_sync_interval: None,
             },
+            Telemetry::default(),
         )
         .await
         .unwrap()

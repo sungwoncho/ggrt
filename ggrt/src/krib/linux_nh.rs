@@ -21,7 +21,7 @@ use std::num::NonZeroU32;
 
 use libc::{AF_INET, AF_INET6, AF_UNSPEC, NLM_F_ACK, NLM_F_REQUEST};
 
-use super::iface::InterfaceIndex;
+use super::iface::IfaceIndex;
 use super::kernel::{Gateway, NextHopGroupId, NextHopId, NextHopObject};
 use super::linux::{ip_addr, RTNH_F_ONLINK, RTPROT_GGRT};
 use super::linux_netlink::{parse_rtattrs, push_attr, read_u32, write_header, NLMSG_HDRLEN};
@@ -111,7 +111,7 @@ pub(super) fn decode_nh(payload: &[u8]) -> Option<NextHopObject> {
     for (attr_type, data) in parse_rtattrs(&payload[NHMSG_LEN..]) {
         match attr_type {
             NHA_ID if data.len() >= 4 => id = NonZeroU32::new(read_u32(data)),
-            NHA_OIF if data.len() >= 4 => ifindex = InterfaceIndex::new(read_u32(data)),
+            NHA_OIF if data.len() >= 4 => ifindex = IfaceIndex::new(read_u32(data)),
             NHA_GATEWAY => gateway = ip_addr(data),
             NHA_GROUP => {
                 let (members, _) = data.as_chunks::<NEXTHOP_GRP_LEN>();

@@ -115,6 +115,29 @@ Emitted once per occurrence, at the event site.
 | `RouteRefreshProcessingMilliseconds` | Adj-rib-out resend elapsed | Milliseconds | Peer, AfiSafi | |
 | `ConfigReloadSuccessCount` | 1 | Count | | DurationMs |
 | `ConfigReloadFailureCount` | 1 | Count | | DurationMs |
+| `KribInstallFailureCount` | Routes that the kernel refused in one batch of writes | Count | Reason | |
+| `KribRouteReadCount` | 1 | Count | Result | |
+| `KribRouteRepairCount` | Prefixes that one read corrected | Count | | |
+
+The `Krib` metrics need `service krib`.
+
+`KribInstallFailureCount` `Reason` values: `Unreachable` (the kernel
+can't reach the gateway, e.g. its interface just went down), `Permission`,
+`Unsupported` (the OS can't install routes) and `Io` (any other kernel
+error). A route whose next hop can't
+be resolved isn't tried, so it doesn't count.
+
+We read all of the kernel's routes at startup, when the kernel dropped changes,
+and every [`fib-sync-interval`](../krib/configuration.md#fib-sync). Until a read is
+complete, we may still use routes that are gone.
+
+If `KribRouteRepairCount` keeps coming, we keep missing changes to the kernel's
+routes: events were lost, or we worked out wrong what the kernel does when
+an interface changes.
+
+`KribRouteReadCount` `Result` values: `Complete`, `Incomplete` (a route was
+deleted or an interface changed during the read, so routes may be missing from
+it) and `Failed`.
 
 ## Periodic metrics
 
@@ -136,13 +159,35 @@ Sampled on the server timer every 60 seconds.
 | `MessagesReceivedTotal` | Cumulative messages received | Count | Peer, MessageType |
 | `MessagesSentTotal` | Cumulative messages sent | Count | Peer, MessageType |
 | `KribRoutesInstalled` | Routes we have in the kernel, with `service krib` | Count | |
-| `KribInstallFailuresTotal` | Cumulative failed route installs, with `service krib` | Count | Reason |
-
-`KribInstallFailuresTotal` `Reason` values: `Unreachable` (the kernel
-can't reach the gateway, e.g. its interface just went down), `Permission`,
-`Unsupported` (the OS can't install routes) and `Io` (any other kernel
-error), lowercase as Prometheus label values. A route whose next hop can't
-be resolved isn't tried, so it doesn't count.
 
 `MessageType` values: `Open`, `Keepalive`, `Update`, `Notification`,
-`RouteRefresh` (lowercase `open`, `keepalive`, ... as Prometheus label values).
+`RouteRefresh`.
+
+## Prometheus metrics
+
+Prometheus only sees the values at the moment it scrapes, so it would miss event
+metrics. We serve it the periodic metrics, and krib's events as counters since
+startup. The other event metrics are only in JSON and CloudWatch EMF.
+
+| Metric | Type | Labels | Value |
+|---|---|---|---|
+| `bgpgg_peer_count` | gauge | | Same as `PeerCount` |
+| `bgpgg_session_state` | gauge | `peer` | Same as `SessionState` |
+| `bgpgg_session_uptime_seconds` | gauge | `peer` | Same as `SessionUptimeSeconds` |
+| `bgpgg_loc_rib_route_count` | gauge | `afi_safi` | Same as `LocRibRouteCount` |
+| `bgpgg_adj_rib_in_route_count` | gauge | `peer` | Same as `AdjRibInRouteCount` |
+| `bgpgg_adj_rib_in_afi_safi_route_count` | gauge | `peer`, `afi_safi` | Same as `AdjRibInAfiSafiRouteCount` |
+| `bgpgg_adj_rib_in_route_total_count` | gauge | | Same as `AdjRibInRouteTotalCount` |
+| `bgpgg_adj_rib_out_route_count` | gauge | `peer` | Same as `AdjRibOutRouteCount` |
+| `bgpgg_adj_rib_out_afi_safi_route_count` | gauge | `peer`, `afi_safi` | Same as `AdjRibOutAfiSafiRouteCount` |
+| `bgpgg_adj_rib_out_route_total_count` | gauge | | Same as `AdjRibOutRouteTotalCount` |
+| `bgpgg_process_memory_bytes` | gauge | | Same as `ProcessMemoryBytes` |
+| `bgpgg_messages_received_total` | counter | `peer`, `message_type` | Same as `MessagesReceivedTotal` |
+| `bgpgg_messages_sent_total` | counter | `peer`, `message_type` | Same as `MessagesSentTotal` |
+| `bgpgg_krib_routes_installed` | gauge | | Same as `KribRoutesInstalled` |
+| `bgpgg_krib_install_failures_total` | counter | `reason` | Sum of `KribInstallFailureCount` |
+| `bgpgg_krib_route_reads_total` | counter | `result` | Sum of `KribRouteReadCount` |
+| `bgpgg_krib_route_repairs_total` | counter | | Sum of `KribRouteRepairCount` |
+
+The values of `message_type`, `reason` and `result` are lowercase, e.g. `open`,
+`route_refresh` or `unreachable`.

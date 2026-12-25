@@ -16,11 +16,13 @@
 //! next hops.
 
 use ggrt::krib::{
-    self, FibNextHop, FibRoute, FibRouteKind, Gateway, InterfaceIndex, InterfaceInfo, Kernel,
-    KernelError, KernelEvent, KernelRoute, KribChange, NextHop, NextHopGroupId, NextHopId,
-    NextHopObject, ProtocolRoute, RouteInstall, RouteProtocol, Via, Weight,
+    self, FibNextHop, FibRoute, FibRouteKind, FibSnapshot, Gateway, IfaceChange, IfaceIndex,
+    IfaceInfo, Kernel, KernelError, KernelEvent, KernelRoute, KribChange, NextHop, NextHopGroupId,
+    NextHopId, NextHopObject, NextHopObjectId, NextHopOutcome, ProtocolRoute, RouteInstall,
+    RouteProtocol, Via, Weight,
 };
 use ggrt::net::{IpNetwork, Ipv4Net};
+use ggrt::telemetry::Telemetry;
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
@@ -101,15 +103,27 @@ impl Kernel for CountingKernel {
         Ok(())
     }
 
-    async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
-        Ok(vec![
-            kernel_route("192.0.2.0/24", None),
-            kernel_route("10.255.0.0/16", Some("192.0.2.1")),
-        ])
+    async fn routes(&mut self) -> Result<FibSnapshot, KernelError> {
+        Ok(FibSnapshot {
+            routes: vec![
+                kernel_route("192.0.2.0/24", None),
+                kernel_route("10.255.0.0/16", Some("192.0.2.1")),
+            ],
+            complete: true,
+        })
     }
 
-    async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
-        Ok(vec![InterfaceInfo {
+    /// Its interface never changes.
+    fn nh_outcome(
+        _iface_change: IfaceChange,
+        _prefix: &IpNetwork,
+        _nh_id: Option<NextHopObjectId>,
+    ) -> NextHopOutcome {
+        NextHopOutcome::None
+    }
+
+    async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError> {
+        Ok(vec![IfaceInfo {
             index: eth0_index(),
             name: "eth0".to_string(),
             addrs: vec!["192.0.2.10".parse().unwrap()],
@@ -117,7 +131,7 @@ impl Kernel for CountingKernel {
         }])
     }
 
-    fn subscribe(
+    async fn subscribe(
         &mut self,
         kernel_event_tx: UnboundedSender<KernelEvent>,
     ) -> Result<(), KernelError> {
@@ -126,8 +140,8 @@ impl Kernel for CountingKernel {
     }
 }
 
-fn eth0_index() -> InterfaceIndex {
-    InterfaceIndex::new(1).unwrap()
+fn eth0_index() -> IfaceIndex {
+    IfaceIndex::new(1).unwrap()
 }
 
 fn kernel_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
@@ -137,17 +151,17 @@ fn kernel_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
         ours: false,
         connected: gateway.is_none(),
         kind: FibRouteKind::Unicast,
-        nhs: vec![FibNextHop {
-            via: gateway.map_or(Via::Interface(eth0_index()), |gateway| {
+        nhs: vec![FibNextHop::new(
+            gateway.map_or(Via::Iface(eth0_index()), |gateway| {
                 Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: eth0_index(),
                     onlink: false,
                 })
             }),
-            weight: Weight::ONE,
-        }],
-        nh_group: None,
+            Weight::ONE,
+        )],
+        nh_id: None,
         other_attrs: Box::default(),
     }
 }
@@ -197,7 +211,9 @@ async fn run(nhs: usize, nh_groups: bool) {
         RouteInstall::On {
             metric: 20,
             retain_fib: false,
+            fib_sync_interval: None,
         },
+        Telemetry::default(),
     )
     .await
     .unwrap();

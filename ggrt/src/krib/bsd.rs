@@ -16,6 +16,7 @@
 //! not supported yet.
 
 use std::io;
+use std::mem::offset_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use libc::{AF_UNSPEC, PF_ROUTE, RTM_DELADDR, RTM_IFINFO, RTM_NEWADDR, SOCK_RAW};
@@ -24,8 +25,11 @@ use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tracing::warn;
 
-use super::iface::{read_ifaces, InterfaceInfo};
-use super::kernel::{FibRoute, Kernel, KernelError, KernelEvent, WATCH_RETRY};
+use super::iface::{read_ifaces, IfaceIndex, IfaceInfo};
+use super::kernel::{
+    AddrChange, FibSnapshot, IfaceChange, Kernel, KernelError, KernelEvent, LinkChange,
+    NextHopObjectId, NextHopOutcome, WATCH_RETRY,
+};
 use super::KernelRoute;
 use crate::net::IpNetwork;
 
@@ -61,15 +65,24 @@ impl Kernel for BsdKernel {
         vec![Err(KernelError::Unsupported); prefixes.len()]
     }
 
-    async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
+    async fn routes(&mut self) -> Result<FibSnapshot, KernelError> {
         Err(KernelError::Unsupported)
     }
 
-    async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
+    /// We don't read or write routes yet.
+    fn nh_outcome(
+        _iface_change: IfaceChange,
+        _prefix: &IpNetwork,
+        _nh_id: Option<NextHopObjectId>,
+    ) -> NextHopOutcome {
+        NextHopOutcome::None
+    }
+
+    async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError> {
         read_ifaces().map_err(io_error)
     }
 
-    fn subscribe(
+    async fn subscribe(
         &mut self,
         kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
     ) -> Result<(), KernelError> {
@@ -100,23 +113,19 @@ fn open_route_socket() -> Result<AsyncFd<OwnedFd>, KernelError> {
 }
 
 /// Tells krib about each interface change, until krib is gone. After a
-/// socket error we open a new socket, and krib reads everything again since
-/// events may be lost.
+/// socket error we open a new socket, and events may be lost.
 async fn watch_ifaces(
     mut fd: AsyncFd<OwnedFd>,
     kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
 ) {
     let mut buf = vec![0u8; RECV_BUF_LEN];
     loop {
-        match recv(&fd, &mut buf).await {
-            Ok(len) if len > RTM_TYPE_OFFSET => {
-                if !is_iface_change(buf[RTM_TYPE_OFFSET]) {
-                    continue;
-                }
-            }
-            Ok(_) => continue,
-            // ENOBUFS: events were dropped, so read everything again.
-            Err(KernelError::Io(libc::ENOBUFS)) => {}
+        let event = match recv(&fd, &mut buf).await {
+            Ok(len) => match decode_event(&buf[..len]) {
+                Some(event) => event,
+                None => continue,
+            },
+            Err(KernelError::Io(libc::ENOBUFS)) => KernelEvent::EventsLost,
             Err(err) => {
                 warn!(%err, "failed to watch interfaces, opening a new socket");
                 loop {
@@ -129,25 +138,36 @@ async fn watch_ifaces(
                         Err(err) => warn!(%err, "failed to open interface watch socket"),
                     }
                 }
+                KernelEvent::EventsLost
             }
-        }
-        if kernel_event_tx
-            .send(KernelEvent::InterfacesChanged)
-            .is_err()
-        {
+        };
+        if kernel_event_tx.send(event).is_err() {
             return;
         }
     }
 }
 
-/// Whether a routing message of this type changes interfaces or addresses.
-fn is_iface_change(rtm_type: u8) -> bool {
-    let rtm_type = i32::from(rtm_type);
-    #[cfg(target_os = "freebsd")]
-    if rtm_type == libc::RTM_IFANNOUNCE {
-        return true;
-    }
-    rtm_type == RTM_IFINFO || rtm_type == RTM_NEWADDR || rtm_type == RTM_DELADDR
+/// The event in a routing message. None if it isn't about an interface.
+fn decode_event(msg: &[u8]) -> Option<KernelEvent> {
+    let (change, offset) = match i32::from(*msg.get(RTM_TYPE_OFFSET)?) {
+        RTM_IFINFO => (
+            IfaceChange::Link(LinkChange::Other),
+            offset_of!(libc::if_msghdr, ifm_index),
+        ),
+        RTM_NEWADDR | RTM_DELADDR => (
+            IfaceChange::Addr(AddrChange::Other),
+            offset_of!(libc::ifa_msghdr, ifam_index),
+        ),
+        #[cfg(target_os = "freebsd")]
+        libc::RTM_IFANNOUNCE => (
+            IfaceChange::Link(LinkChange::Other),
+            offset_of!(libc::if_announcemsghdr, ifan_index),
+        ),
+        _ => return None,
+    };
+    let index = msg.get(offset..offset + 2)?.try_into().ok()?;
+    let ifindex = IfaceIndex::new(u16::from_ne_bytes(index).into())?;
+    Some(KernelEvent::IfaceChanged(ifindex, change))
 }
 
 async fn recv(fd: &AsyncFd<OwnedFd>, buf: &mut [u8]) -> Result<usize, KernelError> {
@@ -176,20 +196,49 @@ fn io_error(err: io::Error) -> KernelError {
 
 #[cfg(test)]
 mod tests {
+    use IfaceChange::{Addr, Link};
+
     use super::*;
+    use crate::krib::iface::iface_index;
 
     #[test]
-    fn test_is_iface_change() {
+    fn test_decode_event() {
+        // A message about interface 3, with its index at `offset`.
+        let message = |rtm_type: i32, offset: usize| {
+            let mut msg = vec![0u8; 16];
+            msg[RTM_TYPE_OFFSET] = rtm_type as u8;
+            msg[offset..offset + 2].copy_from_slice(&3u16.to_ne_bytes());
+            msg
+        };
         let cases = [
-            ("interface", RTM_IFINFO, true),
-            ("new address", RTM_NEWADDR, true),
-            ("deleted address", RTM_DELADDR, true),
-            ("route", libc::RTM_ADD, false),
+            (
+                "interface",
+                message(RTM_IFINFO, 12),
+                Some(Link(LinkChange::Other)),
+            ),
+            (
+                "new address",
+                message(RTM_NEWADDR, 12),
+                Some(Addr(AddrChange::Other)),
+            ),
+            (
+                "deleted address",
+                message(RTM_DELADDR, 12),
+                Some(Addr(AddrChange::Other)),
+            ),
+            ("route", message(libc::RTM_ADD, 12), None),
+            ("too short", message(RTM_IFINFO, 12)[..12].to_vec(), None),
+            ("empty", vec![], None),
             #[cfg(target_os = "freebsd")]
-            ("interface arrival", libc::RTM_IFANNOUNCE, true),
+            (
+                "interface arrival",
+                message(libc::RTM_IFANNOUNCE, 4),
+                Some(Link(LinkChange::Other)),
+            ),
         ];
-        for (name, rtm_type, expected) in cases {
-            assert_eq!(is_iface_change(rtm_type as u8), expected, "{}", name);
+        for (name, msg, expected) in cases {
+            let expected = expected.map(|change| KernelEvent::IfaceChanged(iface_index(3), change));
+            assert_eq!(decode_event(&msg), expected, "{}", name);
         }
     }
 }

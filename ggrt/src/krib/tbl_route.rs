@@ -19,8 +19,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use super::kernel::{FibNextHop, FibRoute, FibRouteKind, KernelError, NextHopGroupId};
-use super::{InterfaceIndex, NextHop, RouteProtocol, Weight};
+use super::kernel::FibNextHopState::{Dead, Live, NoCarrier};
+use super::kernel::{
+    FibNextHop, FibRoute, FibRouteKind, IfaceChange, Kernel, KernelError, NextHopGroupId,
+    NextHopObjectId, NextHopOutcome,
+};
+use super::{IfaceIndex, NextHop, RouteProtocol, Weight};
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net, PrefixMap};
 
 /// Next hops shared by every route with the same ones.
@@ -52,9 +56,94 @@ pub struct KernelRouteInfo {
     /// As in `FibRoute`.
     pub connected: bool,
     pub kind: FibRouteKind,
+    /// Sorted.
     pub nhs: Vec<FibNextHop>,
     /// As in `FibRoute`.
+    pub nh_id: Option<NextHopObjectId>,
+    /// As in `FibRoute`.
     pub other_attrs: Box<[u8]>,
+}
+
+impl KernelRouteInfo {
+    /// Whether they are the same route, maybe with next hops in other states.
+    fn is_same(&self, other: &Self) -> bool {
+        let count = |info: &Self| info.nhs_not_dead().count();
+        self.is_same_but_nhs(other)
+            && count(self) == count(other)
+            && self
+                .nhs_not_dead()
+                .zip(other.nhs_not_dead())
+                .all(|(nh, other)| nh.is_same(other))
+            && self.other_attrs == other.other_attrs
+    }
+
+    /// Whether they are the same apart from their next hops and `other_attrs`.
+    fn is_same_but_nhs(&self, other: &Self) -> bool {
+        self.metric == other.metric
+            && self.connected == other.connected
+            && self.kind == other.kind
+            && self.nh_id == other.nh_id
+    }
+
+    /// Whether a delete event for `deleted` names all our next hops. It can have
+    /// dead ones that we don't know, and call others dead than we do.
+    fn has_nhs_of(&self, deleted: &Self) -> bool {
+        self.nhs.iter().all(|nh| deleted.has_nh(nh))
+            && deleted.nhs_not_dead().all(|nh| self.has_nh(nh))
+    }
+
+    /// The next hops that we can use.
+    pub fn live_nhs(&self) -> impl Iterator<Item = &FibNextHop> {
+        self.nhs.iter().filter(|nh| nh.is_live())
+    }
+
+    /// The next hops that are `Live` or `NoCarrier`. Not called live, because we don't
+    /// use those without carrier.
+    pub fn nhs_not_dead(&self) -> impl Iterator<Item = &FibNextHop> {
+        self.nhs.iter().filter(|nh| !nh.is_dead())
+    }
+
+    /// Whether all its next hops are dead.
+    fn is_dead(&self) -> bool {
+        !self.nhs.is_empty() && self.nhs.iter().all(FibNextHop::is_dead)
+    }
+
+    /// Whether it has this next hop, in any state.
+    fn has_nh(&self, wanted: &FibNextHop) -> bool {
+        self.nhs.iter().any(|nh| nh.is_same(wanted))
+    }
+
+    /// Whether both can be the same IPv6 multipath route, with other next hops.
+    fn is_same_multipath(&self, other: &Self) -> bool {
+        let has_nhs = |info: &Self| info.nh_id.is_none() && !info.nhs.is_empty();
+        self.metric == other.metric && has_nhs(self) && has_nhs(other)
+    }
+}
+
+/// Does to a route's next hops on an interface what the kernel did. Returns false
+/// if the route is gone.
+fn update_nhs(nhs: &mut Vec<FibNextHop>, ifindex: IfaceIndex, outcome: NextHopOutcome) -> bool {
+    let on_iface = |nh: &FibNextHop| nh.via.ifindex() == ifindex;
+    let all_dead = |nhs: &[FibNextHop]| nhs.iter().all(FibNextHop::is_dead);
+    let (had_nhs, were_all_dead) = (!nhs.is_empty(), all_dead(nhs));
+    let on_iface_mut = nhs.iter_mut().filter(|nh| on_iface(nh));
+    match outcome {
+        NextHopOutcome::None => return true,
+        NextHopOutcome::MarkedDead => on_iface_mut.for_each(|nh| nh.state = Dead),
+        NextHopOutcome::MarkedLive => on_iface_mut.for_each(|nh| nh.state = Live),
+        NextHopOutcome::LostCarrier => on_iface_mut
+            .filter(|nh| nh.state == Live)
+            .for_each(|nh| nh.state = NoCarrier),
+        NextHopOutcome::GotCarrier => on_iface_mut
+            .filter(|nh| nh.state == NoCarrier)
+            .for_each(|nh| nh.state = Live),
+        NextHopOutcome::Removed => nhs.retain(|nh| !on_iface(nh)),
+        NextHopOutcome::RouteDeleted if nhs.iter().any(on_iface) => return false,
+        NextHopOutcome::RouteDeleted => {}
+    }
+    // It goes when its last next hop dies. A route can also have only dead ones,
+    // if the others were deleted: it goes with the last of those.
+    !all_dead(nhs) || were_all_dead && (!had_nhs || !nhs.is_empty())
 }
 
 impl Route {
@@ -75,20 +164,41 @@ impl Route {
         }
     }
 
+    fn kernel_info(&self) -> Option<&KernelRouteInfo> {
+        match self {
+            Route::Protocol { .. } => None,
+            Route::Kernel(info) => Some(info),
+        }
+    }
+
     fn is_kernel(&self) -> bool {
-        matches!(self, Route::Kernel(_))
+        self.kernel_info().is_some()
+    }
+}
+
+impl From<FibRoute> for KernelRouteInfo {
+    fn from(mut route: FibRoute) -> Self {
+        route.nhs.sort_unstable();
+        KernelRouteInfo {
+            metric: route.metric,
+            connected: route.connected,
+            kind: route.kind,
+            nhs: route.nhs,
+            nh_id: route.nh_id,
+            other_attrs: route.other_attrs,
+        }
+    }
+}
+
+impl From<KernelRouteInfo> for Route {
+    fn from(info: KernelRouteInfo) -> Self {
+        Route::Kernel(Box::new(info))
     }
 }
 
 impl From<FibRoute> for Route {
     fn from(route: FibRoute) -> Self {
-        Route::Kernel(Box::new(KernelRouteInfo {
-            metric: route.metric,
-            connected: route.connected,
-            kind: route.kind,
-            nhs: route.nhs,
-            other_attrs: route.other_attrs,
-        }))
+        KernelRouteInfo::from(route).into()
     }
 }
 
@@ -123,7 +233,7 @@ impl InstallState {
     pub fn nh_group(&self) -> Option<NextHopGroupId> {
         match self {
             InstallState::Installed(id) => *id,
-            InstallState::Stale(stale) => stale.nh_group,
+            InstallState::Stale(stale) => stale.nh_id.map(NextHopGroupId::from),
             InstallState::NotInstalled | InstallState::Failed(_) => None,
         }
     }
@@ -138,10 +248,6 @@ pub struct Destination {
 }
 
 impl Destination {
-    pub fn routes(&self) -> &[Route] {
-        &self.routes
-    }
-
     /// The routes that next hops may resolve through, lowest metric first. Has
     /// the stale one while no protocol has a route.
     pub fn routes_to_resolve(&self) -> impl Iterator<Item = Cow<'_, Route>> {
@@ -208,6 +314,153 @@ impl Destination {
         self.routes.len() != before
     }
 
+    /// Removes this route of the kernel. Returns false if it isn't there, or has a
+    /// next hop that `removed` lacks.
+    pub fn remove_kernel_route(&mut self, removed: &KernelRouteInfo) -> bool {
+        let is_removed = |info: &KernelRouteInfo| {
+            info.is_same_but_nhs(removed)
+                && info.other_attrs == removed.other_attrs
+                && info.has_nhs_of(removed)
+        };
+        let before = self.routes.len();
+        self.routes
+            .retain(|route| !route.kernel_info().is_some_and(is_removed));
+        self.routes.len() != before
+    }
+
+    /// Like `remove_kernel_route`, for an IPv6 route whose `other_attrs` changed:
+    /// when a source address is deleted, Linux takes it out of the routes that have
+    /// it, without an event. Returns false if several fit.
+    pub fn remove_ipv6_with_other_attrs(&mut self, removed: &KernelRouteInfo) -> bool {
+        let fits = |route: &Route| {
+            route.kernel_info().is_some_and(|info| {
+                info.is_same_but_nhs(removed) && !info.nhs.is_empty() && info.has_nhs_of(removed)
+            })
+        };
+        if self.routes.iter().filter(|route| fits(route)).count() != 1 {
+            return false;
+        }
+        self.routes.retain(|route| !fits(route));
+        true
+    }
+
+    /// Adds a route of the kernel. Returns false if it was there already.
+    pub fn insert_kernel(&mut self, added: KernelRouteInfo) -> bool {
+        let known = self.kernel_infos().any(|info| info.is_same(&added));
+        !known && self.insert(added.into())
+    }
+
+    /// Like `insert_kernel`. After a next hop is added to an IPv6 multipath
+    /// route, `added` has all that aren't dead, and takes the place of the route
+    /// we have.
+    pub fn insert_ipv6(&mut self, mut added: KernelRouteInfo) -> bool {
+        if self.kernel_infos().any(|info| info.is_same(&added)) {
+            return false;
+        }
+        let mut dead_nhs: Vec<FibNextHop> = Vec::new();
+        self.routes.retain(|route| {
+            let part = route.kernel_info().filter(|info| {
+                info.is_same_multipath(&added) && info.nhs_not_dead().all(|nh| added.has_nh(nh))
+            });
+            let dead = part.into_iter().flat_map(|part| &part.nhs);
+            dead_nhs.extend(dead.filter(|nh| nh.is_dead()).cloned());
+            part.is_none()
+        });
+        dead_nhs.retain(|nh| !added.has_nh(nh));
+        added.nhs.extend(dead_nhs);
+        added.nhs.sort_unstable();
+        self.insert(added.into())
+    }
+
+    /// Replaces the kernel's routes with the metric of `new`. Returns false if
+    /// nothing changed.
+    pub fn replace_kernel_route(&mut self, new: KernelRouteInfo) -> bool {
+        if self.kernel_infos().any(|info| *info == new) {
+            return false;
+        }
+        self.remove_kernel(new.metric);
+        self.insert(new.into())
+    }
+
+    /// Adds the kernel's routes of `other` that aren't here.
+    pub fn insert_missing(&mut self, other: &Destination) {
+        for info in other.kernel_infos() {
+            self.insert_kernel(info.clone());
+        }
+    }
+
+    /// Reads don't show dead IPv6 next hops, so we keep those that `known` has.
+    pub fn keep_dead_nhs(&mut self, known: &Destination) {
+        for route in &mut self.routes {
+            let Route::Kernel(info) = route else {
+                continue;
+            };
+            let same = known.kernel_infos().find(|known| known.is_same(info));
+            let dead = same.into_iter().flat_map(|same| &same.nhs);
+            let dead: Vec<FibNextHop> = dead
+                .filter(|nh| nh.is_dead() && !info.has_nh(nh))
+                .cloned()
+                .collect();
+            info.nhs.extend(dead);
+            info.nhs.sort_unstable();
+        }
+    }
+
+    /// The kernel deleted the next hops of `deleted` from a multipath route.
+    /// Returns false if we have no route with those and others.
+    pub fn remove_nhs(&mut self, deleted: &KernelRouteInfo) -> bool {
+        let mut infos = self.routes.iter_mut().filter_map(|route| match route {
+            Route::Kernel(info) => Some(info),
+            Route::Protocol { .. } => None,
+        });
+        let Some(info) = infos.find(|info| {
+            info.is_same_multipath(deleted)
+                && info.nhs.len() > deleted.nhs.len()
+                && deleted.nhs.iter().all(|nh| info.has_nh(nh))
+        }) else {
+            return false;
+        };
+        info.nhs.retain(|nh| !deleted.has_nh(nh));
+        true
+    }
+
+    /// Does to the kernel's routes, and our stale one, what the kernel does when
+    /// an interface changes. Returns false if they stay the same.
+    pub fn apply_iface_change<K: Kernel>(
+        &mut self,
+        prefix: &IpNetwork,
+        ifindex: IfaceIndex,
+        change: IfaceChange,
+    ) -> bool {
+        let mut changed = false;
+        let mut apply = |nhs: &mut Vec<FibNextHop>, nh_id| {
+            let outcome = K::nh_outcome(change, prefix, nh_id);
+            let before = nhs.clone();
+            let kept = update_nhs(nhs, ifindex, outcome);
+            changed |= !kept || before != *nhs;
+            kept
+        };
+        self.routes.retain_mut(|route| match route {
+            Route::Kernel(info) => apply(&mut info.nhs, info.nh_id),
+            Route::Protocol { .. } => true,
+        });
+        // With a group, we find out when we read the groups.
+        if let InstallState::Stale(stale) = &mut self.install_state {
+            if stale.nh_id.is_none() && !apply(&mut stale.nhs, None) {
+                self.install_state = InstallState::NotInstalled;
+            }
+        }
+        changed
+    }
+
+    /// Whether the kernel's routes are those of `other`, in any order.
+    pub fn has_same_kernel_routes(&self, other: &Destination) -> bool {
+        self.kernel_routes().count() == other.kernel_routes().count()
+            && self
+                .kernel_routes()
+                .all(|route| other.routes.contains(route))
+    }
+
     /// Replaces the kernel's routes with those of `other`. Returns false if
     /// they are the same.
     pub fn replace_kernel(&mut self, other: Destination) -> bool {
@@ -222,10 +475,13 @@ impl Destination {
     }
 
     /// The kernel's routes with this metric.
-    pub fn kernel_routes_at(&self, wanted: u32) -> Vec<&Route> {
-        self.kernel_routes()
-            .filter(|route| matches!(route, Route::Kernel(info) if info.metric == wanted))
-            .collect()
+    pub fn kernel_routes_at(&self, wanted: u32) -> impl Iterator<Item = &KernelRouteInfo> {
+        self.kernel_infos()
+            .filter(move |info| info.metric == wanted)
+    }
+
+    pub fn kernel_infos(&self) -> impl Iterator<Item = &KernelRouteInfo> {
+        self.routes.iter().filter_map(Route::kernel_info)
     }
 
     pub fn kernel_routes(&self) -> impl Iterator<Item = &Route> {
@@ -253,25 +509,18 @@ impl Destination {
     }
 
     /// Whether the prefix is the subnet of an interface that is up.
-    pub fn is_connected(&self, up_ifaces: &HashSet<InterfaceIndex>) -> bool {
-        self.routes
-            .iter()
-            .flat_map(|route| match route {
-                Route::Kernel(info) if info.connected => info.nhs.as_slice(),
-                Route::Kernel(_) | Route::Protocol { .. } => &[],
-            })
+    pub fn is_connected(&self, up_ifaces: &HashSet<IfaceIndex>) -> bool {
+        self.kernel_infos()
+            .filter(|info| info.connected)
+            .flat_map(KernelRouteInfo::live_nhs)
             .any(|nh| up_ifaces.contains(&nh.via.ifindex()))
     }
 
     /// Interfaces the kernel's routes and our stale one go through.
-    pub fn ifaces(&self) -> HashSet<InterfaceIndex> {
+    pub fn ifaces(&self) -> HashSet<IfaceIndex> {
         let stale = self.install_state.stale();
-        self.routes
-            .iter()
-            .flat_map(|route| match route {
-                Route::Kernel(info) => info.nhs.as_slice(),
-                Route::Protocol { .. } => &[],
-            })
+        self.kernel_infos()
+            .flat_map(|info| &info.nhs)
             .chain(stale.into_iter().flat_map(|stale| &stale.nhs))
             .map(|nh| nh.via.ifindex())
             .collect()
@@ -360,20 +609,19 @@ impl RouteTable {
     /// The kernel's route `addr` goes through, skipping ours: longest match,
     /// then lowest metric.
     pub fn kernel_lookup(&self, addr: IpAddr) -> Option<FibRoute> {
-        self.covering(addr)
-            .find_map(|(prefix, dest)| match dest.kernel_routes().next()? {
-                Route::Kernel(info) => Some(FibRoute {
-                    prefix,
-                    metric: info.metric,
-                    ours: false,
-                    connected: info.connected,
-                    kind: info.kind,
-                    nhs: info.nhs.clone(),
-                    nh_group: None,
-                    other_attrs: info.other_attrs.clone(),
-                }),
-                Route::Protocol { .. } => None,
+        self.covering(addr).find_map(|(prefix, dest)| {
+            let info = dest.kernel_infos().find(|info| !info.is_dead())?;
+            Some(FibRoute {
+                prefix,
+                metric: info.metric,
+                ours: false,
+                connected: info.connected,
+                kind: info.kind,
+                nhs: info.nhs.clone(),
+                nh_id: info.nh_id,
+                other_attrs: info.other_attrs.clone(),
             })
+        })
     }
 }
 
@@ -388,14 +636,15 @@ mod tests {
             metric,
             connected: false,
             kind: FibRouteKind::Unicast,
-            nhs: vec![FibNextHop {
-                via: Via::Gateway(Gateway {
+            nhs: vec![FibNextHop::new(
+                Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: iface_index(1),
                     onlink: false,
                 }),
-                weight: Weight::ONE,
-            }],
+                Weight::ONE,
+            )],
+            nh_id: None,
             other_attrs: Box::default(),
         }))
     }
@@ -427,7 +676,7 @@ mod tests {
             assert_eq!(dest.insert(route), changed, "step {}", step);
         }
         assert_eq!(
-            dest.routes(),
+            dest.routes,
             [
                 kernel_route(0, "192.0.2.4"),
                 protocol_route(20, "192.0.2.6"),
@@ -442,7 +691,7 @@ mod tests {
         assert!(dest.remove_protocol(RouteProtocol::Bgp).is_some());
         assert!(dest.remove_protocol(RouteProtocol::Bgp).is_none());
         assert_eq!(
-            dest.routes(),
+            dest.routes,
             [
                 kernel_route(0, "192.0.2.4"),
                 kernel_route(50, "192.0.2.2"),
@@ -468,6 +717,7 @@ mod tests {
                     connected: false,
                     kind: FibRouteKind::Blackhole,
                     nhs: Vec::new(),
+                    nh_id: None,
                     other_attrs: Box::default(),
                 })),
             ),
@@ -491,7 +741,7 @@ mod tests {
                     FibRouteKind::Blackhole => "blackhole".to_string(),
                     _ => match route.nhs[0].via {
                         Via::Gateway(gateway) => gateway.addr.to_string(),
-                        Via::Interface(_) => "interface".to_string(),
+                        Via::Iface(_) => "interface".to_string(),
                     },
                 });
             assert_eq!(found.as_deref(), expected, "{}", name);

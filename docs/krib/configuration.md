@@ -10,6 +10,7 @@ BGP still works, for route servers and reflectors, and installs nothing.
 service krib {
   metric 20
   retain-fib true
+  fib-sync-interval 600
 }
 ```
 
@@ -19,8 +20,13 @@ service krib {
 - `retain-fib`: whether our routes stay in the kernel when we stop. Default
   `true`, so that traffic keeps flowing while we restart, for example for an
   upgrade. With `false` we delete them.
+- `fib-sync-interval`: how often we read all of the kernel's routes to
+  correct our copy, in seconds. Default `600`. With `0` we read them only at
+  startup and when the kernel dropped changes, and 1 to 59 is
+  rejected: with 500,000 routes a read takes 3 to 4 seconds of CPU, and no
+  routes are installed meanwhile. See [FIB sync](#fib-sync).
 
-`retain-fib` can be changed while the daemon runs, with ggsh's
+`retain-fib` and `fib-sync-interval` can be changed while the daemon runs, with ggsh's
 [configure mode](../ggrt/ggsh.md#krib). To change `metric`, or to add or remove
 `service krib`, stop the daemon, edit `ggrt.conf` and start it again.
 
@@ -103,6 +109,33 @@ still forwards with them. To make the kernel skip those too, set:
 sysctl -w net.ipv4.conf.all.ignore_routes_with_linkdown=1
 sysctl -w net.ipv6.conf.all.ignore_routes_with_linkdown=1
 ```
+
+## FIB sync
+
+We keep a copy of the kernel's routes to look up next hops in, and update it when
+the kernel tells us about a change. The kernel doesn't tell everything. For
+example, it deletes IPv4 routes through a link that goes down without telling
+anyone, so we work out which ones. Every `fib-sync-interval` we read all routes
+and correct our copy.
+
+Our copy can be wrong if:
+
+- the kernel had more changes than it could tell us, and dropped some. We log a
+  warning and read all routes at once, or a minute after the last read if that
+  was less than a minute ago.
+- other programs deleted routes while we read them at startup. Linux then leaves
+  out some that are still there.
+- we worked out wrong which routes the kernel deleted.
+
+Until the next complete sync, we may then use a next hop that is gone, or not use
+one that is there. That is normally up to 10 minutes, or about a minute if the
+kernel dropped changes. With `fib-sync-interval 0` the last two mistakes last until
+the kernel tells us about that route again, or until a restart.
+
+When a sync corrects something, we log a warning and count it in
+`KribRouteRepairCount`. A sync during which other programs delete routes can't
+tell which routes are gone, so it removes none. `KribRouteReadCount` counts it as
+`Incomplete`. See [metrics](../ggrt/metrics.md).
 
 ## Show routes and next hops
 

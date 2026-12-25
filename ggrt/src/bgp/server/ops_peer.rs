@@ -24,7 +24,7 @@ use crate::bgp::policy::AfiSafiPolicies;
 use crate::bgp::table::PendingRoute;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{AddPathSend, Asn, PeerConfig, StaleTime};
-use crate::krib::{InterfaceInfo, SessionAddrs};
+use crate::krib::{IfaceInfo, SessionAddrs};
 use crate::telemetry::{MetricRecord, Unit};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -365,7 +365,7 @@ impl BgpServer {
 
     /// The interface that the session runs on. If the config names it
     /// (`fe80::2%eth1`), it is that one. If not, krib finds it by the addresses.
-    pub(super) async fn find_session_iface(&self, addrs: SessionAddrs) -> Option<InterfaceInfo> {
+    pub(super) async fn find_session_iface(&self, addrs: SessionAddrs) -> Option<IfaceInfo> {
         match self.named_iface(addrs.peer) {
             Some(name) => self.krib.iface(name).await,
             None => self.krib.get_session_iface(addrs).await,
@@ -374,7 +374,7 @@ impl BgpServer {
 
     /// The interface whose addresses we send the peer as next hops. If the
     /// config names the session's interface, it is that one.
-    pub(super) async fn find_nh_iface(&self, addrs: SessionAddrs) -> Option<InterfaceInfo> {
+    pub(super) async fn find_nh_iface(&self, addrs: SessionAddrs) -> Option<IfaceInfo> {
         match self.named_iface(addrs.peer) {
             Some(name) => self.krib.iface(name).await,
             None => self.krib.get_nh_iface(addrs).await,
@@ -385,12 +385,12 @@ impl BgpServer {
     pub(super) fn session_nhs(
         &self,
         addrs: SessionAddrs,
-        iface: Option<&InterfaceInfo>,
+        iface: Option<&IfaceInfo>,
     ) -> LocalNextHops {
         let on_named_iface = self.named_iface(addrs.peer).is_some();
         let link_local = iface
             .filter(|_| on_named_iface)
-            .and_then(InterfaceInfo::link_local);
+            .and_then(IfaceInfo::link_local);
         let iface_addrs = iface
             .map(|iface| iface.addrs.as_slice())
             .unwrap_or_default();
@@ -596,8 +596,9 @@ mod tests {
     use crate::bgp::table::{PathAttrs, RouteKey};
     use crate::bgp::wire::msg_update::NextHopAddr;
     use crate::conf::bgp::{BgpConfig, PeerAddr};
-    use crate::krib::{start as start_krib, InterfaceIndex, MemoryKernel, RouteInstall};
+    use crate::krib::{start as start_krib, IfaceIndex, MemoryKernel, RouteInstall};
     use crate::net::IpNetwork;
+    use crate::telemetry::Telemetry;
     use std::str::FromStr;
 
     fn addrs(list: &[&str]) -> Vec<IpAddr> {
@@ -657,8 +658,8 @@ mod tests {
     #[tokio::test]
     async fn test_session_nhs_come_from_peer_iface() {
         // eth0.10 and eth0.20 share eth0's MAC, so their link-local address.
-        let vlan = |index, name: &str, v4: &str| InterfaceInfo {
-            index: InterfaceIndex::new(index).unwrap(),
+        let vlan = |index, name: &str, v4: &str| IfaceInfo {
+            index: IfaceIndex::new(index).unwrap(),
             name: name.to_string(),
             addrs: vec!["fe80::1".parse().unwrap(), v4.parse().unwrap()],
             up: true,
@@ -668,7 +669,9 @@ mod tests {
             vlan(3, "eth0.10", "10.0.10.1"),
             vlan(4, "eth0.20", "10.0.20.1"),
         ]);
-        let krib = start_krib(kernel, RouteInstall::Off).await.unwrap();
+        let krib = start_krib(kernel, RouteInstall::Off, Telemetry::default())
+            .await
+            .unwrap();
 
         let cases = [
             ("fe80::2%eth0.10", "10.0.10.1"),

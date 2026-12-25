@@ -189,8 +189,8 @@ flowchart TD
 - **Stop and start.** Our routes stay in the kernel when we stop. When we
   start again, we delete those that no peer sends anymore.
 - **Link down.** The kernel deletes routes through a link that goes down,
-  without telling anyone. When a link goes down or comes back up, we
-  read the kernel's routes again and install the missing ones of ours. If
+  without telling anyone about the IPv4 ones. We work out which ones are gone,
+  and install ours again when the link is back. If
   a link only loses carrier, the kernel keeps its routes, but we delete
   ours. In both cases BGP learns that the next hops on the link are
   unreachable and stops using their routes, but the session stays up until

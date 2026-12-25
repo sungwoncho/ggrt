@@ -226,9 +226,9 @@ pub enum LsNodeStmt {
 pub enum LsLinkStmt {
     LocalId(u32),
     RemoteId(u32),
-    Ipv4Interface(Ipv4Addr),
+    Ipv4Iface(Ipv4Addr),
     Ipv4Neighbor(Ipv4Addr),
-    Ipv6Interface(Ipv6Addr),
+    Ipv6Iface(Ipv6Addr),
     Ipv6Neighbor(Ipv6Addr),
     MultiTopologyId(Vec<u16>),
     Tlv(LsTlvEntry),
@@ -334,9 +334,9 @@ fn link_block(items: &[Item<LsLinkStmt>]) -> LsLinkBlock {
         match stmt {
             LsLinkStmt::LocalId(value) => local_id = *value,
             LsLinkStmt::RemoteId(value) => remote_id = *value,
-            LsLinkStmt::Ipv4Interface(value) => link.ipv4_interface = Some(*value),
+            LsLinkStmt::Ipv4Iface(value) => link.ipv4_interface = Some(*value),
             LsLinkStmt::Ipv4Neighbor(value) => link.ipv4_neighbor = Some(*value),
-            LsLinkStmt::Ipv6Interface(value) => link.ipv6_interface = Some(*value),
+            LsLinkStmt::Ipv6Iface(value) => link.ipv6_interface = Some(*value),
             LsLinkStmt::Ipv6Neighbor(value) => link.ipv6_neighbor = Some(*value),
             LsLinkStmt::MultiTopologyId(value) => link.multi_topology_id = value.clone(),
             LsLinkStmt::Tlv(tlv) => link.tlvs.push(tlv.clone()),
@@ -386,13 +386,13 @@ fn link_stmts(link: &LsLinkBlock) -> Vec<LsLinkStmt> {
         stmts.push(LsLinkStmt::RemoteId(remote));
     }
     if let Some(addr) = link.ipv4_interface {
-        stmts.push(LsLinkStmt::Ipv4Interface(addr));
+        stmts.push(LsLinkStmt::Ipv4Iface(addr));
     }
     if let Some(addr) = link.ipv4_neighbor {
         stmts.push(LsLinkStmt::Ipv4Neighbor(addr));
     }
     if let Some(addr) = link.ipv6_interface {
-        stmts.push(LsLinkStmt::Ipv6Interface(addr));
+        stmts.push(LsLinkStmt::Ipv6Iface(addr));
     }
     if let Some(addr) = link.ipv6_neighbor {
         stmts.push(LsLinkStmt::Ipv6Neighbor(addr));
@@ -472,9 +472,9 @@ impl fmt::Display for LsLinkStmt {
         match self {
             LsLinkStmt::LocalId(value) => write!(f, "local-id {}", value),
             LsLinkStmt::RemoteId(value) => write!(f, "remote-id {}", value),
-            LsLinkStmt::Ipv4Interface(addr) => write!(f, "ipv4-interface {}", addr),
+            LsLinkStmt::Ipv4Iface(addr) => write!(f, "ipv4-interface {}", addr),
             LsLinkStmt::Ipv4Neighbor(addr) => write!(f, "ipv4-neighbor {}", addr),
-            LsLinkStmt::Ipv6Interface(addr) => write!(f, "ipv6-interface {}", addr),
+            LsLinkStmt::Ipv6Iface(addr) => write!(f, "ipv6-interface {}", addr),
             LsLinkStmt::Ipv6Neighbor(addr) => write!(f, "ipv6-neighbor {}", addr),
             LsLinkStmt::MultiTopologyId(ids) => {
                 write!(f, "multi-topology-id {}", to_strings(ids).join(","))
@@ -727,15 +727,11 @@ fn parse_ls_link_block(
                 ids_line = line;
                 LsLinkStmt::RemoteId(parse_line_from_str(key, line, tokens, pos)?)
             }
-            "ipv4-interface" => {
-                LsLinkStmt::Ipv4Interface(parse_line_from_str(key, line, tokens, pos)?)
-            }
+            "ipv4-interface" => LsLinkStmt::Ipv4Iface(parse_line_from_str(key, line, tokens, pos)?),
             "ipv4-neighbor" => {
                 LsLinkStmt::Ipv4Neighbor(parse_line_from_str(key, line, tokens, pos)?)
             }
-            "ipv6-interface" => {
-                LsLinkStmt::Ipv6Interface(parse_line_from_str(key, line, tokens, pos)?)
-            }
+            "ipv6-interface" => LsLinkStmt::Ipv6Iface(parse_line_from_str(key, line, tokens, pos)?),
             "ipv6-neighbor" => {
                 LsLinkStmt::Ipv6Neighbor(parse_line_from_str(key, line, tokens, pos)?)
             }

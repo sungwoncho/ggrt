@@ -31,12 +31,12 @@ const UP_FLAGS: c_uint = (IFF_UP | IFF_RUNNING) as c_uint;
 
 /// An interface's index in the kernel, never 0. A rename keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct InterfaceIndex(NonZeroU32);
+pub struct IfaceIndex(NonZeroU32);
 
-impl InterfaceIndex {
+impl IfaceIndex {
     /// None if `index` is 0: the kernel's "no interface".
     pub fn new(index: u32) -> Option<Self> {
-        NonZeroU32::new(index).map(InterfaceIndex)
+        NonZeroU32::new(index).map(IfaceIndex)
     }
 
     pub fn get(self) -> u32 {
@@ -45,19 +45,19 @@ impl InterfaceIndex {
 }
 
 /// An interface's name, e.g. `eth1`.
-pub type InterfaceName = String;
+pub type IfaceName = String;
 
 /// A network interface and its addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InterfaceInfo {
-    pub index: InterfaceIndex,
-    pub name: InterfaceName,
+pub struct IfaceInfo {
+    pub index: IfaceIndex,
+    pub name: IfaceName,
     pub addrs: Vec<IpAddr>,
     /// Admin up, with carrier.
     pub up: bool,
 }
 
-impl InterfaceInfo {
+impl IfaceInfo {
     /// The first link-local IPv6 address.
     pub fn link_local(&self) -> Option<Ipv6Addr> {
         self.addrs.iter().find_map(|addr| match addr {
@@ -68,14 +68,14 @@ impl InterfaceInfo {
 }
 
 /// Every interface by index, with its addresses in the kernel's order.
-pub(super) fn read_ifaces() -> io::Result<Vec<InterfaceInfo>> {
+pub(super) fn read_ifaces() -> io::Result<Vec<IfaceInfo>> {
     let mut list: *mut ifaddrs = ptr::null_mut();
     // SAFETY: getifaddrs fills `list`, freed below.
     if unsafe { getifaddrs(&mut list) } != 0 {
         return Err(io::Error::last_os_error());
     }
 
-    let mut ifaces: BTreeMap<InterfaceIndex, InterfaceInfo> = BTreeMap::new();
+    let mut ifaces: BTreeMap<IfaceIndex, IfaceInfo> = BTreeMap::new();
     let mut current = list;
     while !current.is_null() {
         // SAFETY: `current` is an entry of the list getifaddrs returned.
@@ -90,10 +90,10 @@ pub(super) fn read_ifaces() -> io::Result<Vec<InterfaceInfo>> {
         // index of eth0.
         // SAFETY: `name` is a NUL-terminated string.
         let index = unsafe { if_nametoindex(name.as_ptr()) };
-        let Some(index) = InterfaceIndex::new(index) else {
+        let Some(index) = IfaceIndex::new(index) else {
             continue;
         };
-        let iface = ifaces.entry(index).or_insert_with(|| InterfaceInfo {
+        let iface = ifaces.entry(index).or_insert_with(|| IfaceInfo {
             index,
             name: name_str.to_string(),
             addrs: Vec::new(),
@@ -135,8 +135,8 @@ unsafe fn ip_addr(entry: &ifaddrs) -> Option<IpAddr> {
 
 /// The index, which must be valid.
 #[cfg(test)]
-pub(super) fn iface_index(index: u32) -> InterfaceIndex {
-    InterfaceIndex::new(index).unwrap()
+pub(super) fn iface_index(index: u32) -> IfaceIndex {
+    IfaceIndex::new(index).unwrap()
 }
 
 #[cfg(test)]
@@ -155,15 +155,15 @@ mod tests {
 
     #[test]
     fn test_iface_index() {
-        assert_eq!(InterfaceIndex::new(0), None);
+        assert_eq!(IfaceIndex::new(0), None);
         for index in [1, u32::MAX] {
-            assert_eq!(InterfaceIndex::new(index).unwrap().get(), index);
+            assert_eq!(IfaceIndex::new(index).unwrap().get(), index);
         }
     }
 
     #[test]
     fn test_link_local() {
-        let iface = |addrs: &[&str]| InterfaceInfo {
+        let iface = |addrs: &[&str]| IfaceInfo {
             index: iface_index(2),
             name: "eth0".to_string(),
             addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),

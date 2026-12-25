@@ -16,18 +16,20 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::mpsc;
 
-use super::iface::InterfaceInfo;
+use super::iface::{IfaceIndex, IfaceInfo};
 use super::kernel::{
-    fib_route, FibRoute, Gateway, Kernel, KernelError, KernelEvent, NextHopGroupId, NextHopId,
-    NextHopObject, Via,
+    fib_route, AddrChange, FibNextHopState, FibRoute, FibSnapshot, Gateway, IfaceChange, Kernel,
+    KernelError, KernelEvent, LinkChange, NextHopGroupId, NextHopId, NextHopObject,
+    NextHopObjectId, NextHopOutcome, Via,
 };
-use super::{KernelNextHop, KernelNextHops, KernelRoute, Weight};
+use super::{linux_rules, KernelNextHop, KernelNextHops, KernelRoute, Weight};
 use crate::net::IpNetwork;
 
 #[derive(Default)]
@@ -37,7 +39,7 @@ struct MemoryState {
     /// Other programs' routes, by prefix and metric.
     others: HashMap<(IpNetwork, u32), FibRoute>,
     errors: HashMap<IpNetwork, KernelError>,
-    ifaces: Vec<InterfaceInfo>,
+    ifaces: Vec<IfaceInfo>,
     subscribers: Vec<mpsc::UnboundedSender<KernelEvent>>,
     /// Our next hops and groups. None if not supported.
     nh_objects: Option<MemoryNextHops>,
@@ -48,6 +50,8 @@ struct MemoryState {
     nh_group_error: Option<KernelError>,
     /// Routes written since the start.
     route_writes: usize,
+    /// While reads are incomplete, the prefixes they skip.
+    skipped: Option<Vec<IpNetwork>>,
 }
 
 #[derive(Default)]
@@ -195,14 +199,20 @@ impl MemoryKernel {
         }
     }
 
+    /// Makes reads of the routes incomplete and skip these prefixes, or complete
+    /// again with `None`.
+    pub fn skip_in_reads(&self, prefixes: Option<Vec<IpNetwork>>) {
+        self.lock().skipped = prefixes;
+    }
+
     /// Tells subscribers that another program changed our next hop groups.
     pub fn nh_groups_changed(&self) {
         self.lock().notify(KernelEvent::NextHopGroupsChanged);
     }
 
-    /// Tells subscribers that route events were lost, as on `ENOBUFS`.
-    pub fn lose_route_events(&self) {
-        self.lock().notify(KernelEvent::RoutesLost);
+    /// Tells subscribers that events were lost, as on `ENOBUFS`.
+    pub fn lose_events(&self) {
+        self.lock().notify(KernelEvent::EventsLost);
     }
 
     /// Fails every add of `prefix` with `error`, or stops failing with `None`.
@@ -215,11 +225,46 @@ impl MemoryKernel {
         };
     }
 
-    /// Replaces the interfaces and tells subscribers.
-    pub fn set_ifaces(&self, ifaces: Vec<InterfaceInfo>) {
+    /// Replaces the interfaces and tells subscribers. One that isn't up has lost
+    /// its carrier.
+    pub fn set_ifaces(&self, ifaces: Vec<IfaceInfo>) {
         let mut state = self.lock();
-        state.ifaces = ifaces;
-        state.notify(KernelEvent::InterfacesChanged);
+        let before = mem::replace(&mut state.ifaces, ifaces.clone());
+        let has_ipv4 = |iface: &IfaceInfo| iface.addrs.iter().any(IpAddr::is_ipv4);
+        for old in &before {
+            let Some(new) = ifaces.iter().find(|iface| iface.index == old.index) else {
+                state.iface_changed(old.index, IfaceChange::Link(LinkChange::Deleted));
+                continue;
+            };
+            if old.up && !new.up {
+                state.iface_changed(old.index, IfaceChange::Link(LinkChange::CarrierDown));
+            } else if !old.up && new.up {
+                state.iface_changed(old.index, IfaceChange::Link(LinkChange::CarrierUp));
+            } else if old.name != new.name {
+                state.iface_changed(old.index, IfaceChange::Link(LinkChange::Other));
+            }
+            if has_ipv4(old) && !has_ipv4(new) {
+                state.iface_changed(old.index, IfaceChange::Addr(AddrChange::NoIpv4Left));
+            } else if !has_ipv4(old) && has_ipv4(new) {
+                state.iface_changed(old.index, IfaceChange::Addr(AddrChange::Ipv4Added));
+            } else if old.addrs != new.addrs {
+                state.iface_changed(old.index, IfaceChange::Addr(AddrChange::Other));
+            }
+        }
+        for new in &ifaces {
+            if !before.iter().any(|iface| iface.index == new.index) {
+                state.iface_changed(new.index, IfaceChange::Link(LinkChange::Other));
+            }
+        }
+    }
+
+    /// Tells subscribers that an interface went through `changes` and is again as
+    /// it was.
+    pub fn flap_iface(&self, ifindex: IfaceIndex, changes: &[IfaceChange]) {
+        let mut state = self.lock();
+        for change in changes {
+            state.iface_changed(ifindex, *change);
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, MemoryState> {
@@ -256,6 +301,10 @@ impl MemoryState {
             Some((_, _, true)) => Err(KernelError::Unreachable),
             _ => Ok(()),
         }
+    }
+
+    fn iface_changed(&mut self, ifindex: IfaceIndex, change: IfaceChange) {
+        self.notify(KernelEvent::IfaceChanged(ifindex, change));
     }
 
     fn notify(&mut self, event: KernelEvent) {
@@ -378,13 +427,30 @@ impl Kernel for MemoryKernel {
             .collect()
     }
 
-    async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
+    async fn routes(&mut self) -> Result<FibSnapshot, KernelError> {
         let state = self.lock();
         let ours = state
             .routes
             .values()
             .map(|(route, metric)| fib_route(route, *metric));
-        Ok(ours.chain(state.others.values().cloned()).collect())
+        let mut routes: Vec<FibRoute> = ours.chain(state.others.values().cloned()).collect();
+        let no_carrier = |ifindex: IfaceIndex| {
+            let mut ifaces = state.ifaces.iter();
+            ifaces.any(|iface| iface.index == ifindex && !iface.up)
+        };
+        for nh in routes.iter_mut().flat_map(|route| &mut route.nhs) {
+            if nh.is_live() && no_carrier(nh.via.ifindex()) {
+                nh.state = FibNextHopState::NoCarrier;
+            }
+        }
+        let skipped = state.skipped.as_deref().unwrap_or_default();
+        Ok(FibSnapshot {
+            routes: routes
+                .into_iter()
+                .filter(|route| !skipped.contains(&route.prefix))
+                .collect(),
+            complete: state.skipped.is_none(),
+        })
     }
 
     async fn nh_objects(&mut self) -> Result<Vec<NextHopObject>, KernelError> {
@@ -455,11 +521,19 @@ impl Kernel for MemoryKernel {
         Ok(())
     }
 
-    async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
+    fn nh_outcome(
+        iface_change: IfaceChange,
+        prefix: &IpNetwork,
+        nh_id: Option<NextHopObjectId>,
+    ) -> NextHopOutcome {
+        linux_rules::nh_outcome(iface_change, prefix, nh_id)
+    }
+
+    async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError> {
         Ok(self.lock().ifaces.clone())
     }
 
-    fn subscribe(
+    async fn subscribe(
         &mut self,
         kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
     ) -> Result<(), KernelError> {

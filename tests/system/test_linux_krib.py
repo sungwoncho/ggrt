@@ -2,6 +2,7 @@
 
 import signal
 import subprocess
+from random import Random
 from typing import Any
 
 import pytest
@@ -603,3 +604,221 @@ def test_connected_subnet(topo: Topo) -> None:
     )
     r1.ip(f"-6 addr del 2001:db8:300::1/64 dev {r1.iface}")
     poll_until(both_via_r2, "routes not back via r2")
+
+
+def test_other_routes_change(topo: Topo) -> None:
+    """r2 keeps its IPv6 routes while another program changes others.
+
+    r1 sends r2 1000 iBGP routes, and r2 has a static route to their next hop:
+
+    route                                    next hop
+    2001:db8:1000::/48 to 2001:db8:1999::/48 2001:db8:ffff::1, from BGP
+    2001:db8:ffff::/64                       2001:db8:200::3, static
+
+    The other program moves 6000 routes from before these in the kernel's list
+    (1000:1::/48 and up) to after them (3000:1::/48 and up), and back, while an
+    interface goes up and down. The kernel's list of routes then skips some that
+    never changed. r2 must neither delete its routes nor write them again.
+    """
+    old_gateway, new_gateway = "2001:db8:200::3", "2001:db8:200::4"
+    r1, r2 = linked_pair(topo)
+    r2.ip("link add dummy1 type dummy")
+    r2.ip(f"-6 route add 2001:db8:ffff::/64 via {old_gateway}")
+    families = [block("family ipv4 unicast"), block("family ipv6 unicast")]
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2", peer_conf("r1", r1.addr, *families),
+    ))
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1",
+        *[f"originate 2001:db8:{i}::/48 nexthop 2001:db8:ffff::1" for i in range(1000, 2000)],
+        peer_conf("r2", r2.addr, *families),
+    ))
+
+    def installed(gateway: str) -> bool:
+        routes = r2.our_routes(6)
+        return len(routes) == 1000 and all(
+            nh["gateway"] == gateway for route in routes for nh in route.get("nexthops", [route])
+        )
+
+    def move(before: str, after: str, link_state: str) -> str:
+        cmds = []
+        for i in range(1, 6001):
+            cmds.append(f"route del {before}:{i}::/48 via {old_gateway}")
+            cmds.append(f"route add {after}:{i}::/48 via {old_gateway}")
+            if i == 1000:
+                cmds.append(f"link set dummy1 {link_state}")
+        return "\n".join(cmds) + "\n"
+
+    poll_until(lambda: installed(old_gateway), "routes not installed", 60)
+    adds = [f"route add 1000:{i}::/48 via {old_gateway}\n" for i in range(1, 6001)]
+    r2.run("ip", "-batch", "-", stdin="".join(adds))
+
+    monitor_path = topo.tmp_path / "monitor"
+    with monitor_path.open("w") as out:
+        monitor = r2.popen("ip", "-6", "-rcvbuf", "33554432", "monitor", "route", stdout=out)
+    try:
+        for _ in range(10):
+            r2.run("ip", "-batch", "-", stdin=move("1000", "3000", "up"))
+            r2.run("ip", "-batch", "-", stdin=move("3000", "1000", "down"))
+        # r2 is done with every change once it follows a new one.
+        r2.ip(f"-6 route add 2001:db8:ffff::1/128 via {new_gateway}")
+        poll_until(lambda: installed(new_gateway), "routes did not move", 60)
+    finally:
+        monitor.kill()
+        monitor.wait()
+    # A route's next hops are on lines of their own.
+    writes = monitor_path.read_text().replace("\n\t", " ").splitlines()
+    stray = [
+        line for line in writes
+        if f"proto {OUR_PROTO} " in line and f"via {new_gateway} " not in line
+    ]
+    assert not stray, f"{len(stray)} changes to our routes while their next hop stayed"
+
+
+def kernel_routes(router: Router) -> set[str]:
+    """The routes in the kernel's main table as in `show krib routes`, one line
+    per live next hop: prefix, metric, gateway and interface."""
+    lines = set()
+    for family, metric, default in [(4, 0, "0.0.0.0/0"), (6, 1024, "::/0")]:
+        host_len = "32" if family == 4 else "128"
+        for route in router.ip_json(f"-{family} route show table main"):
+            dst = default if route["dst"] == "default" else route["dst"]
+            dst = dst if "/" in dst else f"{dst}/{host_len}"
+            for nh in route.get("nexthops", [route]):
+                if "dead" not in nh["flags"]:
+                    gateway = nh.get("gateway") or nh.get("via", {}).get("host", "-")
+                    lines.add(f"{dst} {route.get('metric', metric)} {gateway} {nh['dev']}")
+    return lines
+
+
+@pytest.mark.parametrize("ignore_linkdown", [0, 1])
+def test_random_iface_changes(topo: Topo, ignore_linkdown: int) -> None:
+    """krib's copy of others' routes stays the same as the kernel's while links
+    and addresses change, without a read of the routes.
+
+    r1's links  carrier                   addresses
+    d1 and d2   always                    192.0.2.1/24, 2001:db8:1::1/64 on d1,
+                                          198.51.100.1/24, 2001:db8:2::1/64 on d2
+    v1          while its peer p1 is up   203.0.113.1/24, 2001:db8:3::1/64
+
+    Linux deletes many routes through these without an event: r1 has to work out
+    which. Several changes come at once, so it also sees links that are back
+    already.
+
+    v1 has no carrier when r1 starts. With ignore_routes_with_linkdown at 1, Linux
+    calls the next hops on it dead, but uses them again once p1 is up.
+
+    2001:db8:d::/48 has the address of v1 as its source. When that address is deleted,
+    Linux takes it out of the route without an event.
+    """
+    r1 = topo.router("r1")
+
+    def set_ignore_linkdown(value: int) -> None:
+        for family in ["ipv4", "ipv6"]:
+            r1.run("sysctl", "-qw", f"net.{family}.conf.all.ignore_routes_with_linkdown={value}")
+
+    addrs = {
+        "d1": ["192.0.2.1/24", "2001:db8:1::1/64"],
+        "d2": ["198.51.100.1/24", "2001:db8:2::1/64"],
+        "v1": ["203.0.113.1/24", "2001:db8:3::1/64"],
+    }
+    via_d1, via_d2, via_v1 = (
+        "via 192.0.2.9 dev d1", "via 198.51.100.9 dev d2", "via 203.0.113.9 dev v1",
+    )
+    static_routes = [
+        f"route replace 10.1.0.0/16 {via_d1}",
+        f"route replace 10.2.0.0/16 nexthop {via_d1} nexthop {via_d2}",
+        f"route replace 10.3.0.0/16 nexthop {via_d2} nexthop {via_v1}",
+        "route replace 10.4.0.0/16 dev d1",
+        "route replace 10.5.0.0/16 via inet6 fe80::9 dev d2",
+        "route replace 10.6.0.0/16 nhid 3",
+        "-6 route replace 2001:db8:a::/48 via fe80::9 dev d1",
+        "-6 route replace 2001:db8:b::/48 nexthop via fe80::9 dev d1 nexthop via fe80::9 dev d2",
+        "-6 route append 2001:db8:a::/48 via fe80::9 dev d2",
+        "-6 route del 2001:db8:b::/48 via fe80::9 dev d1",
+        "-6 route replace 2001:db8:c::/48 nhid 13",
+        "-6 route replace 2001:db8:d::/48 via fe80::9 dev d1 src 2001:db8:3::1",
+    ]
+    nhs = [
+        f"nexthop replace id 1 {via_d1}",
+        f"nexthop replace id 2 {via_v1}",
+        "nexthop replace id 3 group 1/2",
+        "-6 nexthop replace id 11 via fe80::9 dev d1",
+        "-6 nexthop replace id 12 via fe80::9 dev v1",
+        "-6 nexthop replace id 13 group 11/12",
+    ]
+    create = {
+        "d1": "link add d1 type dummy",
+        "d2": "link add d2 type dummy",
+        "v1": "link add v1 type veth peer name p1",
+    }
+    random = Random(8)
+
+    def random_changes() -> list[str]:
+        link = random.choice(list(addrs))
+        addr = random.choice(addrs[link])
+        return random.choice([
+            [f"link set {link} down"],
+            [f"link set {link} up"],
+            [f"link set {link} down", f"link set {link} up"],
+            ["link set p1 down"],
+            ["link set p1 up"],
+            [f"addr del {addr} dev {link}"],
+            [f"addr replace {addr} dev {link}"],
+            [f"addr del {addr} dev {link}", f"addr replace {addr} dev {link}"],
+            [f"link del {link}", create[link], f"link set {link} up"],
+            [random.choice(static_routes)],
+            ["-6 route del 2001:db8:d::/48"],
+            static_routes,
+            nhs,
+        ])
+
+    def run_all(cmds: list[str]) -> None:
+        # Some fail, e.g. a route through a link that is down.
+        for family in ["-4", "-6"]:
+            ours = [cmd.removeprefix("-6 ") for cmd in cmds if cmd.startswith("-6") == (family == "-6")]
+            r1.run("ip", family, "-force", "-batch", "-", stdin="\n".join(ours) + "\n", check=False)
+
+    up = [f"link set {link} up" for link in ["d1", "d2", "v1", "p1"]]
+    all_addrs = [f"addr replace {addr} dev {link}" for link in addrs for addr in addrs[link]]
+    run_all([*create.values(), *up, *all_addrs, *nhs, *static_routes])
+    r1.ip("link set p1 down")
+    set_ignore_linkdown(ignore_linkdown)
+    r1.start("ggrtd", block("service krib", "fib-sync-interval 0") + "\n" + bgp_conf("1.1.1.1"))
+
+    def krib_routes() -> set[str]:
+        lines = set()
+        dst, metric = "", ""
+        for line in r1.ggsh("show krib routes kernel").splitlines()[1:]:
+            row = line.split()
+            # A route's other next hops have lines with only these.
+            if len(row) == 2:
+                gateway, iface = row
+            elif len(row) == 7:
+                dst, _, metric, _, gateway, iface, _ = row
+            else:
+                continue
+            # None if all its next hops are dead.
+            if iface != "-":
+                lines.add(f"{dst} {metric} {gateway} {iface}")
+        return lines
+
+    def same_routes() -> bool:
+        # At 0, only next hops that are really dead have the flag.
+        set_ignore_linkdown(0)
+        in_kernel = kernel_routes(r1)
+        set_ignore_linkdown(ignore_linkdown)
+        return krib_routes() == in_kernel
+
+    poll_until(same_routes, "other routes than the kernel at startup", 10)
+    r1.ip("link set p1 up")
+    poll_until(same_routes, "other routes than the kernel once v1 has carrier", 10)
+
+    for step in range(100):
+        changes = [cmd for _ in range(random.randint(1, 4)) for cmd in random_changes()]
+        run_all(changes)
+        poll_until(
+            same_routes,
+            f"step {step}: other routes than the kernel after {changes}",
+            10,
+        )

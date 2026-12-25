@@ -25,13 +25,20 @@ mod kernel;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod linux_bpf;
+#[cfg(target_os = "linux")]
+mod linux_iface;
+#[cfg(target_os = "linux")]
 mod linux_netlink;
 #[cfg(target_os = "linux")]
 mod linux_nh;
+mod linux_rules;
 mod mem;
+mod metrics;
 mod nh;
 mod resolve;
 mod rib;
+mod route_reads;
 mod task;
 mod tbl_group;
 mod tbl_nh;
@@ -39,15 +46,17 @@ mod tbl_route;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 pub use bsd::BsdKernel;
-pub use iface::{InterfaceIndex, InterfaceInfo, InterfaceName};
+pub use iface::{IfaceIndex, IfaceInfo, IfaceName};
 pub use kernel::{
-    FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent, NextHopGroupId,
-    NextHopId, NextHopObject, Via,
+    AddrChange, FibNextHop, FibNextHopState, FibRoute, FibRouteKind, FibSnapshot, Gateway,
+    IfaceChange, Kernel, KernelError, KernelEvent, LinkChange, NextHopGroupId, NextHopId,
+    NextHopObject, NextHopObjectId, NextHopOutcome, Via,
 };
 #[cfg(target_os = "linux")]
 pub use linux::LinuxKernel;
@@ -56,6 +65,7 @@ pub use resolve::{Gateways, ResolvedNextHop};
 pub use rib::KribChange;
 pub use task::start;
 
+use crate::conf::lang_krib::DEFAULT_FIB_SYNC_INTERVAL;
 use crate::net::IpNetwork;
 use kernel::fib_route;
 
@@ -114,7 +124,7 @@ pub enum NextHop {
     Recursive(IpAddr),
     /// `fe80::2` on `eth1`. A link-local address names a neighbor only on
     /// its link.
-    LinkLocal(Ipv6Addr, InterfaceIndex),
+    LinkLocal(Ipv6Addr, IfaceIndex),
 }
 
 /// What krib knows about a next hop that a protocol tracks.
@@ -154,7 +164,7 @@ pub enum KribEvent {
     /// for the same next hop, the last one is the current state.
     NextHopUpdates(Vec<NextHopUpdate>),
     /// A link or address changed. Has every interface.
-    InterfacesChanged(Vec<InterfaceInfo>),
+    IfacesChanged(Vec<IfaceInfo>),
 }
 
 /// The state of a tracked next hop.
@@ -223,13 +233,18 @@ impl KernelRoute {
             return false;
         }
         match &self.nhs {
-            KernelNextHops::Group(id) => in_kernel.nh_group == Some(*id),
+            KernelNextHops::Group(id) => in_kernel.nh_id == Some((*id).into()),
             KernelNextHops::Inline(_) => {
                 let mut ours = fib_route(self, in_kernel.metric).nhs;
-                let mut theirs = in_kernel.nhs.clone();
+                let mut theirs: Vec<FibNextHop> = in_kernel.nhs_not_dead().cloned().collect();
                 ours.sort_unstable();
                 theirs.sort_unstable();
-                in_kernel.nh_group.is_none() && ours == theirs
+                let same_nhs = ours.len() == theirs.len()
+                    && ours
+                        .iter()
+                        .zip(&theirs)
+                        .all(|(nh, other)| nh.is_same(other));
+                in_kernel.nh_id.is_none() && same_nhs
             }
         }
     }
@@ -246,6 +261,9 @@ pub enum RouteInstall {
         /// Whether our routes stay in the kernel when krib stops. The next
         /// start keeps them.
         retain_fib: bool,
+        /// How often to compare our copy of the kernel's routes with the kernel.
+        /// None for never.
+        fib_sync_interval: Option<Duration>,
     },
 }
 
@@ -263,6 +281,17 @@ impl RouteInstall {
         match self {
             RouteInstall::Off => false,
             RouteInstall::On { retain_fib, .. } => retain_fib,
+        }
+    }
+
+    /// How often to compare our copy of the kernel's routes with the kernel. None
+    /// for never.
+    fn fib_sync_interval(self) -> Option<Duration> {
+        match self {
+            RouteInstall::Off => Some(DEFAULT_FIB_SYNC_INTERVAL),
+            RouteInstall::On {
+                fib_sync_interval, ..
+            } => fib_sync_interval,
         }
     }
 }
@@ -286,11 +315,11 @@ pub enum KribOp {
     /// The protocols sent all their routes after a start.
     Converged,
     /// The interface with this name, if any.
-    InterfaceByName(InterfaceName, oneshot::Sender<Option<InterfaceInfo>>),
+    IfaceByName(IfaceName, oneshot::Sender<Option<IfaceInfo>>),
     /// See `KribClient::get_session_iface`.
-    GetSessionInterface(SessionAddrs, oneshot::Sender<Option<InterfaceInfo>>),
+    GetSessionIface(SessionAddrs, oneshot::Sender<Option<IfaceInfo>>),
     /// See `KribClient::get_nh_iface`.
-    GetNextHopInterface(SessionAddrs, oneshot::Sender<Option<InterfaceInfo>>),
+    GetNextHopIface(SessionAddrs, oneshot::Sender<Option<IfaceInfo>>),
     /// The route in the kernel this address goes through, skipping ours.
     FibLookup(IpAddr, oneshot::Sender<Option<FibRoute>>),
     /// Tracks next hops, and sends their states as an event.
@@ -299,7 +328,7 @@ pub enum KribOp {
     /// Send events to this channel.
     Watch(mpsc::UnboundedSender<KribEvent>),
     /// Every interface.
-    ListInterfaces(oneshot::Sender<Vec<InterfaceInfo>>),
+    ListIfaces(oneshot::Sender<Vec<IfaceInfo>>),
     /// Every prefix with a route, ours or the kernel's.
     ListPrefixes(oneshot::Sender<Vec<IpNetwork>>),
     /// The routes for these prefixes.
@@ -309,6 +338,8 @@ pub enum KribOp {
     /// Whether our routes stay in the kernel when krib stops.
     GetRetainFib(oneshot::Sender<bool>),
     SetRetainFib(bool),
+    /// How often to read all the kernel's routes. None for never.
+    SetFibSyncInterval(Option<Duration>),
     /// Counts for metrics. None without installs.
     Stats(oneshot::Sender<Option<KribStats>>),
     /// Stops krib. Deletes every installed route, unless it retains the FIB.
@@ -322,6 +353,10 @@ pub struct KribStats {
     pub routes_installed: usize,
     /// Failed installs since start, per error reason, sorted by reason.
     pub install_failures: Vec<(&'static str, u64)>,
+    /// Reads of the kernel's routes since start, per result, sorted by result.
+    pub route_reads: Vec<(&'static str, u64)>,
+    /// Prefixes for which we had other routes than the kernel, since start.
+    pub route_repairs: u64,
 }
 
 /// Where a route stands with the kernel.
@@ -435,15 +470,21 @@ impl KribClient {
         let _ = self.tx.send(KribOp::SetRetainFib(retain_fib));
     }
 
+    /// Sets how often krib reads all the kernel's routes. None for never. Does
+    /// nothing without installs or if krib has stopped.
+    pub fn set_fib_sync_interval(&self, interval: Option<Duration>) {
+        let _ = self.tx.send(KribOp::SetFibSyncInterval(interval));
+    }
+
     pub fn is_connected(&self) -> bool {
         !self.tx.is_closed()
     }
 
     /// The interface with this name. None if there is none or krib has
     /// stopped.
-    pub async fn iface(&self, name: &str) -> Option<InterfaceInfo> {
+    pub async fn iface(&self, name: &str) -> Option<IfaceInfo> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let op = KribOp::InterfaceByName(name.to_string(), reply_tx);
+        let op = KribOp::IfaceByName(name.to_string(), reply_tx);
         self.tx.send(op).ok()?;
         reply_rx.await.ok()?
     }
@@ -457,10 +498,10 @@ impl KribClient {
     ///
     /// None if we can't tell: no interface has our address, the kernel's route to
     /// the peer uses none that has it, or several have it and there is no route.
-    pub async fn get_session_iface(&self, addrs: SessionAddrs) -> Option<InterfaceInfo> {
+    pub async fn get_session_iface(&self, addrs: SessionAddrs) -> Option<IfaceInfo> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(KribOp::GetSessionInterface(addrs, reply_tx))
+            .send(KribOp::GetSessionIface(addrs, reply_tx))
             .ok()?;
         reply_rx.await.ok()?
     }
@@ -474,10 +515,10 @@ impl KribClient {
     ///
     /// None if no interface has our address, or several have it and the kernel
     /// has no route to the peer. A default route or a blackhole doesn't count.
-    pub async fn get_nh_iface(&self, addrs: SessionAddrs) -> Option<InterfaceInfo> {
+    pub async fn get_nh_iface(&self, addrs: SessionAddrs) -> Option<IfaceInfo> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(KribOp::GetNextHopInterface(addrs, reply_tx))
+            .send(KribOp::GetNextHopIface(addrs, reply_tx))
             .ok()?;
         reply_rx.await.ok()?
     }
@@ -519,9 +560,9 @@ impl KribClient {
     }
 
     /// Every interface. None if krib has stopped.
-    pub async fn ifaces(&self) -> Option<Vec<InterfaceInfo>> {
+    pub async fn ifaces(&self) -> Option<Vec<IfaceInfo>> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::ListInterfaces(reply_tx)).ok()?;
+        self.tx.send(KribOp::ListIfaces(reply_tx)).ok()?;
         reply_rx.await.ok()
     }
 

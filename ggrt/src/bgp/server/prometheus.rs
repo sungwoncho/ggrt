@@ -316,6 +316,26 @@ fn build_families(
                 })
                 .collect(),
         });
+        families.push(MetricFamily {
+            name: prometheus_name(metrics::KRIB_ROUTE_READS_TOTAL),
+            metric_type: MetricType::Counter,
+            samples: krib
+                .route_reads
+                .iter()
+                .map(|(result, count)| Sample {
+                    labels: vec![("result".to_string(), result.to_lowercase())],
+                    value: *count as f64,
+                })
+                .collect(),
+        });
+        families.push(MetricFamily {
+            name: prometheus_name(metrics::KRIB_ROUTE_REPAIRS_TOTAL),
+            metric_type: MetricType::Counter,
+            samples: vec![Sample {
+                labels: vec![],
+                value: krib.route_repairs as f64,
+            }],
+        });
     }
 
     families
@@ -352,6 +372,8 @@ mod tests {
         let krib = KribStats {
             routes_installed: 3,
             install_failures: vec![("Exists", 1), ("Unreachable", 2)],
+            route_reads: vec![("Complete", 4), ("Incomplete", 1)],
+            route_repairs: 5,
         };
         let stats = [(
             peer_ip,
@@ -407,6 +429,11 @@ bgpgg_krib_routes_installed 3
 # TYPE bgpgg_krib_install_failures_total counter
 bgpgg_krib_install_failures_total{reason=\"exists\"} 1
 bgpgg_krib_install_failures_total{reason=\"unreachable\"} 2
+# TYPE bgpgg_krib_route_reads_total counter
+bgpgg_krib_route_reads_total{result=\"complete\"} 4
+bgpgg_krib_route_reads_total{result=\"incomplete\"} 1
+# TYPE bgpgg_krib_route_repairs_total counter
+bgpgg_krib_route_repairs_total 5
 "
         );
     }

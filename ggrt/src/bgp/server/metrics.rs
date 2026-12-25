@@ -300,7 +300,7 @@ pub(crate) async fn emit_message_counter_metrics(
     }
 }
 
-/// Emit krib's counts, with `service krib`. Runs on a spawned task: krib
+/// Emit krib's gauges, with `service krib`. Runs on a spawned task: krib
 /// answers from its own task.
 pub(crate) async fn emit_krib_metrics(telemetry: Telemetry, krib: KribClient) {
     let Some(stats) = krib.stats().await else {
@@ -314,16 +314,6 @@ pub(crate) async fn emit_krib_metrics(telemetry: Telemetry, krib: KribClient) {
         &[],
         &[],
     );
-    for (reason, count) in stats.install_failures {
-        telemetry.metric(
-            metrics::KRIB_INSTALL_FAILURES_TOTAL,
-            count,
-            Unit::Count,
-            &[("Reason", &reason)],
-            &[&["Reason"]],
-            &[],
-        );
-    }
 }
 
 /// Resident set size of this process in bytes, from /proc/self/status VmRSS.

@@ -22,8 +22,7 @@ use crate::bgp::peer::PeerOp;
 use crate::bgp::table::{ImportDecision, Path, PendingRoute, RouteDelta, RouteKey, RouteSource};
 use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::krib::{
-    InterfaceIndex, InterfaceInfo, KribClient, KribEvent, NextHop, NextHopState, NextHopUpdate,
-    RouteLookup,
+    IfaceIndex, IfaceInfo, KribClient, KribEvent, NextHop, NextHopState, NextHopUpdate, RouteLookup,
 };
 use crate::net::IpNetwork;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -117,7 +116,7 @@ impl Krib {
     /// interface of the peer's session.
     pub fn import_decision(
         &self,
-        iface: Option<InterfaceIndex>,
+        iface: Option<IfaceIndex>,
         key: &RouteKey,
         path: &Path,
     ) -> ImportDecision {
@@ -194,7 +193,7 @@ fn makes_loop(prefix: &IpNetwork, metric: u32, lookups: &[RouteLookup]) -> bool 
 pub(super) fn forwarding_nh(
     source: RouteSource,
     nh: NextHopAddr,
-    iface: Option<InterfaceIndex>,
+    iface: Option<IfaceIndex>,
 ) -> Option<NextHop> {
     if source.is_local() {
         return None;
@@ -331,7 +330,7 @@ impl BgpServer {
         while let Some(event) = next {
             match event {
                 KribEvent::NextHopUpdates(changed) => updates.extend(changed),
-                KribEvent::InterfacesChanged(ifaces) => self.handle_iface_changes(&ifaces).await,
+                KribEvent::IfacesChanged(ifaces) => self.handle_iface_changes(&ifaces).await,
             }
             next = self.krib.krib_event_rx.try_recv().ok();
         }
@@ -420,7 +419,7 @@ impl BgpServer {
     }
 
     /// Resets the sessions whose interface is gone.
-    async fn handle_iface_changes(&mut self, ifaces: &[InterfaceInfo]) {
+    async fn handle_iface_changes(&mut self, ifaces: &[IfaceInfo]) {
         let peers: Vec<IpAddr> = self.peers.keys().copied().collect();
         for peer_addr in peers {
             if !self.keeps_iface(ifaces, peer_addr) {
@@ -432,7 +431,7 @@ impl BgpServer {
     /// Whether the peer's session, or its stale routes if it is down, can stay on
     /// its interface. Not if the interface was deleted, or if the session found it
     /// by our address and it lost that.
-    fn keeps_iface(&self, ifaces: &[InterfaceInfo], peer_addr: IpAddr) -> bool {
+    fn keeps_iface(&self, ifaces: &[IfaceInfo], peer_addr: IpAddr) -> bool {
         let Some(peer) = self.peers.get(&peer_addr) else {
             return true;
         };
@@ -467,11 +466,7 @@ impl BgpServer {
     /// Say the session moves from eth0 to eth1. A route with next hop fe80::2
     /// was installed through fe80::2 on eth0. We install it again through
     /// fe80::2 on eth1.
-    pub(super) async fn set_session_iface(
-        &mut self,
-        peer_ip: IpAddr,
-        iface: Option<InterfaceIndex>,
-    ) {
+    pub(super) async fn set_session_iface(&mut self, peer_ip: IpAddr, iface: Option<IfaceIndex>) {
         let Some(peer) = self.peers.get_mut(&peer_ip) else {
             return;
         };
@@ -516,6 +511,7 @@ mod tests {
     use crate::bgp::test_helpers::create_test_path_with;
     use crate::conf::bgp::{Asn, BgpConfig};
     use crate::krib::{start as start_krib, MemoryKernel, RouteInstall};
+    use crate::telemetry::Telemetry;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
 
@@ -545,7 +541,7 @@ mod tests {
     }
 
     async fn krib_client(route_install: RouteInstall) -> KribClient {
-        start_krib(MemoryKernel::new(), route_install)
+        start_krib(MemoryKernel::new(), route_install, Telemetry::default())
             .await
             .unwrap()
     }
@@ -599,6 +595,7 @@ mod tests {
         let on = RouteInstall::On {
             metric: 20,
             retain_fib: false,
+            fib_sync_interval: None,
         };
         // (name, installs, the next hop 10.255.0.1, route, decision)
         let cases = [
@@ -672,8 +669,8 @@ mod tests {
     #[tokio::test]
     async fn test_stale_routes_iface() {
         let local_addr: IpAddr = "192.0.2.1".parse().unwrap();
-        let iface = |idx, name: &str, addrs: &[IpAddr]| InterfaceInfo {
-            index: InterfaceIndex::new(idx).unwrap(),
+        let iface = |idx, name: &str, addrs: &[IpAddr]| IfaceInfo {
+            index: IfaceIndex::new(idx).unwrap(),
             name: name.to_string(),
             addrs: addrs.to_vec(),
             up: true,
@@ -704,14 +701,14 @@ mod tests {
                 asn: Asn::new(65001).unwrap(),
                 local_addr: Some(local_addr),
             });
-            peer.last_iface = InterfaceIndex::new(3);
+            peer.last_iface = IfaceIndex::new(3);
             server.peers.insert(PEER_IP, peer);
 
             for ifaces in changes {
                 server.handle_iface_changes(&ifaces).await;
             }
             let found = server.session_iface(PEER_IP);
-            assert_eq!(found, expected.and_then(InterfaceIndex::new), "{}", name);
+            assert_eq!(found, expected.and_then(IfaceIndex::new), "{}", name);
         }
     }
 
@@ -724,6 +721,7 @@ mod tests {
             krib_client(RouteInstall::On {
                 metric: 20,
                 retain_fib: false,
+                fib_sync_interval: None,
             })
             .await,
         );

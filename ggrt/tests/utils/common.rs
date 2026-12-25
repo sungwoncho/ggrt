@@ -552,6 +552,7 @@ pub async fn start_test_server_with_installs(
     let route_install = RouteInstall::On {
         metric: 20,
         retain_fib,
+        fib_sync_interval: None,
     };
     start_test_server_with(config, true, Some((kernel, route_install))).await
 }
@@ -624,7 +625,7 @@ async fn start_test_server_with(
     // Spawn BGP server, with krib on the same runtime
     runtime.spawn(async move {
         if let Some((kernel, route_install)) = krib {
-            let krib = krib::start(kernel, route_install)
+            let krib = krib::start(kernel, route_install, server.telemetry.clone())
                 .await
                 .expect("start krib");
             server.set_krib(krib);
