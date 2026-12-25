@@ -795,6 +795,19 @@ CONF
     echo "  follows a more specific IGP route"
 
     ip netns exec "$NS2" ip route del 10.255.0.1/32
+    poll_until "route did not move back to 10.200.0.3" 15 "$via 10\\.200\\.0\\.3 dev $VETH2 '"
+
+    # Routes for one TOS: a more specific one, then a twin of the /16.
+    ip netns exec "$NS2" ip route add 10.255.0.1/32 tos 0x10 via 10.200.0.4
+    ip netns exec "$NS2" ip route add 10.255.0.0/16 tos 0x10 via 10.200.0.3
+    poll_while "moved to a route for one TOS" 5 \
+        "${via/-qE/-E} 10\\.200\\.0\\.3 dev $VETH2 ' >/dev/null"
+    ip netns exec "$NS2" ip route del 10.255.0.1/32 tos 0x10
+    ip netns exec "$NS2" ip route del 10.255.0.0/16 tos 0x10
+    poll_while "lost with a route for one TOS" 5 \
+        "${via/-qE/-E} 10\\.200\\.0\\.3 dev $VETH2 ' >/dev/null"
+    echo "  ignores routes for one TOS"
+
     ip netns exec "$NS2" ip route del 10.255.0.0/16
     poll_until "route not deleted" 15 "! $ours | grep -q 10.99.0.0/24"
     poll_until "route still selected" 15 "! $p2_show routes | grep -q 10.99.0.0/24"

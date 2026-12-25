@@ -495,6 +495,11 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
     if payload.len() < RTMSG_LEN {
         return None;
     }
+    // Routes for only one source prefix or TOS don't apply to a next hop lookup.
+    let (src_len, tos) = (payload[2], payload[3]);
+    if src_len != 0 || tos != 0 {
+        return None;
+    }
     let family = i32::from(payload[0]);
     let prefix_len = payload[1];
     let mut table = u32::from(payload[4]);
@@ -1030,6 +1035,10 @@ mod tests {
             rtnexthop(3, "192.0.2.2".parse().unwrap(), 4),
         ]
         .concat();
+        let mut one_tos = other_route("10.0.0.0/8", RTN_UNICAST, 0, slice::from_ref(&oif));
+        one_tos[3] = 0x10;
+        let mut one_source = other_route("2001:db8::/32", RTN_UNICAST, 0, slice::from_ref(&oif));
+        one_source[2] = 48;
         let cases = [
             (
                 "gateway",
@@ -1134,6 +1143,8 @@ mod tests {
                 ),
                 None,
             ),
+            ("one TOS", one_tos, None),
+            ("one source prefix", one_source, None),
         ];
         for (name, payload, expected) in cases {
             let decoded = decode_route(&payload);
