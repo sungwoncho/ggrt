@@ -2054,11 +2054,11 @@ mod tests {
         });
 
         // The route must carry every member of the set; extra ones don't matter.
-        let cases: Vec<(&str, usize, Option<bool>)> = vec![
-            ("none", 0, None),
-            ("some members", 1, None),
-            ("all members", 2, Some(false)),
-            ("all members plus other", 3, Some(false)),
+        let cases: Vec<(&str, usize, PolicyResult)> = vec![
+            ("none", 0, PolicyResult::Continue),
+            ("some members", 1, PolicyResult::Continue),
+            ("all members", 2, PolicyResult::Reject),
+            ("all members plus other", 3, PolicyResult::Reject),
         ];
         for (name, count, expected) in cases {
             let conditions = [
@@ -2069,10 +2069,12 @@ mod tests {
             for condition in conditions {
                 let kind = format!("{condition:?}");
                 let mut path = create_path(RouteSource::Local);
-                path.attrs_mut().communities = [1, 2, 3][..count].to_vec();
-                path.attrs_mut().extended_communities = [1, 2, 3][..count].to_vec();
-                path.attrs_mut().large_communities = [lc1, lc2, lc3][..count].to_vec();
-                let stmt = Statement::new().when(condition).then(Action::Reject);
+                path.update_attrs(|attrs| {
+                    attrs.communities = [1, 2, 3][..count].into();
+                    attrs.extended_communities = [1, 2, 3][..count].into();
+                    attrs.large_communities = [lc1, lc2, lc3][..count].into();
+                });
+                let stmt = Statement::new().when(condition).reject();
                 assert_eq!(
                     stmt.apply(&test_prefix_key(), &mut path),
                     expected,
