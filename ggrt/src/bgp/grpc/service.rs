@@ -619,7 +619,7 @@ fn ip_route_from_proto(ip: proto::AddIpRouteRequest) -> Result<(RouteKey, PathAt
         .map(proto_extcomm_to_u64)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("Invalid extended community: {e}"))?;
-    let mut large_communities = ip
+    let mut large_communities: Vec<_> = ip
         .large_communities
         .iter()
         .map(proto_large_community_to_internal)
@@ -649,7 +649,7 @@ fn ip_route_from_proto(ip: proto::AddIpRouteRequest) -> Result<(RouteKey, PathAt
         aggregator: None,
         communities: ip.communities.into(),
         extended_communities: extended_communities.into(),
-        large_communities,
+        large_communities: large_communities.into(),
         unknown_attrs: ThinVec::new(),
         originator_id,
         cluster_list: cluster_list.into(),

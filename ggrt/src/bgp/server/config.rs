@@ -525,6 +525,13 @@ impl OriginateRoute {
                     .map_err(|err| format!("invalid ext-community '{}': {}", value, err))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let mut large_communities: Vec<_> = self
+            .large_communities
+            .iter()
+            .map(|&(ga, ld1, ld2)| LargeCommunity::new(ga, ld1, ld2))
+            .collect();
+        // RFC 8092 Section 5: duplicates must not be sent.
+        dedup_large_communities(&mut large_communities);
         let mut attrs = PathAttrs {
             origin: match self.origin {
                 RouteOrigin::Igp => Origin::IGP,
@@ -552,17 +559,11 @@ impl OriginateRoute {
                 .map(|(asn, ip_addr)| Aggregator { asn, ip_addr }),
             communities: self.communities.clone().into(),
             extended_communities: extended_communities.into(),
-            large_communities: self
-                .large_communities
-                .iter()
-                .map(|&(ga, ld1, ld2)| LargeCommunity::new(ga, ld1, ld2))
-                .collect(),
+            large_communities: large_communities.into(),
             originator_id: self.originator_id,
             cluster_list: self.cluster_list.clone().into(),
             ..PathAttrs::local(next_hop)
         };
-        // RFC 8092 Section 5: duplicates must not be sent.
-        dedup_large_communities(&mut attrs.large_communities);
         if let Some(name) = &self.tunnel_encap {
             let config = tunnel_sets
                 .iter()

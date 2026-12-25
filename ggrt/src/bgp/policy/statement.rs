@@ -1454,9 +1454,11 @@ mod tests {
         let statement = add_actions(Statement::new(), &actions, &DefinedSets::default()).unwrap();
 
         let mut path = create_path(RouteSource::Local);
-        path.attrs_mut().large_communities = vec![LargeCommunity::new(65010, 1, 1)];
+        path.update_attrs(|attrs| {
+            attrs.large_communities = thin_vec![LargeCommunity::new(65010, 1, 1)];
+        });
         statement.apply(&test_prefix_key(), &mut path);
-        assert_eq!(path.large_communities(), &vec![lc]);
+        assert_eq!(path.large_communities(), [lc]);
     }
 
     #[test]
