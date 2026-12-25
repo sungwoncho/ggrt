@@ -559,7 +559,7 @@ pub enum LsNlriKind {
 }
 
 impl LsNlriKind {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             LsNlriKind::Node => "node",
             LsNlriKind::Link => "link",
@@ -1087,15 +1087,17 @@ fn format_reachability(bytes: &[u8], v6: bool) -> String {
     }
 }
 
-fn parse_reachability(text: &str) -> Option<Vec<u8>> {
+/// `<addr>/<len>` of the block's address family, or hex.
+fn parse_reachability(text: &str, v6: bool) -> Option<Vec<u8>> {
     if text.starts_with("0x") {
         return parse_hex(text);
     }
     let (addr, len) = text.split_once('/')?;
     let len: u8 = len.parse().ok()?;
     let (octets, max_len) = match addr.parse::<IpAddr>().ok()? {
-        IpAddr::V4(addr) => (addr.octets().to_vec(), 32),
-        IpAddr::V6(addr) => (addr.octets().to_vec(), 128),
+        IpAddr::V4(addr) if !v6 => (addr.octets().to_vec(), 32),
+        IpAddr::V6(addr) if v6 => (addr.octets().to_vec(), 128),
+        _ => return None,
     };
     if len > max_len {
         return None;
@@ -3497,7 +3499,9 @@ fn parse_ls_prefix_block(
                 LsPrefixStmt::OspfRouteType(parse_line_from_str(key, line, tokens, pos)?)
             }
             "ip-reachability" => LsPrefixStmt::IpReachability(
-                parse_line_value(key, line, tokens, pos, parse_reachability)?,
+                parse_line_value(key, line, tokens, pos, |value| {
+                    parse_reachability(value, v6)
+                })?,
                 v6,
             ),
             _ => {
@@ -5168,6 +5172,8 @@ service bgp {
             ("originate-ls node {\n protocol static\n local-node {\n tlv x 0x00\n }\n}", "invalid tlv type"),
             ("originate-ls link {\n protocol static\n link {\n local-id 1\n }\n}", "must be set together"),
             ("originate-ls prefix-v4 {\n protocol static\n prefix {\n ip-reachability 10.0.0.0/33\n }\n}", "invalid ip-reachability"),
+            ("originate-ls prefix-v4 {\n protocol static\n prefix {\n ip-reachability 2001:db8::/32\n }\n}", "invalid ip-reachability"),
+            ("originate-ls prefix-v6 {\n protocol static\n prefix {\n ip-reachability 10.1.0.0/16\n }\n}", "invalid ip-reachability"),
             ("originate-ls node {\n protocol static\n attribute {\n igp-metric 16777216\n }\n}", "invalid igp-metric"),
             ("originate-ls node {\n protocol static\n attribute {\n unreserved-bandwidth 1,2\n }\n}", "invalid unreserved-bandwidth"),
             ("originate-ls node {\n protocol static\n attribute {\n srlg 1,x\n }\n}", "invalid srlg"),

@@ -797,23 +797,37 @@ pub(crate) fn encode_ls_nlri_body(
 
 /// Encode a NodeDescriptor into sub-TLVs and wrap in a container TLV (type 256/257).
 fn write_node_descriptor_tlv(buf: &mut Vec<u8>, descriptor_type: LsTlvType, desc: &NodeDescriptor) {
-    let mut inner = Vec::new();
+    let known = [
+        (
+            LsTlvType::AutonomousSystem,
+            desc.as_number.map(|val| val.to_be_bytes().to_vec()),
+        ),
+        (
+            LsTlvType::BgpLsId,
+            desc.bgp_ls_id.map(|val| val.to_be_bytes().to_vec()),
+        ),
+        (
+            LsTlvType::OspfAreaId,
+            desc.ospf_area_id.map(|val| val.to_be_bytes().to_vec()),
+        ),
+        (LsTlvType::IgpRouterId, desc.igp_router_id.clone()),
+    ];
+    let mut sub_tlvs: Vec<LsTlv> = known
+        .into_iter()
+        .filter_map(|(tlv_type, value)| {
+            value.map(|value| LsTlv {
+                tlv_type: tlv_type as u16,
+                value,
+            })
+        })
+        .chain(desc.unknown.iter().cloned())
+        .collect();
+    // Ascending by type, RFC 9552 Section 5.2.1.4.
+    sub_tlvs.sort_by_key(|tlv| tlv.tlv_type);
 
-    // Sub-TLVs must be in ascending order by type
-    if let Some(asn) = desc.as_number {
-        write_tlv(&mut inner, LsTlvType::AutonomousSystem, &asn.to_be_bytes());
-    }
-    if let Some(bgp_ls_id) = desc.bgp_ls_id {
-        write_tlv(&mut inner, LsTlvType::BgpLsId, &bgp_ls_id.to_be_bytes());
-    }
-    if let Some(area_id) = desc.ospf_area_id {
-        write_tlv(&mut inner, LsTlvType::OspfAreaId, &area_id.to_be_bytes());
-    }
-    if let Some(ref router_id) = desc.igp_router_id {
-        write_tlv(&mut inner, LsTlvType::IgpRouterId, router_id);
-    }
-    for unknown_tlv in &desc.unknown {
-        write_tlv_raw(&mut inner, unknown_tlv.tlv_type, &unknown_tlv.value);
+    let mut inner = Vec::new();
+    for tlv in &sub_tlvs {
+        write_tlv_raw(&mut inner, tlv.tlv_type, &tlv.value);
     }
 
     write_tlv(buf, descriptor_type, &inner);
@@ -1385,6 +1399,26 @@ mod tests {
         assert_eq!(parsed.len(), 2, "both NLRIs preserved");
         assert!(parsed[0].body.is_none(), "bad NLRI not parsed");
         assert_eq!(unwrap_body(&parsed[1]).identifier, 2);
+    }
+
+    #[test]
+    fn test_node_subtlvs_written_in_type_order() {
+        let tlv = |tlv_type| LsTlv {
+            tlv_type,
+            value: vec![1],
+        };
+        let node = NodeDescriptor {
+            unknown: vec![tlv(600), tlv(300), tlv(599)],
+            ..sample_node(65001, &[10, 0, 0, 1])
+        };
+        let mut bytes = Vec::new();
+        write_node_descriptor_tlv(&mut bytes, LsTlvType::LocalNodeDescriptors, &node);
+        let types: Vec<u16> = parse_tlv_list(&bytes[TLV_HEADER_LEN..])
+            .unwrap()
+            .iter()
+            .map(|sub_tlv| sub_tlv.tlv_type)
+            .collect();
+        assert_eq!(types, [300, 512, 515, 599, 600]);
     }
 
     #[test]

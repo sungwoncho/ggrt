@@ -369,6 +369,15 @@ fn validate_changes(old: &BgpConfig, new: &BgpConfig) -> Result<(), String> {
     if old.listen_addr != new.listen_addr {
         return Err("changing 'listen-addr' requires daemon restart".into());
     }
+    // An invalid entry loaded at startup is skipped, and doesn't block other
+    // changes.
+    for entry in &new.originate_ls {
+        if let Err(err) = originated_ls_route(entry, new.bgp_ls.instance_id) {
+            if !old.originate_ls.contains(entry) {
+                return Err(err);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -459,17 +468,15 @@ pub(crate) fn originated_routes(config: &BgpConfig) -> Vec<(RouteKey, PathAttrs)
     });
     // RFC 9552 Section 8.2.3: locally originated NLRIs carry the Instance-ID.
     let identifier = config.bgp_ls.instance_id;
-    let ls_routes =
-        config
-            .originate_ls
-            .iter()
-            .filter_map(|entry| match entry.to_route(identifier) {
-                Ok((nlri, attrs)) => Some((RouteKey::LinkState(Box::new(nlri)), attrs)),
-                Err(err) => {
-                    warn!(%err, "skipping invalid originate-ls entry");
-                    None
-                }
-            });
+    let ls_routes = config.originate_ls.iter().filter_map(|entry| {
+        match originated_ls_route(entry, identifier) {
+            Ok((nlri, attrs)) => Some((RouteKey::LinkState(Box::new(nlri)), attrs)),
+            Err(err) => {
+                warn!(%err, "skipping invalid originate-ls entry");
+                None
+            }
+        }
+    });
     ip_routes.chain(ls_routes).collect()
 }
 
@@ -653,6 +660,91 @@ pub(crate) fn validate_originate_ls(
     Ok(())
 }
 
+/// The route of an `originate-ls` entry, if it is one we may originate.
+fn originated_ls_route(
+    entry: &OriginateLsRoute,
+    identifier: u64,
+) -> Result<(LsNlri, PathAttrs), String> {
+    let checked = entry.to_route(identifier).and_then(|(nlri, attrs)| {
+        check_originated_ls(&nlri)?;
+        Ok((nlri, attrs))
+    });
+    checked.map_err(|err| format!("originate-ls {}: {}", entry.nlri_type.as_str(), err))
+}
+
+/// Check the mandatory TLVs and the prefix of a canonical NLRI. Only for
+/// routes we originate: received ones are passed on without these checks
+/// (RFC 9552 Section 8.2.2).
+pub(crate) fn check_originated_ls(nlri: &LsNlri) -> Result<(), String> {
+    let body = nlri.body.as_ref().ok_or("invalid BGP-LS NLRI")?;
+    let descriptors = &body.descriptors;
+    // Decoding keeps one of a repeated TLV and drops misplaced ones.
+    if nlri.raw != encode_ls_nlri_body(body.protocol_id, body.identifier, descriptors) {
+        return Err("a tlv is repeated or not allowed in its block".to_string());
+    }
+    let needs_router_id = body.protocol_id().is_some();
+    check_originated_node("local-node", descriptors.local_node(), needs_router_id)?;
+    match descriptors {
+        LsDescriptors::Node { .. } => Ok(()),
+        LsDescriptors::Link { remote_node, .. } => {
+            check_originated_node("remote-node", remote_node, needs_router_id)
+        }
+        LsDescriptors::PrefixV4 {
+            prefix_descriptors, ..
+        } => check_reachability(prefix_descriptors, 32),
+        LsDescriptors::PrefixV6 {
+            prefix_descriptors, ..
+        } => check_reachability(prefix_descriptors, 128),
+    }
+}
+
+/// RFC 9552 Section 5.2.1.4: the IGP Router-ID is mandatory for the
+/// protocols it defines.
+fn check_originated_node(
+    block: &str,
+    node: &NodeDescriptor,
+    needs_router_id: bool,
+) -> Result<(), String> {
+    if needs_router_id && node.igp_router_id.as_ref().is_none_or(Vec::is_empty) {
+        return Err(format!("{} requires an igp-router-id", block));
+    }
+    if *node == NodeDescriptor::default() {
+        return Err(format!("{} is missing or empty", block));
+    }
+    Ok(())
+}
+
+/// RFC 9552 Section 5.2.3.2.
+fn check_reachability(prefix: &PrefixDescriptor, max_len: u8) -> Result<(), String> {
+    let Some(bytes) = &prefix.ip_reachability else {
+        return Err("prefix requires an ip-reachability".to_string());
+    };
+    match bytes.split_first() {
+        Some((&len, octets)) if len <= max_len && octets.len() == usize::from(len).div_ceil(8) => {
+            Ok(())
+        }
+        _ => Err(format!(
+            "ip-reachability is not a prefix of at most {} bits",
+            max_len
+        )),
+    }
+}
+
+/// Clear the bits after the prefix in its last octet (RFC 9552 Section
+/// 5.2.3.2).
+fn clear_trailing_bits(prefix: &mut PrefixDescriptor) {
+    let Some([len, octets @ ..]) = prefix.ip_reachability.as_deref_mut() else {
+        return;
+    };
+    let len = usize::from(*len);
+    if octets.len() != len.div_ceil(8) {
+        return;
+    }
+    if let Some(last) = octets.last_mut() {
+        *last &= 0xff << ((8 - len % 8) % 8);
+    }
+}
+
 /// The NLRI with this Identifier, as a peer would decode it.
 pub(crate) fn canonical_ls_nlri(nlri: &LsNlri, identifier: u64) -> Result<LsNlri, String> {
     let body = nlri
@@ -662,7 +754,17 @@ pub(crate) fn canonical_ls_nlri(nlri: &LsNlri, identifier: u64) -> Result<LsNlri
     if nlri.route_distinguisher.is_some() {
         return Err("a BGP-LS-VPN NLRI can't be saved to the config".to_string());
     }
-    let nlri_type = match body.descriptors {
+    let mut descriptors = body.descriptors.clone();
+    if let LsDescriptors::PrefixV4 {
+        prefix_descriptors, ..
+    }
+    | LsDescriptors::PrefixV6 {
+        prefix_descriptors, ..
+    } = &mut descriptors
+    {
+        clear_trailing_bits(prefix_descriptors);
+    }
+    let nlri_type = match descriptors {
         LsDescriptors::Node { .. } => LsNlriType::Node,
         LsDescriptors::Link { .. } => LsNlriType::Link,
         LsDescriptors::PrefixV4 { .. } => LsNlriType::PrefixV4,
@@ -670,7 +772,7 @@ pub(crate) fn canonical_ls_nlri(nlri: &LsNlri, identifier: u64) -> Result<LsNlri
     };
     let bytes = write_ls_nlri_list(&[LsNlri {
         nlri_type: nlri_type as u16,
-        raw: encode_ls_nlri_body(body.protocol_id, identifier, &body.descriptors),
+        raw: encode_ls_nlri_body(body.protocol_id, identifier, &descriptors),
         body: None,
         route_distinguisher: None,
     }]);

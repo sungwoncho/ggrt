@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use super::config::{
-    block_text, canonical_ls_nlri, change_config, commit_config, remove_originate, save_originates,
+    block_text, canonical_ls_nlri, change_config, check_originated_ls, commit_config,
+    remove_originate, save_originates,
 };
 use super::metrics::STATS_TIMEOUT;
 use super::Error;
@@ -678,6 +679,7 @@ impl BgpServer {
                     let entry = OriginateLsRoute::from_route(&nlri, &attrs)
                         .map_err(Error::InvalidArgument)?;
                     let (nlri, _) = entry.to_route(identifier).map_err(Error::InvalidArgument)?;
+                    check_originated_ls(&nlri).map_err(Error::InvalidArgument)?;
                     ls_entries.push((nlri, entry));
                 }
             }
