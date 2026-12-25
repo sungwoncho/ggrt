@@ -226,6 +226,8 @@ pub enum BmpOp {
         peer_bgp_id: u32,
         update: UpdateMessage,
     },
+    /// The collector is no longer configured.
+    CollectorRemoved,
 }
 
 /// BMP task tracking info (one per BMP destination)
@@ -1132,10 +1134,10 @@ impl BgpServer {
         }
     }
 
-    /// Drop the BMP task for `addr` if running. Idempotent.
+    /// Stop the BMP task of a collector removed from the config. Idempotent.
     pub(crate) fn stop_single_bmp_task(&mut self, addr: SocketAddr) {
         if let Some(task_info) = self.bmp_tasks.remove(&addr) {
-            drop(task_info.task_tx);
+            let _ = task_info.task_tx.send(Arc::new(BmpOp::CollectorRemoved));
             info!(%addr, "BMP task stopped");
         }
     }
