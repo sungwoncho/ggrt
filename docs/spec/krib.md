@@ -268,6 +268,7 @@ something is different:
 | We write `10.5.0.0/16 via 192.168.1.1`, and the kernel refuses | | `Failed` |
 | BGP sends another next hop, or the gateway changes to `192.168.1.7` | write `10.5.0.0/16 via 192.168.1.7`: the kernel refused the old gateway, not this one | `Installed` if the kernel accepts it, else still `Failed` |
 | An interface changes, or we lost kernel events | write every failed route again, as the change may have fixed it | `Failed` until the kernel accepts it |
+| The kernel couldn't reach the gateway `192.168.1.1`, and a route that covers it, ours or another's, is added, changed or deleted | write `10.5.0.0/16` again: the kernel may reach the gateway now | `Failed` until the kernel accepts it |
 | BGP withdraws the route, or its next hop no longer resolves | nothing to write | `NotInstalled` |
 
 **When it refuses to replace a route**, we also delete the old one. Say we
@@ -277,6 +278,14 @@ installed `10.0.0.0/24 via 192.0.2.1`, and the gateway moves to `192.0.2.9`:
 2. It refuses, for example because the interface just went down.
 3. The kernel still has `via 192.0.2.1`, and would keep sending traffic to
    the wrong gateway. So we delete that route.
+
+**Withdrawn routes that cover a gateway go first.** Linux refuses an IPv6
+gateway that is itself behind a gateway. Say we have
+`2001:db8::1/128 via 2001:db8::2`, and `2001:db8:5::/48` goes through it, via
+`2001:db8::2`. When the `/128` is withdrawn, the `/48` moves to
+`via 2001:db8::1`, and the kernel accepts that only without the `/128`. So we
+delete the `/128`, then replace the `/48`. Other withdrawn routes are deleted
+after the new ones are written.
 
 **When we delete a route that is already gone**, that is fine: it counts as
 deleted.

@@ -14,11 +14,15 @@
 
 //! In-memory kernel, for tests and dry runs.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::interface::InterfaceInfo;
-use super::kernel::{fib_route, FibRoute, Kernel, KernelError, KernelEvent, KernelEventSender};
+use super::kernel::{
+    fib_route, FibRoute, Kernel, KernelError, KernelEvent, KernelEventSender, Neighbor, Via,
+};
 use super::KernelRoute;
 use crate::net::IpNetwork;
 
@@ -125,6 +129,30 @@ impl MemoryKernel {
 }
 
 impl MemoryState {
+    /// Whether an IPv6 gateway is itself reached through a gateway. Linux
+    /// refuses such a gateway.
+    fn behind_gateway(&self, gateway: &Neighbor) -> bool {
+        let IpAddr::V6(addr) = gateway.addr else {
+            return false;
+        };
+        if gateway.onlink || addr.is_unicast_link_local() {
+            return false;
+        }
+        let ours = self
+            .routes
+            .values()
+            .map(|(route, metric)| fib_route(route, *metric));
+        ours.chain(self.others.values().cloned())
+            .filter(|route| route.prefix.contains(&IpNetwork::host(gateway.addr)))
+            .max_by_key(|route| (route.prefix.prefix_len(), Reverse(route.metric)))
+            .is_some_and(|route| {
+                route
+                    .nhs
+                    .iter()
+                    .any(|next_hop| matches!(next_hop.via, Via::Gateway(_)))
+            })
+    }
+
     fn notify(&mut self, event: KernelEvent) {
         self.subscribers
             .retain(|events_tx| events_tx.send(event.clone()));
@@ -143,6 +171,13 @@ impl Kernel for MemoryKernel {
             .map(|route| {
                 if let Some(error) = state.errors.get(&route.prefix) {
                     return Err(error.clone());
+                }
+                if route
+                    .nhs
+                    .iter()
+                    .any(|nh| state.behind_gateway(&nh.neighbor))
+                {
+                    return Err(KernelError::Unreachable);
                 }
                 state.routes.insert(route.prefix, (route.clone(), metric));
                 Ok(())
