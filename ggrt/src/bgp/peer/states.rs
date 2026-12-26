@@ -226,9 +226,8 @@ impl Peer {
         self.try_process_event(&event).await;
     }
 
-    /// A TCP connection is in place (accepted, dialed, or attached at spawn):
-    /// stop ConnectRetryTimer, then start DelayOpen or send OPEN.
-    pub(super) async fn connection_ready(&mut self) {
+    /// Emit TcpConnectionCount for the session's new connection.
+    pub(super) fn tcp_connection_event(&self) {
         let direction = if self.conn_dialed {
             "Dialed"
         } else {
@@ -242,6 +241,12 @@ impl Peer {
             &[&["Peer"], &["Direction"], &["Peer", "Direction"]],
             &[],
         );
+    }
+
+    /// A TCP connection is in place (accepted, dialed, or attached at spawn):
+    /// stop ConnectRetryTimer, then start DelayOpen or send OPEN.
+    pub(super) async fn connection_ready(&mut self) {
+        self.tcp_connection_event();
         self.fsm.timers.stop_connect_retry();
         if self.config.delay_open_time_secs.is_some() {
             self.fsm.timers.start_delay_open_timer();

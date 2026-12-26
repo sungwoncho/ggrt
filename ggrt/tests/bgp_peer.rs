@@ -21,6 +21,7 @@ use ggrt::bgp::grpc::proto::{
     remove_route_request, AdminState, Afi, BgpState, GracefulRestartConfig, ListRoutesRequest,
     Origin, Peer, RemoveRouteRequest, ResetType, RibType, Safi, SessionConfig,
 };
+use ggrt::bgp::metrics;
 use ggrt::bgp::wire::community;
 use ggrt::bgp::wire::msg::BgpMessage;
 use ggrt::bgp::wire::msg_notification::{BgpError, OpenMessageError};
@@ -2244,6 +2245,24 @@ async fn test_reject_incoming_when_established_no_gr() {
         Ok(Err(_)) => {} // Read error - connection rejected
         Err(_) => {}     // Timeout - acceptable
     }
+
+    // The refusal's NOTIFICATION is counted like any other sent one.
+    assert_metric(
+        &server,
+        metrics::NOTIFICATION_SENT_COUNT,
+        &[("Peer", "127.0.0.2"), ("Code", "6")],
+        &[("Subcode", "5")],
+    )
+    .await;
+    poll_peer_stats(
+        &server,
+        "127.0.0.2",
+        ExpectedStats {
+            notification_sent: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
 
     // Original session should still be Established
     poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;

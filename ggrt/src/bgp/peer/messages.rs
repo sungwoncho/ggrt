@@ -489,6 +489,12 @@ impl Peer {
             return Ok(());
         };
         conn.write_notification(notif_msg.serialize())?;
+        self.notification_sent(&notif_msg);
+        Ok(())
+    }
+
+    /// Count a NOTIFICATION sent to the peer.
+    pub(super) fn notification_sent(&mut self, notif_msg: &NotificationMessage) {
         self.statistics.notification_sent += 1;
         self.metric(
             metrics::NOTIFICATION_SENT_COUNT,
@@ -502,7 +508,6 @@ impl Peer {
             &[("Subcode", &notif_msg.error().error_subcode())],
         );
         warn!(peer_ip = %self.addr, error = ?notif_msg.error(), "sent NOTIFICATION");
-        Ok(())
     }
 
     /// Process a received BGP message from the TCP stream
