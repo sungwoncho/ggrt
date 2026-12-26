@@ -163,6 +163,8 @@ krib follows every route in the main table, connected subnets included.
   whether the kernel has it.
 - Each route is unicast with next hops, or blackhole, unreachable or
   prohibit. Other tables and cached routes are left out.
+- We ask the kernel for the main table only, so a big VRF or policy table
+  doesn't slow krib down. Linux before 4.20 sends every table anyway.
 
 **Updates** come as kernel events. krib reads every route again when
 interfaces change and after lost events. A link going down deletes its
@@ -995,6 +997,9 @@ We log a warning when we don't use a route for this reason.
 ### Config
 
 - `service krib { }` turns installs and next hop tracking on.
-- `metric <n>`: default 20, not 0. Takes effect at restart.
+- `metric <n>`: default 20, not 0. Can't change while the daemon runs.
+- `retain-fib <bool>`: default true. Can change while the daemon runs. When BGP
+  stops, it asks krib for the value in use.
+- krib has its own `GetConfig` and `ApplyConfig` calls for its block.
 
 What comes next: [krib future work](future-work.md).
