@@ -198,6 +198,21 @@ impl PeerCapabilities {
             .unwrap_or_default()
     }
 
+    /// LLGR AFI/SAFIs with a nonzero Long-Lived Stale Time, and that time
+    /// (RFC 9494)
+    pub fn llgr_afi_safis(&self) -> Vec<(AfiSafi, u32)> {
+        self.llgr
+            .as_ref()
+            .map(|cap| {
+                cap.entries
+                    .iter()
+                    .filter(|entry| entry.stale_time > 0)
+                    .map(|entry| (entry.afi_safi, entry.stale_time))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Check if ADD-PATH send is negotiated for a specific AFI/SAFI
     pub fn add_path_send_negotiated(&self, afi_safi: &AfiSafi) -> bool {
         self.add_path
@@ -877,11 +892,11 @@ impl Peer {
     /// Whether the peer should keep using our routes after we stop, until we are
     /// back or its restart timer expires. It does that only if the session ends
     /// without a NOTIFICATION (RFC 4724 Section 4).
-    fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
+    async fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
         *subcode == CeaseSubcode::AdministrativeShutdown
-            && self.krib.retains_fib()
             && self.config.graceful_restart.enabled
             && self.capabilities.graceful_restart.is_some()
+            && self.krib.retains_fib().await == Some(true)
     }
 
     /// Operator stop: no automatic restart, and no GR restart timer, since
@@ -1033,6 +1048,7 @@ impl Peer {
                 peer_ip: self.addr,
                 reason,
                 gr_afi_safis,
+                llgr_afi_safis: self.capabilities.llgr_afi_safis(),
             });
         }
     }

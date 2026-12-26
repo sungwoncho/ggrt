@@ -763,22 +763,26 @@ async fn test_llgr_restart_time_zero() {
 /// Peer restarts again before re-sending its routes or EoR.
 /// GR: the stale route is deleted at the next drop (RFC 4724 Section 4.2),
 /// also when it was re-sent after an earlier restart.
-/// LLGR: the LLGR timer is not reset (RFC 9494 Section 4.2).
+/// LLGR: the stale route is kept until the Long-Lived Stale Time ends, and
+/// the LLGR timer is not reset. A drop in the GR phase moves it to the LLGR
+/// phase at once (RFC 9494 Section 4.2).
 #[tokio::test]
 async fn test_consecutive_restart() {
-    // (phase, gr_restart_time, llgr_stale_time, re-send the route per restart)
-    let cases: [(&str, u16, u32, &[bool]); 3] = [
-        ("GR", 120, 0, &[false]),
-        ("GR re-sent once", 120, 0, &[true, false]),
-        ("LLGR", 1, 2, &[false]),
+    // (phase, gr_restart_time, llgr_stale_time, reconnect in the LLGR phase,
+    // re-send the route per restart)
+    let cases: [(&str, u16, u32, bool, &[bool]); 4] = [
+        ("GR", 120, 0, false, &[false]),
+        ("GR re-sent once", 120, 0, false, &[true, false]),
+        ("LLGR", 1, 2, true, &[false]),
+        ("LLGR, second drop in GR phase", 120, 2, false, &[false]),
     ];
 
-    for (phase, gr_restart_time, llgr_stale_time, resends) in cases {
+    for (phase, gr_restart_time, llgr_stale_time, llgr_phase, resends) in cases {
         let (server, mut fake) = setup_llgr(gr_restart_time, llgr_stale_time).await;
         announce_default_route(&server, &mut fake, Ipv4Addr::new(127, 0, 0, 2)).await;
         drop(fake.stream.take());
 
-        if llgr_stale_time > 0 {
+        if llgr_phase {
             poll_llgr_stale(&server, "10.0.0.0/24").await;
             // Reconnect ~1s into LLGR. The original sweep deadline is ~3s after
             // the first drop. A reset timer would push it past the timeout.
@@ -804,6 +808,10 @@ async fn test_consecutive_restart() {
             drop(fake.stream.take());
         }
 
+        if llgr_stale_time > 0 && !llgr_phase {
+            // Kept, in the LLGR phase, and swept long before the GR timer.
+            poll_llgr_stale(&server, "10.0.0.0/24").await;
+        }
         poll_routes_swept(
             &server,
             &format!("{phase}: stale route not removed after consecutive restart"),

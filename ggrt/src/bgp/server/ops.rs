@@ -79,6 +79,9 @@ pub enum ServerOp {
         peer_ip: IpAddr,
         reason: PeerDownReason,
         gr_afi_safis: Vec<AfiSafi>,
+        /// AFI/SAFIs with a nonzero Long-Lived Stale Time and that time
+        /// (RFC 9494)
+        llgr_afi_safis: Vec<(AfiSafi, u32)>,
     },
     /// Set peer's admin state (e.g., when max prefix limit exceeded)
     SetAdminState {
@@ -197,8 +200,9 @@ impl BgpServer {
                 peer_ip,
                 reason,
                 gr_afi_safis,
+                llgr_afi_safis,
             } => {
-                self.handle_peer_disconnected(peer_ip, reason, gr_afi_safis)
+                self.handle_peer_disconnected(peer_ip, reason, gr_afi_safis, llgr_afi_safis)
                     .await;
             }
             ServerOp::SetAdminState { peer_ip, state } => {
@@ -432,6 +436,7 @@ impl BgpServer {
         peer_ip: IpAddr,
         reason: PeerDownReason,
         gr_afi_safis: Vec<AfiSafi>,
+        llgr_afi_safis: Vec<(AfiSafi, u32)>,
     ) {
         let Some(peer) = self.peers.get_mut(&peer_ip) else {
             return;
@@ -446,28 +451,48 @@ impl BgpServer {
         let delta = self.rib.retain_families(peer_ip, &gr_afi_safis);
         self.apply_delta(delta).await;
 
-        // Delete routes still stale from the previous restart (RFC 4724
-        // Section 4.2). Families in the LLGR phase keep theirs (RFC 9494).
-        let llgr_families: HashSet<AfiSafi> = self
-            .peers
-            .get(&peer_ip)
-            .map(|peer_info| peer_info.llgr_timers.keys().into_iter().collect())
-            .unwrap_or_default();
+        // Routes still stale from the previous restart are deleted (RFC 4724
+        // Section 4.2). LLGR families keep them until the Long-Lived Stale
+        // Time ends instead, so they move to the LLGR phase now
+        // (RFC 9494 Section 4.2).
         let previously_stale: Vec<AfiSafi> = self
             .peers
             .get(&peer_ip)
             .map(|peer_info| {
                 gr_afi_safis
                     .iter()
-                    .filter(|afi_safi| {
-                        peer_info.gr_stale_afi_safis.contains(afi_safi)
-                            && !llgr_families.contains(afi_safi)
-                    })
+                    .filter(|afi_safi| peer_info.gr_stale_afi_safis.contains(afi_safi))
                     .copied()
                     .collect()
             })
             .unwrap_or_default();
-        let delta = self.sweep_stale_routes(peer_ip, &previously_stale);
+        let (to_llgr, to_sweep): (Vec<AfiSafi>, Vec<AfiSafi>) =
+            previously_stale.into_iter().partition(|afi_safi| {
+                llgr_afi_safis.iter().any(|(llgr, _)| llgr == afi_safi)
+                    || self
+                        .peers
+                        .get(&peer_ip)
+                        .is_some_and(|peer_info| peer_info.llgr_timers.contains(afi_safi))
+            });
+        let mut delta = self.sweep_stale_routes(peer_ip, &to_sweep);
+        delta.extend(self.rib.apply_llgr(peer_ip, &to_llgr));
+        if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
+            for (afi_safi, llst) in &llgr_afi_safis {
+                // RFC 9494 Section 4.2: a running LLST timer is not restarted.
+                if !to_llgr.contains(afi_safi) || peer_info.llgr_timers.contains(afi_safi) {
+                    continue;
+                }
+                peer_info.llgr_timers.run(
+                    *afi_safi,
+                    *llst as u64,
+                    ServerOp::LlgrTimerExpired {
+                        peer_ip,
+                        afi_safi: *afi_safi,
+                    },
+                    self.op_tx.clone(),
+                );
+            }
+        }
         self.apply_delta(delta).await;
 
         for afi_safi in &gr_afi_safis {
