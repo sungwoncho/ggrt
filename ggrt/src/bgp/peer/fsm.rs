@@ -334,6 +334,14 @@ impl Fsm {
         self.state
     }
 
+    /// Go back from OpenConfirm to OpenSent when the session moves to the
+    /// other connection of a collision (RFC 4271 Section 6.8).
+    pub fn restart_open_sent(&mut self) {
+        if self.state == BgpState::OpenConfirm {
+            self.state = BgpState::OpenSent;
+        }
+    }
+
     /// Reset ConnectRetryCounter to zero (RFC 4271 8.2.2)
     pub fn reset_connect_retry_counter(&mut self) {
         self.connect_retry_counter = 0;
@@ -563,6 +571,21 @@ mod tests {
         let new_state = fsm.handle_event(&FsmEvent::TcpConnectionConfirmed);
         assert_eq!(new_state, BgpState::OpenSent);
         assert_eq!(fsm.state(), BgpState::OpenSent);
+    }
+
+    #[test]
+    fn test_restart_open_sent() {
+        // Only OpenConfirm goes back; other states are left alone.
+        for (state, expected) in [
+            (BgpState::OpenConfirm, BgpState::OpenSent),
+            (BgpState::OpenSent, BgpState::OpenSent),
+            (BgpState::Established, BgpState::Established),
+            (BgpState::Idle, BgpState::Idle),
+        ] {
+            let mut fsm = Fsm::with_state(state, false);
+            fsm.restart_open_sent();
+            assert_eq!(fsm.state(), expected, "from {:?}", state);
+        }
     }
 
     #[test]

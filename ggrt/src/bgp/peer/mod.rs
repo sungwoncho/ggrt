@@ -423,6 +423,10 @@ impl From<PeerError> for Error {
 /// RFC 4271 8.1.1: Maximum IdleHoldTime for DampPeerOscillations backoff.
 const MAX_IDLE_HOLD_TIME: Duration = Duration::from_secs(120);
 
+/// Hold time while waiting for the peer's OPEN in OpenSent (RFC 4271 8.2.2
+/// suggests 4 minutes).
+const INITIAL_HOLD_TIME: Duration = Duration::from_secs(240);
+
 /// Operations that can be sent to a peer task
 pub enum PeerOp {
     /// An UPDATE built for the given session.
@@ -877,11 +881,11 @@ impl Peer {
     /// Whether the peer should keep using our routes after we stop, until we are
     /// back or its restart timer expires. It does that only if the session ends
     /// without a NOTIFICATION (RFC 4724 Section 4).
-    fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
+    async fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
         *subcode == CeaseSubcode::AdministrativeShutdown
-            && self.krib.retains_fib()
             && self.config.graceful_restart.enabled
             && self.capabilities.graceful_restart.is_some()
+            && self.krib.retains_fib().await == Some(true)
     }
 
     /// Operator stop: no automatic restart, and no GR restart timer, since

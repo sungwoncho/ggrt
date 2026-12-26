@@ -13,15 +13,13 @@
 // limitations under the License.
 
 use super::fsm::{BgpState, FsmEvent};
-use super::{Peer, PeerError, PeerOp};
+use super::{Peer, PeerError, PeerOp, INITIAL_HOLD_TIME};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::telemetry::Unit;
 use std::time::Duration;
-
-const INITIAL_HOLD_TIME: Duration = Duration::from_secs(240);
 
 impl Peer {
     /// Handle Active state - listen for incoming connections.

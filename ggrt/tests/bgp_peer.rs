@@ -2236,9 +2236,10 @@ async fn test_reject_incoming_when_established_no_gr() {
     match result {
         Ok(Ok(0)) => {} // EOF - connection closed
         Ok(Ok(n)) if n >= 19 => {
-            // Got NOTIFICATION - verify it's ConnectionRejected
+            // Got NOTIFICATION - verify it's Connection Collision Resolution
+            // (RFC 4271 6.8, RFC 4486)
             assert_eq!(buf[19], 6, "Expected CEASE error code");
-            assert_eq!(buf[20], 5, "Expected ConnectionRejected subcode");
+            assert_eq!(buf[20], 7, "Expected ConnectionCollisionResolution subcode");
         }
         Ok(Ok(_)) => panic!("Unexpected short read"),
         Ok(Err(_)) => {} // Read error - connection rejected
