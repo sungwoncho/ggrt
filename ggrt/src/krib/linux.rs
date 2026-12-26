@@ -337,7 +337,8 @@ fn open_event_socket(own: u32) -> Result<NetlinkSocket, KernelError> {
 
 /// Tells krib about each change to interfaces and each route change others
 /// make, until krib is gone. On `ENOBUFS` or a socket error, events were
-/// lost, so krib reads everything again.
+/// lost, so krib reads everything again. The old socket may still hold events
+/// from before the loss, so we open a new one first.
 async fn watch(
     mut socket: NetlinkSocket,
     own: Arc<AtomicU32>,
@@ -354,15 +355,14 @@ async fn watch(
                 Err(err) => warn!(%err, "failed to filter route events"),
             }
         }
-        // Events lost: read everything again.
-        let lost = vec![KernelEvent::InterfacesChanged, KernelEvent::RoutesLost];
         let batch = match socket.recv(&mut buf).await {
             Ok(len) => decode_events(&buf[..len]),
-            Err(KernelError::Io(libc::ENOBUFS)) => lost,
             Err(err) => {
-                warn!(%err, "failed to watch the kernel, opening a new socket");
-                loop {
+                if err != KernelError::Io(libc::ENOBUFS) {
+                    warn!(%err, "failed to watch the kernel, opening a new socket");
                     sleep(WATCH_RETRY).await;
+                }
+                loop {
                     if kernel_event_tx.is_closed() {
                         return;
                     }
@@ -370,9 +370,10 @@ async fn watch(
                         Ok(new) => break socket = new,
                         Err(err) => warn!(%err, "failed to open watch socket"),
                     }
+                    sleep(WATCH_RETRY).await;
                 }
                 filtered = own.load(Ordering::Relaxed);
-                lost
+                vec![KernelEvent::InterfacesChanged, KernelEvent::RoutesLost]
             }
         };
         for event in batch {

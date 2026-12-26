@@ -367,6 +367,29 @@ def test_recursive_next_hop(topo: Topo) -> None:
     r2.ip(f"route add 10.255.0.1/32 via 198.51.100.1 dev {r2.iface} onlink")
     poll_installed("198.51.100.1", onlink=True)
 
+    # The event socket overflows while r2 is stopped. It still holds the add of
+    # 10.255.0.0/24, behind 50000 others, but the delete is lost.
+    assert r2.proc is not None
+    r2.proc.send_signal(signal.SIGSTOP)
+    adds = [
+        f"route add blackhole {100 + num // 65536}.{num // 256 % 256}.{num % 256}.0/24"
+        for num in range(150000)
+    ]
+    adds.insert(50000, "route add 10.255.0.0/24 via 10.200.0.3")
+    r2.run("ip", "-batch", "-", stdin="\n".join(adds) + "\n")
+    r2.ip("route del 10.255.0.0/24")
+    r2.ip("route del 10.255.0.1/32")
+    sockets = [line.split() for line in r2.run("cat", "/proc/net/netlink").stdout.splitlines()[1:]]
+    # Columns 4 and 9 are Groups and Drops.
+    assert any(int(cols[3], 16) and int(cols[8]) for cols in sockets), "no events were lost"
+    r2.proc.send_signal(signal.SIGCONT)
+    poll_installed("10.200.0.5")
+    poll_while(
+        lambda: r2.has_our_route(PREFIX, "10.200.0.5", r2.iface),
+        "moved to a deleted route's gateway",
+        5,
+    )
+
 
 def test_dead_ecmp_gateway(topo: Topo) -> None:
     """r2 reaches the next hop of r1's iBGP routes, 10.255.0.1, by an ECMP route:
