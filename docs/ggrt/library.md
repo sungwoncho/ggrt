@@ -31,7 +31,7 @@ bgp.shutdown().await?;
 
 `PeerConfig::new` names the peer after its address. Set `name` to give it another name, and `interface` for a link-local peer.
 
-`Server` is a cheap-to-clone handle. Calls return `ggrt::bgp::Error`, and fail with `Error::Stopped` once the server is gone. `shutdown` sends a Cease NOTIFICATION to every peer and waits for the peer tasks to exit.
+`Server` is a cheap-to-clone handle. Calls return `ggrt::bgp::Error`, and fail with `Error::Stopped` once the server is gone. `shutdown` sends a Cease NOTIFICATION to every peer and waits for the peer tasks to exit. `stopped` waits until the server is gone, also if it ended on its own.
 
 eBGP peers send and accept no routes until you assign a policy (RFC 8212). See [`ggrt/examples/add_peer.rs`](../../ggrt/examples/add_peer.rs) for a peer with an export policy:
 

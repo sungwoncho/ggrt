@@ -116,6 +116,11 @@ impl Server {
         self.call(|response| MgmtOp::Shutdown { response }).await
     }
 
+    /// Wait until the server is gone, also if it panicked.
+    pub async fn stopped(&self) {
+        self.mgmt_tx.closed().await;
+    }
+
     /// Send an op and wait for the server's reply.
     async fn call<T>(
         &self,

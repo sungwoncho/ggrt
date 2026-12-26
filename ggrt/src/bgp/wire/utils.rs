@@ -19,6 +19,7 @@ use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use tracing::warn;
 
 const MAX_IPV4_PREFIX_LEN: u8 = 32;
 const MAX_IPV6_PREFIX_LEN: u8 = 128;
@@ -93,7 +94,7 @@ pub fn parse_nlri_list(bytes: &[u8], add_path: bool) -> Result<Vec<Nlri>, Parser
 
         // Semantic check: skip multicast prefixes (RFC 4271 Section 6.3)
         if net.is_multicast() {
-            eprintln!("Warning: ignoring multicast NLRI prefix {:?}", net);
+            warn!(prefix = %IpNetwork::V4(net), "ignoring multicast NLRI prefix");
             continue;
         }
 

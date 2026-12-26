@@ -14,6 +14,7 @@
 
 use super::msg::{Message, MessageType};
 use super::utils::ParserError;
+use tracing::warn;
 
 #[repr(u8)]
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -193,9 +194,9 @@ impl BgpError {
             ErrorCode::MessageHeaderError => {
                 let err = MessageHeaderError::from(err_sub_code);
                 if matches!(err, MessageHeaderError::Unknown(_)) {
-                    eprintln!(
-                        "Warning: received NOTIFICATION with unknown MessageHeaderError subcode, subcode={:?}",
-                        err_sub_code
+                    warn!(
+                        subcode = err_sub_code,
+                        "received NOTIFICATION with unknown MessageHeaderError subcode"
                     );
                 }
                 BgpError::MessageHeaderError(err)
@@ -203,9 +204,9 @@ impl BgpError {
             ErrorCode::OpenMessageError => {
                 let err = OpenMessageError::from(err_sub_code);
                 if matches!(err, OpenMessageError::Unknown(_)) {
-                    eprintln!(
-                        "Warning: received NOTIFICATION with unknown OpenMessageError subcode, subcode={:?}",
-                        err_sub_code
+                    warn!(
+                        subcode = err_sub_code,
+                        "received NOTIFICATION with unknown OpenMessageError subcode"
                     );
                 }
                 BgpError::OpenMessageError(err)
@@ -213,9 +214,9 @@ impl BgpError {
             ErrorCode::UpdateMessageError => {
                 let err = UpdateMessageError::from(err_sub_code);
                 if matches!(err, UpdateMessageError::Unknown(_)) {
-                    eprintln!(
-                        "Warning: received NOTIFICATION with unknown UpdateMessageError subcode, subcode={:?}",
-                        err_sub_code
+                    warn!(
+                        subcode = err_sub_code,
+                        "received NOTIFICATION with unknown UpdateMessageError subcode"
                     );
                 }
                 BgpError::UpdateMessageError(err)
@@ -223,9 +224,9 @@ impl BgpError {
             ErrorCode::HoldTimerExpired => BgpError::HoldTimerExpired,
             ErrorCode::FiniteStateMachineError => BgpError::FiniteStateMachineError,
             ErrorCode::Unknown => {
-                eprintln!(
-                    "Warning: received NOTIFICATION with unknown error code, code={:?}",
-                    err_code
+                warn!(
+                    code = err_code,
+                    "received NOTIFICATION with unknown error code"
                 );
                 BgpError::Unknown
             }
@@ -320,10 +321,7 @@ impl NotificationMessage {
         // RFC 4271: errors in NOTIFICATION messages cannot be reported back via NOTIFICATION,
         // so we log locally and return Unknown for malformed messages.
         if bytes.len() < 2 {
-            eprintln!(
-                "Warning: received malformed NOTIFICATION message, len={:?}",
-                bytes.len()
-            );
+            warn!(len = bytes.len(), "received malformed NOTIFICATION message");
             return NotificationMessage {
                 error: BgpError::Unknown,
                 data: bytes,
