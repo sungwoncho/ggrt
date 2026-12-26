@@ -59,6 +59,8 @@ const RTA_VIA: u16 = 18;
 const RTA_ENCAP: u16 = 22;
 /// A next hop's id.
 const RTA_NH_ID: u16 = 30;
+/// The kernel doesn't use the next hop, e.g. its interface has no IPv4 address.
+const RTNH_F_DEAD: u8 = 1;
 pub(super) const RTNH_F_ONLINK: u8 = 4;
 /// Changes to next hops and their groups.
 const RTMGRP_NEXTHOP: u32 = 1 << 31;
@@ -561,15 +563,18 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
 }
 
 /// A next hop from its attributes, on `ifindex` or the interface in
-/// `RTA_OIF`, with its `RTNH_F_*` flags. None without an interface (a route by
-/// next hop id only), with encapsulation (e.g. MPLS labels), which we can't
-/// write, or if the gateway isn't an IP address.
+/// `RTA_OIF`, with its `RTNH_F_*` flags. None if it is dead, without an
+/// interface (a route by next hop id only), with encapsulation (e.g. MPLS
+/// labels), which we can't write, or if the gateway isn't an IP address.
 fn decode_next_hop(
     mut ifindex: Option<InterfaceIndex>,
     flags: u8,
     weight: Weight,
     attrs: &[u8],
 ) -> Option<FibNextHop> {
+    if flags & RTNH_F_DEAD != 0 {
+        return None;
+    }
     let mut gateway = None;
     for (attr_type, data) in parse_rtattrs(attrs) {
         match attr_type {
@@ -1030,6 +1035,9 @@ mod tests {
             rtnexthop(3, "192.0.2.2".parse().unwrap(), 4),
         ]
         .concat();
+        let mut dead = rtnexthop(3, "192.0.2.2".parse().unwrap(), 1);
+        dead[2] = RTNH_F_DEAD;
+        let one_dead = [rtnexthop(2, "192.0.2.1".parse().unwrap(), 1), dead].concat();
         let cases = [
             (
                 "gateway",
@@ -1098,6 +1106,24 @@ mod tests {
                         },
                     ],
                 )),
+            ),
+            (
+                "multipath with a dead gateway",
+                other_route("10.0.0.0/8", RTN_UNICAST, 0, &[(RTA_MULTIPATH, one_dead)]),
+                Some((Unicast, vec![next_hop(Some("192.0.2.1"), 2)])),
+            ),
+            (
+                "dead gateway",
+                other_route(
+                    "10.0.0.0/8",
+                    RTN_UNICAST,
+                    RTNH_F_DEAD.into(),
+                    &[
+                        (RTA_GATEWAY, gateway("192.0.2.1")),
+                        (RTA_OIF, 2u32.to_ne_bytes().to_vec()),
+                    ],
+                ),
+                Some((Unicast, vec![])),
             ),
             (
                 "blackhole",

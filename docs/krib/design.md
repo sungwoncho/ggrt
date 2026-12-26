@@ -577,6 +577,9 @@ Say BGP gives us `20.0.0.0/24` with next hop `10.5.0.1`, and two routes cover
 - A route in the kernel can have an `onlink` gateway: one that no connected
   subnet covers, common on unnumbered links. We write our route with `onlink`
   too, or the kernel would refuse it.
+- We skip a gateway that the kernel marks `dead`, e.g. one of an ECMP route
+  whose interface lost its only IPv4 address. The kernel refuses routes
+  through it. We use it again once the address is back.
 - We skip a next hop with encapsulation, e.g. `encap mpls 100`. We can't
   write the encapsulation yet, and without it the traffic would go out with
   no label. Writing it is [future work](future-work.md#later).
@@ -995,6 +998,9 @@ We log a warning when we don't use a route for this reason.
 ### Config
 
 - `service krib { }` turns installs and next hop tracking on.
-- `metric <n>`: default 20, not 0. Takes effect at restart.
+- `metric <n>`: default 20, not 0. Can't change while the daemon runs.
+- `retain-fib <bool>`: default true. Can change while the daemon runs. When BGP
+  stops, it asks krib for the value in use.
+- krib has its own `GetConfig` and `ApplyConfig` calls for its block.
 
 What comes next: [krib future work](future-work.md).

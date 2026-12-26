@@ -587,11 +587,16 @@ CONF
     fi
     echo "  kept after shutdown"
 
-    sed -i 's/^service krib {/&\n  retain-fib false\n/' "$TMPDIR/peer2.conf"
     ip netns exec "$NS2" "$daemon" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
     PEER2_PID=$!
     poll_until "daemon not started again" 15 \
         "ip netns exec $NS2 curl -s http://127.0.0.1:9273/metrics | grep -qx 'bgpgg_krib_routes_installed 1'"
+    ip netns exec "$NS2" "$GGSH" --bgp-addr "unix:$TMPDIR/peer2.sock" <<'GGSH_COMMANDS'
+configure
+service krib
+retain-fib false
+commit
+GGSH_COMMANDS
     kill "$PEER2_PID"
     wait "$PEER2_PID" 2>/dev/null || true
     PEER2_PID=
@@ -771,10 +776,18 @@ CONF
     poll_until "route not received" 15 "$p2_show peers 10.200.0.1 in | grep -q 10.99.0.0/24"
     poll_while "used through the default route" 5 \
         "! $ours | grep -q 10.99.0.0/24 && ! $p2_show routes | grep -q 10.99.0.0/24"
+    # Not grep -q: it stops reading early, which fails ggsh with pipefail.
+    local krib_show="ip netns exec $NS2 $GGSH --bgp-addr unix:$TMPDIR/peer2.sock show krib"
+    poll_until "next hop not shown as unreachable" 15 \
+        "$krib_show nexthops | grep -E '^10\\.255\\.0\\.1 +recursive .*unreachable' >/dev/null"
     echo "  not used through the default route"
 
     ip netns exec "$NS2" ip route add 10.255.0.0/16 via 10.200.0.3
     poll_until "route not installed via 10.200.0.3" 15 "$via 10\\.200\\.0\\.3 dev $VETH2 '"
+    poll_until "route not shown as installed" 15 \
+        "$krib_show routes 10.99.0.0/24 | grep -E '^10\\.99\\.0\\.0/24 +bgp +20 +10\\.255\\.0\\.1 +10\\.200\\.0\\.3 +$VETH2 +installed' >/dev/null"
+    poll_until "next hop not shown as reachable" 15 \
+        "$krib_show nexthops | grep -E '^10\\.255\\.0\\.1 +recursive +10\\.255\\.0\\.0/16 .* reachable' >/dev/null"
     echo "  installed via the IGP route's gateway"
 
     ip netns exec "$NS2" ip route add 10.255.0.1/32 via 10.200.0.4
@@ -804,6 +817,26 @@ CONF
     poll_until "route not installed via an onlink gateway" 15 \
         "$via 198\\.51\\.100\\.1 dev $VETH2 .*onlink'"
     echo "  installed via an onlink gateway"
+
+    # An ECMP route to the next hop. One link loses its only IPv4 address but
+    # stays up: the kernel marks that gateway dead. One BGP route is installed
+    # before that, one after.
+    ip netns exec "$NS2" ip link add ecmp0 type veth peer name ecmp1
+    ip netns exec "$NS2" ip addr add 10.202.0.1/24 dev ecmp0
+    ip netns exec "$NS2" ip link set ecmp0 up
+    ip netns exec "$NS2" ip link set ecmp1 up
+    ip netns exec "$NS2" ip route replace 10.255.0.1/32 \
+        nexthop via 10.200.0.7 dev "$VETH2" nexthop via 10.202.0.2 dev ecmp0
+    local both="$ours | grep '^10\\.99\\.0\\.0/24 ' | grep 'via 10\\.200\\.0\\.7 ' | grep 'via 10\\.202\\.0\\.2 ' >/dev/null"
+    local live="$ours | grep '^PREFIX\\.0\\.0/24 ' | grep -v 'via 10\\.202\\.0\\.2 ' | grep 'via 10\\.200\\.0\\.7 ' >/dev/null"
+    poll_until "route not installed via both gateways" 15 "$both"
+    ip netns exec "$NS2" ip addr del 10.202.0.1/24 dev ecmp0
+    poll_until "route not moved off the dead gateway" 15 "${live/PREFIX/10\\.99}"
+    ggsh_configure "$NS1" "$p1_grpc" "originate 10.98.0.0/24 nexthop 10.255.0.1"
+    poll_until "new route not installed via the live gateway" 15 "${live/PREFIX/10\\.98}"
+    ip netns exec "$NS2" ip addr add 10.202.0.1/24 dev ecmp0
+    poll_until "route not back on both gateways" 15 "$both"
+    echo "  skips a dead gateway of an ECMP route until it is back"
 
     cleanup
 }
