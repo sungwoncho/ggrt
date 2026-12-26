@@ -23,6 +23,7 @@ use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::{Path, PathAttrs, RouteKey, RouteSource};
 use crate::bgp::wire::bgpls_nlri::LsProtocolId;
 use crate::bgp::wire::ext_community::is_encapsulation;
+use crate::bgp::wire::large_community::{dedup_large_communities, parse_large_community};
 use crate::bgp::wire::msg_update_types::attr_type_code;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::tunnel_encap::{TunnelEncap, TunnelType};
@@ -1084,14 +1085,14 @@ fn add_actions(
 
     // Large Community
     for lc_action in &actions.large_community {
-        use crate::bgp::wire::large_community::parse_large_community;
-
-        let large_communities = lc_action
+        let mut large_communities = lc_action
             .large_communities
             .iter()
             .map(|s| parse_large_community(s))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("invalid large community: {}", e))?;
+        // RFC 8092 Section 5: duplicates must not be sent.
+        dedup_large_communities(&mut large_communities);
 
         let action = match lc_action.operation.as_str() {
             "add" => Action::SetLargeCommunity(LargeCommunityOp::Add(large_communities)),
@@ -1172,9 +1173,10 @@ mod tests {
     use crate::bgp::wire::ext_community::{
         from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET,
     };
+    use crate::bgp::wire::large_community::LargeCommunity;
     use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP, MPLS_IN_UDP};
     use crate::conf::bgp::{PolicyDefinitionConfig, TunnelConfig, TunnelSetConfig};
-    use crate::conf::language_bgp::{TunnelEndpointConfig, TunnelTypeConfig};
+    use crate::conf::lang_bgp::{TunnelEndpointConfig, TunnelTypeConfig};
     use crate::net::Ipv4Net;
     use std::net::{IpAddr, Ipv4Addr};
     use thin_vec::thin_vec;
@@ -1437,6 +1439,26 @@ mod tests {
 
         // Now we can directly compare policies!
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_large_community_replace_dedup() {
+        let lc = LargeCommunity::new(65001, 7, 7);
+        let actions = ActionsConfig {
+            large_community: vec![LargeCommunityActionConfig {
+                operation: "replace".to_string(),
+                large_communities: vec!["65001:7:7".to_string(), "65001:7:7".to_string()],
+            }],
+            ..Default::default()
+        };
+        let statement = add_actions(Statement::new(), &actions, &DefinedSets::default()).unwrap();
+
+        let mut path = create_path(RouteSource::Local);
+        path.update_attrs(|attrs| {
+            attrs.large_communities = thin_vec![LargeCommunity::new(65010, 1, 1)];
+        });
+        statement.apply(&test_prefix_key(), &mut path);
+        assert_eq!(path.large_communities(), [lc]);
     }
 
     #[test]

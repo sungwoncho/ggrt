@@ -33,15 +33,15 @@ use crate::bgp::wire::bgpls_nlri::{
     LsNlri, LsNlriBody, LsNlriType, NodeDescriptor, PrefixDescriptor,
 };
 use crate::bgp::wire::ext_community::{format_extended_community, parse_extended_community};
-use crate::bgp::wire::large_community::LargeCommunity;
+use crate::bgp::wire::large_community::{dedup_large_communities, LargeCommunity};
 use crate::bgp::wire::msg_update::{NextHopAddr, Origin};
 use crate::bgp::wire::msg_update_types::{Aggregator, AsPathSegment, AsPathSegmentType};
 use crate::bgp::wire::multiprotocol::{Afi, Safi};
 use crate::conf::bgp::{AfiSafiConfig, BgpConfig, PeerConfig, TelemetrySink, TunnelSetConfig};
 use crate::conf::fs::{write_service_block, WRITE_LOCK_TIMEOUT};
-use crate::conf::language::{remove_stmts, set_stmt};
-use crate::conf::language_bgp::{
-    is_printable_word, AsSegment, AsSegmentType, BgpServiceBody, BodyStmt, LsAttrItem, LsLinkBlock,
+use crate::conf::lang::{remove_stmts, set_stmt};
+use crate::conf::lang_bgp::{
+    is_printable_word, AsSegment, AsSegmentType, BgpServiceBody, BgpStmt, LsAttrItem, LsLinkBlock,
     LsNlriKind, LsNodeBlock, LsPrefixBlock, LsTlvEntry, OriginateLsBlock, OriginateLsRoute,
     OriginateRoute, RouteOrigin, Setting,
 };
@@ -99,11 +99,19 @@ pub(crate) async fn change_config(
 /// Validate, write and apply a `service bgp` block. A failed validation or
 /// write changes nothing.
 async fn apply_body(server: &mut BgpServer, body: BgpServiceBody) -> Result<(), Error> {
-    let new_config = BgpConfig::from_body(&body).map_err(Error::InvalidArgument)?;
-    let validated = validate_config(&server.config, new_config)?;
+    let validated = check_body(server, &body)?;
     write_config(server, &block_text(&body))?;
     apply_config(server, validated, body).await;
     Ok(())
+}
+
+/// Check a new `service bgp` block against the running config.
+pub(crate) fn check_body(
+    server: &BgpServer,
+    body: &BgpServiceBody,
+) -> Result<ValidatedConfig, Error> {
+    let new_config = BgpConfig::from_body(body).map_err(Error::InvalidArgument)?;
+    validate_config(&server.config, new_config)
 }
 
 /// The text of the `service bgp` block `body`, as written to `ggrt.conf`.
@@ -386,13 +394,13 @@ pub(crate) async fn save_originates(
     );
     let edit = |body: &mut BgpServiceBody| {
         for (prefix, entry) in ip_entries {
-            let stmt = BodyStmt::Setting(Setting::Originate(Box::new(entry)));
+            let stmt = BgpStmt::Setting(Setting::Originate(Box::new(entry)));
             set_stmt(&mut body.items, stmt, |stmt| {
                 ip_stmt_key(stmt).as_ref() == Some(&prefix)
             });
         }
         for (nlri, entry) in ls_entries {
-            let stmt = BodyStmt::OriginateLs(OriginateLsBlock::from(&entry));
+            let stmt = BgpStmt::OriginateLs(OriginateLsBlock::from(&entry));
             set_stmt(&mut body.items, stmt, |stmt| {
                 ls_stmt_key(stmt, identifier).as_ref() == Some(&nlri)
             });
@@ -430,17 +438,17 @@ fn ls_key(entry: &OriginateLsRoute, identifier: u64) -> Option<LsNlri> {
 }
 
 /// The prefix of an `originate` statement.
-fn ip_stmt_key(stmt: &BodyStmt) -> Option<IpNetwork> {
+fn ip_stmt_key(stmt: &BgpStmt) -> Option<IpNetwork> {
     match stmt {
-        BodyStmt::Setting(Setting::Originate(entry)) => ip_key(entry),
+        BgpStmt::Setting(Setting::Originate(entry)) => ip_key(entry),
         _ => None,
     }
 }
 
 /// The NLRI of an `originate-ls` block.
-fn ls_stmt_key(stmt: &BodyStmt, identifier: u64) -> Option<LsNlri> {
+fn ls_stmt_key(stmt: &BgpStmt, identifier: u64) -> Option<LsNlri> {
     match stmt {
-        BodyStmt::OriginateLs(block) => ls_key(&block.route(), identifier),
+        BgpStmt::OriginateLs(block) => ls_key(&block.route(), identifier),
         _ => None,
     }
 }
@@ -517,6 +525,13 @@ impl OriginateRoute {
                     .map_err(|err| format!("invalid ext-community '{}': {}", value, err))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let mut large_communities: Vec<_> = self
+            .large_communities
+            .iter()
+            .map(|&(ga, ld1, ld2)| LargeCommunity::new(ga, ld1, ld2))
+            .collect();
+        // RFC 8092 Section 5: duplicates must not be sent.
+        dedup_large_communities(&mut large_communities);
         let mut attrs = PathAttrs {
             origin: match self.origin {
                 RouteOrigin::Igp => Origin::IGP,
@@ -544,11 +559,7 @@ impl OriginateRoute {
                 .map(|(asn, ip_addr)| Aggregator { asn, ip_addr }),
             communities: self.communities.clone().into(),
             extended_communities: extended_communities.into(),
-            large_communities: self
-                .large_communities
-                .iter()
-                .map(|&(ga, ld1, ld2)| LargeCommunity::new(ga, ld1, ld2))
-                .collect(),
+            large_communities: large_communities.into(),
             originator_id: self.originator_id,
             cluster_list: self.cluster_list.clone().into(),
             ..PathAttrs::local(next_hop)
@@ -971,7 +982,7 @@ mod tests {
     use crate::bgp::wire::ext_community::from_encapsulation;
     use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP};
     use crate::conf::bgp::TelemetryConfig;
-    use crate::conf::language_bgp::ORIGINATE_LS_EXAMPLE;
+    use crate::conf::lang_bgp::ORIGINATE_LS_EXAMPLE;
     use std::net::Ipv4Addr;
     use thin_vec::thin_vec;
     use AsPathSegmentType::{AsSequence, AsSet};

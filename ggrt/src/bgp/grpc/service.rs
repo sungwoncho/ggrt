@@ -20,6 +20,7 @@ use crate::bgp::server::{
     AdminState, Error, GetPeersResponse, PolicyDirection, ResetType, Server, Table,
 };
 use crate::bgp::table::{PathAttrs, Route, RouteKey, RouteSource};
+use crate::bgp::wire::large_community::dedup_large_communities;
 use crate::bgp::wire::msg_update::{
     AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathAttrValue,
 };
@@ -52,15 +53,11 @@ use super::proto::{
     AddRpkiCacheRequest,
     AddRpkiCacheResponse,
     AdminState as ProtoAdminState,
-    ApplyConfigRequest,
-    ApplyConfigResponse,
     BgpState as ProtoBgpState,
-    ConfigChunk,
     DisablePeerRequest,
     DisablePeerResponse,
     EnablePeerRequest,
     EnablePeerResponse,
-    GetConfigRequest,
     GetPeerRequest,
     GetPeerResponse,
     GetRpkiValidationRequest,
@@ -117,7 +114,8 @@ use super::proto_policy::{
     proto_to_statement_config,
 };
 use super::proto_tunnel::tunnel_to_proto;
-use super::{config_chunks, CONFIG_CHUNK_BYTES};
+use crate::conf::grpc::proto::{ApplyConfigRequest, ApplyConfigResponse, GetConfigRequest};
+use crate::conf::grpc::{change_from_stream, config_to_stream, ConfigStream};
 use thin_vec::ThinVec;
 
 const LOCAL_ROUTE_SOURCE_STR: &str = "127.0.0.1";
@@ -126,8 +124,6 @@ type PeerStream =
     std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<ProtoPeer, Status>> + Send>>;
 type RouteStream =
     std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<ProtoRoute, Status>> + Send>>;
-type ConfigStream =
-    std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<ConfigChunk, Status>> + Send>>;
 
 /// Convert internal route to proto Route
 fn route_to_proto(route: Route) -> ProtoRoute {
@@ -623,11 +619,13 @@ fn ip_route_from_proto(ip: proto::AddIpRouteRequest) -> Result<(RouteKey, PathAt
         .map(proto_extcomm_to_u64)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("Invalid extended community: {e}"))?;
-    let large_communities = ip
+    let mut large_communities: Vec<_> = ip
         .large_communities
         .iter()
         .map(proto_large_community_to_internal)
         .collect();
+    // RFC 8092 Section 5: duplicates must not be sent.
+    dedup_large_communities(&mut large_communities);
     let originator_id = ip
         .originator_id
         .as_ref()
@@ -651,7 +649,7 @@ fn ip_route_from_proto(ip: proto::AddIpRouteRequest) -> Result<(RouteKey, PathAt
         aggregator: None,
         communities: ip.communities.into(),
         extended_communities: extended_communities.into(),
-        large_communities,
+        large_communities: large_communities.into(),
         unknown_attrs: ThinVec::new(),
         originator_id,
         cluster_list: cluster_list.into(),
@@ -1030,36 +1028,15 @@ impl BgpService for BgpGrpcService {
         _request: Request<GetConfigRequest>,
     ) -> Result<Response<Self::GetConfigStream>, Status> {
         let config = self.server.config().await?;
-        let chunks: Vec<ConfigChunk> = config_chunks(&config.text, CONFIG_CHUNK_BYTES)
-            .into_iter()
-            .enumerate()
-            .map(|(i, text)| ConfigChunk {
-                hash: if i == 0 {
-                    config.hash.clone()
-                } else {
-                    String::new()
-                },
-                text: text.to_string(),
-            })
-            .collect();
-        Ok(Response::new(Box::pin(tokio_stream::iter(chunks).map(Ok))))
+        Ok(Response::new(config_to_stream(config)))
     }
 
     async fn apply_config(
         &self,
         request: Request<tonic::Streaming<ApplyConfigRequest>>,
     ) -> Result<Response<ApplyConfigResponse>, Status> {
-        let mut stream = request.into_inner();
-        let mut expected_hash = None;
-        let mut text = String::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            if expected_hash.is_none() {
-                expected_hash = chunk.expected_hash;
-            }
-            text.push_str(&chunk.text);
-        }
-        let hash = self.server.apply_config(text, expected_hash).await?;
+        let change = change_from_stream(request.into_inner()).await?;
+        let hash = self.server.apply_config(change).await?;
         Ok(Response::new(ApplyConfigResponse { hash }))
     }
 

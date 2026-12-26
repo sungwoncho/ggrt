@@ -15,6 +15,7 @@
 use super::bgpls_attr::parse_ls_attr;
 use super::bgpls_nlri::{parse_ls_nlri_list, write_ls_nlri_list, RD_LEN};
 use super::byte_reader::{exact, ByteReader, Truncated, WrongLength};
+use super::large_community::dedup_large_communities;
 use super::msg::MessageFormat;
 use super::msg_notification::{BgpError, UpdateMessageError};
 use super::msg_update_types::{
@@ -587,12 +588,14 @@ pub(super) fn read_attr_large_communities(
         });
     }
 
-    let large_communities = bytes
+    let mut large_communities = bytes
         .as_chunks::<12>()
         .0
         .iter()
         .map(|chunk| LargeCommunity::from_bytes(*chunk))
         .collect();
+    // RFC 8092 Section 5: silently remove repeated values.
+    dedup_large_communities(&mut large_communities);
 
     Ok(large_communities)
 }
