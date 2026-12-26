@@ -424,6 +424,16 @@ impl BgpServer {
             return;
         };
 
+        // RFC 9494 Section 4.1: LLGR-only families enter LLGR right away
+        let llgr_only: Vec<(AfiSafi, u32)> = peer
+            .conn
+            .capabilities
+            .as_ref()
+            .map(|caps| caps.llgr_only_afi_safis())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(afi_safi, _)| gr_afi_safis.contains(afi_safi))
+            .collect();
         peer.conn.reset();
         self.rib.clear_adj_out(peer_ip);
         peer.rr_stale_timers.cancel_all();
@@ -464,6 +474,26 @@ impl BgpServer {
         if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
             peer_info.gr_stale_afi_safis = gr_afi_safis.iter().copied().collect();
         }
+
+        // A family already in LLGR keeps its timer (RFC 9494 Section 4.2)
+        let llgr_start: Vec<(AfiSafi, u32)> = llgr_only
+            .into_iter()
+            .filter(|(afi_safi, _)| !llgr_families.contains(afi_safi))
+            .collect();
+        let llgr_start_families: Vec<AfiSafi> =
+            llgr_start.iter().map(|(afi_safi, _)| *afi_safi).collect();
+        let delta = self.rib.apply_llgr(peer_ip, &llgr_start_families);
+        if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
+            for (afi_safi, llst) in llgr_start {
+                peer_info.llgr_timers.run(
+                    afi_safi,
+                    llst as u64,
+                    ServerOp::LlgrTimerExpired { peer_ip, afi_safi },
+                    self.op_tx.clone(),
+                );
+            }
+        }
+        self.propagate_routes(delta).await;
 
         // BMP: Peer Down notification (only if a PeerUp was emitted and no
         // Established connection remains).
@@ -634,8 +664,15 @@ impl BgpServer {
             })
             .collect();
 
+        let in_llgr: HashSet<AfiSafi> = self
+            .peers
+            .get(&peer_ip)
+            .map(|peer_info| peer_info.llgr_timers.keys().into_iter().collect())
+            .unwrap_or_default();
+        // LLGR-only families are already in LLGR; leave them to their timer
         let (llgr, gr): (Vec<_>, Vec<_>) = stale_afi_safis
             .iter()
+            .filter(|afi_safi| llgr_map.contains_key(afi_safi) || !in_llgr.contains(afi_safi))
             .partition(|afi_safi| llgr_map.contains_key(afi_safi));
 
         // GR-only: sweep stale routes immediately. LLGR: transition and schedule expiry.
@@ -679,7 +716,16 @@ impl BgpServer {
     /// RFC 4724 Section 4.2: Sweep stale routes where F-bit=0,
     /// AFI/SAFI is absent from GR cap, or no GR cap at all.
     fn sweep_gr_stale(&mut self, peer_ip: IpAddr, capabilities: &PeerCapabilities) -> RouteDelta {
-        let stale = self.rib.stale_afi_safis(peer_ip);
+        let mut stale = self.rib.stale_afi_safis(peer_ip);
+        // LLGR-phase families not in the GR capability are left to sweep_llgr_stale
+        if let Some(peer_info) = self.peers.get(&peer_ip) {
+            let gr_list = capabilities.gr_afi_safis();
+            for afi_safi in peer_info.llgr_timers.keys() {
+                if !gr_list.contains(&afi_safi) {
+                    stale.remove(&afi_safi);
+                }
+            }
+        }
         let to_clear: Vec<AfiSafi> = match &capabilities.graceful_restart {
             Some(cap) => cap.filter_stale(stale),
             None => stale.into_iter().collect(),

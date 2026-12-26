@@ -760,6 +760,57 @@ async fn test_llgr_restart_time_zero() {
     .await;
 }
 
+/// RFC 9494 Section 4.1: a family in the LLGR capability but not in the GR
+/// capability skips the GR phase; its routes go straight to LLGR_STALE.
+#[tokio::test]
+async fn test_llgr_family_not_in_gr_cap() {
+    // GR caps with restart time 120: no family, and IPv6 Unicast only
+    let cases = [
+        ("empty GR list", vec![64u8, 2, 0, 120]),
+        ("IPv6-only GR list", vec![64u8, 6, 0, 120, 0, 2, 1, 0x80]),
+    ];
+
+    for (name, gr_cap) in cases {
+        let server = setup_llgr_server(120, llgr_config(1, 5), "127.0.0.2").await;
+        let mut fake = FakePeer::connect_and_handshake(
+            Some("127.0.0.2"),
+            &server,
+            65002,
+            Ipv4Addr::new(2, 2, 2, 2),
+            Some(vec![gr_cap.clone(), build_llgr_capability(true, 5)]),
+        )
+        .await;
+        poll_peer_established(&server, "127.0.0.2").await;
+        apply_import_accept_all(&server, "127.0.0.2").await;
+        announce_default_route(&server, &mut fake, Ipv4Addr::new(127, 0, 0, 2)).await;
+
+        drop(fake);
+
+        poll_llgr_stale(&server, "10.0.0.0/24").await;
+        poll_peer_not_established(&server, "127.0.0.2").await;
+
+        // Reconnecting with the same capabilities keeps the stale route
+        let _fake2 = FakePeer::connect_and_handshake(
+            Some("127.0.0.2"),
+            &server,
+            65002,
+            Ipv4Addr::new(2, 2, 2, 2),
+            Some(vec![gr_cap, build_llgr_capability(true, 5)]),
+        )
+        .await;
+        poll_peer_established(&server, "127.0.0.2").await;
+        poll_llgr_stale(&server, "10.0.0.0/24").await;
+
+        // Swept at the LLST, long before the 120 s Restart Time
+        poll_routes_swept(
+            &server,
+            &format!("{name}: route not swept after LLST expired"),
+            Duration::from_secs(10),
+        )
+        .await;
+    }
+}
+
 /// Peer restarts again before re-sending its routes or EoR.
 /// GR: the stale route is deleted at the next drop (RFC 4724 Section 4.2),
 /// also when it was re-sent after an earlier restart.
