@@ -207,8 +207,10 @@ impl BgpServer {
             self.restart_mgr.deferred_families()
         } else {
             let ready = self.restart_mgr.ready_families(&self.peers, &self.config);
-            // Paths with a pending next hop can't be selected yet.
-            match ready.filter(|_| !self.krib.has_pending_nhs()) {
+            // Paths with a pending next hop can't be selected yet, nor routes that
+            // are still to be imported again.
+            let krib = &self.krib;
+            match ready.filter(|_| !krib.has_pending_nhs() && krib.reimports.is_empty()) {
                 Some(ready) => ready,
                 None => return,
             }
@@ -270,7 +272,7 @@ mod tests {
     use crate::conf::bgp::{Asn, GracefulRestartConfig, RestartTime};
     use crate::krib::{
         self, Gateway, IfaceIndex, IntendedNh, IntendedNhs, IntendedRoute, Kernel, MemoryKernel,
-        RouteInstall, Weight,
+        Nh, RouteInstall, Weight,
     };
     use crate::telemetry::Telemetry;
     use std::net::Ipv4Addr;
@@ -409,6 +411,16 @@ mod tests {
                     body: PeerEventBody::EndOfRib { afi_safi: ipv4 },
                 };
                 server.handle_peer_event(eor).await;
+            }
+            if deferral_secs > 0 {
+                // A next hop has changed, and its routes aren't imported again yet.
+                let changed = Nh::Recursive("10.0.0.2".parse().unwrap());
+                server.krib.reimports.add(HashSet::from([changed]));
+                server.check_deferral();
+                assert!(server.restart_mgr.is_deferred(&ipv4), "{}", name);
+                while !server.krib.reimports.is_empty() {
+                    server.step_nh_reimport().await;
+                }
             }
             server.check_deferral();
             assert_eq!(server.restart_mgr.deferral.is_none(), selected, "{}", name);

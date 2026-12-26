@@ -16,12 +16,11 @@
 //! Paths whose next hop is unreachable are kept out of the Loc-RIB (RFC 4271
 //! Section 9.1.2).
 
+use super::nh_reimport::NhReimports;
 use super::BgpServer;
 use crate::bgp::log::{info, warn};
 use crate::bgp::peer::PeerOp;
-use crate::bgp::table::{
-    ImportDecision, NhSource, Path, PendingRoute, RouteDelta, RouteKey, RouteSource,
-};
+use crate::bgp::table::{ImportDecision, NhSource, Path, PendingRoute, RouteKey, RouteSource};
 use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::krib::{
     IfaceIndex, IfaceInfo, KribClient, KribEvent, Nh, NhState, NhUpdate, RouteLookup,
@@ -61,6 +60,8 @@ pub(super) struct Krib {
     /// Next hops by deadline, earliest first. They may be resolved already.
     deadlines: VecDeque<(Instant, Nh)>,
     pub krib_event_rx: mpsc::UnboundedReceiver<KribEvent>,
+    /// Routes to import again after next hop changes.
+    pub reimports: NhReimports,
 }
 
 impl Krib {
@@ -72,6 +73,7 @@ impl Krib {
             deadlines: VecDeque::new(),
             // Closed until next hops are tracked.
             krib_event_rx: mpsc::unbounded_channel().1,
+            reimports: NhReimports::default(),
         }
     }
 
@@ -336,11 +338,12 @@ impl BgpServer {
             next = self.krib.krib_event_rx.try_recv().ok();
         }
         if !updates.is_empty() {
-            self.handle_nh_changes(updates).await;
+            self.handle_nh_changes(updates);
         }
     }
 
-    /// Selects again for the prefixes through next hops whose state changed.
+    /// Saves the new states, and has the routes through these next hops
+    /// selected again.
     ///
     /// Of routes that need each other, we drop those with the lowest next hop.
     /// Say 10.1.0.0/16 has next hop 10.2.0.1, and 10.2.0.0/16 has next hop
@@ -349,7 +352,7 @@ impl BgpServer {
     ///
     /// If we dropped both, both would look usable again. We would add them
     /// back, and the loop with them.
-    async fn handle_nh_changes(&mut self, updates: Vec<NhUpdate>) {
+    fn handle_nh_changes(&mut self, updates: Vec<NhUpdate>) {
         // The last state of each is the current one.
         let latest: HashMap<Nh, NhState> = updates
             .into_iter()
@@ -370,43 +373,18 @@ impl BgpServer {
             self.krib.set_nh_state(nh, state);
             changed.insert(nh);
         }
-        let delta = self.reimport_routes(&changed);
-        self.apply_delta(delta).await;
+        self.krib.reimports.add(changed);
     }
 
     /// Stops waiting for next hops that krib didn't answer for in time: they
     /// count as unreachable until it does.
-    pub(super) async fn expire_pending_nhs(&mut self, now: Instant) {
+    pub(super) fn expire_pending_nhs(&mut self, now: Instant) {
         let expired = self.krib.take_expired(now);
         for nh in &expired {
             warn!(next_hop = ?nh, "no answer from krib for the next hop");
             self.krib.set_nh_state(*nh, NhState::Unreachable);
         }
-        let delta = self.reimport_routes(&expired.into_iter().collect());
-        self.apply_delta(delta).await;
-    }
-
-    /// Runs import again for the routes with these next hops. Those that pass
-    /// go into the Loc-RIB, the others are taken out.
-    fn reimport_routes(&mut self, nhs: &HashSet<Nh>) -> RouteDelta {
-        if nhs.is_empty() {
-            return RouteDelta::new();
-        }
-        let mut peer_ips: HashSet<IpAddr> = HashSet::new();
-        let mut routes: HashSet<RouteKey> = HashSet::new();
-        for (NhSource { source, nh }, keys) in self.rib.routes_by_nh() {
-            let Some(peer_ip) = source.peer_ip() else {
-                continue;
-            };
-            let krib_nh = forwarding_nh(*source, *nh, self.session_iface(peer_ip));
-            if krib_nh.is_some_and(|nh| nhs.contains(&nh)) {
-                peer_ips.insert(peer_ip);
-                routes.extend(keys.iter().cloned());
-            }
-        }
-        let peer_ips: Vec<IpAddr> = peer_ips.into_iter().collect();
-        let keys: Vec<RouteKey> = routes.into_iter().collect();
-        self.reapply_import_policy(&peer_ips, Some(&keys))
+        self.krib.reimports.add(expired.into_iter().collect());
     }
 
     /// Resets the sessions whose interface is gone.
@@ -780,7 +758,7 @@ mod tests {
         server.krib.set_nh_state(second, answered.clone());
         let now = Instant::now();
         for (time, first_expired) in [(now, false), (now + NH_ANSWER_TIMEOUT, true)] {
-            server.expire_pending_nhs(time).await;
+            server.expire_pending_nhs(time);
             let unreachable = TrackedNh::Resolved(NhState::Unreachable);
             let first = &server.krib.nhs[&nh("10.255.0.1")];
             assert_eq!(*first == unreachable, first_expired);

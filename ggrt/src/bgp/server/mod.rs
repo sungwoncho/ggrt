@@ -18,6 +18,7 @@ mod config_task;
 mod handle;
 mod krib;
 pub(crate) mod metrics;
+mod nh_reimport;
 mod peer;
 mod peer_info;
 mod restart;
@@ -74,6 +75,7 @@ use ops_update::validate_origin;
 use peer::{PeerStop, PeerStopKind};
 use restart::RestartManager;
 use std::collections::{HashMap, HashSet};
+use std::future::ready;
 use std::io;
 use std::mem;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
@@ -87,7 +89,7 @@ use std::time::{Duration, SystemTime};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{yield_now, JoinHandle};
 use tokio::time::{sleep_until, Instant};
 
 /// Parse a CIDR prefix and forwarding next-hop address into runtime types.
@@ -469,7 +471,13 @@ impl BgpServer {
                     self.handle_krib_event(event).await;
                 }
 
-                now = wait_until(pending_nh_deadline) => self.expire_pending_nhs(now).await,
+                now = wait_until(pending_nh_deadline) => self.expire_pending_nhs(now),
+
+                _ = ready(()), if !self.krib.reimports.is_empty() => {
+                    self.step_nh_reimport().await;
+                    // This branch never waits, so let other tasks run.
+                    yield_now().await;
+                }
 
                 // Checked at the top of the loop.
                 _ = wait_until(deferral_deadline) => {}
