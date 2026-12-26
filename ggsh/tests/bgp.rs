@@ -161,6 +161,15 @@ async fn show_bgp_routes() {
     assert_all_modes(&ggrt, "show bgp routes", &[]);
 }
 
+/// Without `service krib`, krib tracks no next hops and has no routes of ours.
+#[tokio::test]
+async fn show_krib() {
+    let ggrt = Ggrt::new(SEED_WITH_PEER).await;
+    assert_all_modes(&ggrt, "show krib nexthops", &["No next hops"]);
+    assert_all_modes(&ggrt, "show krib routes installed", &["No routes"]);
+    assert_all_modes(&ggrt, "show krib routes 198.51.100.0/24", &["No routes"]);
+}
+
 /// The Encapsulation extended community shows its tunnel type by name for
 /// the types we decode (RFC 9012 Section 4.1), and each tunnel of the Tunnel
 /// Encapsulation attribute gets a line.

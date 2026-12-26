@@ -8,7 +8,7 @@ Nothing here is built yet. In order:
 1. [FreeBSD route writes](#freebsd-route-writes)
 2. [Restarts](#restarts)
 3. [Others' next hop objects](#others-next-hop-objects)
-4. `ggsh show krib` and `show interfaces`
+4. `ggsh show interfaces`
 
 Later, when needed: a second protocol with admin distance, BGP
 multipath, VRFs, redistribution and the [other items](#later).

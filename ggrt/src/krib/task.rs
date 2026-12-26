@@ -177,6 +177,21 @@ impl<B: Kernel> KribTask<B> {
             KribOp::UntrackNextHops(nhs) => self.rib.untrack_nhs(&nhs),
             KribOp::Watch(events_tx) => self.watchers.push(events_tx),
             KribOp::KernelEvent(event) => self.handle_kernel_event(event).await,
+            KribOp::ListInterfaces(reply) => {
+                let _ = reply.send(self.ifaces.clone());
+            }
+            KribOp::ListPrefixes(reply) => {
+                let _ = reply.send(self.rib.all_prefixes());
+            }
+            KribOp::ListRoutes(prefixes, reply) => {
+                let routes = prefixes
+                    .iter()
+                    .flat_map(|prefix| self.rib.route_infos(prefix));
+                let _ = reply.send(routes.collect());
+            }
+            KribOp::ListNextHops(reply) => {
+                let _ = reply.send(self.rib.nh_infos());
+            }
             KribOp::Stats(reply) => {
                 let stats = match self.route_install {
                     RouteInstall::Off => None,

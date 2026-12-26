@@ -15,8 +15,7 @@
 use std::env;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Only BGP has a gRPC API so far.
-    if env::var_os("CARGO_FEATURE_BGP").is_none() {
+    if env::var_os("CARGO_FEATURE_GRPC").is_none() {
         return Ok(());
     }
     tonic_build::configure()
@@ -27,6 +26,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .boxed(".ggrt.bgp.RemoveRouteRequest.key.ls_nlri")
         .boxed(".ggrt.bgp.AddRouteRequest.route.ls")
         .boxed(".ggrt.bgp.AddRouteRequest.route.ip")
-        .compile_protos(&["../proto/bgp.proto"], &["../proto"])?;
+        .compile_protos(
+            &["../proto/bgp.proto", "../proto/krib.proto"],
+            &["../proto"],
+        )?;
     Ok(())
 }

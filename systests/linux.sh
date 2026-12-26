@@ -771,10 +771,18 @@ CONF
     poll_until "route not received" 15 "$p2_show peers 10.200.0.1 in | grep -q 10.99.0.0/24"
     poll_while "used through the default route" 5 \
         "! $ours | grep -q 10.99.0.0/24 && ! $p2_show routes | grep -q 10.99.0.0/24"
+    # Not grep -q: it stops reading early, which fails ggsh with pipefail.
+    local krib_show="ip netns exec $NS2 $GGSH --bgp-addr unix:$TMPDIR/peer2.sock show krib"
+    poll_until "next hop not shown as unreachable" 15 \
+        "$krib_show nexthops | grep -E '^10\\.255\\.0\\.1 +recursive .*unreachable' >/dev/null"
     echo "  not used through the default route"
 
     ip netns exec "$NS2" ip route add 10.255.0.0/16 via 10.200.0.3
     poll_until "route not installed via 10.200.0.3" 15 "$via 10\\.200\\.0\\.3 dev $VETH2 '"
+    poll_until "route not shown as installed" 15 \
+        "$krib_show routes 10.99.0.0/24 | grep -E '^10\\.99\\.0\\.0/24 +bgp +20 +10\\.255\\.0\\.1 +10\\.200\\.0\\.3 +$VETH2 +installed' >/dev/null"
+    poll_until "next hop not shown as reachable" 15 \
+        "$krib_show nexthops | grep -E '^10\\.255\\.0\\.1 +recursive +10\\.255\\.0\\.0/16 .* reachable' >/dev/null"
     echo "  installed via the IGP route's gateway"
 
     ip netns exec "$NS2" ip route add 10.255.0.1/32 via 10.200.0.4

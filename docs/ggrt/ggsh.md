@@ -52,6 +52,11 @@ show bgp peers <peer> out [afi safi]    # Adj-RIB-Out for a peer
 show bgp routes [afi safi]              # Loc-RIB
 show bgp routes <prefix>                # Routes for a specific prefix
 
+show krib routes                        # Routes in krib, and whether the kernel has them
+show krib routes <prefix>               # Routes for a specific prefix
+show krib routes <state>                # Routes in one state, e.g. failed
+show krib nexthops                      # Next hops, and how they are reached
+
 show rpki caches                        # RPKI cache status
 show rpki roa                           # ROA table
 show rpki validate <prefix> origin <asn>
@@ -78,6 +83,8 @@ Total routes: 1
 ```
 
 `encap:ip-in-ip(7)` is the Encapsulation extended community: a tunnel of that type to the next hop. Tunnels show their type by name and number, or `type <N>` (`encap:<N>`) for types ggrt doesn't decode. Tunnel parameters show as received, in order. Ones ggrt doesn't read, malformed ones and ones the tunnel type doesn't use show as `sub-tlv <code>`, and so do all parameters of tunnel types ggrt doesn't decode. See [Tunnel Encapsulation](../bgp/tunnel-encapsulation.md) for which parameters count.
+
+See [krib](../krib/configuration.md#show-routes-and-next-hops) for what the `show krib` commands show.
 
 `show bgp peers <peer>` shows `Tunnel Encap: accept in, send out` (or `filter in`, `filter out`) from the peer's settings.
 

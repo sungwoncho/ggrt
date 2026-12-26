@@ -36,7 +36,8 @@ crates:
   - `examples/` - library examples, built by `make lint`.
 - `ggsh` - the "gg shell" CLI that talks to `ggbgpd` over gRPC. `tests/`
   spawn a real `ggbgpd` subprocess.
-- `proto/bgp.proto` - the gRPC API, compiled by `ggrt/build.rs`.
+- `proto/` - the gRPC APIs, one file per service (`bgp.proto`, `krib.proto`),
+  compiled by `ggrt/build.rs`.
 - `docker/` - Dockerfile and compose file.
 - `docs/` - user and developer docs, plain Markdown.
 - `systests/` - shell system tests against release binaries (`linux.sh`
@@ -190,7 +191,7 @@ See [docs/contributing/testing.md](docs/contributing/testing.md) for the helpers
   session with a NOTIFICATION on malformed bytes. Cover both encode and decode
   with tests, and check RFC limits (e.g. use the extended-length flag when an
   attribute is over 255 bytes).
-- **Proto changes**: edit `proto/bgp.proto`. The Rust code is generated at
+- **Proto changes**: edit the file in `proto/`. The Rust code is generated at
   build time. Large `oneof` variants are boxed in `ggrt/build.rs`. Add new
   ones there if clippy complains about large enum variants.
 - **Release binaries** are built with `cross` (musl, static) for Linux

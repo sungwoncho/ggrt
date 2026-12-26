@@ -15,17 +15,22 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use ggrt::bgp::grpc::BgpClient;
+use ggrt::bgp::grpc::{channel, BgpClient};
 use ggrt::conf::lang::Root;
+use ggrt::krib::grpc::proto::krib_service_client::KribServiceClient;
 use rustyline::error::ReadlineError;
 use rustyline::Editor;
+use tonic::transport::Channel;
 
 use crate::cmd_bgp;
 use crate::cmd_configure;
+use crate::cmd_krib;
 use crate::cmd_rpki;
 use crate::cmd_show;
 use crate::grammar;
-use crate::parser::{self, BgpggCommand, Command, ParseResult, ServiceKind, TabCompleter};
+use crate::parser::{
+    self, BgpggCommand, Command, KribCommand, ParseResult, ServiceKind, TabCompleter,
+};
 use crate::util::{parse_afi, parse_safi};
 
 const HISTORY_FILENAME: &str = "ggsh_history";
@@ -44,10 +49,12 @@ pub enum ShellLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Service {
     Bgpgg,
+    Krib,
 }
 
 pub enum Client {
     Bgpgg(BgpClient),
+    Krib(KribServiceClient<Channel>),
 }
 
 pub struct Shell {
@@ -144,6 +151,9 @@ impl Shell {
             .ok_or_else(|| format!("no gRPC address configured for {:?}", service))?;
         let connected = match service {
             Service::Bgpgg => BgpClient::connect(addr).await.map(Client::Bgpgg),
+            Service::Krib => channel(addr.clone())
+                .await
+                .map(|channel| Client::Krib(KribServiceClient::new(channel))),
         };
         match connected {
             Ok(client) => {
@@ -165,6 +175,14 @@ impl Shell {
         }
     }
 
+    async fn krib(&mut self) -> Result<&mut KribServiceClient<Channel>, String> {
+        self.connect(Service::Krib).await?;
+        match self.clients.get_mut(&Service::Krib) {
+            Some(Client::Krib(client)) => Ok(client),
+            _ => Err("not connected to krib".into()),
+        }
+    }
+
     /// Dispatch a parsed command. Returns `Ok(None)` to continue,
     /// `Ok(Some(code))` to exit with the given code, `Err` on failure.
     async fn execute(&mut self, cmd: Command, args: &[String]) -> Result<Option<i32>, String> {
@@ -173,6 +191,7 @@ impl Shell {
             Command::Configure => cmd_configure::enter_configure(self).await?,
             Command::Version => cmd_show::show_version().await.map_err(|e| e.to_string())?,
             Command::Bgpgg(c) => self.execute_bgpgg(c, args).await?,
+            Command::Krib(c) => self.execute_krib(c, args).await?,
 
             Command::EnterService(ServiceKind::Bgp) => self.enter_level(ShellLevel::BgpService)?,
             Command::Commit => cmd_configure::commit_configure(self).await?,
@@ -235,6 +254,18 @@ impl Shell {
                     .map_err(stringify)
             }
         }
+    }
+
+    async fn execute_krib(&mut self, cmd: KribCommand, args: &[String]) -> Result<(), String> {
+        let client = self.krib().await?;
+        let shown = match cmd {
+            KribCommand::Routes => cmd_krib::show_routes(client, args.first().cloned(), None).await,
+            KribCommand::RoutesInState(state) => {
+                cmd_krib::show_routes(client, None, Some(state)).await
+            }
+            KribCommand::NextHops => cmd_krib::show_next_hops(client).await,
+        };
+        shown.map_err(|err| err.to_string())
     }
 
     async fn run_interactive(mut self) -> Result<(), Box<dyn std::error::Error>> {

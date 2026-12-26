@@ -25,6 +25,7 @@ use ggrt::conf::lang_bgp::{
     BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, RpkiCacheKey, ServerGracefulRestartKey,
     TopKey,
 };
+use ggrt::krib::grpc::proto::RouteState;
 
 use crate::grammar::Node;
 
@@ -43,6 +44,15 @@ pub enum BgpggCommand {
     RpkiValidate,
 }
 
+/// Commands about krib.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KribCommand {
+    /// args: [prefix], optional
+    Routes,
+    RoutesInState(RouteState),
+    NextHops,
+}
+
 /// Top-level service kind (for `(config)> service <kind>`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ServiceKind {
@@ -52,6 +62,7 @@ pub enum ServiceKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
     Bgpgg(BgpggCommand),
+    Krib(KribCommand),
     Version,
     Configure,
     Exit,
@@ -317,6 +328,26 @@ mod tests {
                 "show rpki validate 10.0.0.0/24 origin 65001",
                 bgpgg(B::RpkiValidate),
                 vec!["10.0.0.0/24", "65001"],
+            ),
+            (
+                "show krib routes",
+                Command::Krib(KribCommand::Routes),
+                vec![],
+            ),
+            (
+                "show krib routes 10.0.0.0/24",
+                Command::Krib(KribCommand::Routes),
+                vec!["10.0.0.0/24"],
+            ),
+            (
+                "show krib routes failed",
+                Command::Krib(KribCommand::RoutesInState(RouteState::Failed)),
+                vec![],
+            ),
+            (
+                "show krib nexthops",
+                Command::Krib(KribCommand::NextHops),
+                vec![],
             ),
             ("show version", Command::Version, vec![]),
             ("exit", Command::Exit, vec![]),
@@ -629,7 +660,7 @@ mod tests {
             ("", vec!["show", "configure", "exit", "quit"]),
             ("sh", vec!["show"]),
             ("co", vec!["configure"]),
-            ("show ", vec!["bgp", "rpki", "version"]),
+            ("show ", vec!["bgp", "krib", "rpki", "version"]),
             ("show bgp ", vec!["summary", "info", "peers", "routes"]),
             ("show bgp s", vec!["summary"]),
             ("show rpki ", vec!["caches", "roa", "validate"]),

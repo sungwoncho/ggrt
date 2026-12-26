@@ -1,0 +1,90 @@
+syntax = "proto3";
+
+package ggrt.krib;
+
+service KribService {
+    // Routes by prefix, IPv4 first. Per prefix: ours, our stale one, then the
+    // kernel's by metric.
+    rpc ListRoutes(ListRoutesRequest) returns (stream Route);
+    // Every next hop in use.
+    rpc ListNextHops(ListNextHopsRequest) returns (stream NextHopStatus);
+}
+
+message ListRoutesRequest {
+    optional string prefix = 1;     // Only this prefix, in CIDR format
+    optional RouteState state = 2;  // Only routes in this state
+}
+
+message ListNextHopsRequest {}
+
+enum RouteState {
+    ROUTE_STATE_UNSPECIFIED = 0;
+    ROUTE_STATE_INSTALLED = 1;    // The kernel has it
+    ROUTE_STATE_PENDING = 2;      // Not written yet, or about to change
+    ROUTE_STATE_UNREACHABLE = 3;  // No next hop can be reached
+    ROUTE_STATE_BLACKHOLE = 4;    // The route to its next hop is a blackhole
+    ROUTE_STATE_FAILED = 5;       // The kernel refused it
+    ROUTE_STATE_STALE = 6;        // Ours from the last run, still in the kernel
+    ROUTE_STATE_KERNEL = 7;       // From the OS or another program
+}
+
+enum RouteProtocol {
+    ROUTE_PROTOCOL_UNSPECIFIED = 0;
+    ROUTE_PROTOCOL_BGP = 1;
+}
+
+// What a route does with traffic.
+enum RouteKind {
+    ROUTE_KIND_UNSPECIFIED = 0;
+    ROUTE_KIND_UNICAST = 1;
+    ROUTE_KIND_BLACKHOLE = 2;
+    ROUTE_KIND_UNREACHABLE = 3;
+    ROUTE_KIND_PROHIBIT = 4;
+}
+
+message Route {
+    string prefix = 1;
+    optional RouteProtocol protocol = 2;  // Not set for a stale route or the kernel's
+    uint32 metric = 3;                    // Kernel metric
+    RouteKind kind = 4;
+    repeated NextHop next_hops = 5;       // As the protocol gave them
+    repeated Gateway gateways = 6;        // Where it sends traffic
+    RouteState state = 7;
+    optional string error = 8;            // Why the kernel refused it
+}
+
+enum NextHopKind {
+    NEXT_HOP_KIND_UNSPECIFIED = 0;
+    NEXT_HOP_KIND_DIRECT = 1;      // Must be on a connected subnet
+    NEXT_HOP_KIND_RECURSIVE = 2;   // Reached through other routes
+    NEXT_HOP_KIND_LINK_LOCAL = 3;  // On `interface`
+}
+
+message NextHop {
+    string addr = 1;
+    NextHopKind kind = 2;
+    optional string interface = 3;  // For a link-local address
+}
+
+message Gateway {
+    optional string addr = 1;  // Not set if traffic goes straight out of the interface
+    string interface = 2;
+    uint32 weight = 3;         // Share of the traffic against the others
+}
+
+enum NextHopState {
+    NEXT_HOP_STATE_UNSPECIFIED = 0;
+    NEXT_HOP_STATE_PENDING = 1;      // Not resolved yet
+    NEXT_HOP_STATE_REACHABLE = 2;
+    NEXT_HOP_STATE_UNREACHABLE = 3;  // No route to it can be used
+    NEXT_HOP_STATE_BLACKHOLE = 4;    // The route to it is a blackhole
+    NEXT_HOP_STATE_LOOP = 5;         // The routes to it need each other
+}
+
+message NextHopStatus {
+    NextHop next_hop = 1;
+    NextHopState state = 2;
+    optional string route = 3;   // Prefix of the route it matched
+    optional uint32 metric = 4;  // 0 if directly connected
+    repeated Gateway gateways = 5;
+}

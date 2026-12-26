@@ -16,7 +16,8 @@ ggsh.
 ```mermaid
 flowchart TD
   clients["ggsh / gRPC clients"] --> bgp["BGP tasks"]
-  bgp -->|best routes| krib["krib task"]
+  clients -->|"show routes, next hops"| krib["krib task"]
+  bgp -->|best routes| krib
   krib -->|interfaces, next hop states| bgp
   krib -->|installs| kernel["kernel"]
   kernel -->|events| krib

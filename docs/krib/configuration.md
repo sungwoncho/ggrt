@@ -94,3 +94,55 @@ still forwards with them. To make the kernel skip those too, set:
 sysctl -w net.ipv4.conf.all.ignore_routes_with_linkdown=1
 sysctl -w net.ipv6.conf.all.ignore_routes_with_linkdown=1
 ```
+
+## Show routes and next hops
+
+`show krib routes` in [ggsh](../ggrt/ggsh.md) lists our routes and the
+kernel's other routes, and says why one of ours isn't in the kernel:
+
+```
+ggsh> show krib routes
+Prefix           Proto   Metric  Next hop     Gateway    Interface  State
+10.0.2.0/24      bgp     20      192.0.2.7    192.0.2.7  eth0       failed: route exists
+192.0.2.0/24     kernel  0       -            -          eth0       kernel
+198.51.100.0/24  bgp     20      203.0.113.2  192.0.2.1  eth0       installed
+
+Total routes: 3
+```
+
+| State | Meaning |
+|---|---|
+| `installed` | The kernel has it |
+| `pending` | Not written yet, or about to change |
+| `unreachable` | None of its next hops can be reached. Only for a moment: BGP then withdraws it |
+| `blackhole` | The route to its next hop is a `blackhole` route |
+| `failed` | The kernel refused it, with the kernel's error |
+| `stale` | Ours from before a restart, not sent again yet |
+| `kernel` | From the OS or another program. We only use it to reach next hops |
+
+`show krib routes failed` lists only the routes in that state.
+
+This is what krib knows from the kernel's replies and events. To see what the
+kernel has, use `ip route show proto 210`.
+
+If a route from a peer is missing from `show krib routes`, its next hop may be
+unreachable. BGP doesn't use such a route, so krib never gets it. For example,
+a peer sends `10.0.1.0/24` with next hop `10.255.0.9`, and we have no route to
+`10.255.0.9`. `show bgp peers <peer> in` still shows the route, and
+`show krib nexthops` shows that its next hop is unreachable:
+
+```
+ggsh> show krib nexthops
+Next hop     Type       Route           Metric  Gateway    Interface  State
+192.0.2.7    direct     -               0       192.0.2.7  eth0       reachable
+10.255.0.9   recursive  -               -       -          -          unreachable
+203.0.113.2  recursive  203.0.113.0/30  0       192.0.2.1  eth0       reachable
+
+Total next hops: 3
+```
+
+- `direct` next hops have to be on a connected subnet. `recursive` ones are
+  looked up in the routing table, and `Route` is the route they matched.
+- A next hop can also be `pending` (not looked up yet), `blackhole` (the route
+  to it is a `blackhole` route) or `loop` (the routes to it need each other).
+- Without `service krib`, krib has no routes of ours and no next hops.

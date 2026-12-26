@@ -21,6 +21,8 @@ use ggrt::bgp::Server as Bgp;
 use ggrt::conf::fs as conf_fs;
 use ggrt::conf::lang::parse;
 use ggrt::conf::lang_krib::KribServiceBody;
+use ggrt::krib::grpc::proto::krib_service_server::KribServiceServer;
+use ggrt::krib::grpc::KribGrpcService;
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 use ggrt::krib::BsdKernel;
 #[cfg(target_os = "linux")]
@@ -129,32 +131,42 @@ async fn serve(
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
 
-    let mut result = Ok(());
+    // Before BGP starts, so that a bad path fails before any session is up.
+    let socket = bind_grpc_socket(&grpc_socket)?;
     let bgp = match server {
         Some(mut server) => {
+            info!(
+                bgp_addr = %server.config.listen_addr,
+                asn = server.config.asn,
+                router_id = %server.config.router_id,
+                "BGP starting"
+            );
             server.set_krib(krib.clone());
-            let (bgp, grpc_ended) =
-                serve_bgp(&grpc_socket, server, &mut sigterm, &mut sigint).await?;
-            if let Some(reason) = grpc_ended {
-                result = Err(format!("gRPC server ended: {reason}").into());
-            }
-            Some(bgp)
+            Some(server.start().await?)
         }
         None => {
             // No protocol has routes to send.
             krib.converged();
-            wait_for_signal(&mut sigterm, &mut sigint).await;
             None
         }
+    };
+
+    info!(grpc_socket = %grpc_socket.display(), "serving gRPC");
+    let result = tokio::select! {
+        reason = serve_grpc(socket, krib.clone(), bgp.clone()) => {
+            error!(error = %reason, "gRPC server ended; shutting down");
+            Err(format!("gRPC server ended: {reason}").into())
+        }
+        _ = wait_for_signal(&mut sigterm, &mut sigint) => Ok(()),
     };
 
     if let Some(bgp) = bgp {
         if let Err(e) = bgp.shutdown().await {
             error!(error = %e, "BGP server shutdown failed");
         }
-        if let Err(e) = fs::remove_file(&grpc_socket) {
-            error!(error = %e, grpc_socket = %grpc_socket.display(), "failed to remove gRPC socket");
-        }
+    }
+    if let Err(e) = fs::remove_file(&grpc_socket) {
+        error!(error = %e, grpc_socket = %grpc_socket.display(), "failed to remove gRPC socket");
     }
     if timeout(KRIB_SHUTDOWN_TIMEOUT, krib.shutdown())
         .await
@@ -165,50 +177,32 @@ async fn serve(
     result
 }
 
-/// Starts BGP and its gRPC service, and serves until a signal or the gRPC
-/// server ends. Returns why the gRPC server ended, if it did.
-async fn serve_bgp(
-    grpc_socket: &Path,
-    server: BgpServer,
-    sigterm: &mut Signal,
-    sigint: &mut Signal,
-) -> Result<(Bgp, Option<String>), Box<dyn Error>> {
-    let socket = conf_fs::bind_socket(grpc_socket).map_err(|e| {
+fn bind_grpc_socket(path: &Path) -> Result<UnixListener, Box<dyn Error>> {
+    let socket = conf_fs::bind_socket(path).map_err(|e| {
         format!(
             "gRPC socket {}: {}; pick another path with --grpc-socket <path>",
-            grpc_socket.display(),
+            path.display(),
             e
         )
     })?;
     socket.set_nonblocking(true)?;
-    let socket = UnixListener::from_std(socket)?;
+    Ok(UnixListener::from_std(socket)?)
+}
 
-    info!(
-        bgp_addr = %server.config.listen_addr,
-        grpc_socket = %grpc_socket.display(),
-        asn = server.config.asn,
-        router_id = %server.config.router_id,
-        "BGP starting"
-    );
-
-    let bgp = server.start().await?;
-    let grpc_service = BgpGrpcService::new(bgp.clone());
-
-    let mut grpc_ended = None;
-    tokio::select! {
-        served = Server::builder()
-            .add_service(BgpServiceServer::new(grpc_service))
-            .serve_with_incoming(UnixListenerStream::new(socket)) => {
-            let reason = match served {
-                Ok(()) => "stopped".to_string(),
-                Err(e) => e.to_string(),
-            };
-            error!(error = %reason, "gRPC server ended; shutting down");
-            grpc_ended = Some(reason);
-        },
-        _ = wait_for_signal(sigterm, sigint) => {},
+/// Serves krib's gRPC service, and BGP's if it runs. Returns only if the gRPC
+/// server ends, with the reason.
+async fn serve_grpc(socket: UnixListener, krib: KribClient, bgp: Option<Bgp>) -> String {
+    let krib_service = KribServiceServer::new(KribGrpcService::new(krib));
+    let bgp_service = bgp.map(|bgp| BgpServiceServer::new(BgpGrpcService::new(bgp)));
+    let served = Server::builder()
+        .add_service(krib_service)
+        .add_optional_service(bgp_service)
+        .serve_with_incoming(UnixListenerStream::new(socket))
+        .await;
+    match served {
+        Ok(()) => "stopped".to_string(),
+        Err(e) => e.to_string(),
     }
-    Ok((bgp, grpc_ended))
 }
 
 /// Pause before accepting again after a failed accept.

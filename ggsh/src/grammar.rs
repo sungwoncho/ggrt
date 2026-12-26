@@ -16,8 +16,10 @@ use ggrt::conf::lang_bgp::{
     BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, PolicyRuleKey, RpkiCacheKey,
     ServerGracefulRestartKey, TopKey, ValueKind,
 };
+use ggrt::krib::grpc::proto::RouteState;
 
-use crate::parser::{BgpggCommand, Command, ServiceKind};
+use crate::cmd_krib::route_state_name;
+use crate::parser::{BgpggCommand, Command, KribCommand, ServiceKind};
 
 #[derive(Clone)]
 pub(crate) struct Node {
@@ -241,6 +243,7 @@ pub fn tree_config_bgp() -> Vec<Node> {
 fn tree_show() -> Vec<Node> {
     vec![
         Node::keyword("bgp", "BGP information").children(tree_show_bgp()),
+        Node::keyword("krib", "Routes and next hops in krib").children(tree_show_krib()),
         Node::keyword("rpki", "RPKI information").children(tree_show_rpki()),
         Node::keyword("version", "Version information").cmd(Command::Version),
     ]
@@ -313,6 +316,42 @@ fn tree_show_bgp() -> Vec<Node> {
                 );
                 nodes
             }),
+    ]
+}
+
+fn tree_show_krib() -> Vec<Node> {
+    let states = [
+        (RouteState::Installed, "Routes the kernel has from us"),
+        (RouteState::Pending, "Routes not written yet"),
+        (
+            RouteState::Unreachable,
+            "Routes whose next hops can't be reached",
+        ),
+        (
+            RouteState::Blackhole,
+            "Routes whose next hop is routed to a blackhole",
+        ),
+        (RouteState::Failed, "Routes the kernel refused"),
+        (RouteState::Stale, "Our routes from the last run"),
+        (RouteState::Kernel, "Routes of the OS and other programs"),
+    ];
+    let mut filters: Vec<Node> = states
+        .into_iter()
+        .map(|(state, help)| {
+            Node::keyword(route_state_name(state), help)
+                .cmd(Command::Krib(KribCommand::RoutesInState(state)))
+        })
+        .collect();
+    filters.push(
+        Node::arg("<prefix>", "Prefix in CIDR format", ValueKind::Prefix)
+            .cmd(Command::Krib(KribCommand::Routes)),
+    );
+    vec![
+        Node::keyword("routes", "Routes and whether the kernel has them")
+            .cmd(Command::Krib(KribCommand::Routes))
+            .children(filters),
+        Node::keyword("nexthops", "Next hops and how they are reached")
+            .cmd(Command::Krib(KribCommand::NextHops)),
     ]
 }
 
