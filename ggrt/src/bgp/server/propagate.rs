@@ -75,10 +75,12 @@ impl BgpServer {
     /// RFC 4456 Route Reflector filtering is handled by compute_export_path based on:
     /// - path.source.is_rr_client(): whether source peer was an RR client
     /// - rr_client: whether peer is an RR client
-    pub(crate) async fn propagate_routes(&mut self, delta: RouteDelta) {
+    pub(crate) async fn propagate_routes(&mut self, mut delta: RouteDelta) {
         if !delta.has_changes() {
             return;
         }
+        // RFC 4271 Section 9.2: each changed route once per peer.
+        delta.dedup();
 
         let local_asn = self.config.asn;
         let cluster_id = self.config.cluster_id();

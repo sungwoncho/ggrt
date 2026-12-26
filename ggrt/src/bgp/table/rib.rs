@@ -162,6 +162,12 @@ impl RouteDelta {
         self.changed.extend(other.changed);
     }
 
+    /// Drop repeated keys, keeping the first of each.
+    pub(crate) fn dedup(&mut self) {
+        dedup_keys(&mut self.best_changed);
+        dedup_keys(&mut self.changed);
+    }
+
     /// Record a change at `dest` whose best path was `old_best`.
     fn record(&mut self, dest: &Destination, old_best: Option<&Arc<Path>>) {
         self.changed.push(dest.key.clone());
@@ -169,6 +175,11 @@ impl RouteDelta {
             self.best_changed.push(dest.key.clone());
         }
     }
+}
+
+fn dedup_keys(keys: &mut Vec<RouteKey>) {
+    let mut seen = HashSet::with_capacity(keys.len());
+    keys.retain(|key| seen.insert(key.clone()));
 }
 
 fn best_changed(old: Option<&Arc<Path>>, new: Option<&Arc<Path>>) -> bool {
