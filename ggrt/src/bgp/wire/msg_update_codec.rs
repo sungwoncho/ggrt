@@ -1391,11 +1391,21 @@ pub(super) fn write_path_attributes(
     path_attributes: &[PathAttribute],
     use_4byte_asn: bool,
 ) -> Vec<u8> {
+    let mut ordered: Vec<&PathAttribute> = path_attributes.iter().collect();
+    ordered.sort_by_key(|attr| attr_send_order(attr.type_code()));
     let mut bytes = Vec::new();
-    for attr in path_attributes {
+    for attr in ordered {
         bytes.extend_from_slice(&write_path_attribute(attr, use_4byte_asn));
     }
     bytes
+}
+
+/// Sort key for sent attributes: MP_REACH_NLRI and MP_UNREACH_NLRI first
+/// (RFC 7606 Section 5.1), the rest by type code (RFC 4271 Section 5).
+fn attr_send_order(type_code: u8) -> (bool, u8) {
+    let mp =
+        type_code == attr_type_code::MP_REACH_NLRI || type_code == attr_type_code::MP_UNREACH_NLRI;
+    (!mp, type_code)
 }
 
 #[cfg(test)]
