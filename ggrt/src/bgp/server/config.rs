@@ -369,6 +369,15 @@ fn validate_changes(old: &BgpConfig, new: &BgpConfig) -> Result<(), String> {
     if old.listen_addr != new.listen_addr {
         return Err("changing 'listen-addr' requires daemon restart".into());
     }
+    // An entry with AS 0 loaded at startup is skipped, and doesn't block
+    // other changes.
+    for entry in &new.originate {
+        if let Err(err) = entry.check_as_zero() {
+            if !old.originate.contains(entry) {
+                return Err(err);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -449,7 +458,10 @@ fn ls_stmt_key(stmt: &BodyStmt, identifier: u64) -> Option<LsNlri> {
 /// left out.
 pub(crate) fn originated_routes(config: &BgpConfig) -> Vec<(RouteKey, PathAttrs)> {
     let ip_routes = config.originate.iter().filter_map(|entry| {
-        match entry.to_route(&config.defined_sets.tunnel_sets) {
+        let route = entry
+            .check_as_zero()
+            .and_then(|()| entry.to_route(&config.defined_sets.tunnel_sets));
+        match route {
             Ok((prefix, attrs)) => Some((RouteKey::Prefix(prefix), attrs)),
             Err(err) => {
                 warn!(prefix = %entry.prefix, %err, "skipping invalid originate entry");
@@ -497,6 +509,21 @@ fn split_next_hop(next_hop: NextHopAddr) -> (IpAddr, Option<Ipv6Addr>) {
 }
 
 impl OriginateRoute {
+    /// We must not originate a route with AS 0 (RFC 7607 Section 2).
+    fn check_as_zero(&self) -> Result<(), String> {
+        let attribute = if self.as_path.iter().any(|seg| seg.asns.contains(&0)) {
+            "as-path"
+        } else if self.aggregator.is_some_and(|(asn, _)| asn == 0) {
+            "aggregator"
+        } else {
+            return Ok(());
+        };
+        Err(format!(
+            "originate {}: AS 0 is not allowed in {}",
+            self.prefix, attribute
+        ))
+    }
+
     /// The prefix and path attributes of this entry.
     pub(crate) fn to_route(
         &self,

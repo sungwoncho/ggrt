@@ -41,9 +41,9 @@ use ggrt::conf::bgp::{
 use ggrt::conf::fs::prev_path_for;
 use ggrt::conf::language::{lines, Root, Service};
 use ggrt::conf::language_bgp::{
-    BgpServiceBody, BodyStmt, FamilyBlock, FamilyDirective, LsLinkBlock, LsNlriKind, LsNodeBlock,
-    LsPrefixBlock, OriginateLsBlock, OriginateLsRoute, OriginateRoute, PeerBlock, PeerStmt,
-    PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, Setting,
+    AsSegment, AsSegmentType, BgpServiceBody, BodyStmt, FamilyBlock, FamilyDirective, LsLinkBlock,
+    LsNlriKind, LsNodeBlock, LsPrefixBlock, OriginateLsBlock, OriginateLsRoute, OriginateRoute,
+    PeerBlock, PeerStmt, PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, Setting,
 };
 use ggrt::telemetry::CaptureSink;
 use std::fs;
@@ -2714,4 +2714,131 @@ async fn test_config_originate_route() {
         err.message()
     );
     poll_route_withdrawal(&[&server]).await;
+}
+
+/// AS 0 is refused in new `originate` lines and in AddRoute. A line loaded
+/// at startup is skipped, and other changes still commit.
+#[tokio::test]
+async fn test_originate_as_zero() {
+    let as_path = |segment_type, asns: &[u32]| {
+        vec![AsSegment {
+            segment_type,
+            asns: asns.to_vec(),
+        }]
+    };
+    let valid = |prefix: &str| OriginateRoute {
+        prefix: prefix.to_string(),
+        nexthop: "192.168.1.1".to_string(),
+        ..Default::default()
+    };
+    let loaded = OriginateRoute {
+        as_path: as_path(AsSegmentType::Sequence, &[65010, 0]),
+        ..valid("10.0.0.0/24")
+    };
+    let mut config = test_config(65001, 1);
+    config.originate = vec![loaded.clone(), valid("10.1.0.0/24")];
+    let server = start_test_server(config).await;
+    let commit = |entries: Vec<OriginateRoute>| async {
+        let mut cfg = server.read_conf();
+        cfg.originate = entries;
+        server.apply_config(cfg.to_conf_str().unwrap()).await
+    };
+    let prefixes = || async {
+        let routes = server
+            .client
+            .list_routes(ListRoutesRequest::default())
+            .await
+            .unwrap();
+        let mut prefixes: Vec<_> = routes.into_iter().filter_map(|route| route.key).collect();
+        prefixes.sort_by_key(|key| format!("{:?}", key));
+        prefixes
+    };
+    let key = |prefix: &str| route::Key::Prefix(prefix.to_string());
+
+    poll_until(
+        || async { prefixes().await == [key("10.1.0.0/24")] },
+        "only the valid line is originated",
+    )
+    .await;
+
+    let kept = vec![loaded.clone(), valid("10.1.0.0/24"), valid("10.2.0.0/24")];
+    commit(kept.clone()).await.unwrap();
+    let expected = [key("10.1.0.0/24"), key("10.2.0.0/24")];
+    assert_eq!(prefixes().await, expected);
+
+    let base = valid("10.3.0.0/24");
+    let refused = [
+        (
+            OriginateRoute {
+                as_path: as_path(AsSegmentType::Sequence, &[0]),
+                ..base.clone()
+            },
+            "as-path",
+        ),
+        (
+            OriginateRoute {
+                as_path: as_path(AsSegmentType::Set, &[65010, 0]),
+                ..base.clone()
+            },
+            "as-path",
+        ),
+        (
+            OriginateRoute {
+                aggregator: Some((0, Ipv4Addr::new(1, 1, 1, 1))),
+                ..base.clone()
+            },
+            "aggregator",
+        ),
+        (
+            OriginateRoute {
+                med: Some(10),
+                ..loaded.clone()
+            },
+            "as-path",
+        ),
+    ];
+    for (entry, attribute) in refused {
+        let mut entries = kept.clone();
+        entries.retain(|other| other.prefix != entry.prefix);
+        entries.push(entry.clone());
+        let err = commit(entries).await.expect_err("AS 0 must be refused");
+        let expected = format!(
+            "originate {}: AS 0 is not allowed in {}",
+            entry.prefix, attribute
+        );
+        assert!(err.message().contains(&expected), "{}", err.message());
+    }
+
+    let add = |prefix: &str, asns: &[u32]| AddRouteRequest {
+        route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
+            prefix: prefix.to_string(),
+            next_hop: "192.168.1.1".to_string(),
+            as_path: vec![AsPathSegment {
+                segment_type: AsPathSegmentType::AsSequence as i32,
+                asns: asns.to_vec(),
+            }],
+            ..Default::default()
+        }))),
+    };
+    let err = server
+        .client
+        .add_route(add("10.4.0.0/24", &[65010, 0]))
+        .await
+        .expect_err("AS 0 must be refused");
+    assert!(err.message().contains("AS 0"), "{}", err.message());
+    assert_eq!(prefixes().await, expected);
+    assert_eq!(server.read_conf().originate, kept);
+
+    // A stream skips the invalid route.
+    let added = server
+        .client
+        .add_route_stream(vec![
+            add("10.4.0.0/24", &[65010, 0]),
+            add("10.5.0.0/24", &[65010]),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(added, 1);
+    let expected = [key("10.1.0.0/24"), key("10.2.0.0/24"), key("10.5.0.0/24")];
+    assert_eq!(prefixes().await, expected);
 }

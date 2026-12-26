@@ -176,6 +176,8 @@ After `nexthop`, a line can set any of these path attributes:
 | `cluster-list` | Comma-separated IPv4 addresses |
 | `tunnel-encap` | Name of a `tunnel-set`, whose tunnels are attached (see [Tunnel Encapsulation](tunnel-encapsulation.md)) |
 
+AS 0 is not allowed in `as-path` or `aggregator` (RFC 7607): a commit or AddRoute with it is refused. At startup, a line with it is skipped with a warning.
+
 AddRoute and RemoveRoute change these lines: an added route is saved as an `originate` line (replacing the line for the same prefix), and a removed one loses its line, so routes added through the API survive a restart. BGP-LS routes are saved the same way as `originate-ls` blocks, see [BGP-LS](#bgp-ls).
 
 ## RPKI Cache

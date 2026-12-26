@@ -278,6 +278,10 @@ fn parse_add_ip_route(
             asn_list: seg.asns.to_vec(),
         })
         .collect();
+    // RFC 7607 Section 2
+    if as_path.iter().any(|seg| seg.asn_list.contains(&0)) {
+        return Err("AS 0 is not allowed in as_path".to_string());
+    }
 
     Ok((prefix, next_hop, origin, as_path))
 }
