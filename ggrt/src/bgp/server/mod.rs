@@ -17,9 +17,10 @@ mod handle;
 mod krib;
 pub(crate) mod metrics;
 mod restart;
+pub use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
-pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
+pub use handle::{Error, Server, ServerInfo};
 pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
@@ -48,8 +49,8 @@ use crate::conf::bgp::{
     TransportType,
 };
 use crate::conf::fs::read_service_block;
-use crate::conf::language::parse;
-use crate::conf::language_bgp::BgpServiceBody;
+use crate::conf::lang::parse;
+use crate::conf::lang_bgp::BgpServiceBody;
 use crate::krib::{
     start as start_krib, InterfaceIndex, KernelError, KribClient, RouteInstall, RouteProtocol,
     SystemKernel,
@@ -889,7 +890,8 @@ impl BgpServer {
     /// RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
-        if !self.krib.retains_fib() {
+        let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
+        if retains_fib != Ok(Some(true)) {
             self.krib.remove_protocol(RouteProtocol::Bgp);
         }
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
@@ -1109,8 +1111,8 @@ impl BgpServer {
     }
 
     /// Spawn (or restart) a BMP task for `addr` with the given statistics
-    /// timeout. Sends the established-peer initial state once spawned so the
-    /// remote sees existing peers immediately. Used by both
+    /// timeout. The task asks for the established-peer initial state each time
+    /// its session to the collector starts. Used by both
     /// `reconfigure_bmp_servers` and `handle_add_bmp_server`.
     pub(crate) fn spawn_single_bmp_task(
         &mut self,
@@ -1124,10 +1126,6 @@ impl BgpServer {
         self.bmp_tasks
             .insert(addr, BmpTaskInfo::new(addr, statistics_timeout, task_tx));
         info!(%addr, "BMP task spawned");
-        let established = self.get_established_peers();
-        if let Some(info_ref) = self.bmp_tasks.get(&addr) {
-            ops_mgmt::send_initial_bmp_state(&info_ref.task_tx, established, &self.rib);
-        }
     }
 
     /// Drop the BMP task for `addr` if running. Idempotent.

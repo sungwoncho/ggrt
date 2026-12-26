@@ -41,7 +41,7 @@ use crate::krib::InterfaceInfo;
 use crate::net::IpNetwork;
 use crate::telemetry::{MetricRecord, Unit};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
@@ -138,6 +138,11 @@ pub enum ServerOp {
     /// Query BMP statistics for all established peers
     GetBmpStatistics {
         response: oneshot::Sender<Vec<BmpPeerStats>>,
+    },
+    /// A BMP task started a session: send it the established peers and their
+    /// Adj-RIB-In
+    SendBmpInitialState {
+        addr: SocketAddr,
     },
     /// Query server-owned gauges for a Prometheus scrape
     GetMetricsSnapshot {
@@ -254,6 +259,15 @@ impl BgpServer {
             }
             ServerOp::GetBmpStatistics { response } => {
                 self.handle_get_bmp_statistics(response);
+            }
+            ServerOp::SendBmpInitialState { addr } => {
+                if let Some(task_info) = self.bmp_tasks.get(&addr) {
+                    super::ops_mgmt::send_initial_bmp_state(
+                        &task_info.task_tx,
+                        self.get_established_peers(),
+                        &self.rib,
+                    );
+                }
             }
             ServerOp::GetMetricsSnapshot { response } => {
                 let _ = response.send(self.collect_metrics_snapshot());

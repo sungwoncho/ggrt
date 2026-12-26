@@ -43,6 +43,8 @@ pub struct BmpTask {
     rx: mpsc::UnboundedReceiver<Arc<BmpOp>>,
     server_tx: mpsc::UnboundedSender<ServerOp>,
     statistics_timeout: Option<u64>,
+    sys_name: String,
+    sys_descr: String,
 
     // Batching state
     batch: Vec<BmpMessage>,
@@ -63,6 +65,8 @@ impl BmpTask {
             rx,
             server_tx,
             statistics_timeout,
+            sys_name: String::new(),
+            sys_descr: String::new(),
             batch: Vec::new(),
             last_flush: Instant::now(),
         }
@@ -71,9 +75,8 @@ impl BmpTask {
     pub async fn run(mut self, sys_name: String, sys_descr: String) {
         info!(addr = %self.addr, "BMP task starting");
 
-        // Send Initiation message
-        let initiation = BmpMessage::Initiation(InitiationMessage::new(&sys_name, &sys_descr, &[]));
-        self.send(&initiation).await;
+        self.sys_name = sys_name;
+        self.sys_descr = sys_descr;
 
         // Main event loop
         self.event_loop().await;
@@ -102,8 +105,33 @@ impl BmpTask {
             }
         });
 
+        let mut next_attempt = Instant::now();
         loop {
+            // A session needs Initiation, then Peer Up and the table (RFC 7854
+            // section 3.3), so (re)connecting is handled here, not on write.
+            if !self.destination.is_connected() {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(next_attempt) => {
+                        if !self.start_session().await {
+                            next_attempt = Instant::now() + self.destination.reconnect_delay();
+                        }
+                    }
+                    // Dropped while disconnected: the snapshot sent when the
+                    // session starts covers it.
+                    op = self.rx.recv() => {
+                        if op.is_none() {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
             tokio::select! {
+                _ = self.destination.closed() => {
+                    self.batch.clear();
+                    next_attempt = Instant::now();
+                }
                 op = self.rx.recv() => {
                     match op {
                         Some(op) => {
@@ -155,6 +183,26 @@ impl BmpTask {
             );
             let _ = self.server_tx.send(ServerOp::Metric(record));
         }
+    }
+
+    /// Connect, send Initiation and ask the server for the current peers and
+    /// routes. Returns false if not connected.
+    async fn start_session(&mut self) -> bool {
+        if !self.destination.connect().await {
+            return false;
+        }
+
+        // Anything queued before this point is older than the snapshot.
+        while self.rx.try_recv().is_ok() {}
+        self.batch.clear();
+
+        let initiation =
+            BmpMessage::Initiation(InitiationMessage::new(&self.sys_name, &self.sys_descr, &[]));
+        self.send(&initiation).await;
+        let _ = self
+            .server_tx
+            .send(ServerOp::SendBmpInitialState { addr: self.addr });
+        true
     }
 
     async fn flush(&mut self) {
