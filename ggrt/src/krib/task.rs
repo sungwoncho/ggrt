@@ -47,7 +47,10 @@ pub async fn start<B: Kernel>(
     let mut task = KribTask::new(kernel, route_install, ops);
     task.init(events_tx).await?;
     tokio::spawn(task.run());
-    Ok(KribClient { tx, route_install })
+    Ok(KribClient {
+        tx,
+        metric: route_install.metric(),
+    })
 }
 
 struct KribTask<B: Kernel> {
@@ -66,7 +69,7 @@ struct KribTask<B: Kernel> {
 impl<B: Kernel> KribTask<B> {
     fn new(kernel: B, route_install: RouteInstall, ops: mpsc::UnboundedReceiver<KribOp>) -> Self {
         KribTask {
-            rib: Rib::new(route_install.metric(), NextHopMode::Inline),
+            rib: Rib::new(route_install.metric().unwrap_or(0), NextHopMode::Inline),
             kernel,
             nh_mgr: NextHopManager::new(),
             route_install,
@@ -177,6 +180,29 @@ impl<B: Kernel> KribTask<B> {
             KribOp::UntrackNextHops(nhs) => self.rib.untrack_nhs(&nhs),
             KribOp::Watch(events_tx) => self.watchers.push(events_tx),
             KribOp::KernelEvent(event) => self.handle_kernel_event(event).await,
+            KribOp::ListInterfaces(reply) => {
+                let _ = reply.send(self.ifaces.clone());
+            }
+            KribOp::ListPrefixes(reply) => {
+                let _ = reply.send(self.rib.all_prefixes());
+            }
+            KribOp::ListRoutes(prefixes, reply) => {
+                let routes = prefixes
+                    .iter()
+                    .flat_map(|prefix| self.rib.route_infos(prefix));
+                let _ = reply.send(routes.collect());
+            }
+            KribOp::ListNextHops(reply) => {
+                let _ = reply.send(self.rib.nh_infos());
+            }
+            KribOp::GetRetainFib(reply) => {
+                let _ = reply.send(self.route_install.retain_fib());
+            }
+            KribOp::SetRetainFib(new) => {
+                if let RouteInstall::On { retain_fib, .. } = &mut self.route_install {
+                    *retain_fib = new;
+                }
+            }
             KribOp::Stats(reply) => {
                 let stats = match self.route_install {
                     RouteInstall::Off => None,
@@ -579,7 +605,7 @@ mod tests {
         task.read_routes().await;
         let krib = KribClient {
             tx,
-            route_install: INSTALL,
+            metric: INSTALL.metric(),
         };
         (task, krib)
     }
@@ -1057,6 +1083,101 @@ mod tests {
             assert_eq!(task.rib.needs_writing(), rewritten, "{}", name);
             write_all(&mut task).await;
         }
+    }
+
+    /// The kernel's event for a route we have replaced since doesn't make us
+    /// forget the new one.
+    #[tokio::test]
+    async fn test_late_event_for_replaced_route() {
+        let prefix = "2001:db8:100::/48";
+        let old_gateway = "2001:db8:1::1";
+        let old = FibRoute {
+            ours: true,
+            ..other_route(prefix, 20, old_gateway)
+        };
+        let events = [
+            ("ours deleted", KernelEvent::RouteDeleted(old)),
+            (
+                "ours replaced by another program",
+                KernelEvent::RouteReplaced(other_route(prefix, 20, "2001:db8:1::9")),
+            ),
+        ];
+        let withdraw = || KribOp::BestRouteChange(vec![remove(prefix)]);
+        // (name, ops after the event, whether the kernel keeps our route)
+        type Ops = Box<dyn Fn() -> Vec<KribOp>>;
+        let cases: Vec<(&str, Ops, bool)> = vec![
+            ("route kept", Box::new(Vec::new), true),
+            ("withdrawn", Box::new(move || vec![withdraw()]), false),
+            (
+                "shutdown",
+                Box::new(|| vec![KribOp::Shutdown(oneshot::channel().0)]),
+                false,
+            ),
+        ];
+        for (event_name, event) in events {
+            for (name, ops, kept) in &cases {
+                let kernel = connected_kernel();
+                kernel.add_other_route(connected_route("2001:db8:1::/64", 2), false);
+                let mut task = new_task(&kernel).await;
+                for gateway in [old_gateway, "2001:db8:1::2"] {
+                    task.handle_op(KribOp::BestRouteChange(vec![set(prefix, gateway)]))
+                        .await;
+                    task.write_routes().await;
+                }
+
+                task.handle_op(KribOp::KernelEvent(event.clone())).await;
+                let mut stopped = false;
+                for op in ops() {
+                    stopped = task.handle_op(op).await;
+                }
+                if !stopped {
+                    task.write_routes().await;
+                }
+                let expected = kept.then(|| installed(prefix, "2001:db8:1::2"));
+                assert_eq!(
+                    kernel.routes().remove(&net(prefix)),
+                    expected,
+                    "{}, {}",
+                    event_name,
+                    name
+                );
+                assert_eq!(
+                    task.rib.installed_count(),
+                    usize::from(*kept),
+                    "{}, {}",
+                    event_name,
+                    name
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_refused_route_is_installed_once_the_other_is_deleted() {
+        let prefix = net("10.0.0.0/24");
+        let kernel = connected_kernel();
+        let (mut task, _client) = new_task_with_client(&kernel).await;
+        let change = KribOp::BestRouteChange(vec![set("10.0.0.0/24", "192.0.2.1")]);
+        task.handle_op(change).await;
+        task.write_routes().await;
+
+        // `ip route prepend`: the kernel then refuses to replace ours.
+        kernel.set_error(prefix, Some(KernelError::Exists));
+        kernel.add_other_route(other_route("10.0.0.0/24", 20, "192.0.2.9"), true);
+        handle_queued_ops(&mut task).await;
+        task.write_routes().await;
+        let refused = FibState::Failed(KernelError::Exists);
+        assert_eq!(task.rib.fib_state(&prefix), &refused);
+        assert!(kernel.routes().is_empty());
+
+        kernel.set_error(prefix, None);
+        kernel.delete_other_route(prefix, 20, true);
+        handle_queued_ops(&mut task).await;
+        task.write_routes().await;
+        assert_eq!(
+            kernel.routes(),
+            HashMap::from([(prefix, installed("10.0.0.0/24", "192.0.2.1"))])
+        );
     }
 
     #[tokio::test]
@@ -1899,8 +2020,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_retain_fib() {
-        // (retain the FIB, stopped by an op or because every client is gone)
-        for (retain_fib, by_op) in [(true, true), (true, false), (false, true), (false, false)] {
+        // (retain the FIB at start, changed to, stopped by an op or because
+        // every client is gone)
+        let cases = [
+            (true, None, true),
+            (true, None, false),
+            (false, None, true),
+            (false, None, false),
+            (true, Some(false), true),
+            (false, Some(true), true),
+        ];
+        for (retain_fib, change, by_op) in cases {
             let kernel = connect(MemoryKernel::with_nh_groups());
             let (tx, ops) = mpsc::unbounded_channel();
             let events_tx = KernelEventSender::new(tx.downgrade());
@@ -1916,18 +2046,22 @@ mod tests {
             write_all(&mut task).await;
             assert_eq!((kernel.routes().len(), kernel.nh_groups().len()), (1, 1));
 
+            if let Some(change) = change {
+                tx.send(KribOp::SetRetainFib(change)).unwrap();
+            }
             if by_op {
                 let (reply_tx, _reply_rx) = oneshot::channel();
                 tx.send(KribOp::Shutdown(reply_tx)).unwrap();
             }
             drop(tx);
             task.run().await;
-            let left = usize::from(retain_fib);
+            let left = usize::from(change.unwrap_or(retain_fib));
             assert_eq!(
                 (kernel.routes().len(), kernel.nh_groups().len()),
                 (left, left),
-                "retain {}, op {}",
+                "retain {}, change {:?}, op {}",
                 retain_fib,
+                change,
                 by_op
             );
         }

@@ -23,14 +23,14 @@ use std::sync::Arc;
 
 use tracing::{debug, info};
 
-use super::kernel::{FibNextHop, FibRoute, KernelError, NextHopGroupId, Via};
-use super::resolve::{split_weights, Gateways, Resolver};
+use super::kernel::{FibNextHop, FibRoute, FibRouteKind, KernelError, NextHopGroupId, Via};
+use super::resolve::{split_weights, Gateways, ResolvedNextHop, Resolver};
 use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, ResolvedGroup};
 use super::tbl_nh::NextHopTable;
 use super::tbl_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
 use super::{
-    InterfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopUpdate,
-    ProtocolRoute, RouteFamilies, RouteProtocol, Weight,
+    InterfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopInfo,
+    NextHopUpdate, ProtocolRoute, RouteFamilies, RouteInfo, RouteProtocol, RouteState, Weight,
 };
 use crate::net::IpNetwork;
 
@@ -368,11 +368,13 @@ impl Rib {
                 _ => known_routes = false,
             }
             if at_our_metric {
-                self.write_again_if_lost(prefix, None);
+                self.write_again(prefix);
             }
         } else if at_our_metric {
             self.update_kernel_routes(prefix, |dest| dest.remove_kernel(route.metric));
-            self.write_again_if_lost(prefix, Some(&route));
+            if self.check_installed(prefix, Some(&route)) {
+                info!(%prefix, "our route changed in the kernel, writing it again");
+            }
         }
         known_routes
     }
@@ -392,7 +394,7 @@ impl Rib {
             }
         }
         if route.metric == self.metric {
-            self.write_again_if_lost(route.prefix, None);
+            self.write_again(route.prefix);
         }
         known_routes
     }
@@ -402,9 +404,14 @@ impl Rib {
         dest.map_or_else(Vec::new, |dest| dest.kernel_routes_at(metric))
     }
 
-    fn write_again_if_lost(&mut self, prefix: IpNetwork, in_kernel: Option<&FibRoute>) {
-        if self.check_installed(prefix, in_kernel) {
-            info!(%prefix, "our route is gone from the kernel or changed, writing it again");
+    /// An event says ours is gone, or another route at our metric changed.
+    /// Ours stays installed, as the event can be about one we have replaced
+    /// since: if it is withdrawn, it is still deleted. A refused one may be
+    /// accepted now.
+    fn write_again(&mut self, prefix: IpNetwork) {
+        if self.fib_state(&prefix) != &FibState::NotInstalled {
+            info!(%prefix, "a route at our metric changed in the kernel, writing ours again");
+            self.to_write.insert(prefix);
         }
     }
 
@@ -727,6 +734,92 @@ impl Rib {
     /// Prefixes of the routes the kernel has from us.
     pub fn installed_prefixes(&self) -> Vec<IpNetwork> {
         self.prefixes(|dest| dest.fib_state.is_installed())
+    }
+
+    /// Every prefix with a route, ours or the kernel's.
+    pub fn all_prefixes(&self) -> Vec<IpNetwork> {
+        self.prefixes(|_| true)
+    }
+
+    /// Every next hop in use.
+    pub fn nh_infos(&self) -> Vec<NextHopInfo> {
+        self.next_hops.infos()
+    }
+
+    /// The routes for `prefix`: ours, our stale one, then the kernel's by
+    /// metric.
+    pub fn route_infos(&self, prefix: &IpNetwork) -> Vec<RouteInfo> {
+        let Some(dest) = self.routes.get(prefix) else {
+            return Vec::new();
+        };
+        let mut infos = Vec::new();
+        if let Some((protocol, group)) = dest.selected() {
+            let nhs = self.route_nhs(prefix).unwrap_or_default();
+            let gateways: Vec<FibNextHop> = nhs.iter().map(FibNextHop::from).collect();
+            let state = if self.changed_prefixes.contains(prefix) {
+                RouteState::Pending
+            } else {
+                self.route_state(&dest.fib_state, group, !gateways.is_empty())
+            };
+            infos.push(RouteInfo {
+                prefix: *prefix,
+                protocol: Some(protocol),
+                metric: self.metric,
+                kind: FibRouteKind::Unicast,
+                nhs: group.nhs.keys().copied().collect(),
+                gateways,
+                state,
+            });
+        }
+        let in_kernel = |metric, kind, gateways: &[FibNextHop], state| RouteInfo {
+            prefix: *prefix,
+            protocol: None,
+            metric,
+            kind,
+            nhs: Vec::new(),
+            gateways: gateways.to_vec(),
+            state,
+        };
+        if let Some(stale) = dest.fib_state.stale() {
+            let info = in_kernel(stale.metric, stale.kind, &stale.nhs, RouteState::Stale);
+            infos.push(info);
+        }
+        for route in dest.kernel_routes() {
+            if let Route::Kernel { metric, kind, nhs } = route {
+                infos.push(in_kernel(*metric, *kind, nhs, RouteState::Kernel));
+            }
+        }
+        infos
+    }
+
+    /// The state of our route through `group`, with nothing left to write for
+    /// its prefix.
+    fn route_state(
+        &self,
+        fib_state: &FibState,
+        group: &NextHopGroup,
+        reachable: bool,
+    ) -> RouteState {
+        match fib_state {
+            FibState::Installed(_) => return RouteState::Installed,
+            FibState::Failed(err) => return RouteState::Failed(err.clone()),
+            FibState::NotInstalled | FibState::Stale(_) => {}
+        }
+        let mut blackhole = false;
+        for nh in group.nhs.keys() {
+            match self.next_hops.resolved(nh) {
+                None => return RouteState::Pending,
+                Some(ResolvedNextHop::Blackhole { .. }) => blackhole = true,
+                Some(_) => {}
+            }
+        }
+        if reachable {
+            RouteState::Pending
+        } else if blackhole {
+            RouteState::Blackhole
+        } else {
+            RouteState::Unreachable
+        }
     }
 
     fn prefixes(&self, matches: impl Fn(&Destination) -> bool) -> Vec<IpNetwork> {
@@ -1325,7 +1418,7 @@ mod tests {
                     rib.kernel_route_added(other(20));
                 }),
                 true,
-                FibState::NotInstalled,
+                FibState::Installed,
             ),
             (
                 "another metric",
@@ -1352,7 +1445,7 @@ mod tests {
                     rib.kernel_route_deleted(&our_route(rib, prefix));
                 }),
                 true,
-                FibState::NotInstalled,
+                FibState::Installed,
             ),
             (
                 "a fresh read has ours",
