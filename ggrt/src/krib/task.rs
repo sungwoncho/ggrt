@@ -976,6 +976,7 @@ fn ignore_not_found(result: Result<(), KernelError>) -> Result<(), KernelError> 
 mod tests {
     use super::*;
     use std::net::IpAddr;
+    use std::ops::Range;
     use std::slice;
     use std::sync::Arc;
     use std::thread;
@@ -2537,9 +2538,9 @@ mod tests {
                 let route = other_route(&prefix(igp, idx), 0, &format!("{}{}", gateway, host));
                 kernel.add_other_route(route, true);
             };
-            // Two small groups, and a large one with 10 routes.
+            // Two small groups, and a large one with 20 routes.
             let nh_of = |idx: usize| idx.min(2);
-            let mut changes: Vec<KribChange> = (0..12)
+            let mut changes: Vec<KribChange> = (0..22)
                 .map(|idx| {
                     let nh = match is_ipv4 {
                         true => format!("{}.{}.1", igp, nh_of(idx)),
@@ -2563,7 +2564,7 @@ mod tests {
             // (name, the IGP's gateways for each group, route writes, groups in
             // the kernel)
             let steps = [
-                ("each has its own gateway", [1, 2, 3], 262, 4),
+                ("each has its own gateway", [1, 2, 3], 272, 4),
                 ("one small group moves", [4, 2, 3], 1, 4),
                 ("it moves to the other's gateway", [2, 2, 3], 1, 3),
                 ("both move", [5, 5, 3], 2, 3),
@@ -2578,8 +2579,8 @@ mod tests {
                 }
                 handle_waiting(&mut task).await;
                 write_all(&mut task).await;
-                let gateways = kernel_gateways(&kernel);
-                for idx in 0..12 {
+                let gateways = route_gateways(&kernel);
+                for idx in 0..22 {
                     let expected = format!("{}{}", gateway, hosts[nh_of(idx)]);
                     let found = &gateways[&net(&prefix(ours, idx)).to_string()];
                     assert_eq!(*found, [expected], "{} {}: {}", family, name, idx);
@@ -2589,6 +2590,182 @@ mod tests {
                 assert_eq!(kernel.nh_groups().len(), group_count, "{} {}", family, name);
             }
         }
+    }
+
+    /// IPv4 routes point to a group only while it has a large share of them.
+    #[tokio::test]
+    async fn test_small_ipv4_groups() {
+        let kernel = connect(MemoryKernel::with_nh_groups());
+        kernel.add_other_route(connected_route("2001:db8::/64", 2), false);
+        let (mut task, _client) = new_task_with_client(&kernel).await;
+        let igp = |gateway: &str| {
+            kernel.add_other_route(other_route("10.255.0.0/16", 0, gateway), true);
+        };
+        igp("192.0.2.1");
+        let small = |hosts: Range<u8>| -> Vec<KribChange> {
+            let routes = hosts.map(|host| ProtocolRoute {
+                protocol: RouteProtocol::Bgp,
+                prefix: net(&format!("20.0.{}.0/24", host)),
+                nhs: BTreeMap::from([(Nh::Recursive("10.255.0.1".parse().unwrap()), Weight::ONE)]),
+            });
+            routes.map(KribChange::Set).collect()
+        };
+        let rest: Vec<KribChange> = (0..100)
+            .map(|host| set(&format!("30.0.{}.0/24", host), "192.0.2.9"))
+            .collect();
+
+        type Change<'a> = Box<dyn Fn() -> Vec<KribChange> + 'a>;
+        // (name, what changes, routes with the recursive next hop, whether
+        // they point to a group, their gateway, route writes)
+        let steps: Vec<(&str, Change, usize, bool, &str, usize)> = vec![
+            (
+                "small table",
+                Box::new(|| small(0..3)),
+                3,
+                true,
+                "192.0.2.1",
+                3,
+            ),
+            (
+                "the table grows: they get their own gateways",
+                Box::new(|| rest.clone()),
+                3,
+                false,
+                "192.0.2.1",
+                103,
+            ),
+            (
+                "the IGP's gateway moves: they are written again",
+                Box::new(|| {
+                    igp("192.0.2.2");
+                    vec![]
+                }),
+                3,
+                false,
+                "192.0.2.2",
+                3,
+            ),
+            (
+                "fast link bounce: they are written again",
+                Box::new(|| {
+                    for host in 0..3 {
+                        kernel.remove_route(&net(&format!("20.0.{}.0/24", host)));
+                    }
+                    kernel.remove_gateway("192.0.2.2".parse().unwrap());
+                    kernel.flap_iface(iface_index(2), &[Link(Down), Link(Up)]);
+                    kernel.add_other_route(connected_route("192.0.2.0/24", 2), true);
+                    kernel.add_other_route(connected_route("2001:db8::/64", 2), true);
+                    igp("192.0.2.2");
+                    vec![]
+                }),
+                3,
+                false,
+                "192.0.2.2",
+                3,
+            ),
+            (
+                "IPv6 routes always point to a group",
+                Box::new(|| vec![set("2001:db8:1::/48", "2001:db8::1")]),
+                3,
+                false,
+                "192.0.2.2",
+                1,
+            ),
+            (
+                "it grows large: they point to it again",
+                Box::new(|| small(3..10)),
+                10,
+                true,
+                "192.0.2.2",
+                10,
+            ),
+            (
+                "one write moves them",
+                Box::new(|| {
+                    igp("192.0.2.1");
+                    vec![]
+                }),
+                10,
+                true,
+                "192.0.2.1",
+                0,
+            ),
+            (
+                "slightly smaller: they stay",
+                Box::new(|| {
+                    let hosts = 5..10;
+                    hosts
+                        .map(|host| remove(&format!("20.0.{}.0/24", host)))
+                        .collect()
+                }),
+                5,
+                true,
+                "192.0.2.1",
+                0,
+            ),
+        ];
+        for (name, change, count, points_to_group, gateway, route_writes) in steps {
+            let writes_before = kernel.route_writes();
+            let changes = change();
+            task.handle_op(KribOp::BestRouteChange(changes)).await;
+            handle_waiting(&mut task).await;
+            write_all(&mut task).await;
+
+            let mut found = 0;
+            let nhs = kernel.route_nhs();
+            for (prefix, route) in kernel.routes() {
+                let has_group = route.nhs.nh_group().is_some();
+                if !prefix.to_string().starts_with("20.") {
+                    assert!(has_group, "{}: {}", name, prefix);
+                    continue;
+                }
+                found += 1;
+                assert_eq!(has_group, points_to_group, "{}: {}", name, prefix);
+                let gateways: Vec<String> = nhs[&prefix]
+                    .iter()
+                    .map(|nh| nh.gateway.addr.to_string())
+                    .collect();
+                assert_eq!(gateways, [gateway], "{}: {}", name, prefix);
+            }
+            assert_eq!(found, count, "{}", name);
+            let writes = kernel.route_writes() - writes_before;
+            assert_eq!(writes, route_writes, "{}", name);
+        }
+        task.clean_up().await;
+        assert!(kernel.routes().is_empty());
+        assert!(kernel.nh_groups().is_empty());
+    }
+
+    /// When eth1's cable is pulled, Linux takes the gateway on it out of the group,
+    /// but not out of a route with its own gateways.
+    #[tokio::test]
+    async fn test_small_ipv4_group_loses_carrier() {
+        let kernel = connect(MemoryKernel::with_nh_groups());
+        let eth0 = iface(2, "eth0", &["192.0.2.10"]);
+        let eth1 = iface(3, "eth1", &["203.0.113.10"]);
+        kernel.set_ifaces(vec![eth0.clone(), eth1.clone()]);
+        kernel.add_other_route(connected_route("203.0.113.0/24", 3), false);
+        let mut task = new_task(&kernel).await;
+        let mut changes: Vec<KribChange> = (0..100)
+            .map(|host| set(&format!("30.0.{}.0/24", host), "192.0.2.9"))
+            .collect();
+        let gateways = ["192.0.2.1", "203.0.113.1"];
+        let nhs = gateways.map(|gateway| (Nh::Direct(gateway.parse().unwrap()), Weight::ONE));
+        changes.push(KribChange::Set(ProtocolRoute {
+            protocol: RouteProtocol::Bgp,
+            prefix: net("20.0.0.0/24"),
+            nhs: BTreeMap::from(nhs),
+        }));
+        task.handle_op(KribOp::BestRouteChange(changes)).await;
+        write_all(&mut task).await;
+        assert_eq!(kernel.routes()[&net("20.0.0.0/24")].nhs.nh_group(), None);
+        assert_eq!(route_gateways(&kernel)["20.0.0.0/24"], gateways);
+
+        kernel.remove_gateway("203.0.113.1".parse().unwrap());
+        kernel.set_ifaces(vec![eth0, IfaceInfo { up: false, ..eth1 }]);
+        handle_waiting(&mut task).await;
+        write_all(&mut task).await;
+        assert_eq!(route_gateways(&kernel)["20.0.0.0/24"], ["192.0.2.1"]);
     }
 
     /// Random changes, with and without next hop groups in the kernel: the
@@ -2685,8 +2862,13 @@ mod tests {
                 .into_values()
                 .filter_map(|route| route.nhs.nh_group())
                 .collect();
-            let groups: HashSet<_> = kernels[1].nh_groups().into_keys().collect();
-            assert_eq!(used, groups, "step {}", step);
+            // Routes of a small group have its gateways themselves.
+            let groups = kernels[1].nh_groups();
+            assert!(used.iter().all(|id| groups.contains_key(id)));
+            for (id, nhs) in groups {
+                let in_use = used.contains(&id) || grouped.values().any(|route| *route == nhs);
+                assert!(in_use, "step {}", step);
+            }
             let nhs = kernels[1].nh_groups().into_values().flatten();
             let used: HashSet<Gateway> = nhs.map(|nh| nh.gateway).collect();
             let gateways = kernels[1].nh_gateways();
@@ -3483,6 +3665,55 @@ mod tests {
                 assert_eq!(kernel.nh_gateways().len(), 3);
             }
         }
+    }
+
+    /// A restart writes no IPv4 route again, whether it points to a group or has
+    /// its own gateways. Groups that are small afterwards change once the
+    /// protocols have converged.
+    #[tokio::test]
+    async fn test_restart_with_small_ipv4_groups() {
+        let kernel = connect(MemoryKernel::with_nh_groups());
+        let routes = |octet: u8, hosts: Range<u8>, gateway: &str| -> Vec<KribChange> {
+            hosts
+                .map(|host| set(&format!("{}.0.{}.0/24", octet, host), gateway))
+                .collect()
+        };
+        let small = routes(20, 0..2, "192.0.2.1");
+        let shrinks = routes(30, 0..20, "192.0.2.2");
+        let large = routes(40, 0..100, "192.0.2.3");
+        let with_group = |octet: &str| {
+            let routes = kernel.routes().into_iter();
+            routes
+                .filter(|(prefix, _)| prefix.to_string().starts_with(octet))
+                .map(|(_, route)| route.nhs.nh_group().is_some())
+                .collect::<Vec<bool>>()
+        };
+        let mut task = new_task(&kernel).await;
+        let before = [small.clone(), shrinks.clone(), large.clone()].concat();
+        task.handle_op(KribOp::BestRouteChange(before)).await;
+        write_all(&mut task).await;
+        assert_eq!(with_group("20."), [false; 2]);
+        assert_eq!(with_group("30."), [true; 20]);
+        assert_eq!(with_group("40."), [true; 100]);
+        let installed = kernel.routes();
+        let writes = kernel.route_writes();
+        drop(task);
+
+        let mut task = new_task(&kernel).await;
+        let after = [small, shrinks[..1].to_vec(), large].concat();
+        for change in after {
+            task.handle_op(KribOp::BestRouteChange(vec![change])).await;
+            write_all(&mut task).await;
+        }
+        assert_eq!(kernel.routes(), installed);
+        assert_eq!(kernel.route_writes(), writes);
+
+        task.delete_stale();
+        write_all(&mut task).await;
+        assert_eq!(with_group("20."), [false; 2]);
+        assert_eq!(with_group("30."), [false]);
+        assert_eq!(with_group("40."), [true; 100]);
+        assert_eq!(kernel.route_writes() - writes, 1);
     }
 
     /// Next hops resolve through a stale route while no protocol has one for its

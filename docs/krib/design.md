@@ -146,8 +146,8 @@ How our routes look in the kernel.
   metric, even someone else's. Their routes at other metrics stay.
 - Others' routes never take part in selection. The kernel picks between
   theirs and ours by metric.
-- On Linux 5.3+ our routes point to next hop objects, which are ours too:
-  see [Next hop objects](#next-hop-objects).
+- On Linux 5.3+ our routes point to next hop objects, which are ours too, except
+  IPv4 routes of small groups: see [Next hop objects](#next-hop-objects).
 - An IPv4 route with an IPv6 gateway uses `RTA_VIA` (Linux 5.2+).
 - On carrier loss the kernel keeps routes with their own gateway, flagged
   `linkdown`. `net.ipv4.conf.all.ignore_routes_with_linkdown=1` makes it
@@ -832,7 +832,30 @@ ip nexthop add id 210000002 via 192.0.2.9 dev eth0 protocol 210
 ip nexthop replace id 210000001 group 210000002 protocol 210
 ```
 
-A route always points to a group, even if there is only one gateway.
+A route points to a group even if there is only one gateway. The exception is
+IPv4 routes of a small group.
+
+**Small IPv4 groups.** When a link goes down, Linux walks its whole IPv4 route
+table once for each group on it that IPv4 routes point to. Nothing else on the
+host can change a route or a link meanwhile. With 500,000 routes and 300 next
+hops at an IXP, that takes many seconds. For routes with their own gateways, one
+walk does all of them. So krib writes the gateways into the IPv4 routes of a
+small group, as on older Linux:
+
+- A group's IPv4 routes point to it once they are 1/16 of all IPv4 routes. They
+  stop when they are below 1/32. So IPv4 routes point to at most 32 groups,
+  however many next hops there are.
+- We compare all groups with the table when one becomes large, or when the table
+  has grown or shrunk by more than 1/8. Until then, the routes of a group that
+  shrank still point to it.
+- When the gateway of a small group changes, we write its routes again. There are
+  few of them.
+- We write the group anyway, as its IPv6 routes always point to it.
+- When an interface is set down or loses its only IPv4 address, also for a moment,
+  Linux deletes these routes without an event, but can keep the group. So we write
+  them again, see [When an interface changes](#when-an-interface-changes).
+- After a restart, stale routes that point to a group keep it. If the group is
+  small by then, its routes get their own gateways once BGP has converged.
 
 **Sharing groups.** BGP next hops with the same gateways and weights share one
 group. If 1000 BGP next hops are all reached through `192.0.2.1`, one write moves
@@ -872,10 +895,11 @@ before we write the group, and delete those that no group has anymore.
   the last route that uses it.
 - All programs on the host share the ids. Ours start at 210000000. If another
   program has an id already, we take the next one.
-- If the kernel refuses a group, no route that points to it can be installed.
-  All of them become `Failed`, and we delete any that are in the kernel, as
-  they would still use the old gateway. We retry the group like a
-  [route](#writes), and write its routes once the kernel accepts it.
+- If the kernel refuses a group, none of its routes are installed, including
+  IPv4 routes with their own gateways. All of them become `Failed`, and we
+  delete any that are in the kernel, as they would still use the old gateway.
+  We retry the group like a [route](#writes), and write its routes once the
+  kernel accepts it.
 - If the kernel refuses one of the group's next hops, the group counts as refused.
 
 **What we remember.** krib thinks in gateways, such as `192.0.2.1` on `eth0`,

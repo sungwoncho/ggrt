@@ -24,11 +24,57 @@ use super::nh::{GroupEvent, GroupState};
 use super::tbl_route::{NhGroup, RouteCount};
 use crate::net::IpNetwork;
 
+/// IPv4 routes point to a group once it has 1 in this many of them. When a link
+/// goes down, Linux walks its whole IPv4 table for each group they point to.
+const LARGE_GROUP_SHARE: usize = 16;
+/// They stop once it has fewer than 1 in this many. The gap avoids rewriting
+/// them back and forth.
+const SMALL_GROUP_SHARE: usize = 32;
+
 #[derive(Default)]
 struct GroupEntry {
     /// Prefixes of its routes.
     routes: HashSet<IpNetwork>,
+    ipv4_count: usize,
     state: GroupState,
+}
+
+impl GroupEntry {
+    /// The id of its group in the kernel. None if it has none.
+    fn assigned_id(&self) -> Option<NhGroupId> {
+        match self.state {
+            GroupState::Assigned(id) => Some(id),
+            GroupState::Unassigned | GroupState::Refused(_) => None,
+        }
+    }
+}
+
+/// The IPv4 routes of a group in the kernel.
+#[derive(Default)]
+struct Ipv4Share {
+    /// How many the groups that share it have.
+    count: usize,
+    /// Large enough for them to point to it. Otherwise they have their own
+    /// gateways.
+    large: bool,
+    /// Stale ones point to it. It stays large until the protocols have converged.
+    stale: bool,
+}
+
+impl Ipv4Share {
+    /// Whether it should be large, with `total` IPv4 routes in the whole table.
+    fn should_be_large(&self, total: usize) -> bool {
+        let share = if self.large {
+            SMALL_GROUP_SHARE
+        } else {
+            LARGE_GROUP_SHARE
+        };
+        self.stale || self.count.saturating_mul(share) >= total
+    }
+}
+
+fn is_ipv4(prefix: &IpNetwork) -> bool {
+    matches!(prefix, IpNetwork::V4(_))
 }
 
 /// Every group in use.
@@ -41,6 +87,13 @@ pub struct GroupTable {
     events: Vec<GroupEvent>,
     /// How many of our routes in the kernel use each group there.
     route_count_by_id: HashMap<NhGroupId, usize>,
+    /// Groups in the kernel that IPv4 routes have or point to.
+    ipv4_shares: HashMap<NhGroupId, Ipv4Share>,
+    /// Those that got more IPv4 routes since `resize`.
+    grown: HashSet<NhGroupId>,
+    /// How many IPv4 routes there were when `resize` last compared all groups with
+    /// that.
+    compared_with: usize,
 }
 
 impl GroupTable {
@@ -54,8 +107,14 @@ impl GroupTable {
     }
 
     pub fn add_route(&mut self, group: &Arc<NhGroup>, prefix: IpNetwork) {
-        if let Some(entry) = self.groups.get_mut(group) {
-            entry.routes.insert(prefix);
+        let Some(entry) = self.groups.get_mut(group) else {
+            return;
+        };
+        if entry.routes.insert(prefix) && is_ipv4(&prefix) {
+            entry.ipv4_count += 1;
+            if let Some(id) = entry.assigned_id() {
+                self.add_to_share(id, 1);
+            }
         }
     }
 
@@ -64,12 +123,18 @@ impl GroupTable {
         let Some(entry) = self.groups.get_mut(group) else {
             return false;
         };
-        entry.routes.remove(prefix);
-        if !entry.routes.is_empty() {
-            return false;
+        let removed = entry.routes.remove(prefix);
+        let is_last = entry.routes.is_empty();
+        if removed && is_ipv4(prefix) {
+            entry.ipv4_count -= 1;
+            if let Some(id) = entry.assigned_id() {
+                self.remove_from_share(id, 1);
+            }
         }
-        self.groups.remove(group);
-        true
+        if is_last {
+            self.groups.remove(group);
+        }
+        is_last
     }
 
     /// Prefixes of the group's routes.
@@ -88,17 +153,101 @@ impl GroupTable {
     }
 
     pub fn set_state(&mut self, group: &NhGroup, state: GroupState) {
-        if let Some(entry) = self.groups.get_mut(group) {
-            entry.state = state;
+        let Some(entry) = self.groups.get_mut(group) else {
+            return;
+        };
+        let before = entry.assigned_id();
+        entry.state = state;
+        let after = entry.assigned_id();
+        let ipv4_count = entry.ipv4_count;
+        if before == after {
+            return;
+        }
+        if let Some(id) = before {
+            self.remove_from_share(id, ipv4_count);
+        }
+        if let Some(id) = after {
+            self.add_to_share(id, ipv4_count);
         }
     }
 
     /// The id of its group in the kernel. None if it has none.
     pub fn assigned_id(&self, group: &NhGroup) -> Option<NhGroupId> {
-        match self.groups.get(group)?.state {
-            GroupState::Assigned(id) => Some(id),
-            GroupState::Unassigned | GroupState::Refused(_) => None,
+        self.groups.get(group)?.assigned_id()
+    }
+
+    fn add_to_share(&mut self, id: NhGroupId, count: usize) {
+        if count > 0 {
+            self.ipv4_shares.entry(id).or_default().count += count;
+            self.grown.insert(id);
         }
+    }
+
+    fn remove_from_share(&mut self, id: NhGroupId, count: usize) {
+        if let Some(share) = self.ipv4_shares.get_mut(&id) {
+            share.count -= count;
+            if share.count == 0 && !share.stale {
+                self.ipv4_shares.remove(&id);
+            }
+        }
+    }
+
+    /// Stale IPv4 routes point to the group with this id.
+    pub fn add_stale(&mut self, id: NhGroupId) {
+        let share = self.ipv4_shares.entry(id).or_default();
+        share.large = true;
+        share.stale = true;
+    }
+
+    /// Treats the groups of stale routes like all others.
+    pub fn release_stale(&mut self) {
+        self.ipv4_shares.retain(|_, share| {
+            share.stale = false;
+            share.count > 0
+        });
+        // Compare all groups at the next `resize`: they can be small now.
+        self.compared_with = 0;
+    }
+
+    /// Whether a route for `prefix` with this group points to it. Otherwise it has
+    /// its own gateways.
+    pub fn points_to(&self, prefix: &IpNetwork, id: NhGroupId) -> bool {
+        !is_ipv4(prefix) || self.ipv4_shares.get(&id).is_some_and(|share| share.large)
+    }
+
+    /// Finds the groups in the kernel that became large or small, with `total` IPv4
+    /// routes in the whole table. Returns the prefixes of their IPv4 routes, which
+    /// have to be written.
+    pub fn resize(&mut self, total: usize) -> Vec<IpNetwork> {
+        let grown = mem::take(&mut self.grown);
+        let became_large = grown
+            .iter()
+            .filter_map(|id| self.ipv4_shares.get(id))
+            .any(|share| !share.large && share.should_be_large(total));
+        // Comparing all of them for each batch of routes would be slow.
+        let table_changed = total.abs_diff(self.compared_with) > self.compared_with / 8;
+        if !became_large && !table_changed {
+            return Vec::new();
+        }
+        self.compared_with = total;
+        let mut resized = HashSet::new();
+        for (id, share) in &mut self.ipv4_shares {
+            let large = share.should_be_large(total);
+            if large != share.large {
+                share.large = large;
+                resized.insert(*id);
+            }
+        }
+        if resized.is_empty() {
+            return Vec::new();
+        }
+        let is_resized = |entry: &&GroupEntry| {
+            let id = entry.assigned_id();
+            id.is_some_and(|id| resized.contains(&id))
+        };
+        let entries = self.groups.values().filter(is_resized);
+        let prefixes = entries.flat_map(|entry| &entry.routes);
+        prefixes.filter(|prefix| is_ipv4(prefix)).copied().collect()
     }
 
     /// Why the kernel refused the group.
