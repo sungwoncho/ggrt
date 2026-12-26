@@ -721,6 +721,78 @@ async fn test_llgr_stale_received_from_peer() {
     .await;
 }
 
+/// RFC 9494 Section 4.3: LLGR_STALE must not be removed when the route is
+/// further advertised, even if an export policy removes it.
+#[tokio::test]
+async fn test_llgr_stale_kept_by_export_policy() {
+    let llgr = llgr_config(1, 30);
+    let server1 = setup_llgr_server(120, llgr.clone(), "127.0.0.2").await;
+    let server2 = start_test_server(test_config(65003, 3)).await;
+    peer_servers_with_config(
+        &server1,
+        &server2,
+        SessionConfig {
+            graceful_restart: Some(GracefulRestartConfig {
+                enabled: Some(true),
+                restart_time_secs: Some(120),
+            }),
+            llgr,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    server1
+        .client
+        .add_policy(
+            "strip-llgr-stale".to_string(),
+            vec![StatementConfig {
+                conditions: None,
+                actions: Some(ActionsConfig {
+                    accept: Some(true),
+                    remove_communities: vec!["65535:6".to_string()],
+                    ..Default::default()
+                }),
+            }],
+        )
+        .await
+        .unwrap();
+    apply_policy_to_common_families(
+        &server1,
+        &server2.addr.to_string(),
+        "export",
+        "strip-llgr-stale",
+    )
+    .await;
+
+    let mut fake = FakePeer::connect_and_handshake_llgr(
+        Some("127.0.0.2"),
+        &server1,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        120,
+        30,
+    )
+    .await;
+    poll_peer_established(&server1, "127.0.0.2").await;
+    apply_import_accept_all(&server1, "127.0.0.2").await;
+
+    let update = build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_2byte(vec![65002]),
+            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+            &attr_communities(&[LLGR_STALE]),
+        ],
+        &[24, 10, 0, 0],
+        None,
+    );
+    fake.send_raw(&update).await;
+
+    poll_llgr_stale(&server2, "10.0.0.0/24").await;
+}
+
 /// RFC 9494 Section 4.2: GR restart_time=0 with nonzero LLST skips GR phase.
 /// LLGR_STALE should be tagged immediately after disconnect.
 #[tokio::test]
