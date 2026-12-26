@@ -25,7 +25,7 @@ use tracing::{debug, info};
 
 use super::kernel::{FibRoute, KernelError, NextHopGroupId};
 use super::resolve::{split_weights, Gateways, Resolver};
-use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, ResolvedGroup};
+use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, OutdatedRoutes, ResolvedGroup};
 use super::tbl_nh::NextHopTable;
 use super::tbl_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
 use super::{
@@ -74,6 +74,9 @@ pub struct Rib {
     to_resolve: HashSet<IpNetwork>,
     /// Prefixes whose route in the kernel may have to be written or deleted.
     changed_prefixes: HashSet<IpNetwork>,
+    /// Of `changed_prefixes`, those to write before the others: a group waits
+    /// until their routes left it. Some may be written already.
+    write_first: Vec<IpNetwork>,
 }
 
 impl Rib {
@@ -432,10 +435,21 @@ impl Rib {
     /// The results have to be reported before the next call: a route needs its
     /// group's id, and a group can go only after its routes.
     pub fn take_writes(&mut self, max: usize) -> Option<KernelWrites> {
-        while self.groups.has_changed() {
-            let groups = self.take_group_writes(max);
-            if !groups.is_empty() {
-                return Some(KernelWrites::Groups(groups));
+        loop {
+            while self.groups.has_changed() {
+                let groups = self.take_group_writes(max);
+                if !groups.is_empty() {
+                    return Some(KernelWrites::Groups(groups));
+                }
+            }
+            while !self.write_first.is_empty() {
+                let routes = self.take_first_route_writes(max);
+                if !routes.is_empty() {
+                    return Some(KernelWrites::Routes(routes));
+                }
+            }
+            if !self.groups.retry_waiting() {
+                break;
             }
         }
         while !self.changed_prefixes.is_empty() {
@@ -453,9 +467,28 @@ impl Rib {
     pub(super) fn take_group_writes(&mut self, max: usize) -> Vec<GroupWrite> {
         let next_hops = &self.next_hops;
         let resolve = |group: &NextHopGroup| resolve_group(next_hops, group);
-        let (writes, moved) = self.groups.take_changed(max, resolve);
-        self.write_routes_of(&moved);
-        writes
+        let (routes, changed_prefixes) = (&self.routes, &self.changed_prefixes);
+        let outdated_routes =
+            |groups: &GroupTable| outdated_routes(routes, changed_prefixes, groups);
+        let changes = self.groups.take_changed(max, resolve, outdated_routes);
+        self.write_routes_of(&changes.moved);
+        if !changes.write_first.is_empty() {
+            // Groups that waited for the earlier ones find theirs again.
+            self.write_first = changes.write_first;
+        }
+        changes.writes
+    }
+
+    /// Like `take_route_writes`, for the prefixes in `write_first`.
+    fn take_first_route_writes(&mut self, max: usize) -> Vec<RouteWrite> {
+        let rest = self.write_first.len().saturating_sub(max);
+        let prefixes = self.write_first.split_off(rest).into_iter();
+        prefixes
+            .filter_map(|prefix| {
+                let changed = self.changed_prefixes.remove(&prefix);
+                changed.then(|| self.route_write(prefix)).flatten()
+            })
+            .collect()
     }
 
     /// Handles up to `max` changed prefixes. Returns what to write to the kernel
@@ -632,6 +665,29 @@ impl Rib {
             .map(|(prefix, _)| prefix)
             .collect()
     }
+}
+
+/// Of the changed prefixes, those whose route in the kernel uses a group that
+/// their selected route doesn't.
+fn outdated_routes(
+    routes: &RouteTable,
+    changed_prefixes: &HashSet<IpNetwork>,
+    groups: &GroupTable,
+) -> OutdatedRoutes {
+    let mut outdated = OutdatedRoutes::new();
+    for prefix in changed_prefixes {
+        let Some(dest) = routes.get(prefix) else {
+            continue;
+        };
+        let Some(id) = dest.fib_state.nh_group() else {
+            continue;
+        };
+        let selected = dest.selected();
+        if selected.and_then(|(_, group)| groups.installed_id(group)) != Some(id) {
+            outdated.entry(id).or_default().push(*prefix);
+        }
+    }
+    outdated
 }
 
 /// What a group resolves to. None if nothing resolves.

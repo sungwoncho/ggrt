@@ -251,7 +251,8 @@ krib repeats these steps:
 2. Resolve the next hops that those changes affect.
 3. Write one batch to the kernel, the first of these that has any:
    1. Next hop groups that changed, up to 1000. Routes point to them, so they
-      go first.
+      go first. A group waits if routes [have to leave it](#next-hop-objects)
+      first: those are written next, before other routes.
    2. Routes, up to 1000.
    3. Deletes of next hop groups that no route uses anymore.
 
@@ -407,6 +408,11 @@ table each time a group changes.
 
 - If only some of those 1000 move, they get another group, and we rewrite their
   routes. The others keep theirs.
+- If all of them move, but to different gateways, those with the most routes keep
+  the group. We first rewrite the routes of the others, and change the group
+  after the last one left it. The other way around, those routes would go through
+  a gateway that their next hop never had, and could loop. Until their turn
+  comes, all routes go through their old gateway.
 - Two groups can end up the same. Say `10.255.0.1` is reached through
   `192.0.2.1`, and `10.255.0.2` through `192.0.2.9`, so each has its own group.
   Then `192.0.2.1` fails, and OSPF moves `10.255.0.1` to `192.0.2.9` too. We
