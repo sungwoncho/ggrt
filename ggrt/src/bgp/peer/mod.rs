@@ -877,11 +877,11 @@ impl Peer {
     /// Whether the peer should keep using our routes after we stop, until we are
     /// back or its restart timer expires. It does that only if the session ends
     /// without a NOTIFICATION (RFC 4724 Section 4).
-    fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
+    async fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
         *subcode == CeaseSubcode::AdministrativeShutdown
-            && self.krib.retains_fib()
             && self.config.graceful_restart.enabled
             && self.capabilities.graceful_restart.is_some()
+            && self.krib.retains_fib().await == Some(true)
     }
 
     /// Operator stop: no automatic restart, and no GR restart timer, since

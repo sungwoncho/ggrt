@@ -13,13 +13,14 @@
 // limitations under the License.
 
 use super::config::{
-    block_text, canonical_ls_nlri, change_config, commit_config, remove_originate, save_originates,
+    block_text, canonical_ls_nlri, change_config, check_body, commit_config, remove_originate,
+    save_originates,
 };
 use super::metrics::STATS_TIMEOUT;
 use super::Error;
 use super::{
-    bmp_route_format, AdminState, BgpServer, BmpOp, BmpPeerStats, ConfigSnapshot, GetPeerResponse,
-    GetPeersResponse, PeerInfo, PolicyDirection, ResetType, Table,
+    bmp_route_format, AdminState, BgpServer, BmpOp, BmpPeerStats, ConfigChange, ConfigSnapshot,
+    GetPeerResponse, GetPeersResponse, PeerInfo, PolicyDirection, ResetType, Table,
 };
 use crate::bgp::log::info;
 use crate::bgp::peer::{PeerOp, PeerStatistics};
@@ -33,16 +34,17 @@ use crate::conf::bgp::{
     NeighborSetConfig, PeerConfig, PolicyDefinitionConfig, PrefixMatchConfig, PrefixSetConfig,
     RpkiCacheConfig, StatementConfig,
 };
-use crate::conf::language::{parse, push_block, push_stmt, remove_stmts, set_stmt};
-use crate::conf::language_bgp::{
-    BgpServiceBody, BodyStmt, FamilyDirective, FamilyDirectiveKey, OriginateLsRoute,
-    OriginateRoute, PeerBlock, PeerKey, Setting,
+use crate::conf::lang::{parse, push_block, push_stmt, remove_stmts, set_stmt};
+use crate::conf::lang_bgp::{
+    BgpServiceBody, BgpStmt, FamilyDirective, FamilyDirectiveKey, OriginateLsRoute, OriginateRoute,
+    PeerBlock, PeerKey, Setting,
 };
 use crate::net::IpNetwork;
 
 use crate::conf::fs::config_hash;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Instant, SystemTime};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -193,12 +195,11 @@ pub enum MgmtOp {
     GetConfig {
         response: oneshot::Sender<Result<ConfigSnapshot, Error>>,
     },
-    /// Replace the whole config. Rejected with `Error::Conflict` if
-    /// `expected_hash` is set and the running config doesn't have it. Replies with
-    /// the new hash.
+    /// Replace the whole config. Rejected with `Error::Conflict` if the running
+    /// config doesn't have the expected hash. Replies with the running config's
+    /// hash.
     ApplyConfig {
-        text: String,
-        expected_hash: Option<String>,
+        change: ConfigChange,
         response: oneshot::Sender<Result<String, Error>>,
     },
     /// Stop the server. Replies once peers got Cease and tasks stopped.
@@ -211,6 +212,15 @@ pub enum MgmtOp {
 pub struct PolicyInfoResponse {
     pub name: String,
     pub statements: Vec<StatementConfig>,
+}
+
+/// Wall-clock time of `instant`: now minus its monotonic elapsed time, so
+/// a clock step doesn't change `now - result`.
+fn wall_time_of(instant: Instant) -> SystemTime {
+    let elapsed = instant.elapsed();
+    SystemTime::now()
+        .checked_sub(elapsed)
+        .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
 impl BgpServer {
@@ -373,18 +383,10 @@ impl BgpServer {
                 self.handle_get_rpki_validation(prefix, origin_as, response);
             }
             MgmtOp::GetConfig { response } => {
-                let text = block_text(&self.config_body);
-                let _ = response.send(Ok(ConfigSnapshot {
-                    hash: config_hash(&text),
-                    text,
-                }));
+                let _ = response.send(Ok(ConfigSnapshot::new(block_text(&self.config_body))));
             }
-            MgmtOp::ApplyConfig {
-                text,
-                expected_hash,
-                response,
-            } => {
-                let result = self.handle_apply_config(text, expected_hash).await;
+            MgmtOp::ApplyConfig { change, response } => {
+                let result = self.handle_apply_config(change).await;
                 let _ = response.send(result);
             }
             // Handled by the server loop, which exits after it.
@@ -394,15 +396,11 @@ impl BgpServer {
         }
     }
 
-    /// Replace the whole config with `text` if the running config still
-    /// has `expected_hash`. Returns the new hash.
-    async fn handle_apply_config(
-        &mut self,
-        text: String,
-        expected_hash: Option<String>,
-    ) -> Result<String, Error> {
+    /// Replace the whole config if the running config still has the expected
+    /// hash. Returns the running config's hash.
+    async fn handle_apply_config(&mut self, change: ConfigChange) -> Result<String, Error> {
         let current = config_hash(&block_text(&self.config_body));
-        if let Some(expected) = expected_hash {
+        if let Some(expected) = change.expected_hash {
             if expected != current {
                 return Err(Error::Conflict(format!(
                     "expected hash {}, running config has {}",
@@ -411,11 +409,15 @@ impl BgpServer {
             }
         }
         let invalid = |e: String| Error::InvalidArgument(format!("failed to parse config: {}", e));
-        let root = parse(&text).map_err(|e| invalid(e.to_string()))?;
+        let root = parse(&change.text).map_err(|e| invalid(e.to_string()))?;
         let body = root
             .bgp()
             .cloned()
             .ok_or_else(|| invalid("missing 'service bgp' block".to_string()))?;
+        if change.check_only {
+            check_body(self, &body)?;
+            return Ok(current);
+        }
         commit_config(self, body).await?;
         Ok(config_hash(&block_text(&self.config_body)))
     }
@@ -433,7 +435,7 @@ impl BgpServer {
         }
         config.fill_name();
         let block = peer_block_from_config(&config);
-        let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, BodyStmt::Peer(block));
+        let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, BgpStmt::Peer(block));
         let _ = response.send(change_config(self, edit).await);
     }
 
@@ -454,7 +456,7 @@ impl BgpServer {
         let edit = |body: &mut BgpServiceBody| {
             remove_stmts(
                 &mut body.items,
-                |stmt| matches!(stmt, BodyStmt::Peer(peer) if peer.name == name),
+                |stmt| matches!(stmt, BgpStmt::Peer(peer) if peer.name == name),
             );
         };
         let _ = response.send(change_config(self, edit).await);
@@ -714,7 +716,7 @@ impl BgpServer {
             admin_state: entry.admin_state,
             import_policies: cfg.map(|c| c.import_policy_names()).unwrap_or_default(),
             export_policies: cfg.map(|c| c.export_policy_names()).unwrap_or_default(),
-            established_at: entry.conn.established_at,
+            established_at: entry.conn.established_at.map(wall_time_of),
         }
     }
 
@@ -749,7 +751,7 @@ impl BgpServer {
             admin_state: entry.admin_state,
             import_policies: cfg.import_policy_names(),
             export_policies: cfg.export_policy_names(),
-            established_at: entry.conn.established_at,
+            established_at: entry.conn.established_at.map(wall_time_of),
             statistics: PeerStatistics::default(),
             config: cfg.clone(),
         };
@@ -800,7 +802,7 @@ impl BgpServer {
             addr: addr.to_string(),
             statistics_timeout,
         };
-        let block = BodyStmt::BmpServer(bmp_block_from_config(&bmp));
+        let block = BgpStmt::BmpServer(bmp_block_from_config(&bmp));
         let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, block);
         let _ = response.send(change_config(self, edit).await);
     }
@@ -819,7 +821,7 @@ impl BgpServer {
         }
         let edit = |body: &mut BgpServiceBody| {
             remove_stmts(&mut body.items, |stmt| {
-                matches!(stmt, BodyStmt::BmpServer(bmp)
+                matches!(stmt, BgpStmt::BmpServer(bmp)
                     if bmp.addr.parse::<SocketAddr>().ok() == Some(addr))
             });
         };
@@ -883,7 +885,7 @@ impl BgpServer {
             ))));
             return;
         }
-        let block = BodyStmt::RpkiCache(rpki_block_from_config(&config));
+        let block = BgpStmt::RpkiCache(rpki_block_from_config(&config));
         let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, block);
         let _ = response.send(change_config(self, edit).await);
     }
@@ -907,7 +909,7 @@ impl BgpServer {
         }
         let edit = |body: &mut BgpServiceBody| {
             remove_stmts(&mut body.items, |stmt| {
-                matches!(stmt, BodyStmt::RpkiCache(rpki)
+                matches!(stmt, BgpStmt::RpkiCache(rpki)
                     if rpki.addr.parse::<SocketAddr>().ok() == Some(addr))
             });
         };
@@ -1002,12 +1004,12 @@ impl BgpServer {
         let edit = |body: &mut BgpServiceBody| {
             remove_stmts(&mut body.items, |stmt| {
                 let set_name = match (set_type, stmt) {
-                    (DefinedSetType::PrefixSet, BodyStmt::PrefixList(set)) => &set.name,
-                    (DefinedSetType::AsPathSet, BodyStmt::AsPathSet(set)) => &set.name,
-                    (DefinedSetType::CommunitySet, BodyStmt::CommunitySet(set)) => &set.name,
-                    (DefinedSetType::ExtCommunitySet, BodyStmt::ExtCommunitySet(set)) => &set.name,
-                    (DefinedSetType::NeighborSet, BodyStmt::NeighborSet(set)) => &set.name,
-                    (DefinedSetType::LargeCommunitySet, BodyStmt::LargeCommunitySet(set)) => {
+                    (DefinedSetType::PrefixSet, BgpStmt::PrefixList(set)) => &set.name,
+                    (DefinedSetType::AsPathSet, BgpStmt::AsPathSet(set)) => &set.name,
+                    (DefinedSetType::CommunitySet, BgpStmt::CommunitySet(set)) => &set.name,
+                    (DefinedSetType::ExtCommunitySet, BgpStmt::ExtCommunitySet(set)) => &set.name,
+                    (DefinedSetType::NeighborSet, BgpStmt::NeighborSet(set)) => &set.name,
+                    (DefinedSetType::LargeCommunitySet, BgpStmt::LargeCommunitySet(set)) => {
                         &set.name
                     }
                     _ => return false,
@@ -1141,12 +1143,12 @@ impl BgpServer {
             }
         };
         let is_policy =
-            |stmt: &BodyStmt| matches!(stmt, BodyStmt::Policy(policy) if policy.name == name);
+            |stmt: &BgpStmt| matches!(stmt, BgpStmt::Policy(policy) if policy.name == name);
         let edit = |body: &mut BgpServiceBody| {
             if body.policies().any(|policy| policy.name == name) {
-                set_stmt(&mut body.items, BodyStmt::Policy(block), is_policy)
+                set_stmt(&mut body.items, BgpStmt::Policy(block), is_policy)
             } else {
-                push_block(&mut body.items, BodyStmt::Policy(block))
+                push_block(&mut body.items, BgpStmt::Policy(block))
             }
         };
         let _ = response.send(change_config(self, edit).await);
@@ -1173,7 +1175,7 @@ impl BgpServer {
         let edit = |body: &mut BgpServiceBody| {
             remove_stmts(
                 &mut body.items,
-                |stmt| matches!(stmt, BodyStmt::Policy(policy) if policy.name == name),
+                |stmt| matches!(stmt, BgpStmt::Policy(policy) if policy.name == name),
             );
         };
         let _ = response.send(change_config(self, edit).await);
