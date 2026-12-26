@@ -143,6 +143,31 @@ async fn test_fsm_error_update_in_openconfirm() {
     );
     peer.send_raw(&msg).await;
 
+    // RFC 6608 Section 4: subcode 2, Receive Unexpected Message in
+    // OpenConfirm State.
     let notif = peer.read_notification().await;
-    assert_eq!(notif.error(), &BgpError::FiniteStateMachineError);
+    assert_eq!(
+        (notif.error().error_code(), notif.error().error_subcode()),
+        (5, 2)
+    );
+}
+
+#[tokio::test]
+async fn test_fsm_error_keepalive_in_opensent() {
+    let server = setup_server_with_passive_peer().await;
+
+    // Read the server's OPEN but send none - server stays in OpenSent
+    let mut peer = FakePeer::connect(None, &server).await;
+    peer.read_open().await;
+
+    // KEEPALIVE before OPEN is unexpected in OpenSent
+    peer.send_keepalive().await;
+
+    // RFC 6608 Section 4: subcode 1, Receive Unexpected Message in OpenSent
+    // State.
+    let notif = peer.read_notification().await;
+    assert_eq!(
+        (notif.error().error_code(), notif.error().error_subcode()),
+        (5, 1)
+    );
 }

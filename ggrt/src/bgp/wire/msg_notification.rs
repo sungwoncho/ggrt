@@ -119,10 +119,33 @@ pub enum BgpError {
     OpenMessageError(OpenMessageError),
     UpdateMessageError(UpdateMessageError),
     HoldTimerExpired,
-    FiniteStateMachineError,
+    FiniteStateMachineError(FsmErrorSubcode),
     Cease(CeaseSubcode),
     RouteRefreshMessageError(RouteRefreshMessageError),
     Unknown,
+}
+
+/// RFC 6608 Finite State Machine Error subcodes
+#[repr(u8)]
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum FsmErrorSubcode {
+    Unspecified = 0,
+    UnexpectedMessageInOpenSent = 1,
+    UnexpectedMessageInOpenConfirm = 2,
+    UnexpectedMessageInEstablished = 3,
+    Unknown(u8),
+}
+
+impl From<u8> for FsmErrorSubcode {
+    fn from(value: u8) -> Self {
+        match value {
+            0 => FsmErrorSubcode::Unspecified,
+            1 => FsmErrorSubcode::UnexpectedMessageInOpenSent,
+            2 => FsmErrorSubcode::UnexpectedMessageInOpenConfirm,
+            3 => FsmErrorSubcode::UnexpectedMessageInEstablished,
+            val => FsmErrorSubcode::Unknown(val),
+        }
+    }
 }
 
 /// RFC 4486 Cease NOTIFICATION subcodes
@@ -221,7 +244,9 @@ impl BgpError {
                 BgpError::UpdateMessageError(err)
             }
             ErrorCode::HoldTimerExpired => BgpError::HoldTimerExpired,
-            ErrorCode::FiniteStateMachineError => BgpError::FiniteStateMachineError,
+            ErrorCode::FiniteStateMachineError => {
+                BgpError::FiniteStateMachineError(FsmErrorSubcode::from(err_sub_code))
+            }
             ErrorCode::Unknown => {
                 eprintln!(
                     "Warning: received NOTIFICATION with unknown error code, code={:?}",
@@ -238,7 +263,7 @@ impl BgpError {
             BgpError::OpenMessageError(_) => 2,
             BgpError::UpdateMessageError(_) => 3,
             BgpError::HoldTimerExpired => 4,
-            BgpError::FiniteStateMachineError => 5,
+            BgpError::FiniteStateMachineError(_) => 5,
             BgpError::Cease(_) => 6,
             BgpError::RouteRefreshMessageError(_) => 7,
             BgpError::Unknown => 0,
@@ -286,6 +311,13 @@ impl BgpError {
                 CeaseSubcode::ConnectionCollisionResolution => 7,
                 CeaseSubcode::OutOfResources => 8,
                 CeaseSubcode::Unknown(val) => *val,
+            },
+            BgpError::FiniteStateMachineError(subcode) => match subcode {
+                FsmErrorSubcode::Unspecified => 0,
+                FsmErrorSubcode::UnexpectedMessageInOpenSent => 1,
+                FsmErrorSubcode::UnexpectedMessageInOpenConfirm => 2,
+                FsmErrorSubcode::UnexpectedMessageInEstablished => 3,
+                FsmErrorSubcode::Unknown(val) => *val,
             },
             BgpError::RouteRefreshMessageError(subcode) => match subcode {
                 RouteRefreshMessageError::InvalidMessageLength => 1,
@@ -405,7 +437,19 @@ mod tests {
     );
     test_bgp_error_new!(
         bgp_error_new_fsm, 5, 0,
-        expected BgpError::FiniteStateMachineError
+        expected BgpError::FiniteStateMachineError(FsmErrorSubcode::Unspecified)
+    );
+    test_bgp_error_new!(
+        bgp_error_new_fsm_opensent, 5, 1,
+        expected BgpError::FiniteStateMachineError(FsmErrorSubcode::UnexpectedMessageInOpenSent)
+    );
+    test_bgp_error_new!(
+        bgp_error_new_fsm_openconfirm, 5, 2,
+        expected BgpError::FiniteStateMachineError(FsmErrorSubcode::UnexpectedMessageInOpenConfirm)
+    );
+    test_bgp_error_new!(
+        bgp_error_new_fsm_established, 5, 3,
+        expected BgpError::FiniteStateMachineError(FsmErrorSubcode::UnexpectedMessageInEstablished)
     );
     test_bgp_error_new!(
         bgp_error_new_cease, 6, 0,

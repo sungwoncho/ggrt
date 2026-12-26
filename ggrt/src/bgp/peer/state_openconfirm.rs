@@ -17,6 +17,7 @@ use super::{Peer, PeerError};
 use crate::bgp::metrics;
 use crate::bgp::server::ops::ServerOp;
 use crate::bgp::types::PeerDownReason;
+use crate::bgp::wire::msg_notification::FsmErrorSubcode;
 use crate::telemetry::Unit;
 use std::time::Instant;
 
@@ -101,11 +102,19 @@ impl Peer {
 
             (BgpState::Idle, FsmEvent::ConnectRetryTimerExpires)
             | (BgpState::Idle, FsmEvent::DelayOpenTimerExpires)
-            | (BgpState::Idle, FsmEvent::IdleHoldTimerExpires)
-            | (BgpState::Idle, FsmEvent::BgpOpenWithDelayOpenTimer(_))
+            | (BgpState::Idle, FsmEvent::IdleHoldTimerExpires) => {
+                return self
+                    .handle_fsm_error(true, FsmErrorSubcode::Unspecified)
+                    .await;
+            }
+
+            // RFC 6608 Section 4: unexpected message in OpenConfirm -> subcode 2
+            (BgpState::Idle, FsmEvent::BgpOpenWithDelayOpenTimer(_))
             | (BgpState::Idle, FsmEvent::BgpUpdateReceived)
             | (BgpState::Idle, FsmEvent::BgpUpdateMsgErr(_)) => {
-                return self.handle_fsm_error(true).await;
+                return self
+                    .handle_fsm_error(true, FsmErrorSubcode::UnexpectedMessageInOpenConfirm)
+                    .await;
             }
 
             _ => {}
