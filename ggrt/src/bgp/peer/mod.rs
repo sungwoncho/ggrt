@@ -877,11 +877,11 @@ impl Peer {
     /// Whether the peer should keep using our routes after we stop, until we are
     /// back or its restart timer expires. It does that only if the session ends
     /// without a NOTIFICATION (RFC 4724 Section 4).
-    fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
+    async fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
         *subcode == CeaseSubcode::AdministrativeShutdown
-            && self.krib.retains_fib()
             && self.config.graceful_restart.enabled
             && self.capabilities.graceful_restart.is_some()
+            && self.krib.retains_fib().await == Some(true)
     }
 
     /// Operator stop: no automatic restart, and no GR restart timer, since
@@ -1250,14 +1250,22 @@ impl Peer {
         // Router ID and negotiate capabilities from the received OPEN.
         self.bgp_id = Some(std::net::Ipv4Addr::from(open.bgp_identifier.to_be_bytes()));
         let peer_capabilities = messages::extract_capabilities(&open);
-        let event = FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
+        let params = BgpOpenParams {
             peer_asn: open.asn,
             peer_hold_time: open.hold_time,
             local_asn: self.local_config.asn,
             local_hold_time: self.local_config.hold_time,
             peer_capabilities,
             peer_bgp_id: open.bgp_identifier,
-        });
+        };
+        // RFC 4271 Section 8.2.2: an OPEN error here is Event 22, before we
+        // send our OPEN.
+        if let Some(notif) = self.open_peer_error(&params) {
+            self.try_process_event(&FsmEvent::BgpOpenMsgErr(notif))
+                .await;
+            return;
+        }
+        let event = FsmEvent::BgpOpenWithDelayOpenTimer(params);
         // Store received OPEN for BMP PeerUp.
         self.received_open = Some(open);
         if let Err(e) = self.process_event(&event).await {

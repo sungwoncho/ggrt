@@ -310,25 +310,32 @@ impl Peer {
         Ok(())
     }
 
-    /// RFC 6286 2.2: reject an OPEN from an internal peer carrying our own
-    /// BGP Identifier (duplicate router ID).
-    async fn validate_peer_bgp_id(&mut self, params: &BgpOpenParams) -> Result<(), io::Error> {
+    /// OPEN message error for a peer AS or BGP Identifier we refuse
+    /// (RFC 4271 Section 6.2, RFC 6286 Section 2.2), if any.
+    pub(super) fn open_peer_error(&self, params: &BgpOpenParams) -> Option<NotificationMessage> {
         if params.peer_asn == self.local_config.asn
             && params.peer_bgp_id == u32::from(self.local_config.bgp_id)
         {
             warn!(peer_ip = %self.addr, bgp_id = %self.local_config.bgp_id,
                   "rejecting session: internal peer presented our own BGP Identifier (duplicate router ID)");
-            let notif = NotificationMessage::new(
+            return Some(NotificationMessage::new(
                 BgpError::OpenMessageError(OpenMessageError::BadBgpIdentifier),
                 vec![],
-            );
-            self.send_notification(notif)?;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "duplicate router ID",
             ));
         }
-        Ok(())
+        if let Some(expected_asn) = self.config.asn {
+            if params.peer_asn != expected_asn {
+                warn!(peer_ip = %self.addr,
+                      expected_asn = expected_asn,
+                      received_asn = params.peer_asn,
+                      "rejecting session: peer ASN mismatch");
+                return Some(NotificationMessage::new(
+                    BgpError::OpenMessageError(OpenMessageError::BadPeerAs),
+                    vec![],
+                ));
+            }
+        }
+        None
     }
 
     /// Handle entering OpenConfirm state - negotiate timers, send KEEPALIVE, notify server
@@ -346,30 +353,10 @@ impl Peer {
             .map(extract_capabilities)
             .unwrap_or_default();
 
-        self.validate_peer_bgp_id(params).await?;
-
-        // Validate peer ASN if configured
-        if let Some(expected_asn) = self.config.asn {
-            if peer_asn != expected_asn {
-                warn!(peer_ip = %self.addr,
-                      expected_asn = expected_asn,
-                      received_asn = peer_asn,
-                      "rejecting session: peer ASN mismatch");
-
-                let notif = NotificationMessage::new(
-                    BgpError::OpenMessageError(OpenMessageError::BadPeerAs),
-                    vec![],
-                );
-                self.send_notification(notif)?;
-
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "remote ASN mismatch: expected {}, received {}",
-                        expected_asn, peer_asn
-                    ),
-                ));
-            }
+        if let Some(notif) = self.open_peer_error(params) {
+            let reason = format!("rejected OPEN: {:?}", notif.error());
+            self.send_notification(notif)?;
+            return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
         }
 
         // Set peer ASN and determine session type
