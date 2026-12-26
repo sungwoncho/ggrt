@@ -14,6 +14,7 @@
 
 mod cmd_bgp;
 mod cmd_configure;
+mod cmd_krib;
 mod cmd_rpki;
 mod cmd_show;
 mod grammar;
@@ -39,6 +40,17 @@ async fn main() {
     }
 }
 
+const USAGE: &str = "Usage: ggsh [OPTIONS] [COMMAND...]
+
+Without COMMAND, ggsh starts an interactive shell. With COMMAND, it runs
+that command once and exits, e.g. `ggsh show bgp summary`.
+
+Options:
+      --bgp-addr <addr>    gRPC address of ggrtd or ggbgpd (default: the
+                           user's daemon socket, then the one in /run/ggrt)
+  -h, --help               Print this help
+  -V, --version            Print version";
+
 fn parse_args() -> (HashMap<Service, String>, Option<Vec<String>>) {
     let mut args = std::env::args().skip(1);
     let mut bgp_addr: Option<String> = None;
@@ -51,6 +63,14 @@ fn parse_args() -> (HashMap<Service, String>, Option<Vec<String>>) {
                     eprintln!("{arg} requires a value");
                     process::exit(1);
                 }));
+            }
+            "--help" | "-h" => {
+                println!("{}", USAGE);
+                process::exit(0);
+            }
+            "--version" | "-V" => {
+                println!("ggsh {}", env!("CARGO_PKG_VERSION"));
+                process::exit(0);
             }
             _ => {
                 command.push(arg);
@@ -79,6 +99,8 @@ fn parse_args() -> (HashMap<Service, String>, Option<Vec<String>>) {
     });
 
     let mut grpc_addrs = HashMap::new();
+    // One daemon serves both.
+    grpc_addrs.insert(Service::Krib, bgp_addr.clone());
     grpc_addrs.insert(Service::Bgpgg, bgp_addr);
 
     let command = if command.is_empty() {
