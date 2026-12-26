@@ -37,8 +37,8 @@
 //! - GR restart: the peer's OPEN, then KEEPALIVE, on it. It replaces the
 //!   session without NOTIFICATION, so routes are kept (RFC 4724). The losing
 //!   side of a simultaneous dial closes its connection before that.
-//! - `conn` closes or the dial ends: a held collision or reconnect takes over. A
-//!   GR restart is dropped with the session.
+//! - `conn` closes, its hold timer expires or the dial ends: the held
+//!   connection takes over. After a GR restart the routes are kept.
 //! - Anything else on the held connection: it is dropped.
 
 use super::fsm::{BgpState, FsmEvent};
@@ -256,19 +256,26 @@ impl Peer {
         false
     }
 
-    /// `conn` closed or failed. Returns true if we continue on a held
-    /// collision or reconnect.
+    /// `conn` closed or failed. Returns true if we continue on the held
+    /// connection.
     pub(super) async fn on_conn_lost(&mut self) -> bool {
         if matches!(self.conn_pending, Some(PendingConn::Reconnect(_))) {
             self.conn = None;
             self.continue_on_reconnect(None).await;
             return true;
         }
-        let Some(PendingConn::Collision(conn)) = self.conn_pending.take() else {
-            return false;
-        };
-        info!(peer_ip = %self.addr, "dialed connection lost, promoting accepted connection");
-        self.continue_on(conn, vec![]).await;
+        match self.conn_pending.take() {
+            Some(PendingConn::Collision(conn)) => {
+                info!(peer_ip = %self.addr, "dialed connection lost, promoting accepted connection");
+                self.continue_on(conn, vec![]).await;
+            }
+            Some(PendingConn::GrRestart { conn, open }) => {
+                info!(peer_ip = %self.addr, "GR reconnection: old connection lost, using new connection");
+                let received = open.map(BgpMessage::Open).into_iter().collect();
+                self.replace_session(conn, received).await;
+            }
+            Some(PendingConn::Reconnect(_)) | None => return false,
+        }
         true
     }
 
@@ -357,8 +364,7 @@ impl Peer {
         self.continue_on(conn, received).await;
     }
 
-    /// The peer finished OPEN + KEEPALIVE on the held GR restart: drop the
-    /// session without NOTIFICATION and continue on it.
+    /// The peer finished OPEN + KEEPALIVE on the held GR restart.
     async fn gr_restart_complete(&mut self) {
         let Some(PendingConn::GrRestart {
             conn,
@@ -368,14 +374,20 @@ impl Peer {
             return;
         };
         info!(peer_ip = %self.addr, "GR reconnection: adopting new connection");
-        self.disconnect(false, PeerDownReason::RemoteNoNotification);
-        // Established + TcpConnectionConfirmed with GR -> Connect
-        self.try_process_event(&FsmEvent::TcpConnectionConfirmed)
-            .await;
         let received = vec![
             BgpMessage::Open(open),
             BgpMessage::Keepalive(KeepaliveMessage {}),
         ];
+        self.replace_session(conn, received).await;
+    }
+
+    /// Drop the Established session without NOTIFICATION, keeping its routes
+    /// as stale (RFC 4724 Section 4.2), and continue on `conn`.
+    async fn replace_session(&mut self, conn: PeerConn, received: Vec<BgpMessage>) {
+        self.disconnect(false, PeerDownReason::RemoteNoNotification);
+        // Established + TcpConnectionConfirmed with GR -> Connect
+        self.try_process_event(&FsmEvent::TcpConnectionConfirmed)
+            .await;
         self.continue_on(conn, received).await;
     }
 
