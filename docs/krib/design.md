@@ -1156,6 +1156,12 @@ Say a peer sends `10.0.0.0/24` with next hop `10.255.0.1`:
 If only the metric changes and the best path stays the same, we send peers
 nothing.
 
+The metric is the one in the kernel's route, which is only the IGP's cost if
+the IGP writes it there. Some IGP daemons write one fixed metric on all their
+routes. Next hops reached through them then tie, and the next rule decides.
+Traffic can loop between us and routers that know the cost, unless each exit
+announces its routes with a different local preference.
+
 BGP learns states only from these events. If several for a next hop are waiting
 to be read, the last one is right.
 

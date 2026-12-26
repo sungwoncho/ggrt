@@ -59,6 +59,9 @@ IPv4 routes without telling us, and we keep resolving through them.
   `encap mpls 100` too. Today we skip that route, so BGP doesn't use iBGP
   routes over an LDP or segment routing core, unless another route covers
   the next hop.
+- **IGP cost from the IGP daemon**: get the cost of a next hop from the daemon
+  itself when it doesn't write it to the kernel. Until then BGP can't prefer
+  the closest exit there.
 - **krib in its own process**, behind the same `KribClient`, if crashes
   ever call for it: snapshots then events, and a resync on restart.
 - **Route protocol name**: `ip route` shows `proto ggrt` instead of
