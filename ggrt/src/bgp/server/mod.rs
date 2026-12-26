@@ -17,9 +17,10 @@ mod handle;
 mod krib;
 pub(crate) mod metrics;
 mod restart;
+pub use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
-pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
+pub use handle::{Error, Server, ServerInfo};
 pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
@@ -48,8 +49,8 @@ use crate::conf::bgp::{
     TransportType,
 };
 use crate::conf::fs::read_service_block;
-use crate::conf::language::parse;
-use crate::conf::language_bgp::BgpServiceBody;
+use crate::conf::lang::parse;
+use crate::conf::lang_bgp::BgpServiceBody;
 use crate::krib::{
     start as start_krib, InterfaceIndex, KernelError, KribClient, RouteInstall, RouteProtocol,
     SystemKernel,
@@ -69,15 +70,17 @@ use ops::ServerOp;
 use ops_mgmt::MgmtOp;
 use restart::RestartManager;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::hash::Hash;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -889,7 +892,8 @@ impl BgpServer {
     /// RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
-        if !self.krib.retains_fib() {
+        let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
+        if retains_fib != Ok(Some(true)) {
             self.krib.remove_protocol(RouteProtocol::Bgp);
         }
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
@@ -1515,6 +1519,8 @@ impl BgpServer {
 /// the current runtime.
 struct ServerThread {
     stop: Arc<Notify>,
+    /// Locked while the server is polled. Once true, it isn't polled again.
+    stopped: Arc<Mutex<bool>>,
     thread: JoinHandle<()>,
 }
 
@@ -1522,16 +1528,32 @@ impl ServerThread {
     fn spawn(server: impl Future<Output = ()> + Send + 'static) -> Self {
         let runtime = Handle::current();
         let stop = Arc::new(Notify::new());
-        let stopped = stop.clone();
-        let thread = task::spawn_blocking(move || {
-            runtime.block_on(async {
-                tokio::select! {
-                    _ = stopped.notified() => {}
-                    _ = server => {}
-                }
-            });
+        let stopped = Arc::new(Mutex::new(false));
+        let thread = task::spawn_blocking({
+            let stop = stop.clone();
+            let stopped = stopped.clone();
+            move || {
+                let mut server = pin!(server);
+                let server = poll_fn(|cx| {
+                    let stopped = stopped.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *stopped {
+                        return Poll::Ready(());
+                    }
+                    server.as_mut().poll(cx)
+                });
+                runtime.block_on(async {
+                    tokio::select! {
+                        _ = stop.notified() => {}
+                        _ = server => {}
+                    }
+                });
+            }
         });
-        Self { stop, thread }
+        Self {
+            stop,
+            stopped,
+            thread,
+        }
     }
 
     /// Wait for the server to stop.
@@ -1541,9 +1563,11 @@ impl ServerThread {
 }
 
 /// A runtime waits for this thread when it shuts down, and the server never
-/// stops on its own: stop it here.
+/// stops on its own: stop it here. Timers panic when polled after the runtime
+/// is gone, so wait for a poll that is running and allow no more.
 impl Drop for ServerThread {
     fn drop(&mut self) {
+        *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.stop.notify_one();
     }
 }
@@ -1557,8 +1581,9 @@ mod tests {
     use crate::conf::testutil::TempDir;
     use crate::krib::{InterfaceInfo, MemoryKernel};
     use std::fs;
-    use std::future::pending;
     use std::net::{Ipv4Addr, SocketAddrV6};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
     use tokio::runtime::Builder as RuntimeBuilder;
     use tokio::time::sleep;
 
@@ -1894,6 +1919,15 @@ mod tests {
         assert!(!timers.contains(&ipv4));
     }
 
+    /// Records whether it was dropped by a panic.
+    struct PanicProbe(Arc<AtomicBool>);
+
+    impl Drop for PanicProbe {
+        fn drop(&mut self) {
+            self.0.store(thread::panicking(), Ordering::Relaxed);
+        }
+    }
+
     #[test]
     fn test_server_thread_stops() {
         // (name, worker threads, whether the future finishes by itself)
@@ -1903,7 +1937,8 @@ mod tests {
             ("runtime dropped, current thread", 0, false),
             ("runtime dropped, multi thread", 2, false),
         ];
-        for (name, workers, finishes) in tests {
+        // Repeat: the runtime has to be dropped while the server is running.
+        for (name, workers, finishes) in tests.repeat(10) {
             let runtime = match workers {
                 0 => RuntimeBuilder::new_current_thread().enable_all().build(),
                 _ => RuntimeBuilder::new_multi_thread()
@@ -1912,23 +1947,30 @@ mod tests {
                     .build(),
             }
             .unwrap();
-            let alive = Arc::new(());
-            let held = alive.clone();
+            let panicked = Arc::new(AtomicBool::new(false));
+            let probe = PanicProbe(panicked.clone());
+            let (started_tx, started_rx) = oneshot::channel();
             let future = async move {
-                let _held = held;
+                let _probe = probe;
                 sleep(Duration::from_millis(10)).await;
+                let _ = started_tx.send(());
+                // Keep using timers, which panic once the runtime is gone.
                 if !finishes {
-                    pending::<()>().await;
+                    loop {
+                        sleep(Duration::ZERO).await;
+                    }
                 }
             };
             runtime.block_on(async {
                 let task = tokio::spawn(ServerThread::spawn(future).wait());
+                started_rx.await.unwrap();
                 if finishes {
                     task.await.unwrap();
                 }
             });
             drop(runtime);
-            assert_eq!(Arc::strong_count(&alive), 1, "{name}: still running");
+            assert_eq!(Arc::strong_count(&panicked), 1, "{name}: still running");
+            assert!(!panicked.load(Ordering::Relaxed), "{name}: panicked");
         }
     }
 }
