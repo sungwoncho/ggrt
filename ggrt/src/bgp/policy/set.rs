@@ -15,6 +15,7 @@
 use crate::bgp::policy::set_tunnel::TunnelSet;
 use crate::bgp::wire::msg_update_types::LargeCommunity;
 use crate::conf::bgp::{DefinedSetsConfig, PrefixMatchConfig};
+use crate::conf::language_bgp::parse_community;
 use crate::net::IpNetwork;
 use regex::Regex;
 use std::collections::HashMap;
@@ -242,12 +243,8 @@ impl DefinedSets {
         for community_set in &config.community_sets {
             let mut communities = Vec::new();
             for community_str in &community_set.communities {
-                let value = parse_community(community_str).map_err(|e| {
-                    format!(
-                        "community-set '{}': invalid community '{}': {}",
-                        community_set.name, community_str, e
-                    )
-                })?;
+                let value = parse_community(community_str)
+                    .map_err(|e| format!("community-set '{}': {}", community_set.name, e))?;
                 communities.push(value);
             }
             sets.community_sets.insert(
@@ -350,30 +347,6 @@ impl DefinedSets {
     }
 }
 
-/// Parse community string in format "65000:100" or decimal
-fn parse_community(s: &str) -> Result<u32, String> {
-    // Try decimal format first
-    if let Ok(val) = s.parse::<u32>() {
-        return Ok(val);
-    }
-
-    // Try "65000:100" format
-    if let Some((high, low)) = s.split_once(':') {
-        let high_val = high
-            .parse::<u16>()
-            .map_err(|_| format!("invalid high part '{}'", high))?;
-        let low_val = low
-            .parse::<u16>()
-            .map_err(|_| format!("invalid low part '{}'", low))?;
-        return Ok((high_val as u32) << 16 | (low_val as u32));
-    }
-
-    Err(format!(
-        "invalid community format '{}' (expected '65000:100' or decimal)",
-        s
-    ))
-}
-
 /// Parse masklength range string
 /// Formats:
 /// - "exact" -> (prefix_len, prefix_len)
@@ -425,20 +398,6 @@ mod tests {
     use super::*;
     use crate::net::Ipv4Net;
     use std::net::Ipv4Addr;
-
-    #[test]
-    fn test_parse_community() {
-        // Decimal format
-        assert_eq!(parse_community("65536").unwrap(), 65536);
-
-        // AS:NN format
-        assert_eq!(parse_community("65000:100").unwrap(), (65000 << 16) | 100);
-
-        // Invalid formats
-        assert!(parse_community("invalid").is_err());
-        assert!(parse_community("65000:").is_err());
-        assert!(parse_community(":100").is_err());
-    }
 
     #[test]
     fn test_parse_masklength_range_exact() {

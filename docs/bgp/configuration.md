@@ -169,7 +169,7 @@ After `nexthop`, a line can set any of these path attributes:
 | `med`, `local-pref` | Number |
 | `atomic-aggregate` | No value |
 | `aggregator` | `<asn>:<ipv4>` |
-| `community` | Comma-separated, `65000:100` or decimal |
+| `community` | Comma-separated, `65000:100`, decimal or a [well-known name](policy.md#defined-sets) |
 | `ext-community` | Comma-separated, e.g. `rt:65000:1`, or raw hex `0x...` |
 | `large-community` | Comma-separated, `65000:1:2` |
 | `originator-id` | IPv4 address |
@@ -191,7 +191,7 @@ rpki-cache 10.0.0.2:323 {
   expire-interval 7200
 }
 
-rpki-cache rpki-cache.example.com:22 {
+rpki-cache 10.0.0.3:22 {
   preference 1
   transport ssh
   ssh-username rpki
@@ -199,6 +199,8 @@ rpki-cache rpki-cache.example.com:22 {
   ssh-known-hosts-file /etc/ggrt/known_hosts
 }
 ```
+
+A cache is given by IP address and port; DNS names are not accepted.
 
 Caches are organized into preference tiers. ggbgpd uses the lowest tier that has a cache with current data. While no cache in a tier has data (its caches are down, silent, have no data yet, or their data expired), the next tier runs too. Once a better tier has data, worse tiers are stopped. Per-peer `send-rpki-community true` attaches the validation result to outbound routes.
 
