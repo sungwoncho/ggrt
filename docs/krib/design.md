@@ -137,7 +137,7 @@ struct NextHopGroupId(NonZeroU32);    // the kernel's id of a next hop group
 // Installed has the group our route points to, if any
 enum FibState { NotInstalled, Installed(Option<NextHopGroupId>), Failed(KernelError) }
 
-enum KernelError { Unreachable, Exists, NotFound, Permission, Unsupported, Io(i32) }
+enum KernelError { Unreachable, Exists, NotFound, Permission, Unsupported, Io(i32), Socket(i32) }
 ```
 
 - Per prefix, a protocol gives one route. Its next hops map each next
@@ -292,6 +292,18 @@ installed `10.0.0.0/24 via 192.0.2.1`, and the gateway moves to `192.0.2.9`:
 
 **When we delete a route that is already gone**, that is fine: it counts as
 deleted.
+
+**When a delete fails, or the netlink socket does** (`ENOBUFS`), we don't know
+what the kernel has: a write may have worked even if its reply was lost. So 5
+seconds later krib reads every route and next hop group again:
+
+| In the kernel | What we do |
+|---|---|
+| a route of ours that we no longer want | delete it |
+| a route of ours as we want it | nothing, it counts as `Installed` |
+| no route, but we want one | write it |
+
+If that fails too, we try again after another 5 seconds.
 
 ### Startup and shutdown
 

@@ -43,8 +43,18 @@ struct MemoryState {
     /// By gateway, why its next hop is refused.
     gateway_errors: HashMap<IpAddr, KernelError>,
     nh_group_error: Option<KernelError>,
+    socket_fault: Option<SocketFault>,
     /// Routes written since the start.
     route_writes: usize,
+}
+
+/// How route writes and deletes fail with `KernelError::Socket`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketFault {
+    /// The kernel doesn't get them.
+    Send,
+    /// The kernel does them, but its replies are lost.
+    Reply,
 }
 
 #[derive(Default)]
@@ -212,6 +222,11 @@ impl MemoryKernel {
         };
     }
 
+    /// Fails every route write and delete, or stops failing with `None`.
+    pub fn set_socket_fault(&self, fault: Option<SocketFault>) {
+        self.lock().socket_fault = fault;
+    }
+
     /// Replaces the interfaces and tells subscribers.
     pub fn set_ifaces(&self, ifaces: Vec<InterfaceInfo>) {
         let mut state = self.lock();
@@ -228,6 +243,48 @@ impl MemoryState {
     fn notify(&mut self, event: KernelEvent) {
         self.subscribers
             .retain(|events_tx| events_tx.send(event.clone()));
+    }
+
+    /// Handles `count` requests with `write`, unless the socket fails.
+    fn write_all(
+        &mut self,
+        count: usize,
+        write: impl FnOnce(&mut Self) -> Vec<Result<(), KernelError>>,
+    ) -> Vec<Result<(), KernelError>> {
+        let fault = self.socket_fault;
+        if fault != Some(SocketFault::Send) {
+            let results = write(self);
+            if fault.is_none() {
+                return results;
+            }
+        }
+        vec![Err(KernelError::Socket(libc::ENOBUFS)); count]
+    }
+
+    fn add_route(&mut self, metric: u32, route: &KernelRoute) -> Result<(), KernelError> {
+        if let Some(error) = self.errors.get(&route.prefix) {
+            return Err(error.clone());
+        }
+        let objects = self.nh_objects.as_ref();
+        if let KernelNextHops::Group(id) = route.nhs {
+            if !objects.is_some_and(|objects| objects.groups.contains_key(&id)) {
+                return Err(KernelError::Io(libc::EINVAL));
+            }
+        }
+        self.route_writes += 1;
+        self.routes.insert(route.prefix, (route.clone(), metric));
+        Ok(())
+    }
+
+    /// A route with another metric is not ours to delete: `NotFound`.
+    fn delete_route(&mut self, metric: u32, prefix: &IpNetwork) -> Result<(), KernelError> {
+        match self.routes.get(prefix) {
+            Some((_, installed)) if *installed == metric => {
+                self.routes.remove(prefix);
+                Ok(())
+            }
+            _ => Err(KernelError::NotFound),
+        }
     }
 
     /// Fails if another next hop or group has the id.
@@ -294,43 +351,23 @@ impl Kernel for MemoryKernel {
         metric: u32,
         routes: &[KernelRoute],
     ) -> Vec<Result<(), KernelError>> {
-        let mut state = self.lock();
-        routes
-            .iter()
-            .map(|route| {
-                if let Some(error) = state.errors.get(&route.prefix) {
-                    return Err(error.clone());
-                }
-                let objects = state.nh_objects.as_ref();
-                if let KernelNextHops::Group(id) = route.nhs {
-                    if !objects.is_some_and(|objects| objects.groups.contains_key(&id)) {
-                        return Err(KernelError::Io(libc::EINVAL));
-                    }
-                }
-                state.route_writes += 1;
-                state.routes.insert(route.prefix, (route.clone(), metric));
-                Ok(())
-            })
-            .collect()
+        self.lock().write_all(routes.len(), |state| {
+            let routes = routes.iter();
+            routes.map(|route| state.add_route(metric, route)).collect()
+        })
     }
 
-    /// A route with another metric is not ours to delete: `NotFound`.
     async fn delete_routes(
         &mut self,
         metric: u32,
         prefixes: &[IpNetwork],
     ) -> Vec<Result<(), KernelError>> {
-        let mut state = self.lock();
-        prefixes
-            .iter()
-            .map(|prefix| match state.routes.get(prefix) {
-                Some((_, installed)) if *installed == metric => {
-                    state.routes.remove(prefix);
-                    Ok(())
-                }
-                _ => Err(KernelError::NotFound),
-            })
-            .collect()
+        self.lock().write_all(prefixes.len(), |state| {
+            let prefixes = prefixes.iter();
+            prefixes
+                .map(|prefix| state.delete_route(metric, prefix))
+                .collect()
+        })
     }
 
     async fn delete_all_routes(&mut self) -> Result<(), KernelError> {

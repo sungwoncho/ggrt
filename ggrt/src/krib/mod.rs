@@ -48,7 +48,7 @@ pub use kernel::{
 };
 #[cfg(target_os = "linux")]
 pub use linux::LinuxKernel;
-pub use mem::MemoryKernel;
+pub use mem::{MemoryKernel, SocketFault};
 pub use rib::KribChange;
 pub use task::start;
 

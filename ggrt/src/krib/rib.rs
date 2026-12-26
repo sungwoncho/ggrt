@@ -357,7 +357,8 @@ impl Rib {
     }
 
     /// Replaces the kernel's routes with a fresh read of all of them. Ours
-    /// that are missing, different or refused have to be written.
+    /// that are missing, different or refused have to be written, and those we
+    /// no longer want deleted.
     pub fn replace_kernel_routes(&mut self, routes: Vec<FibRoute>) {
         let mut ours = HashSet::new();
         let mut others: HashMap<IpNetwork, Destination> = HashMap::new();
@@ -366,6 +367,12 @@ impl Rib {
                 let dest = others.entry(route.prefix).or_default();
                 dest.insert(Route::from(route));
             } else if route.metric == self.metric {
+                // After a socket error, the kernel can have one we don't know of.
+                let installed = FibState::Installed(route.nh_group);
+                if *self.fib_state(&route.prefix) != installed {
+                    self.routes.get_or_insert(route.prefix);
+                    self.set_fib_state(&route.prefix, installed);
+                }
                 self.check_installed(route.prefix, Some(&route));
                 ours.insert(route.prefix);
             }
