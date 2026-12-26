@@ -14,7 +14,9 @@
 
 pub mod bgp;
 pub mod fs;
-pub mod language;
-pub mod language_bgp;
-pub mod language_krib;
+#[cfg(feature = "grpc")]
+pub mod grpc;
+pub mod lang;
+pub mod lang_bgp;
+pub mod lang_krib;
 pub mod testutil;

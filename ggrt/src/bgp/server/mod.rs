@@ -17,9 +17,10 @@ mod handle;
 mod krib;
 pub(crate) mod metrics;
 mod restart;
+pub use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
-pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
+pub use handle::{Error, Server, ServerInfo};
 pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
@@ -34,7 +35,7 @@ use crate::bgp::peer::BgpState;
 use crate::bgp::peer::{LocalConfig, Peer, PeerCapabilities, PeerOp, PeerStatistics};
 use crate::bgp::policy::{AfiSafiPolicies, Policy, PolicyContext};
 use crate::bgp::rpki::manager::{RpkiOp, RtrCacheConfig, RtrManager, RtrTransport, SshTransport};
-use crate::bgp::rpki::vrp::VrpTable;
+use crate::bgp::rpki::vrp::{RpkiValidation, VrpTable};
 use crate::bgp::table::rib_loc::LocRibConfig;
 use crate::bgp::table::{PathAttrs, Rib, RouteKey};
 use crate::bgp::types::PeerDownReason;
@@ -48,8 +49,8 @@ use crate::conf::bgp::{
     TransportType,
 };
 use crate::conf::fs::read_service_block;
-use crate::conf::language::parse;
-use crate::conf::language_bgp::BgpServiceBody;
+use crate::conf::lang::parse;
+use crate::conf::lang_bgp::BgpServiceBody;
 use crate::krib::{
     start as start_krib, InterfaceIndex, KernelError, KribClient, RouteInstall, RouteProtocol,
     SystemKernel,
@@ -65,7 +66,7 @@ use crate::net::{create_tcp_listener, IpNetwork};
 use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
 use krib::{wait_until, Krib};
-use ops::ServerOp;
+use ops::{validate_origin, ServerOp};
 use ops_mgmt::MgmtOp;
 use restart::RestartManager;
 use std::collections::{HashMap, HashSet};
@@ -889,7 +890,8 @@ impl BgpServer {
     /// RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
-        if !self.krib.retains_fib() {
+        let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
+        if retains_fib != Ok(Some(true)) {
             self.krib.remove_protocol(RouteProtocol::Bgp);
         }
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
@@ -1258,8 +1260,15 @@ impl BgpServer {
     }
 
     fn init_configured_originate_routes(&mut self) {
+        let local_asn = self.config.asn;
         for (key, attrs) in originated_routes(&self.config) {
-            match self.rib.add_local_route(key.clone(), attrs) {
+            let vrp_table = &self.vrp_table;
+            match self
+                .rib
+                .add_local_route(key.clone(), attrs, |path| match &key {
+                    RouteKey::Prefix(prefix) => validate_origin(vrp_table, local_asn, prefix, path),
+                    RouteKey::LinkState(_) => RpkiValidation::NotFound,
+                }) {
                 Ok(_) => info!(?key, "originated static route"),
                 Err(err) => warn!(?key, ?err, "loc-rib rejected static originate entry"),
             }
@@ -1283,11 +1292,18 @@ impl BgpServer {
             info!(?key, "withdrew configured originate");
         }
 
+        let local_asn = self.config.asn;
         for (key, attrs) in new_routes {
             if old_routes.get(&key) == Some(&attrs) {
                 continue;
             }
-            match self.rib.add_local_route(key.clone(), attrs) {
+            let vrp_table = &self.vrp_table;
+            match self
+                .rib
+                .add_local_route(key.clone(), attrs, |path| match &key {
+                    RouteKey::Prefix(prefix) => validate_origin(vrp_table, local_asn, prefix, path),
+                    RouteKey::LinkState(_) => RpkiValidation::NotFound,
+                }) {
                 Ok(delta) => {
                     self.apply_delta(delta).await;
                     info!(?key, "originated configured route");
@@ -1567,7 +1583,9 @@ mod tests {
         let next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(1, 1, 1, 1));
         let delta = server
             .rib
-            .add_local_route(RouteKey::Prefix(prefix), PathAttrs::local(next_hop))
+            .add_local_route(RouteKey::Prefix(prefix), PathAttrs::local(next_hop), |_| {
+                RpkiValidation::NotFound
+            })
             .unwrap();
         server.apply_delta(delta).await;
     }
