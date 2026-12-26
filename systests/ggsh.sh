@@ -171,15 +171,21 @@ echo "$OUTPUT" | grep -q "peers" || { echo "FAIL: expected peers in subcommands"
 echo "$OUTPUT" | grep -q "routes" || { echo "FAIL: expected routes in subcommands"; exit 1; }
 echo "  ok"
 
-echo "=== ggsh interactive: error does not exit ==="
-OUTPUT=$("$GGSH" --bgp-addr "$P1_GRPC" <<'EOF'
+echo "=== ggsh stdin stops at the first error ==="
+if OUTPUT=$("$GGSH" --bgp-addr "$P1_GRPC" <<'EOF'
 show bogus
 show bgp summary
 exit
 EOF
-)
+); then
+    echo "FAIL: expected non-zero exit after an error on stdin"
+    exit 1
+fi
 echo "$OUTPUT"
-echo "$OUTPUT" | grep -q "Established" || { echo "FAIL: expected Established after error"; exit 1; }
+if echo "$OUTPUT" | grep -q "Established"; then
+    echo "FAIL: commands ran after the error"
+    exit 1
+fi
 echo "  ok"
 
 echo "=== ggsh error: unknown command ==="

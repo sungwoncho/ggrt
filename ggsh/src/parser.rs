@@ -110,8 +110,17 @@ pub struct HelpEntry {
 }
 
 pub enum ParseResult {
-    Execution { cmd: Command, args: Vec<String> },
-    Help { entries: Vec<HelpEntry> },
+    Execution {
+        cmd: Command,
+        args: Vec<String>,
+    },
+    Help {
+        entries: Vec<HelpEntry>,
+    },
+    /// A command that needs more words.
+    Incomplete {
+        entries: Vec<HelpEntry>,
+    },
     Error(String),
 }
 
@@ -213,7 +222,7 @@ pub fn parse(tree: &[Node], tokens: &[&str]) -> ParseResult {
                     description: n.help.to_string(),
                 })
                 .collect();
-            ParseResult::Help { entries: items }
+            ParseResult::Incomplete { entries: items }
         }
     }
 }
@@ -347,7 +356,8 @@ mod tests {
                 input,
                 match other {
                     ParseResult::Error(e) => e,
-                    ParseResult::Help { entries } => format!("Help with {} entries", entries.len()),
+                    ParseResult::Help { entries } | ParseResult::Incomplete { entries } =>
+                        format!("Help with {} entries", entries.len()),
                     ParseResult::Execution { .. } => unreachable!(),
                 }
             ),
@@ -594,30 +604,30 @@ mod tests {
         for input in &["show", "show bgp", "show rpki validate"] {
             let tokens: Vec<&str> = input.split_whitespace().collect();
             assert!(
-                matches!(parse(&root, &tokens), ParseResult::Help { .. }),
-                "expected Help for: {}",
+                matches!(parse(&root, &tokens), ParseResult::Incomplete { .. }),
+                "expected Incomplete for: {}",
                 input
             );
         }
 
         match parse(&root, &["show", "bgp"]) {
-            ParseResult::Help { entries } => {
+            ParseResult::Incomplete { entries } => {
                 let keywords: Vec<&str> = entries.iter().map(|e| e.keyword.as_str()).collect();
                 assert!(keywords.contains(&"summary"));
                 assert!(keywords.contains(&"peers"));
                 assert!(!keywords.contains(&"rpki"));
             }
-            _ => panic!("expected Help for 'show bgp'"),
+            _ => panic!("expected Incomplete for 'show bgp'"),
         }
 
         match parse(&root, &["show"]) {
-            ParseResult::Help { entries } => {
+            ParseResult::Incomplete { entries } => {
                 let keywords: Vec<&str> = entries.iter().map(|e| e.keyword.as_str()).collect();
                 assert!(keywords.contains(&"bgp"));
                 assert!(keywords.contains(&"rpki"));
                 assert!(keywords.contains(&"version"));
             }
-            _ => panic!("expected Help for 'show'"),
+            _ => panic!("expected Incomplete for 'show'"),
         }
     }
 

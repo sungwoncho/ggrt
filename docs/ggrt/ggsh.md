@@ -224,7 +224,7 @@ A commit that changes a peer's settings applies them as follows:
 
 ## Scripting
 
-ggsh accepts commands as positional arguments or on stdin and exits with a non-zero status on parse or execution errors:
+ggsh accepts commands as positional arguments or on stdin and exits with a non-zero status on parse or execution errors, or if a command is incomplete:
 
 ```bash
 ggsh show bgp summary
@@ -241,7 +241,9 @@ exit
 EOF
 ```
 
-Errors during interactive sessions print a message and continue; in one-shot mode they exit non-zero.
+Commands on stdin stop at the first error. The commands after it, such as a `commit`, don't run, and changes not yet committed are dropped. Blank lines and lines starting with `#` are skipped.
+
+At the interactive prompt, an error prints a message and the session continues.
 
 ## Files
 

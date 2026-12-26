@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
+use std::process;
 
 use ggrt::bgp::grpc::BgpClient;
 use ggrt::conf::language::Root;
@@ -25,7 +27,9 @@ use crate::cmd_configure;
 use crate::cmd_rpki;
 use crate::cmd_show;
 use crate::grammar;
-use crate::parser::{self, BgpggCommand, Command, ParseResult, ServiceKind, TabCompleter};
+use crate::parser::{
+    self, BgpggCommand, Command, HelpEntry, ParseResult, ServiceKind, TabCompleter,
+};
 use crate::util::{parse_afi, parse_safi};
 
 const HISTORY_FILENAME: &str = "ggsh_history";
@@ -249,6 +253,11 @@ impl Shell {
 
         println!("ggshell {}\n", env!("CARGO_PKG_VERSION"));
 
+        // Commands on stdin stop at the first error, so a later commit can't
+        // apply half of them.
+        let interactive = io::stdin().is_terminal();
+        let mut exit_code = 0;
+
         loop {
             let prompt = match self.levels.last() {
                 Some(ShellLevel::Root) | None => "ggsh> ",
@@ -262,19 +271,25 @@ impl Shell {
             match editor.readline(prompt) {
                 Ok(line) => {
                     let trimmed = line.trim();
-                    if trimmed.is_empty() {
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
                         continue;
                     }
                     let _ = editor.add_history_entry(trimmed);
                     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
                     let result = parser::parse(self.current_tree(), &tokens);
-                    if self.handle_result(result).await == Some(0) {
-                        break;
+                    match self.handle_result(result).await {
+                        Some(0) => break,
+                        Some(code) if !interactive => {
+                            exit_code = code;
+                            break;
+                        }
+                        _ => {}
                     }
                 }
                 Err(ReadlineError::Interrupted | ReadlineError::Eof) => break,
                 Err(err) => {
                     eprintln!("Error: {}", err);
+                    exit_code = 1;
                     break;
                 }
             }
@@ -283,6 +298,9 @@ impl Shell {
         if let Some(path) = history_path() {
             let _ = editor.save_history(&path);
         }
+        if exit_code != 0 {
+            process::exit(exit_code);
+        }
         Ok(())
     }
 
@@ -290,7 +308,7 @@ impl Shell {
         let result = parser::parse(self.current_tree(), tokens);
         if let Some(code) = self.handle_result(result).await {
             if code != 0 {
-                std::process::exit(code);
+                process::exit(code);
             }
         }
         Ok(())
@@ -311,14 +329,13 @@ impl Shell {
                 }
             },
             ParseResult::Help { ref entries } => {
-                if entries.is_empty() {
-                    println!("  No further completions");
-                } else {
-                    for entry in entries {
-                        println!("  {:<20} {}", entry.keyword, entry.description);
-                    }
-                }
+                print_entries(entries);
                 None
+            }
+            ParseResult::Incomplete { ref entries } => {
+                eprintln!("% incomplete command, expected:");
+                print_entries(entries);
+                Some(1)
             }
             ParseResult::Error(ref msg) => {
                 if !msg.is_empty() {
@@ -327,6 +344,15 @@ impl Shell {
                 Some(1)
             }
         }
+    }
+}
+
+fn print_entries(entries: &[HelpEntry]) {
+    if entries.is_empty() {
+        println!("  No further completions");
+    }
+    for entry in entries {
+        println!("  {:<20} {}", entry.keyword, entry.description);
     }
 }
 
