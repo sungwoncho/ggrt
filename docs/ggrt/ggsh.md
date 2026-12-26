@@ -35,6 +35,7 @@ ggsh has three modes, shown in the prompt:
 | `ggsh>` | Operational | Default |
 | `ggsh(config)>` | Configure (root) | `configure` |
 | `ggsh(config-bgp)>` | Configure / BGP service | `service bgp` (from `(config)`) |
+| `ggsh(config-krib)>` | Configure / krib service | `service krib` (from `(config)`) |
 
 `exit` (or Ctrl-D) pops one level. From `(config)`, `exit` discards the candidate. From operational, it quits ggsh.
 
@@ -51,6 +52,11 @@ show bgp peers <peer> in [afi safi]     # Adj-RIB-In for a peer
 show bgp peers <peer> out [afi safi]    # Adj-RIB-Out for a peer
 show bgp routes [afi safi]              # Loc-RIB
 show bgp routes <prefix>                # Routes for a specific prefix
+
+show krib routes                        # Routes in krib, and whether the kernel has them
+show krib routes <prefix>               # Routes for a specific prefix
+show krib routes <state>                # Routes in one state, e.g. failed
+show krib nexthops                      # Next hops, and how they are reached
 
 show rpki caches                        # RPKI cache status
 show rpki roa                           # ROA table
@@ -79,11 +85,13 @@ Total routes: 1
 
 `encap:ip-in-ip(7)` is the Encapsulation extended community: a tunnel of that type to the next hop. Tunnels show their type by name and number, or `type <N>` (`encap:<N>`) for types ggrt doesn't decode. Tunnel parameters show as received, in order. Ones ggrt doesn't read, malformed ones and ones the tunnel type doesn't use show as `sub-tlv <code>`, and so do all parameters of tunnel types ggrt doesn't decode. See [Tunnel Encapsulation](../bgp/tunnel-encapsulation.md) for which parameters count.
 
+See [krib](../krib/configuration.md#show-routes-and-next-hops) for what the `show krib` commands show.
+
 `show bgp peers <peer>` shows `Tunnel Encap: accept in, send out` (or `filter in`, `filter out`) from the peer's settings.
 
 ## Configure Mode
 
-`configure` fetches the daemon's running config, and editing happens against an in-memory candidate copy of it. `commit` sends the whole candidate to the daemon, which validates it, writes `ggrt.conf`, then applies it. If validation or the write fails, nothing changes. `exit` discards the candidate.
+`configure` fetches the daemon's running config, and editing happens against an in-memory candidate copy of it. `commit` sends the services you changed to the daemon, which validates each, writes it to `ggrt.conf`, then applies it. If validation or the write fails, that service doesn't change. See [Commit Constraints](#commit-constraints) for a commit that changes both BGP and krib. `exit` discards the candidate.
 
 There is no lock: several ggsh sessions and gRPC clients can change config at once. If the config changed since `configure`, `commit` fails, ggsh fetches the new config, replays the commands you typed on it and shows the diff. Review it and `commit` again.
 
@@ -182,6 +190,18 @@ telemetry prometheus listen <host:port>        # Prometheus endpoint, explicit a
 
 See [Metrics](metrics.md) for the sink formats and metric reference.
 
+### krib
+
+In `(config-krib)`:
+
+```
+metric <u32>
+retain-fib <bool>
+unset <metric|retain-fib>
+```
+
+See [krib](../krib/configuration.md) for what they do.
+
 ### Removing State
 
 `unset` mirrors the set surface and drops the value, an entry, or a whole block:
@@ -207,12 +227,17 @@ unset telemetry                       # Remove all telemetry sinks
 ```
 show diff               # Candidate vs running config
 show running-config     # The daemon's running config
-show candidate          # The in-memory candidate (config-bgp only)
+show candidate          # The in-memory candidate (in a service)
 ```
 
 ### Commit Constraints
 
-A commit that changes `asn`, `router-id` or `listen-addr` is rejected. Stop the daemon, edit `ggrt.conf` and start it again instead.
+A commit that changes `asn`, `router-id` or `listen-addr` is rejected. So is one that changes krib's `metric`, or adds `service krib`. Stop the daemon, edit `ggrt.conf` and start it again instead.
+
+A commit that changes both BGP and krib checks krib's part, applies BGP's, then applies krib's:
+
+- If either part is rejected, neither changes. For example, a commit that adds a peer and changes `metric` doesn't add the peer.
+- If krib's part fails after BGP's was applied, for example because the disk is full and `ggrt.conf` can't be written, BGP's change stays. `commit` shows the error and you stay in configure mode. The next `commit` sends only krib's part.
 
 A commit that changes a peer's settings applies them as follows:
 
@@ -221,6 +246,8 @@ A commit that changes a peer's settings applies them as follows:
 | name, `admin-down`, `graceful-shutdown`, `next-hop-self`, `send-rpki-community`, `tunnel-encap-send`, a family's import or export policy | Applied without a reset |
 | `tunnel-encap-accept`, `enforce-first-as` | Applied without a reset. ggrt asks the peer for its routes again with a ROUTE-REFRESH, and resets the session only if the peer doesn't support it |
 | Anything else | Session reset |
+
+A commit that changes an RPKI cache's transport or intervals reconnects to that cache, and its VRPs stay in use until it has sent them again. A new preference applies without a reconnect.
 
 ## Scripting
 

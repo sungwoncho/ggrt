@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// SSH transport configuration for RTR cache connections.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SshTransport {
     pub username: String,
     pub private_key_file: String,
@@ -34,7 +34,7 @@ pub struct SshTransport {
 }
 
 /// Transport type for RTR cache connections.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RtrTransport {
     Tcp,
     Ssh(SshTransport),
@@ -65,6 +65,17 @@ pub struct RtrCacheConfig {
     pub expire_interval: Option<u64>,
 }
 
+impl RtrCacheConfig {
+    /// Whether `other` differs from `self` at most in preference.
+    fn same_session(&self, other: &RtrCacheConfig) -> bool {
+        self.addr == other.addr
+            && self.transport == other.transport
+            && self.retry_interval == other.retry_interval
+            && self.refresh_interval == other.refresh_interval
+            && self.expire_interval == other.expire_interval
+    }
+}
+
 /// Snapshot of a single RPKI cache for diagnostics.
 pub struct RpkiCacheState {
     pub addr: SocketAddr,
@@ -82,6 +93,8 @@ pub struct RpkiManagerState {
 /// Operations sent from the server to the RtrManager.
 pub enum RpkiOp {
     AddCache(RtrCacheConfig),
+    /// New settings for a configured cache.
+    UpdateCache(RtrCacheConfig),
     RemoveCache(SocketAddr),
     GetState {
         response: oneshot::Sender<RpkiManagerState>,
@@ -174,6 +187,9 @@ impl RtrManager {
                         Some(RpkiOp::AddCache(config)) => {
                             self.handle_add_cache(config);
                         }
+                        Some(RpkiOp::UpdateCache(config)) => {
+                            self.handle_update_cache(config);
+                        }
                         Some(RpkiOp::RemoveCache(addr)) => {
                             self.handle_remove_cache(addr);
                         }
@@ -223,6 +239,31 @@ impl RtrManager {
         }
 
         self.all_configs.insert(addr, config);
+    }
+
+    /// Apply new settings to a cache. Changes other than the preference
+    /// restart its session; its VRPs stay until the new session replaces them.
+    fn handle_update_cache(&mut self, config: RtrCacheConfig) {
+        let addr = config.addr;
+        if !self.all_configs.contains_key(&addr) {
+            warn!(%addr, "cache not found, ignoring update");
+            return;
+        }
+        self.all_configs.insert(addr, config.clone());
+
+        let Some(handle) = self.sessions.get_mut(&addr) else {
+            return;
+        };
+        if handle.config.same_session(&config) {
+            handle.config.preference = config.preference;
+            info!(%addr, preference = config.preference, "cache preference updated");
+            return;
+        }
+        if let Some(handle) = self.sessions.remove(&addr) {
+            let _ = handle.shutdown_tx.send(());
+        }
+        info!(%addr, "cache settings changed, restarting session");
+        self.spawn_session(config);
     }
 
     fn handle_get_state(&self, response: oneshot::Sender<RpkiManagerState>) {

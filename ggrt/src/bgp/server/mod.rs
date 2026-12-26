@@ -17,9 +17,10 @@ mod handle;
 mod krib;
 pub(crate) mod metrics;
 mod restart;
+pub use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
-pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
+pub use handle::{Error, Server, ServerInfo};
 pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
@@ -48,8 +49,8 @@ use crate::conf::bgp::{
     TransportType,
 };
 use crate::conf::fs::read_service_block;
-use crate::conf::language::parse;
-use crate::conf::language_bgp::BgpServiceBody;
+use crate::conf::lang::parse;
+use crate::conf::lang_bgp::BgpServiceBody;
 use crate::krib::{
     start as start_krib, InterfaceIndex, KernelError, KribClient, RouteInstall, RouteProtocol,
     SystemKernel,
@@ -122,6 +123,22 @@ fn rpki_cache_to_transport(config: &RpkiCacheConfig) -> Result<RtrTransport, Str
             }))
         }
     }
+}
+
+/// Convert an RPKI cache config to the RTR manager's cache config.
+fn rtr_cache_config(config: &RpkiCacheConfig) -> Result<RtrCacheConfig, String> {
+    let addr: SocketAddr = config
+        .addr
+        .parse()
+        .map_err(|e| format!("invalid RPKI cache address '{}': {}", config.addr, e))?;
+    Ok(RtrCacheConfig {
+        addr,
+        preference: config.preference,
+        transport: rpki_cache_to_transport(config)?,
+        retry_interval: config.retry_interval,
+        refresh_interval: config.refresh_interval,
+        expire_interval: config.expire_interval,
+    })
 }
 
 /// Administrative state of a peer, controls auto-reconnect behavior.
@@ -889,7 +906,8 @@ impl BgpServer {
     /// RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
-        if !self.krib.retains_fib() {
+        let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
+        if retains_fib != Ok(Some(true)) {
             self.krib.remove_protocol(RouteProtocol::Bgp);
         }
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
@@ -1173,11 +1191,13 @@ impl BgpServer {
         }
 
         for (addr, cfg) in &new_by_addr {
-            if old_by_addr.contains_key(addr) {
-                continue;
-            }
-            if let Err(e) = self.spawn_single_rpki_cache(cfg) {
-                error!(%addr, error = %e, "failed to add RPKI cache");
+            let result = match old_by_addr.get(addr) {
+                None => self.spawn_single_rpki_cache(cfg),
+                Some(old_cfg) if old_cfg != cfg => self.update_single_rpki_cache(cfg),
+                Some(_) => continue,
+            };
+            if let Err(e) = result {
+                error!(%addr, error = %e, "failed to apply RPKI cache config");
             }
         }
     }
@@ -1186,27 +1206,30 @@ impl BgpServer {
     /// it isn't running yet. Used by both `reconfigure_rpki_caches` and
     /// `handle_add_rpki_cache`.
     pub(crate) fn spawn_single_rpki_cache(&mut self, cfg: &RpkiCacheConfig) -> Result<(), String> {
-        let addr: SocketAddr = cfg
-            .addr
-            .parse()
-            .map_err(|e| format!("invalid RPKI cache address '{}': {}", cfg.addr, e))?;
-        let transport = rpki_cache_to_transport(cfg)?;
+        let cache_config = rtr_cache_config(cfg)?;
+        let addr = cache_config.addr;
         let rpki_tx = match &self.rpki_tx {
             Some(tx) => tx.clone(),
             None => self.spawn_rtr_manager(),
-        };
-        let cache_config = RtrCacheConfig {
-            addr,
-            preference: cfg.preference,
-            transport,
-            retry_interval: cfg.retry_interval,
-            refresh_interval: cfg.refresh_interval,
-            expire_interval: cfg.expire_interval,
         };
         if rpki_tx.send(RpkiOp::AddCache(cache_config)).is_err() {
             return Err("RPKI manager not running".to_string());
         }
         info!(%addr, "RPKI cache added");
+        Ok(())
+    }
+
+    /// Send `UpdateCache` to the RTR manager for a cache it already has.
+    fn update_single_rpki_cache(&self, cfg: &RpkiCacheConfig) -> Result<(), String> {
+        let cache_config = rtr_cache_config(cfg)?;
+        let addr = cache_config.addr;
+        let Some(rpki_tx) = &self.rpki_tx else {
+            return Err("RPKI manager not running".to_string());
+        };
+        if rpki_tx.send(RpkiOp::UpdateCache(cache_config)).is_err() {
+            return Err("RPKI manager not running".to_string());
+        }
+        info!(%addr, "RPKI cache updated");
         Ok(())
     }
 
