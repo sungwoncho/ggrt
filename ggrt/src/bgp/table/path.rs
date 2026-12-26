@@ -345,18 +345,21 @@ impl Path {
             .sum()
     }
 
-    /// Determine neighboring AS per RFC 4271 Section 9.1.2.2(c)
-    /// Returns the first AS in the AS_PATH if present, None for locally originated routes
+    /// Neighbor AS for the MED step, RFC 4271 Section 9.1.2.2 (c). None is the
+    /// local AS. Confederation segments are skipped (RFC 5065 Section 5.3).
     fn neighboring_as(&self) -> Option<u32> {
-        // Find first AS_SEQUENCE segment and return its first ASN
-        for segment in self.as_path() {
-            if segment.segment_type == AsPathSegmentType::AsSequence && !segment.asn_list.is_empty()
-            {
-                return Some(segment.asn_list[0]);
-            }
+        let segment = self.as_path().iter().find(|segment| {
+            !matches!(
+                segment.segment_type,
+                AsPathSegmentType::AsConfedSequence | AsPathSegmentType::AsConfedSet
+            )
+        })?;
+        match (segment.segment_type, self.source()) {
+            // An iBGP or local path starting with an AS_SET is from the local AS.
+            (AsPathSegmentType::AsSet, RouteSource::Ibgp { .. } | RouteSource::Local) => None,
+            // eBGP: the peer's AS, the first ASN (RFC 4271 Section 6.3).
+            _ => segment.asn_list.first().copied(),
         }
-        // Empty AS_PATH or no AS_SEQUENCE (locally originated or aggregated routes)
-        None
     }
 
     /// Extract origin AS from AS_PATH (RFC 6811 Section 2).
@@ -974,35 +977,74 @@ mod tests {
 
     #[test]
     fn test_neighboring_as() {
+        let ebgp = RouteSource::Ebgp {
+            peer_ip: test_ip(1),
+            bgp_id: test_bgp_id(1),
+        };
+        let ibgp = RouteSource::Ibgp {
+            peer_ip: test_ip(2),
+            bgp_id: test_bgp_id(2),
+            rr_client: false,
+        };
+        let segment = |segment_type, asn_list: &[u32]| AsPathSegment {
+            segment_type,
+            asn_list: asn_list.to_vec(),
+        };
+        let seq = AsPathSegmentType::AsSequence;
+        let set = AsPathSegmentType::AsSet;
+        let confed = AsPathSegmentType::AsConfedSequence;
         let tests = [
             (
                 "AS_SEQUENCE with multiple ASNs",
-                vec![AsPathSegment {
-                    segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001, 65002],
-                }],
+                ebgp,
+                vec![segment(seq, &[65001, 65002])],
                 Some(65001),
             ),
-            ("empty AS_PATH", vec![], None),
+            ("empty AS_PATH", ebgp, vec![], None),
             (
-                "AS_SET then AS_SEQUENCE",
-                vec![
-                    AsPathSegment {
-                        segment_type: AsPathSegmentType::AsSet,
-                        asn_list: vec![65001, 65002],
-                    },
-                    AsPathSegment {
-                        segment_type: AsPathSegmentType::AsSequence,
-                        asn_list: vec![65003],
-                    },
-                ],
+                "eBGP: AS_SET then AS_SEQUENCE is the peer AS",
+                ebgp,
+                vec![segment(set, &[65001, 65002]), segment(seq, &[65003])],
+                Some(65001),
+            ),
+            (
+                "iBGP: AS_SET then AS_SEQUENCE is the local AS",
+                ibgp,
+                vec![segment(set, &[65001, 65002]), segment(seq, &[65003])],
+                None,
+            ),
+            (
+                "iBGP: AS_SEQUENCE",
+                ibgp,
+                vec![segment(seq, &[65003, 65004])],
                 Some(65003),
+            ),
+            (
+                "iBGP: confed then AS_SEQUENCE",
+                ibgp,
+                vec![segment(confed, &[65100]), segment(seq, &[65003])],
+                Some(65003),
+            ),
+            (
+                "iBGP: confed then AS_SET",
+                ibgp,
+                vec![segment(confed, &[65100]), segment(set, &[65003])],
+                None,
+            ),
+            (
+                "iBGP: confed only",
+                ibgp,
+                vec![segment(confed, &[65100])],
+                None,
             ),
         ];
 
-        for (name, as_path, expected) in tests {
+        for (name, source, as_path, expected) in tests {
             let mut path = make_base_path();
-            path.update_attrs(|attrs| attrs.as_path = as_path.into());
+            path.update_attrs(|attrs| {
+                attrs.source = source;
+                attrs.as_path = as_path.into();
+            });
             assert_eq!(path.neighboring_as(), expected, "test case: {}", name);
         }
     }

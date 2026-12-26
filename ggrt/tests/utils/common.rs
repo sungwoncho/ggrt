@@ -53,7 +53,7 @@ use ggrt::bgp::wire::msg_update_types::AS_TRANS;
 use ggrt::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use ggrt::bgp::Server;
 use ggrt::conf::bgp::BgpConfig;
-use ggrt::conf::fs::{bind_socket, prev_path_for};
+use ggrt::conf::fs::{bind_socket, prev_path_for, ConfigChange};
 use ggrt::conf::testutil::TempDir;
 use ggrt::krib::{self, MemoryKernel, RouteInstall};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -162,7 +162,11 @@ impl TestServer {
     /// Replace the whole config with `text` through ApplyConfig.
     #[allow(clippy::result_large_err)]
     pub async fn apply_config(&self, text: String) -> Result<(), tonic::Status> {
-        self.client.apply_config(text, None).await.map(|_| ())
+        let change = ConfigChange {
+            text,
+            ..Default::default()
+        };
+        self.client.apply_config(change).await.map(|_| ())
     }
 }
 
@@ -2898,6 +2902,24 @@ pub fn attr_as_path_2byte(asns: Vec<u16>) -> Vec<u8> {
     value.push(asns.len() as u8);
     for asn in asns {
         value.extend_from_slice(&asn.to_be_bytes());
+    }
+    build_attr_bytes(
+        attr_flags::TRANSITIVE,
+        attr_type_code::AS_PATH,
+        value.len() as u8,
+        &value,
+    )
+}
+
+/// Build AS_PATH attribute from (segment type, 4-byte ASNs) segments.
+pub fn attr_as_path_segments(segments: &[(u8, &[u32])]) -> Vec<u8> {
+    let mut value = Vec::new();
+    for (segment_type, asns) in segments {
+        value.push(*segment_type);
+        value.push(asns.len() as u8);
+        for asn in *asns {
+            value.extend_from_slice(&asn.to_be_bytes());
+        }
     }
     build_attr_bytes(
         attr_flags::TRANSITIVE,
