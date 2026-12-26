@@ -6,20 +6,20 @@ edition.workspace = true
 [features]
 default = ["bgp", "jemalloc", "krib"]
 bgp = [
+    "grpc",
     "krib",
     "telemetry",
     "dep:clap",
-    "dep:prost",
     "dep:regex",
     "dep:russh",
-    "dep:tokio-stream",
-    "dep:tonic",
     "dep:tower",
     "dep:tracing-subscriber",
 ]
 # jemalloc as ggbgpd's allocator. It returns freed memory to the OS.
 jemalloc = ["dep:tikv-jemallocator"]
 krib = []
+# The gRPC services that ggsh talks to.
+grpc = ["dep:prost", "dep:tokio-stream", "dep:tonic"]
 telemetry = ["dep:chrono", "dep:http-body-util", "dep:hyper", "dep:hyper-util"]
 
 [[bin]]
