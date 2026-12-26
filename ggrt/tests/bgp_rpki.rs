@@ -26,10 +26,11 @@ use ggrt::conf::bgp::{
     BgpConfig, GracefulRestartConfig, PeerConfig as ConfPeerConfig, RpkiCacheConfig, TransportType,
 };
 use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
+use russh::keys::{Algorithm, EcdsaCurve, HashAlg};
 use std::future::pending;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use tokio::io::{AsyncRead, AsyncWrite};
-use utils::rtr::{FakeCache, FakeSshCache, FakeTcpCache};
+use utils::rtr::{random_client_key, FakeCache, FakeSshCache, FakeTcpCache, P521_SHORT_SCALAR_KEY};
 
 fn vrp4(a: u8, b: u8, c: u8, d: u8, prefix_length: u8, max_length: u8, origin_as: u32) -> Vrp {
     Vrp {
@@ -1121,6 +1122,56 @@ async fn test_rpki_ssh_stalled_handshake_reconnects() {
     cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
 
     announce_and_verify_rpki(&server2, &server1, "10.0.0.0/24", RpkiValidation::RpkiValid).await;
+}
+
+/// RFC 8210 Section 9.1: the router logs in to an SSH cache with RSA and
+/// ECDSA user keys, including a P-521 key whose private scalar the key file
+/// stores in fewer than 66 bytes.
+#[tokio::test]
+async fn test_rpki_ssh_user_key_types() {
+    let keys = [
+        ("ed25519", random_client_key(Algorithm::Ed25519)),
+        (
+            "p256",
+            random_client_key(Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            }),
+        ),
+        (
+            "p384",
+            random_client_key(Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP384,
+            }),
+        ),
+        ("p521 short scalar", P521_SHORT_SCALAR_KEY.to_string()),
+        (
+            "rsa",
+            random_client_key(Algorithm::Rsa {
+                hash: Some(HashAlg::Sha512),
+            }),
+        ),
+    ];
+    for (name, key) in keys {
+        let mut cache = FakeSshCache::listen_with_client_key(&key).await;
+        let _server = start_test_server(BgpConfig {
+            asn: 65001,
+            listen_addr: "127.0.0.1:0".to_string(),
+            router_id: Ipv4Addr::new(1, 1, 1, 1),
+            rpki_caches: vec![RpkiCacheConfig {
+                addr: cache.addr().to_string(),
+                transport: TransportType::Ssh,
+                ssh_username: Some("test".to_string()),
+                ssh_private_key_file: Some(cache.client_key_path().to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(10), cache.accept())
+            .await
+            .unwrap_or_else(|_| panic!("{name}: no SSH login"));
+        cache.read_reset_query().await;
+    }
 }
 
 /// RFC 8210 Section 8.4: after No Data Available, in reply to a Reset Query
