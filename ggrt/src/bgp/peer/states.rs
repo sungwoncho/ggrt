@@ -19,7 +19,7 @@ use crate::bgp::metrics;
 use crate::bgp::server::ops::ServerOp;
 use crate::bgp::server::AdminState;
 use crate::bgp::types::PeerDownReason;
-use crate::bgp::wire::msg::{BgpMessage, Message};
+use crate::bgp::wire::msg::BgpMessage;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::telemetry::Unit;
 use std::time::Duration;
@@ -132,27 +132,8 @@ impl Peer {
                             let _ = response.send(self.statistics.clone());
                         }
                         PeerOp::HardReset => {
-                            info!(peer_ip = %peer_ip, "hard reset requested");
-
-                            // Send CEASE/ADMINISTRATIVE_RESET notification
-                            let notif = NotificationMessage::new(
-                                BgpError::Cease(CeaseSubcode::AdministrativeReset),
-                                Vec::new()
-                            );
-
-                            if let Some(conn) = &mut self.conn {
-                                if let Err(e) = conn.write_notification(notif.serialize()) {
-                                    error!(peer_ip = %peer_ip, error = %e,
-                                          "failed to send hard reset notification");
-                                } else {
-                                    self.statistics.notification_sent += 1;
-                                }
-                            }
-
-                            // Close connection and transition to Idle (FSM handles this)
-                            self.try_process_event(&FsmEvent::NotifMsgVerErr(notif)).await;
-
-                            // Do NOT return true - keep task alive for reconnection
+                            self.handle_hard_reset().await;
+                            // Keep the task alive so the session reconnects
                             return false;
                         }
                         PeerOp::Shutdown(subcode) => {
@@ -320,6 +301,36 @@ impl Peer {
         self.fsm.reset_connect_retry_counter();
         self.stop_session_timers();
         Ok(())
+    }
+
+    /// Handle ResetPeer HARD: send Cease/Administrative Reset and drop to Idle
+    /// so the session reconnects. We sent the NOTIFICATION, so the session is
+    /// reported down as a local one (RFC 7854 Section 4.9, reason 1).
+    pub(super) async fn handle_hard_reset(&mut self) {
+        info!(peer_ip = %self.addr, "hard reset requested");
+        let notif = NotificationMessage::new(
+            BgpError::Cease(CeaseSubcode::AdministrativeReset),
+            Vec::new(),
+        );
+        let _ = self.send_notification(notif.clone());
+
+        // The FSM has no event for a local reset. NotifMsgVerErr takes every
+        // session state to Idle, so use it for the state change only.
+        let old_state = self.fsm.state();
+        let new_state = self
+            .fsm
+            .handle_event(&FsmEvent::NotifMsgVerErr(notif.clone()));
+
+        // Damp and count a retry only for an Established session, as before.
+        let established = old_state == BgpState::Established;
+        self.disconnect(established, PeerDownReason::LocalNotification(notif));
+        self.fsm.timers.stop_connect_retry();
+        if established {
+            self.fsm.increment_connect_retry_counter();
+        }
+        if old_state != new_state {
+            self.notify_state_change();
+        }
     }
 
     /// Handle AutomaticStop event - sends cease notification and transitions to Idle

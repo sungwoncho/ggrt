@@ -23,9 +23,11 @@ use ggrt::bgp::bmp::msg::MessageType as BmpMessageType;
 use ggrt::bgp::bmp::msg_termination::TerminationReason;
 use ggrt::bgp::bmp::utils::PEER_HEADER_SIZE;
 use ggrt::bgp::grpc::proto::{
-    remove_route_request, BgpState, ListRoutesRequest, RemoveRouteRequest, SessionConfig,
+    remove_route_request, BgpState, ListRoutesRequest, RemoveRouteRequest, ResetType, SessionConfig,
 };
+use ggrt::bgp::types::PeerDownReason;
 use ggrt::bgp::wire::msg::{AfiSafiMask, MessageFormat, BGP_HEADER_SIZE_BYTES, MAX_MESSAGE_SIZE};
+use ggrt::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use ggrt::bgp::wire::msg_update::UpdateMessage;
 use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code};
 use ggrt::conf::bgp::BmpConfig;
@@ -249,7 +251,57 @@ async fn test_peer_up_down() {
                 peer_addr: server2.addr,
                 peer_as: server2.asn,
                 peer_bgp_id: u32::from(server2.client.router_id),
-                reason: ggrt::bgp::types::PeerDownReason::PeerDeConfigured,
+                reason: PeerDownReason::PeerDeConfigured,
+            }),
+        ])
+        .await;
+}
+
+#[tokio::test]
+async fn test_hard_reset_peer_down_is_local() {
+    let mut bmp_server = FakeBmpServer::new().await;
+    let mut server1 = start_test_server(test_config(65001, 1)).await;
+    let server2 = start_test_server(test_config(65002, 2)).await;
+
+    setup_bmp_monitoring(&mut server1, &mut bmp_server).await;
+
+    server2
+        .add_peer_with_config(
+            &server1,
+            SessionConfig {
+                passive_mode: Some(true),
+                ..Default::default()
+            },
+        )
+        .await;
+    server1.add_peer(&server2).await;
+    poll_peers(&server1, vec![server2.to_peer(BgpState::Established)]).await;
+
+    server1
+        .client
+        .reset_peer(server2.addr.to_string(), ResetType::Hard, None, None)
+        .await
+        .unwrap();
+
+    // server1 sent the Cease, so Peer Down must carry reason 1 (local
+    // NOTIFICATION), not 3 (NOTIFICATION from the peer). RFC 7854 4.9.
+    bmp_server
+        .assert_messages_skip_routes(&[
+            ExpectedBmpMessage::PeerUp(ExpectedPeerUp {
+                local_addr: server1.addr,
+                peer_addr: server2.addr,
+                peer_as: server2.asn,
+                peer_bgp_id: u32::from(server2.client.router_id),
+                peer_port: None,
+            }),
+            ExpectedBmpMessage::PeerDown(ExpectedPeerDown {
+                peer_addr: server2.addr,
+                peer_as: server2.asn,
+                peer_bgp_id: u32::from(server2.client.router_id),
+                reason: PeerDownReason::LocalNotification(NotificationMessage::new(
+                    BgpError::Cease(CeaseSubcode::AdministrativeReset),
+                    vec![],
+                )),
             }),
         ])
         .await;

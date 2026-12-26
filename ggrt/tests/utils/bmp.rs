@@ -29,6 +29,7 @@ use ggrt::bgp::bmp::utils::{
 use ggrt::bgp::peer::FsmEvent;
 use ggrt::bgp::types::PeerDownReason;
 use ggrt::bgp::wire::msg::{AfiSafiMask, MessageFormat, BGP_HEADER_SIZE_BYTES};
+use ggrt::bgp::wire::msg_notification::NotificationMessage;
 use ggrt::bgp::wire::msg_open::OpenMessage;
 use ggrt::bgp::wire::msg_update::UpdateMessage;
 use ggrt::net::IpNetwork;
@@ -272,9 +273,7 @@ impl FakeBmpServer {
         let reason = match reason_code {
             1 => {
                 // LocalNotification - parse BGP NOTIFICATION
-                let notif_bytes = body[offset..].to_vec();
-                let notif =
-                    ggrt::bgp::wire::msg_notification::NotificationMessage::from_bytes(notif_bytes);
+                let notif = parse_notification_pdu(&body[offset..]);
                 PeerDownReason::LocalNotification(notif)
             }
             2 => {
@@ -290,9 +289,7 @@ impl FakeBmpServer {
             }
             3 => {
                 // RemoteNotification - parse BGP NOTIFICATION
-                let notif_bytes = body[offset..].to_vec();
-                let notif =
-                    ggrt::bgp::wire::msg_notification::NotificationMessage::from_bytes(notif_bytes);
+                let notif = parse_notification_pdu(&body[offset..]);
                 PeerDownReason::RemoteNotification(notif)
             }
             4 => PeerDownReason::RemoteNoNotification,
@@ -673,9 +670,7 @@ impl FakeBmpServer {
 
         let reason = match reason_code {
             1 => {
-                let notif_bytes = body[offset..].to_vec();
-                let notif =
-                    ggrt::bgp::wire::msg_notification::NotificationMessage::from_bytes(notif_bytes);
+                let notif = parse_notification_pdu(&body[offset..]);
                 PeerDownReason::LocalNotification(notif)
             }
             2 => {
@@ -688,9 +683,7 @@ impl FakeBmpServer {
                 PeerDownReason::LocalNoNotification(fsm_event)
             }
             3 => {
-                let notif_bytes = body[offset..].to_vec();
-                let notif =
-                    ggrt::bgp::wire::msg_notification::NotificationMessage::from_bytes(notif_bytes);
+                let notif = parse_notification_pdu(&body[offset..]);
                 PeerDownReason::RemoteNotification(notif)
             }
             4 => PeerDownReason::RemoteNoNotification,
@@ -768,6 +761,12 @@ pub fn assert_bmp_initiation_msg(
         String::from_utf8_lossy(&sys_descr.unwrap().info_value),
         expected_sys_descr
     );
+}
+
+/// Parse the BGP NOTIFICATION PDU carried in a Peer Down message. The PDU
+/// includes the BGP header (RFC 7854 Section 4.9).
+fn parse_notification_pdu(pdu: &[u8]) -> NotificationMessage {
+    NotificationMessage::from_bytes(pdu[BGP_HEADER_SIZE_BYTES..].to_vec())
 }
 
 fn validate_bmp_peer_down_msg(actual: &PeerDownMessage, expected: &ExpectedPeerDown) -> bool {
