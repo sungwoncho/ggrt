@@ -17,9 +17,10 @@ mod handle;
 mod krib;
 pub(crate) mod metrics;
 mod restart;
+pub use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
-pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
+pub use handle::{Error, Server, ServerInfo};
 pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
@@ -48,8 +49,8 @@ use crate::conf::bgp::{
     TransportType,
 };
 use crate::conf::fs::read_service_block;
-use crate::conf::language::parse;
-use crate::conf::language_bgp::BgpServiceBody;
+use crate::conf::lang::parse;
+use crate::conf::lang_bgp::BgpServiceBody;
 use crate::krib::{
     start as start_krib, InterfaceIndex, KernelError, KribClient, RouteInstall, RouteProtocol,
     SystemKernel,
@@ -388,6 +389,9 @@ pub struct PeerInfo {
     pub last_resend: HashMap<AfiSafi, Instant>,
     /// AFI/SAFIs with routes still stale from the last GR restart.
     pub gr_stale_afi_safis: HashSet<AfiSafi>,
+    /// RFC 9494 Section 4.2: AFI/SAFIs whose LLST timer expired before this
+    /// session sent EoR.
+    pub llst_expired_afi_safis: HashSet<AfiSafi>,
     /// Identity of the BMP session if a PeerUp has been emitted for it.
     /// Reused for the matching PeerDown for exactly-once PeerUp/PeerDown.
     pub bmp_session: Option<BmpPeerIdentity>,
@@ -486,6 +490,7 @@ impl PeerInfo {
             rr_stale_timers: ServerOpTimers::new(),
             last_resend: HashMap::new(),
             gr_stale_afi_safis: HashSet::new(),
+            llst_expired_afi_safis: HashSet::new(),
             bmp_session: None,
             last_session: None,
             last_iface: None,
@@ -889,7 +894,8 @@ impl BgpServer {
     /// RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
-        if !self.krib.retains_fib() {
+        let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
+        if retains_fib != Ok(Some(true)) {
             self.krib.remove_protocol(RouteProtocol::Bgp);
         }
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();

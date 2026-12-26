@@ -154,6 +154,21 @@ async fn poll_llgr_stale(server: &TestServer, prefix: &str) {
     .await;
 }
 
+/// Helper: wait until the server has `count` routes.
+async fn poll_route_count(server: &TestServer, count: usize) {
+    poll_until(
+        || async {
+            server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|routes| routes.len() == count)
+        },
+        &format!("Timeout waiting for {count} routes"),
+    )
+    .await;
+}
+
 /// Helper: wait for all routes to be swept from a server, with timeout.
 async fn poll_routes_swept(server: &TestServer, msg: &str, timeout: Duration) {
     poll_until_with_timeout(
@@ -813,8 +828,13 @@ async fn test_consecutive_restart() {
     }
 }
 
-/// Connect with the LLGR F-bit set, so stale routes are kept, then drop before EoR.
-async fn flap_llgr_peer(server: &TestServer, gr_restart_time: u16, llgr_stale_time: u32) {
+/// Connect with the LLGR F-bit set, so stale routes are kept. The session
+/// drops before EoR when the returned peer is dropped.
+async fn flap_llgr_peer(
+    server: &TestServer,
+    gr_restart_time: u16,
+    llgr_stale_time: u32,
+) -> FakePeer {
     let mut fake = FakePeer::connect(Some("127.0.0.2"), server).await;
     fake.read_open().await;
     let open = build_raw_open(
@@ -834,6 +854,7 @@ async fn flap_llgr_peer(server: &TestServer, gr_restart_time: u16, llgr_stale_ti
     fake.asn = 65002;
     fake.send_keepalive().await;
     fake.read_keepalive().await;
+    fake
 }
 
 /// RFC 9494 Section 4.2: a running LLST timer is not updated until the peer
@@ -856,6 +877,48 @@ async fn test_llgr_timer_kept_across_second_gr_expiry() {
 
     // Session 1's 3s timer is kept, so the route is swept within seconds.
     poll_routes_swept(&server, "LLST timer was restarted", Duration::from_secs(10)).await;
+}
+
+/// RFC 9494 Section 4.2: the LLST timer expires before the new session sends
+/// EoR, then that session resets. The routes it re-sent are removed at once,
+/// not kept for another GR and LLGR period.
+#[tokio::test]
+async fn test_llst_expired_unsynced_reset_removes_routes() {
+    // Session 1: GR 1s, LLST 2s. Announces 10.0.0.0/24 and 10.0.1.0/24.
+    let (server, mut fake) = setup_llgr(1, 2).await;
+    announce_default_route(&server, &mut fake, Ipv4Addr::new(127, 0, 0, 2)).await;
+    let update = build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &fake.as_path(),
+            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+        ],
+        &[24, 10, 0, 1],
+        None,
+    );
+    fake.send_raw(&update).await;
+    poll_route_count(&server, 2).await;
+    drop(fake.stream.take());
+    poll_llgr_stale(&server, "10.0.0.0/24").await;
+
+    // Session 2 (GR 120s, LLST 600s) re-sends only 10.0.0.0/24 and no EoR.
+    poll_peer_not_established(&server, "127.0.0.2").await;
+    let mut fake = flap_llgr_peer(&server, 120, 600).await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    announce_default_route(&server, &mut fake, Ipv4Addr::new(127, 0, 0, 3)).await;
+
+    // The LLST timer expires and removes the route not re-sent.
+    poll_route_count(&server, 1).await;
+
+    // Session 2 resets before EoR: the re-sent route goes too.
+    drop(fake.stream.take());
+    poll_routes_swept(
+        &server,
+        "re-sent route kept after LLST expired before EoR",
+        Duration::from_secs(5),
+    )
+    .await;
 }
 
 #[tokio::test]
