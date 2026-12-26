@@ -1653,7 +1653,7 @@ async fn test_undefined_peer_policy_rejected() {
 {policy_block}
   peer ibgp {{
     addr 127.0.0.2
-    asn 65001
+    remote-as 65001
     passive true
     family ipv4 unicast {{
       import policy {import}
