@@ -692,27 +692,22 @@ impl BgpServer {
     }
 
     /// RFC 4724 Section 4.2: Sweep stale routes where F-bit=0,
-    /// AFI/SAFI is absent from GR cap, or no GR cap at all.
+    /// AFI/SAFI is absent from GR cap or not negotiated, or no GR cap at all.
     fn sweep_gr_stale(&mut self, peer_ip: IpAddr, capabilities: &PeerCapabilities) -> RouteDelta {
         let stale = self.rib.stale_afi_safis(peer_ip);
-        let to_clear: Vec<AfiSafi> = match &capabilities.graceful_restart {
-            Some(cap) => cap.filter_stale(stale),
-            None => stale.into_iter().collect(),
-        };
+        let to_clear = stale_to_clear(stale, capabilities, capabilities.graceful_restart.as_ref());
         self.sweep_stale_routes(peer_ip, &to_clear)
     }
 
     /// RFC 9494 Section 4.2: Abort LLGR timers and sweep stale routes where
-    /// F-bit=0, AFI/SAFI is absent from LLGR cap, or no LLGR cap at all.
+    /// F-bit=0, AFI/SAFI is absent from LLGR cap or not negotiated, or no LLGR
+    /// cap at all.
     fn sweep_llgr_stale(&mut self, peer_ip: IpAddr, capabilities: &PeerCapabilities) -> RouteDelta {
         let Some(peer_info) = self.peers.get_mut(&peer_ip) else {
             return RouteDelta::new();
         };
         let stale: HashSet<AfiSafi> = peer_info.llgr_timers.keys().into_iter().collect();
-        let to_clear: Vec<AfiSafi> = match &capabilities.llgr {
-            Some(cap) => cap.filter_stale(stale),
-            None => stale.into_iter().collect(),
-        };
+        let to_clear = stale_to_clear(stale, capabilities, capabilities.llgr.as_ref());
         for afi_safi in &to_clear {
             peer_info.llgr_timers.cancel(afi_safi);
         }
@@ -1121,6 +1116,22 @@ impl BgpServer {
             enforce_first_as: peer_cfg.enforce_first_as,
         })
     }
+}
+
+/// Stale AFI/SAFIs to clear on reconnect: those the new session didn't
+/// negotiate, and those not preserved by the peer's GR or LLGR capability.
+fn stale_to_clear(
+    stale: HashSet<AfiSafi>,
+    capabilities: &PeerCapabilities,
+    preserved: Option<&impl StaleFilter>,
+) -> Vec<AfiSafi> {
+    stale
+        .into_iter()
+        .filter(|afi_safi| {
+            !capabilities.supports_afi_safi(afi_safi)
+                || preserved.is_none_or(|cap| cap.should_clear_stale(*afi_safi))
+        })
+        .collect()
 }
 
 /// Drop announcements in AFI/SAFIs not negotiated with the peer.
