@@ -106,11 +106,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FakeCache<S> {
     }
 
     async fn send_sync(&mut self, session_id: u16, vrps: &[Vrp], flags: u8) {
+        self.send_cache_response(session_id).await;
+        self.send_prefixes(vrps, flags).await;
+        self.send_end_of_data(session_id).await;
+    }
+
+    /// Send prefix PDUs (flags 1 = announce, 0 = withdraw), with no Cache Response or End of Data.
+    pub async fn send_prefixes(&mut self, vrps: &[Vrp], flags: u8) {
         let stream = self.stream.as_mut().expect("not connected");
-
-        let cache_response = Message::CacheResponse(CacheResponse { session_id });
-        stream.write_all(&cache_response.serialize()).await.unwrap();
-
         for vrp in vrps {
             let msg = match vrp.prefix {
                 IpNetwork::V4(v4) => Message::Ipv4Prefix(Ipv4Prefix {
@@ -130,7 +133,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FakeCache<S> {
             };
             stream.write_all(&msg.serialize()).await.unwrap();
         }
+    }
 
+    /// Send End of Data with the next serial.
+    pub async fn send_end_of_data(&mut self, session_id: u16) {
+        let stream = self.stream.as_mut().expect("not connected");
         self.serial += 1;
         let end_of_data = Message::EndOfData(EndOfData {
             session_id,
@@ -151,12 +158,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FakeCache<S> {
 
     /// Send a Serial Notify PDU to trigger an immediate client query.
     pub async fn send_notify(&mut self) {
+        self.send_notify_serial(Serial(self.serial + 1)).await;
+    }
+
+    /// Send a Serial Notify PDU announcing the given serial.
+    pub async fn send_notify_serial(&mut self, serial: Serial) {
         let stream = self.stream.as_mut().expect("not connected");
         let msg = Message::SerialNotify(SerialNotify {
             session_id: self.session_id,
-            serial: Serial(self.serial + 1),
+            serial,
         });
         stream.write_all(&msg.serialize()).await.unwrap();
+    }
+
+    /// Serial of the last End of Data sent.
+    pub fn serial(&self) -> Serial {
+        Serial(self.serial)
+    }
+
+    /// Session ID used in responses.
+    pub fn session_id(&self) -> u16 {
+        self.session_id
     }
 
     /// Send an Error Report PDU.

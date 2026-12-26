@@ -19,7 +19,7 @@ use ggrt::bgp::grpc::proto::{
     extended_community::{Community, Opaque},
     ExtendedCommunity, ListRoutesRequest, Route, RpkiValidation, SessionConfig,
 };
-use ggrt::bgp::rpki::rtr::ErrorCode;
+use ggrt::bgp::rpki::rtr::{ErrorCode, Serial};
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
 use ggrt::bgp::wire::ext_community::from_rpki_state_community;
 use ggrt::conf::bgp::{
@@ -29,6 +29,7 @@ use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::future::pending;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::sleep;
 use utils::rtr::{FakeCache, FakeSshCache, FakeTcpCache};
 
 fn vrp4(a: u8, b: u8, c: u8, d: u8, prefix_length: u8, max_length: u8, origin_as: u32) -> Vrp {
@@ -124,6 +125,26 @@ async fn announce_and_verify_rpki(
     )
     .await;
     poll_rib(&[(on, vec![rpki_v4_route(prefix, state, from)])]).await;
+}
+
+/// Announce `prefixes` from `from` and verify all arrive at `on` as Valid.
+async fn verify_all_valid(from: &TestServer, on: &TestServer, prefixes: &[&str]) {
+    for prefix in prefixes {
+        announce_route(
+            from,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: from.addr.to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+    let routes = prefixes
+        .iter()
+        .map(|prefix| rpki_v4_route(prefix, RpkiValidation::RpkiValid, from))
+        .collect();
+    poll_rib(&[(on, routes)]).await;
 }
 
 fn rpki_state_ext_community(state: RpkiState) -> ExtendedCommunity {
@@ -631,6 +652,97 @@ async fn test_rpki_vrp_update_keeps_update_checks_on_stale_route() {
                 })
         },
         "Timeout waiting for stale 10.1.0.0/24 to be RPKI valid with LOCAL_PREF 0",
+    )
+    .await;
+}
+
+/// RFC 8210 Section 5.2: a Serial Notify during a cache response doesn't
+/// start a second query. It is ignored during startup, and otherwise queried
+/// for once the response ends.
+#[tokio::test]
+async fn test_rpki_notify_during_response() {
+    let mut cache = FakeTcpCache::listen().await;
+    let (server1, server2) = setup_rpki_peer(
+        vec![RpkiCacheConfig {
+            addr: cache.addr(),
+            ..Default::default()
+        }],
+        65002,
+    )
+    .await;
+
+    // Notify inside the Reset response: ignored.
+    cache.accept().await;
+    cache.read_reset_query().await;
+    let fake = &mut cache.cache;
+    let session_id = fake.session_id();
+    fake.send_cache_response(session_id).await;
+    fake.send_prefixes(&[vrp4(10, 0, 0, 0, 8, 24, 65002)], 1)
+        .await;
+    fake.send_notify_serial(Serial(1)).await;
+    fake.send_prefixes(&[vrp4(20, 0, 0, 0, 8, 24, 65002)], 1)
+        .await;
+    fake.send_end_of_data(session_id).await;
+
+    fake.send_notify().await;
+    assert_eq!(fake.read_serial_query().await, fake.serial());
+
+    // Notify inside the Serial response: queried for after End of Data.
+    fake.send_cache_response(session_id).await;
+    fake.send_prefixes(&[vrp4(30, 0, 0, 0, 8, 24, 65002)], 1)
+        .await;
+    let notified = Serial(fake.serial().0 + 2);
+    fake.send_notify_serial(notified).await;
+    fake.send_end_of_data(session_id).await;
+    assert_eq!(fake.read_serial_query().await, fake.serial());
+    fake.send_vrps(&[]).await;
+
+    verify_all_valid(
+        &server2,
+        &server1,
+        &["10.0.0.0/24", "20.0.0.0/24", "30.0.0.0/24"],
+    )
+    .await;
+}
+
+/// The refresh timer firing during a cache response doesn't start a second
+/// query; the next Serial Query carries the serial of that response.
+#[tokio::test]
+async fn test_rpki_refresh_during_response() {
+    let mut cache = FakeTcpCache::listen().await;
+    let (server1, server2) = setup_rpki_peer(
+        vec![RpkiCacheConfig {
+            addr: cache.addr(),
+            refresh_interval: Some(1),
+            ..Default::default()
+        }],
+        65002,
+    )
+    .await;
+
+    cache.accept().await;
+    cache.read_reset_query().await;
+    cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
+    let fake = &mut cache.cache;
+    assert_eq!(fake.read_serial_query().await, fake.serial());
+
+    // Hold the response open past the refresh interval.
+    let session_id = fake.session_id();
+    fake.send_cache_response(session_id).await;
+    fake.send_prefixes(&[vrp4(20, 0, 0, 0, 8, 24, 65002)], 1)
+        .await;
+    sleep(Duration::from_millis(1500)).await;
+    fake.send_prefixes(&[vrp4(30, 0, 0, 0, 8, 24, 65002)], 1)
+        .await;
+    fake.send_end_of_data(session_id).await;
+
+    assert_eq!(fake.read_serial_query().await, fake.serial());
+    fake.send_vrps(&[]).await;
+
+    verify_all_valid(
+        &server2,
+        &server1,
+        &["10.0.0.0/24", "20.0.0.0/24", "30.0.0.0/24"],
     )
     .await;
 }
