@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use crate::conf::fs::read_service_block;
-use crate::conf::language::{self, lines, stmts, Item, Root, Service};
-use crate::conf::language_bgp::{
+use crate::conf::lang::{self, lines, stmts, Item, Root, Service};
+use crate::conf::lang_bgp::{
     is_printable_word, AddPathSendMode as LangAddPathSendMode, AsPathSetBlock, BgpLsBlock,
-    BgpLsStmt, BgpServiceBody, BmpServerBlock, BmpServerStmt, BodyStmt, CloudwatchEmfBlock,
+    BgpLsStmt, BgpServiceBody, BgpStmt, BmpServerBlock, BmpServerStmt, CloudwatchEmfBlock,
     CloudwatchEmfStmt, CommunityOp, CommunityOpKind, CommunitySetBlock, Disposition,
     ExtCommunitySetBlock, FamilyBlock, FamilyDirective, GracefulRestartBlock, GracefulRestartStmt,
     JsonBlock, LabelRange, LargeCommunitySetBlock, LlgrBlock, LlgrStmt, MacAddr, MasklengthRange,
@@ -34,6 +34,7 @@ use std::fmt;
 use std::fs;
 use std::iter;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -309,6 +310,45 @@ const MAX_GR_RESTART_TIME: u16 = 4095;
 
 /// Largest Long-lived Stale Time, 24 bits (RFC 9494).
 const MAX_LLGR_STALE_TIME: u32 = 0xFFFFFF;
+
+/// Largest idle hold time and MinRouteAdvertisementInterval, in seconds:
+/// the largest Hold Time an OPEN can carry (RFC 4271 Section 4.2).
+const MAX_PEER_TIMER_SECS: u64 = 65535;
+
+/// Allowed RTR Refresh, Retry and Expire Intervals, in seconds (RFC 8210
+/// Section 6), with an Expire Interval down to 1 second.
+const RTR_REFRESH_INTERVAL: RangeInclusive<u64> = 1..=86400;
+const RTR_RETRY_INTERVAL: RangeInclusive<u64> = 1..=7200;
+const RTR_EXPIRE_INTERVAL: RangeInclusive<u64> = 1..=172800;
+
+/// Fail when a peer timer is set above `MAX_PEER_TIMER_SECS`.
+fn validate_peer_timer(name: &str, secs: Option<u64>) -> Result<(), String> {
+    match secs {
+        Some(secs) if secs > MAX_PEER_TIMER_SECS => Err(format!(
+            "{} {} exceeds maximum ({})",
+            name, secs, MAX_PEER_TIMER_SECS
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Fail when an RTR interval is set outside `range`.
+fn validate_rtr_interval(
+    name: &str,
+    secs: Option<u64>,
+    range: RangeInclusive<u64>,
+) -> Result<(), String> {
+    match secs {
+        Some(secs) if !range.contains(&secs) => Err(format!(
+            "{} {} is outside {}..{} (RFC 8210 Section 6)",
+            name,
+            secs,
+            range.start(),
+            range.end()
+        )),
+        _ => Ok(()),
+    }
+}
 
 /// Fail when an LLGR stale time doesn't fit in 24 bits.
 fn validate_llgr_stale_time(llgr: &LlgrConfig) -> Result<(), String> {
@@ -742,6 +782,11 @@ impl PeerConfig {
                 self.graceful_restart.restart_time, MAX_GR_RESTART_TIME
             ));
         }
+        validate_peer_timer("idle-hold-time-secs", self.idle_hold_time_secs)?;
+        validate_peer_timer(
+            "min-route-advertisement-interval-secs",
+            self.min_route_advertisement_interval_secs,
+        )?;
         if let Some(llgr) = &self.llgr {
             validate_llgr_stale_time(llgr)?;
             if llgr.enabled && !self.graceful_restart.enabled {
@@ -879,6 +924,19 @@ pub struct RpkiCacheConfig {
     /// Override cache-provided expire interval (seconds).
     #[serde(default)]
     pub expire_interval: Option<u64>,
+}
+
+impl RpkiCacheConfig {
+    /// Fail when an interval override is outside its RFC 8210 range.
+    fn validate_intervals(&self) -> Result<(), String> {
+        validate_rtr_interval(
+            "refresh-interval",
+            self.refresh_interval,
+            RTR_REFRESH_INTERVAL,
+        )?;
+        validate_rtr_interval("retry-interval", self.retry_interval, RTR_RETRY_INTERVAL)?;
+        validate_rtr_interval("expire-interval", self.expire_interval, RTR_EXPIRE_INTERVAL)
+    }
 }
 
 /// Container for all defined sets used in policy matching (YAML representation)
@@ -1045,29 +1103,29 @@ impl DefinedSetConfig {
     }
 
     /// The set's block in `service bgp`.
-    pub fn block(&self) -> Result<BodyStmt, String> {
+    pub fn block(&self) -> Result<BgpStmt, String> {
         Ok(match self {
-            DefinedSetConfig::PrefixSet(set) => BodyStmt::PrefixList(prefix_set_to_block(set)?),
-            DefinedSetConfig::NeighborSet(set) => BodyStmt::NeighborSet(NeighborSetBlock {
+            DefinedSetConfig::PrefixSet(set) => BgpStmt::PrefixList(prefix_set_to_block(set)?),
+            DefinedSetConfig::NeighborSet(set) => BgpStmt::NeighborSet(NeighborSetBlock {
                 name: set.name.clone(),
                 items: lines(set.neighbors.iter().cloned()),
             }),
-            DefinedSetConfig::AsPathSet(set) => BodyStmt::AsPathSet(AsPathSetBlock {
+            DefinedSetConfig::AsPathSet(set) => BgpStmt::AsPathSet(AsPathSetBlock {
                 name: set.name.clone(),
                 items: lines(set.patterns.iter().cloned()),
             }),
-            DefinedSetConfig::CommunitySet(set) => BodyStmt::CommunitySet(CommunitySetBlock {
+            DefinedSetConfig::CommunitySet(set) => BgpStmt::CommunitySet(CommunitySetBlock {
                 name: set.name.clone(),
                 items: lines(set.communities.iter().cloned()),
             }),
             DefinedSetConfig::ExtCommunitySet(set) => {
-                BodyStmt::ExtCommunitySet(ExtCommunitySetBlock {
+                BgpStmt::ExtCommunitySet(ExtCommunitySetBlock {
                     name: set.name.clone(),
                     items: lines(set.ext_communities.iter().cloned()),
                 })
             }
             DefinedSetConfig::LargeCommunitySet(set) => {
-                BodyStmt::LargeCommunitySet(LargeCommunitySetBlock {
+                BgpStmt::LargeCommunitySet(LargeCommunitySetBlock {
                     name: set.name.clone(),
                     items: lines(set.large_communities.iter().cloned()),
                 })
@@ -1521,6 +1579,9 @@ impl BgpConfig {
                 .addr
                 .parse::<SocketAddr>()
                 .map_err(|e| format!("invalid RPKI cache address '{}': {}", cache.addr, e))?;
+            cache
+                .validate_intervals()
+                .map_err(|e| format!("rpki-cache {}: {}", cache.addr, e))?;
         }
         if let Some(prometheus) = self
             .telemetry
@@ -1573,7 +1634,7 @@ impl BgpConfig {
 
     /// Parse a ggrt.conf string into a BgpConfig.
     pub fn from_conf_str(input: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let root = language::parse(input)?;
+        let root = lang::parse(input)?;
         let bgp = root.bgp().ok_or("missing 'service bgp' block")?;
         Ok(BgpConfig::from_body(bgp)?)
     }
@@ -1781,24 +1842,24 @@ impl BgpConfig {
             settings.push(Setting::Originate(Box::new(route.clone())));
         }
 
-        let mut blocks: Vec<BodyStmt> = Vec::new();
+        let mut blocks: Vec<BgpStmt> = Vec::new();
         blocks.extend(
             self.peers
                 .iter()
-                .map(|peer| BodyStmt::Peer(peer_block_from_config(peer))),
+                .map(|peer| BgpStmt::Peer(peer_block_from_config(peer))),
         );
         blocks.extend(
             self.bmp_servers
                 .iter()
-                .map(|bmp| BodyStmt::BmpServer(bmp_block_from_config(bmp))),
+                .map(|bmp| BgpStmt::BmpServer(bmp_block_from_config(bmp))),
         );
         blocks.extend(
             self.rpki_caches
                 .iter()
-                .map(|rpki| BodyStmt::RpkiCache(rpki_block_from_config(rpki))),
+                .map(|rpki| BgpStmt::RpkiCache(rpki_block_from_config(rpki))),
         );
         for policy in &self.policy_definitions {
-            blocks.push(BodyStmt::Policy(policy_definition_to_block(policy)?));
+            blocks.push(BgpStmt::Policy(policy_definition_to_block(policy)?));
         }
         let sets = &self.defined_sets;
         let defined_sets = sets
@@ -1842,7 +1903,7 @@ impl BgpConfig {
         blocks.extend(
             sets.tunnel_sets
                 .iter()
-                .map(|set| BodyStmt::TunnelSet(tunnel_set_to_block(set))),
+                .map(|set| BgpStmt::TunnelSet(tunnel_set_to_block(set))),
         );
         let bgp_ls = [
             (self.bgp_ls.instance_id != 0)
@@ -1851,32 +1912,32 @@ impl BgpConfig {
                 .then_some(BgpLsStmt::MaxLsEntries(self.bgp_ls.max_ls_entries)),
         ];
         if bgp_ls.iter().any(Option::is_some) {
-            blocks.push(BodyStmt::BgpLs(BgpLsBlock {
+            blocks.push(BgpStmt::BgpLs(BgpLsBlock {
                 items: lines(bgp_ls.into_iter().flatten()),
             }));
         }
         blocks.extend(
             self.originate_ls
                 .iter()
-                .map(|route| BodyStmt::OriginateLs(OriginateLsBlock::from(route))),
+                .map(|route| BgpStmt::OriginateLs(OriginateLsBlock::from(route))),
         );
         if let Some(telemetry) = &self.telemetry {
-            blocks.push(BodyStmt::Telemetry(telemetry_block_from_config(telemetry)));
+            blocks.push(BgpStmt::Telemetry(telemetry_block_from_config(telemetry)));
         }
         if self.selection_deferral_secs != default_selection_deferral_time() {
             let secs = self.selection_deferral_secs;
-            blocks.push(BodyStmt::GracefulRestart(ServerGracefulRestartBlock {
+            blocks.push(BgpStmt::GracefulRestart(ServerGracefulRestartBlock {
                 items: lines([ServerGracefulRestartStmt::SelectionDeferralTime(secs)]),
             }));
         }
         if let Some(llgr) = &self.llgr {
-            blocks.push(BodyStmt::Llgr(llgr_block(llgr)));
+            blocks.push(BgpStmt::Llgr(llgr_block(llgr)));
         }
 
         // Settings first, then each block after a blank line.
-        let mut items = lines(settings.into_iter().map(BodyStmt::Setting));
+        let mut items = lines(settings.into_iter().map(BgpStmt::Setting));
         for block in blocks {
-            language::push_block(&mut items, block);
+            lang::push_block(&mut items, block);
         }
         Ok(BgpServiceBody { items })
     }
@@ -1899,13 +1960,13 @@ pub fn peer_block_from_config(peer: &PeerConfig) -> PeerBlock {
     }
     let mut items = lines(stmts);
     if let Some(block) = graceful_restart_block(&peer.graceful_restart) {
-        language::push_block(&mut items, PeerStmt::GracefulRestart(block));
+        lang::push_block(&mut items, PeerStmt::GracefulRestart(block));
     }
     if let Some(llgr) = &peer.llgr {
-        language::push_block(&mut items, PeerStmt::Llgr(llgr_block(llgr)));
+        lang::push_block(&mut items, PeerStmt::Llgr(llgr_block(llgr)));
     }
     for family in families_from_peer_config(peer) {
-        language::push_block(&mut items, PeerStmt::Family(family));
+        lang::push_block(&mut items, PeerStmt::Family(family));
     }
     PeerBlock {
         name: peer.name.clone(),
@@ -3004,7 +3065,7 @@ fn families_from_peer_config(peer: &PeerConfig) -> Vec<FamilyBlock> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conf::language_bgp::{AsSegment, AsSegmentType, RouteOrigin};
+    use crate::conf::lang_bgp::{AsSegment, AsSegmentType, RouteOrigin};
     use std::env;
     use std::fs::{self, File};
     use std::io::Write;
@@ -4129,6 +4190,102 @@ service bgp {
                     ..base()
                 },
                 Some("invalid RPKI cache address 'nope'"),
+            ),
+            (
+                "RPKI refresh interval 0",
+                BgpConfig {
+                    rpki_caches: vec![RpkiCacheConfig {
+                        addr: "192.0.2.2:323".to_string(),
+                        refresh_interval: Some(0),
+                        ..Default::default()
+                    }],
+                    ..base()
+                },
+                Some("rpki-cache 192.0.2.2:323: refresh-interval 0 is outside 1..86400"),
+            ),
+            (
+                "RPKI retry interval too large",
+                BgpConfig {
+                    rpki_caches: vec![RpkiCacheConfig {
+                        addr: "192.0.2.2:323".to_string(),
+                        retry_interval: Some(7201),
+                        ..Default::default()
+                    }],
+                    ..base()
+                },
+                Some("retry-interval 7201 is outside 1..7200"),
+            ),
+            (
+                "RPKI expire interval 0",
+                BgpConfig {
+                    rpki_caches: vec![RpkiCacheConfig {
+                        addr: "192.0.2.2:323".to_string(),
+                        expire_interval: Some(0),
+                        ..Default::default()
+                    }],
+                    ..base()
+                },
+                Some("expire-interval 0 is outside 1..172800"),
+            ),
+            (
+                "RPKI intervals at the edges",
+                BgpConfig {
+                    rpki_caches: vec![
+                        RpkiCacheConfig {
+                            addr: "192.0.2.2:323".to_string(),
+                            refresh_interval: Some(86400),
+                            retry_interval: Some(1),
+                            expire_interval: Some(172800),
+                            ..Default::default()
+                        },
+                        RpkiCacheConfig {
+                            addr: "192.0.2.3:323".to_string(),
+                            refresh_interval: Some(1),
+                            retry_interval: Some(7200),
+                            expire_interval: Some(1),
+                            ..Default::default()
+                        },
+                    ],
+                    ..base()
+                },
+                None,
+            ),
+            (
+                "idle hold time too large",
+                BgpConfig {
+                    peers: vec![PeerConfig {
+                        addr: Some(Ipv4Addr::new(192, 0, 2, 1).into()),
+                        idle_hold_time_secs: Some(u64::MAX),
+                        ..Default::default()
+                    }],
+                    ..base()
+                },
+                Some("idle-hold-time-secs 18446744073709551615 exceeds maximum (65535)"),
+            ),
+            (
+                "MRAI too large",
+                BgpConfig {
+                    peers: vec![PeerConfig {
+                        addr: Some(Ipv4Addr::new(192, 0, 2, 1).into()),
+                        min_route_advertisement_interval_secs: Some(65536),
+                        ..Default::default()
+                    }],
+                    ..base()
+                },
+                Some("min-route-advertisement-interval-secs 65536 exceeds maximum"),
+            ),
+            (
+                "peer timers at the maximum",
+                BgpConfig {
+                    peers: vec![PeerConfig {
+                        addr: Some(Ipv4Addr::new(192, 0, 2, 1).into()),
+                        idle_hold_time_secs: Some(65535),
+                        min_route_advertisement_interval_secs: Some(65535),
+                        ..Default::default()
+                    }],
+                    ..base()
+                },
+                None,
             ),
             (
                 "bad prometheus address",

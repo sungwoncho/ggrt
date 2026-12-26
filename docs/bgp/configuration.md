@@ -109,10 +109,10 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `tunnel-encap-accept` | bool | Keep the Tunnel Encapsulation attribute and Encapsulation extended community on received routes (default `false`). See [Tunnel Encapsulation](tunnel-encapsulation.md). |
 | `tunnel-encap-send` | bool | Keep them on sent routes (default `false`). |
 | `admin-down` | bool | Administratively disable the peer. |
-| `idle-hold-time-secs` | u64 | Idle hold time before retry. |
+| `idle-hold-time-secs` | u64 | Idle hold time before retry, at most 65535. |
 | `delay-open-time-secs` | u64 | Delay before sending OPEN. |
 | `damp-peer-oscillations` | bool | Exponential backoff on flaps. |
-| `min-route-advertisement-interval-secs` | u64 | MRAI. |
+| `min-route-advertisement-interval-secs` | u64 | MRAI, at most 65535. |
 | `allow-automatic-stop` | bool | FSM `AutomaticStop` enabled. |
 | `send-notification-without-open` | bool | Send NOTIFICATION before OPEN. |
 | `add-path-receive` | bool | Accept multiple paths per prefix (RFC 7911), for IPv4 and IPv6. |
@@ -199,6 +199,8 @@ rpki-cache rpki-cache.example.com:22 {
   ssh-known-hosts-file /etc/ggrt/known_hosts
 }
 ```
+
+`retry-interval`, `refresh-interval` and `expire-interval` override the intervals the cache sends, in seconds. Refresh may be 1 to 86400, retry 1 to 7200 and expire 1 to 172800 (RFC 8210 Section 6; a cache's expire interval is at least 600).
 
 Caches are organized into preference tiers. ggbgpd uses the lowest tier that has a cache with current data. While no cache in a tier has data (its caches are down, silent, have no data yet, or their data expired), the next tier runs too. Once a better tier has data, worse tiers are stopped. Per-peer `send-rpki-community true` attaches the validation result to outbound routes.
 
