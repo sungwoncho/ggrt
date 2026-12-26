@@ -24,6 +24,8 @@ flowchart TD
 - **A peer task** runs one BGP session: connecting, the OPEN handshake,
   keepalives, and reading and writing messages. It holds no routes. It
   lives as long as the peer is configured and reconnects after failures.
+  When a config change replaces the peer, messages the old task still has
+  queued at the server are dropped.
 - **A BMP task** sends events to one monitoring collector.
 
 Each peer has 4 route update permits. Every `PeerUpdate` it sends to the

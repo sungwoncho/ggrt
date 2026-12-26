@@ -56,7 +56,7 @@ impl Peer {
                     CeaseSubcode::MaxPrefixesReached => AdminState::PrefixLimitReached,
                     _ => AdminState::Down,
                 };
-                let _ = self.server_tx.send(ServerOp::SetAdminState {
+                self.server_tx.send(ServerOp::SetAdminState {
                     peer_ip: self.addr,
                     state: admin_state,
                 });

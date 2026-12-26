@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::bgp::log::{debug, error, info};
-use crate::bgp::server::ops::ServerOp;
+use crate::bgp::server::ops::{PeerOpSender, ServerOp};
 use crate::bgp::table::{RouteKey, RoutePath, Withdrawal};
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::msg::{AfiSafiMask, BgpMessage, Message, MessageFormat, PRE_OPEN_FORMAT};
@@ -662,7 +662,7 @@ pub struct Peer {
     /// True if `conn` was initiated by us (dialed), false if accepted.
     conn_dialed: bool,
     peer_rx: mpsc::UnboundedReceiver<PeerOp>,
-    server_tx: mpsc::UnboundedSender<ServerOp>,
+    server_tx: PeerOpSender,
     /// Local router configuration
     local_config: LocalConfig,
     krib: KribClient,
@@ -713,7 +713,7 @@ impl Peer {
         addr: IpAddr,
         port: u16,
         peer_rx: mpsc::UnboundedReceiver<PeerOp>,
-        server_tx: mpsc::UnboundedSender<ServerOp>,
+        server_tx: PeerOpSender,
         local_config: LocalConfig,
         config: PeerConfig,
         krib: KribClient,
@@ -770,7 +770,7 @@ impl Peer {
         context: &[(&str, &dyn fmt::Display)],
     ) {
         let record = MetricRecord::new(name, value, unit, dimensions, dimension_sets, context);
-        let _ = self.server_tx.send(ServerOp::Metric(record));
+        self.server_tx.send_metric(record);
     }
 
     /// Attribute types skipped unparsed in UPDATEs from this peer.
@@ -790,7 +790,7 @@ impl Peer {
 
     /// Flush accumulated route events to the server in temporal order.
     fn flush_pending_routes(&mut self) {
-        let _ = self.server_tx.send(ServerOp::PeerUpdate {
+        self.server_tx.send(ServerOp::PeerUpdate {
             peer_ip: self.addr,
             routes: std::mem::take(&mut self.pending_routes),
             permit: self.route_update_permits.clone().try_acquire_owned().ok(),
@@ -932,7 +932,7 @@ impl Peer {
         // PeerDisconnected mark routes stale before firing (RFC 9494 Section 4.2).
         let timer = tokio::spawn(async move {
             tokio::time::sleep(tokio::time::Duration::from_secs(restart_time as u64)).await;
-            let _ = server_tx.send(ServerOp::GracefulRestartTimerExpired {
+            server_tx.send(ServerOp::GracefulRestartTimerExpired {
                 peer_ip,
                 llgr_afi_safis,
             });
@@ -1016,7 +1016,7 @@ impl Peer {
             if !self.pending_routes.is_empty() {
                 self.flush_pending_routes();
             }
-            let _ = self.server_tx.send(ServerOp::PeerDisconnected {
+            self.server_tx.send(ServerOp::PeerDisconnected {
                 peer_ip: self.addr,
                 reason,
                 gr_afi_safis,
@@ -1040,7 +1040,7 @@ impl Peer {
 
     /// Notify server of state change.
     fn notify_state_change(&self) {
-        let _ = self.server_tx.send(ServerOp::PeerStateChanged {
+        self.server_tx.send(ServerOp::PeerStateChanged {
             peer_ip: self.addr,
             state: self.fsm.state(),
             session: self.session,
@@ -1105,7 +1105,7 @@ impl Peer {
             self.flush_pending_routes();
 
             // Notify server to remove stale routes for this AFI/SAFI
-            let _ = self.server_tx.send(ServerOp::GracefulRestartComplete {
+            self.server_tx.send(ServerOp::GracefulRestartComplete {
                 peer_ip: self.addr,
                 afi_safi,
             });
@@ -1297,7 +1297,7 @@ pub mod test_helpers {
             statistics: PeerStatistics::default(),
             config: PeerConfig::default(),
             peer_rx,
-            server_tx,
+            server_tx: PeerOpSender::new(server_tx, addr.ip(), 1),
             local_config,
             krib: KribClient::disconnected(),
             consecutive_down_count: 0,

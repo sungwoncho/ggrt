@@ -64,7 +64,7 @@ use crate::net::{create_tcp_listener, IpNetwork};
 use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
 use krib::{wait_until, Krib};
-use ops::ServerOp;
+use ops::{PeerOpSender, ServerOp};
 use ops_mgmt::MgmtOp;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -376,6 +376,8 @@ pub struct PeerInfo {
     pub export_policies: AfiSafiPolicies,
     /// Channel to this peer's task.
     pub peer_tx: mpsc::UnboundedSender<PeerOp>,
+    /// The peer task's channel to us, also for its timers here.
+    pub op_tx: PeerOpSender,
     /// Session state reported by the peer task.
     pub conn: ConnectionState,
     /// RFC 9494: Running LLGR stale timers per AFI/SAFI
@@ -425,19 +427,13 @@ impl<K: Eq + Hash + Copy> ServerOpTimers<K> {
 
     /// Start a timer that sends `op` after `duration_secs`.
     /// Cancels any existing timer for the same key first.
-    pub fn run(
-        &mut self,
-        key: K,
-        duration_secs: u64,
-        op: ServerOp,
-        server_tx: mpsc::UnboundedSender<ServerOp>,
-    ) {
+    pub fn run(&mut self, key: K, duration_secs: u64, op: ServerOp, op_tx: PeerOpSender) {
         self.cancel(&key);
         self.timers.insert(
             key,
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(duration_secs)).await;
-                let _ = server_tx.send(op);
+                op_tx.send(op);
             }),
         );
     }
@@ -468,7 +464,11 @@ impl<K: Eq + Hash + Copy> ServerOpTimers<K> {
 }
 
 impl PeerInfo {
-    pub fn new(admin_down: bool, peer_tx: mpsc::UnboundedSender<PeerOp>) -> Self {
+    pub fn new(
+        admin_down: bool,
+        peer_tx: mpsc::UnboundedSender<PeerOp>,
+        op_tx: PeerOpSender,
+    ) -> Self {
         let admin_state = if admin_down {
             AdminState::Down
         } else {
@@ -479,6 +479,7 @@ impl PeerInfo {
             import_policies: HashMap::new(),
             export_policies: HashMap::new(),
             peer_tx,
+            op_tx,
             conn: ConnectionState::default(),
             llgr_timers: ServerOpTimers::new(),
             rr_stale_timers: ServerOpTimers::new(),
@@ -574,6 +575,8 @@ pub struct BgpServer {
     mgmt_rx: mpsc::Receiver<MgmtOp>,
     pub(crate) op_tx: mpsc::UnboundedSender<ServerOp>,
     op_rx: mpsc::UnboundedReceiver<ServerOp>,
+    /// Task ID of the last peer spawned.
+    last_task_id: u64,
     pub(crate) bmp_tasks: HashMap<SocketAddr, BmpTaskInfo>,
     /// Channel to send operations to the RtrManager (RPKI).
     pub(crate) rpki_tx: Option<mpsc::UnboundedSender<RpkiOp>>,
@@ -661,6 +664,7 @@ impl BgpServer {
             mgmt_rx,
             op_tx,
             op_rx,
+            last_task_id: 0,
             bmp_tasks: HashMap::new(),
             rpki_tx: None,
             vrp_table: VrpTable::new(),
@@ -919,8 +923,6 @@ impl BgpServer {
             let allow_auto_start = peer_cfg.allow_automatic_start();
 
             let peer_tx = self.spawn_peer(peer_addr, peer_cfg);
-            self.peers
-                .insert(peer_ip, PeerInfo::new(admin_down, peer_tx.clone()));
 
             // RFC 4271: AutomaticStart for configured peers (if allowed and not admin-down)
             if allow_auto_start && !admin_down {
@@ -1297,13 +1299,17 @@ impl BgpServer {
         rpki_tx
     }
 
-    /// Spawn a new Peer task in Idle state
+    /// Spawn a new Peer task in Idle state and add its `PeerInfo`.
     pub(crate) fn spawn_peer(
-        &self,
+        &mut self,
         addr: SocketAddr,
         config: PeerConfig,
     ) -> mpsc::UnboundedSender<PeerOp> {
         let (peer_tx, peer_rx) = mpsc::unbounded_channel();
+        let peer_ip = addr.ip();
+        let admin_down = config.admin_down;
+        self.last_task_id += 1;
+        let op_tx = PeerOpSender::new(self.op_tx.clone(), peer_ip, self.last_task_id);
 
         let llgr = get_peer_llgr(&self.config.llgr, &config.llgr);
         let local_config = LocalConfig {
@@ -1315,10 +1321,10 @@ impl BgpServer {
             connect_retry_secs: self.config.connect_retry_secs,
         };
         let peer = Peer::new(
-            addr.ip(),
+            peer_ip,
             addr.port(),
             peer_rx,
-            self.op_tx.clone(),
+            op_tx.clone(),
             local_config,
             config,
             self.krib.client.clone(),
@@ -1328,6 +1334,8 @@ impl BgpServer {
             peer.run().await;
         });
 
+        self.peers
+            .insert(peer_ip, PeerInfo::new(admin_down, peer_tx.clone(), op_tx));
         peer_tx
     }
 
@@ -1337,9 +1345,6 @@ impl BgpServer {
         let peer_addr = SocketAddr::new(peer_ip, config.port);
 
         let peer_tx = self.spawn_peer(peer_addr, config.clone());
-
-        self.peers
-            .insert(peer_ip, PeerInfo::new(config.admin_down, peer_tx.clone()));
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let (Some(fd), Some(key)) = (self.listener_fd, config.read_md5_key()) {
@@ -1539,7 +1544,9 @@ impl Drop for ServerThread {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::peer::PendingRoute;
     use crate::bgp::policy::{Policy, DEFAULT_DENY_ALL, DEFAULT_PERMIT_ALL};
+    use crate::bgp::table::{Path, RoutePath, RouteSource};
     use crate::bgp::wire::multiprotocol::{Afi, Safi};
     use crate::conf::bgp::PeerAddr;
     use crate::conf::testutil::TempDir;
@@ -1562,7 +1569,12 @@ mod tests {
 
     fn peer_info() -> PeerInfo {
         let (peer_tx, _peer_rx) = mpsc::unbounded_channel();
-        PeerInfo::new(false, peer_tx)
+        PeerInfo::new(false, peer_tx, op_sender())
+    }
+
+    fn op_sender() -> PeerOpSender {
+        let (server_tx, _server_rx) = mpsc::unbounded_channel();
+        PeerOpSender::new(server_tx, Ipv4Addr::LOCALHOST.into(), 0)
     }
 
     /// Returns the server plus the TempDir guard. The caller must keep the
@@ -1798,7 +1810,7 @@ mod tests {
         });
         let mut server = BgpServer::from_config(config).unwrap();
         let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
-        let mut peer = PeerInfo::new(false, peer_tx);
+        let mut peer = PeerInfo::new(false, peer_tx, op_sender());
         peer.conn.asn = Some(65000);
         peer.conn.capabilities = Some(PeerCapabilities::default());
         server.peers.insert(peer_ip, peer);
@@ -1839,6 +1851,81 @@ mod tests {
         );
     }
 
+    /// Ops of a removed peer's task that are still queued don't reach the
+    /// peer that replaced it.
+    #[tokio::test]
+    async fn test_ops_of_removed_peer_dropped() {
+        let peer_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let mut config = BgpConfig::new(65000, Ipv4Addr::new(1, 1, 1, 1))
+            .with_listen_addr("127.0.0.1:0".parse().unwrap());
+        config.peers.push(PeerConfig {
+            addr: Some("10.0.0.1".parse().unwrap()),
+            passive_mode: true,
+            ..Default::default()
+        });
+        let mut server = BgpServer::from_config(config).unwrap();
+        server.init_configured_peers();
+
+        // (whether a commit replaces the peer, expected state, expected routes)
+        let tests = [(true, BgpState::Idle, 0), (false, BgpState::Established, 1)];
+        for (replaced, expected_state, expected_routes) in tests {
+            let op_tx = server.peers[&peer_ip].op_tx.clone();
+            op_tx.send(ServerOp::PeerHandshakeComplete {
+                peer_ip,
+                asn: 65000,
+            });
+            op_tx.send(ServerOp::PeerConnectionInfo {
+                peer_ip,
+                local_addr: "10.0.0.2".parse().unwrap(),
+                local_port: 179,
+                remote_port: 179,
+                sent_open: OpenMessage::new(65000, 180, 1),
+                received_open: OpenMessage::new(65000, 180, 2),
+                negotiated_capabilities: PeerCapabilities {
+                    multiprotocol: HashSet::from([AfiSafi::new(Afi::Ipv4, Safi::Unicast)]),
+                    ..Default::default()
+                },
+            });
+            op_tx.send(ServerOp::PeerStateChanged {
+                peer_ip,
+                state: BgpState::Established,
+                session: 1,
+            });
+            let next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1));
+            op_tx.send(ServerOp::PeerUpdate {
+                peer_ip,
+                routes: vec![PendingRoute::Announce(RoutePath::new(
+                    RouteKey::Prefix("10.1.0.0/24".parse().unwrap()),
+                    Path::new(PathAttrs {
+                        source: RouteSource::Ibgp {
+                            peer_ip,
+                            bgp_id: Ipv4Addr::new(2, 2, 2, 2),
+                            rr_client: false,
+                            multihop: false,
+                        },
+                        ..PathAttrs::local(next_hop)
+                    }),
+                ))],
+                permit: None,
+            });
+            if replaced {
+                let mut new = server.config.clone();
+                new.peers[0].idle_hold_time_secs = Some(5);
+                server.reconfigure_peers(&new).await;
+                server.config = new;
+            }
+
+            while let Ok(op) = server.op_rx.try_recv() {
+                server.handle_server_op(op).await;
+            }
+
+            let conn_state = server.peers[&peer_ip].conn.state;
+            assert_eq!(conn_state, expected_state, "replaced: {replaced}");
+            let routes = server.rib.adj_in(peer_ip).len();
+            assert_eq!(routes, expected_routes, "replaced: {replaced}");
+        }
+    }
+
     #[test]
     fn test_has_enhanced_route_refresh() {
         // No capabilities -> false
@@ -1865,7 +1952,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_server_op_timers_contains() {
-        let (op_tx, _op_rx) = mpsc::unbounded_channel();
         let ipv4 = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
         let ipv6 = AfiSafi::new(Afi::Ipv6, Safi::Unicast);
         let op = ServerOp::LlgrTimerExpired {
@@ -1875,7 +1961,7 @@ mod tests {
         let mut timers = ServerOpTimers::new();
 
         assert!(!timers.contains(&ipv4));
-        timers.run(ipv4, 3600, op, op_tx);
+        timers.run(ipv4, 3600, op, op_sender());
         assert!(timers.contains(&ipv4));
         assert!(!timers.contains(&ipv6));
         timers.cancel(&ipv4);

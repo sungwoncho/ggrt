@@ -405,7 +405,7 @@ impl Peer {
         info!(peer_ip = %self.addr, hold_time = hold_time, "timers initialized");
 
         // Notify server that handshake is complete
-        let _ = self.server_tx.send(ServerOp::PeerHandshakeComplete {
+        self.server_tx.send(ServerOp::PeerHandshakeComplete {
             peer_ip: self.addr,
             asn: peer_asn,
         });
@@ -631,7 +631,7 @@ impl Peer {
 
         match subtype {
             RouteRefreshSubtype::Normal => {
-                let _ = self.server_tx.send(ServerOp::RouteRefresh {
+                self.server_tx.send(ServerOp::RouteRefresh {
                     peer_ip: self.addr,
                     afi,
                     safi,
@@ -650,7 +650,7 @@ impl Peer {
                 }
                 // Routes received before BoRR must be marked stale by it.
                 self.flush_pending_routes();
-                let _ = self.server_tx.send(ServerOp::RouteRefreshBoRR {
+                self.server_tx.send(ServerOp::RouteRefreshBoRR {
                     peer_ip: self.addr,
                     afi,
                     safi,
@@ -670,7 +670,7 @@ impl Peer {
                 // Flush pending routes so the server processes them
                 // before the stale sweep triggered by EoRR.
                 self.flush_pending_routes();
-                let _ = self.server_tx.send(ServerOp::RouteRefreshEoRR {
+                self.server_tx.send(ServerOp::RouteRefreshEoRR {
                     peer_ip: self.addr,
                     afi,
                     safi,

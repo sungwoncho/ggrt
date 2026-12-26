@@ -343,6 +343,7 @@ mod tests {
     use super::{emit_message_counter_metrics, PeerMetricsSnapshot};
     use crate::bgp::metrics;
     use crate::bgp::peer::{BgpState, PeerOp, PeerStatistics};
+    use crate::bgp::server::ops::PeerOpSender;
     use crate::bgp::server::{BgpServer, PeerInfo};
     use crate::conf::bgp::BgpConfig;
     use crate::conf::testutil::TempDir;
@@ -367,7 +368,8 @@ mod tests {
 
         let peer_ip: IpAddr = "10.99.99.1".parse().unwrap();
         let (peer_tx, _peer_rx) = mpsc::unbounded_channel();
-        let mut peer_info = PeerInfo::new(false, peer_tx);
+        let op_tx = PeerOpSender::new(server.op_tx.clone(), peer_ip, 0);
+        let mut peer_info = PeerInfo::new(false, peer_tx, op_tx);
         peer_info.conn.state = BgpState::Established;
         peer_info.conn.state_changed_at = Some(Instant::now());
         server.peers.insert(peer_ip, peer_info);
