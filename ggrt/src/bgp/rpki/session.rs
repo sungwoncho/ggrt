@@ -18,7 +18,9 @@
 //! timer management, backoff, and error reporting.
 
 use crate::bgp::log::{debug, error, info, warn};
-use crate::bgp::rpki::manager::{CacheEvent, RtrCacheConfig, RtrTransport, SshTransport, VrpBatch};
+use crate::bgp::rpki::manager::{
+    CacheEvent, RtrCacheConfig, RtrTransport, SessionEvent, SshTransport, VrpBatch,
+};
 use crate::bgp::rpki::rtr::{
     self, CacheResponse, EndOfData, ErrorCode, ErrorReport, Message, ResetQuery, RtrReadError,
     RtrReader, Serial, SerialNotify, SerialQuery, DEFAULT_EXPIRE_INTERVAL,
@@ -51,7 +53,9 @@ const RTR_SSH_SUBSYSTEM: &str = "rpki-rtr";
 /// Manages a single RTR connection to an RPKI cache server.
 pub struct CacheSession {
     config: RtrCacheConfig,
-    manager_tx: mpsc::UnboundedSender<CacheEvent>,
+    /// Our generation, sent with every event.
+    generation: u64,
+    manager_tx: mpsc::UnboundedSender<SessionEvent>,
     shutdown_rx: oneshot::Receiver<()>,
     /// RTR session ID from the cache (set after first CacheResponse).
     session_id: Option<u16>,
@@ -83,7 +87,8 @@ pub struct CacheSession {
 impl CacheSession {
     pub fn new(
         config: RtrCacheConfig,
-        manager_tx: mpsc::UnboundedSender<CacheEvent>,
+        generation: u64,
+        manager_tx: mpsc::UnboundedSender<SessionEvent>,
         shutdown_rx: oneshot::Receiver<()>,
     ) -> Self {
         let refresh_interval = config.refresh_interval.unwrap_or(DEFAULT_REFRESH_INTERVAL);
@@ -92,6 +97,7 @@ impl CacheSession {
 
         CacheSession {
             config,
+            generation,
             manager_tx,
             shutdown_rx,
             session_id: None,
@@ -154,7 +160,7 @@ impl CacheSession {
             }
         }
 
-        let _ = self.manager_tx.send(CacheEvent::Disconnected(addr));
+        self.send_event(CacheEvent::Disconnected(addr));
 
         let backoff = Instant::now() + self.reconnect_delay;
         loop {
@@ -431,6 +437,13 @@ impl CacheSession {
         Duration::from_secs(self.retry_interval.max(1))
     }
 
+    fn send_event(&self, event: CacheEvent) {
+        let _ = self.manager_tx.send(SessionEvent {
+            generation: self.generation,
+            event,
+        });
+    }
+
     /// Build the initial RTR query message.
     fn build_query(&self) -> Message {
         match (self.session_id, self.serial_number) {
@@ -673,7 +686,7 @@ impl CacheSession {
         info!(%addr, session_id = eod.session_id, serial = ?eod.serial,
               total_vrps = self.local_vrps.len(), "sync cycle complete");
 
-        let _ = self.manager_tx.send(CacheEvent::Batch(VrpBatch {
+        self.send_event(CacheEvent::Batch(VrpBatch {
             cache_addr: self.config.addr,
             session_id: eod.session_id,
             serial: eod.serial,
@@ -763,7 +776,7 @@ impl CacheSession {
         self.syncing = false;
         self.reset_session();
         self.expire_deadline = None;
-        let _ = self.manager_tx.send(CacheEvent::Expired(self.config.addr));
+        self.send_event(CacheEvent::Expired(self.config.addr));
     }
 
     /// Clear session state for reconnection with a fresh Reset Query.
