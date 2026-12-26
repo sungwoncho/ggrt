@@ -18,7 +18,8 @@ use std::str::FromStr;
 use ggrt::bgp::ConfigSnapshot;
 use ggrt::conf::bgp::{Afi, Safi};
 use ggrt::conf::language::{
-    lines, parse, push_block, push_stmt, remove_stmts, set_stmt, stmts, Item, Root, Service,
+    insert_stmt_before, lines, parse, push_block, push_stmt, remove_stmts, set_stmt, stmts, Item,
+    Root, Service,
 };
 use ggrt::conf::language_bgp::{
     BgpLsBlock, BgpLsKey, BgpLsStmt, BgpServiceBody, BmpServerBlock, BmpServerKey, BmpServerStmt,
@@ -318,11 +319,15 @@ pub fn apply_set_policy_match(
         set_name: set.to_string(),
         action: action.to_string(),
     };
-    set_stmt(
-        &mut policy.items,
-        rule,
-        |rule| matches!(rule, PolicyRule::Match { set_name, .. } if set_name == set),
-    );
+    let same =
+        |rule: &PolicyRule| matches!(rule, PolicyRule::Match { set_name, .. } if set_name == set);
+    if policy.rules().any(same) {
+        set_stmt(&mut policy.items, rule, same);
+    } else {
+        insert_stmt_before(&mut policy.items, rule, |rule| {
+            matches!(rule, PolicyRule::Default { .. })
+        });
+    }
     Ok(())
 }
 
@@ -1283,7 +1288,7 @@ mod tests {
         apply_set_policy_default(&mut shell, "mine-only", "reject").unwrap();
         // Replace match for same set:
         apply_set_policy_match(&mut shell, "mine-only", "my-prefixes", "reject").unwrap();
-        // New match for different set is appended:
+        // New match for different set goes above the default:
         apply_set_policy_match(&mut shell, "mine-only", "other", "accept").unwrap();
 
         let body = bgp_body_mut(&mut shell).unwrap();
@@ -1294,8 +1299,8 @@ mod tests {
             PolicyRule::Match { set_name, action } if set_name == "my-prefixes" && action == "reject")));
         assert!(policy.rules().any(|r| matches!(r,
             PolicyRule::Match { set_name, action } if set_name == "other" && action == "accept")));
-        assert!(policy.rules().any(|r| matches!(r,
-            PolicyRule::Default { action } if action == "reject")));
+        assert!(matches!(policy.rules().last(),
+            Some(PolicyRule::Default { action }) if action == "reject"));
     }
 
     #[test]

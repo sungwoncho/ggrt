@@ -1640,6 +1640,82 @@ async fn test_originate_tunnel_encap() {
     }
 }
 
+/// A policy's `default` decides only what no other rule decided, wherever
+/// its line is.
+#[tokio::test]
+async fn test_policy_default_applies_last() {
+    let cases = [
+        (
+            "match below default",
+            "default accept\n match blocked reject",
+        ),
+        (
+            "statement below default",
+            "default reject\n statement {\n match prefix-set blocked invert\n accept\n }",
+        ),
+        (
+            "default between rules",
+            "match blocked reject\n default reject\n match wanted accept",
+        ),
+    ];
+    for (name, rules) in cases {
+        let text = format!(
+            "service bgp {{
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr 127.0.0.1:0
+  prefix-list blocked {{
+    10.1.0.0/24
+  }}
+  prefix-list wanted {{
+    10.2.0.0/24
+  }}
+  policy filter {{
+    {rules}
+  }}
+  peer receiver {{
+    addr 127.0.0.3
+    passive true
+    family ipv4 unicast {{
+      export policy filter
+    }}
+  }}
+}}
+"
+        );
+        let server = start_test_server(BgpConfig::from_conf_str(&text).unwrap()).await;
+        let mut receiver = FakePeer::connect_and_handshake(
+            Some("127.0.0.3"),
+            &server,
+            65003,
+            Ipv4Addr::new(3, 3, 3, 3),
+            None,
+        )
+        .await;
+
+        // The first UPDATE is for the second route: the first is rejected.
+        for prefix in ["10.1.0.0/24", "10.2.0.0/24"] {
+            announce_route(
+                &server,
+                RouteParams::Ip(Box::new(IpRouteParams {
+                    prefix: prefix.to_string(),
+                    next_hop: "192.168.1.1".to_string(),
+                    ..Default::default()
+                })),
+            )
+            .await;
+        }
+        let nlri: Vec<String> = receiver
+            .read_update()
+            .await
+            .nlri_prefixes()
+            .iter()
+            .map(|net| net.to_string())
+            .collect();
+        assert_eq!(nlri, ["10.2.0.0/24"], "{name}");
+    }
+}
+
 /// A peer policy name that isn't defined fails startup and commit, whether
 /// it is mistyped or its policy is removed.
 #[tokio::test]
