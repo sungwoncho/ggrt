@@ -483,6 +483,25 @@ async fn test_remove_peer_sends_cease_notification() {
 }
 
 #[tokio::test]
+async fn test_commit_peer_change_sends_other_config_change() {
+    let (server, mut peer) = setup_server_and_fake_peer().await;
+
+    // The peer stays configured: RFC 4486 Section 4 wants subcode 6, not 3.
+    let mut config = server.read_conf();
+    config.peers[0].rr_client = true;
+    server
+        .apply_config(config.to_conf_str().unwrap())
+        .await
+        .expect("commit peer change");
+
+    let notif = peer.read_notification().await;
+    assert_eq!(
+        notif.error(),
+        &BgpError::Cease(CeaseSubcode::OtherConfigurationChange)
+    );
+}
+
+#[tokio::test]
 async fn test_disable_peer_sends_admin_shutdown() {
     let server = start_test_server(bgp_config(
         65001,

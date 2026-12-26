@@ -17,9 +17,10 @@ mod handle;
 mod krib;
 pub(crate) mod metrics;
 mod restart;
+pub use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
-pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
+pub use handle::{Error, Server, ServerInfo};
 pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
@@ -48,8 +49,8 @@ use crate::conf::bgp::{
     TransportType,
 };
 use crate::conf::fs::read_service_block;
-use crate::conf::language::parse;
-use crate::conf::language_bgp::BgpServiceBody;
+use crate::conf::lang::parse;
+use crate::conf::lang_bgp::BgpServiceBody;
 use crate::krib::{
     start as start_krib, InterfaceIndex, KernelError, KribClient, RouteInstall, RouteProtocol,
     SystemKernel,
@@ -889,7 +890,8 @@ impl BgpServer {
     /// RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
-        if !self.krib.retains_fib() {
+        let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
+        if retains_fib != Ok(Some(true)) {
             self.krib.remove_protocol(RouteProtocol::Bgp);
         }
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
@@ -960,7 +962,8 @@ impl BgpServer {
 
         for ip in &old_ips {
             if !new_ips.contains(ip) {
-                self.shutdown_and_remove_peer(*ip).await;
+                self.shutdown_and_remove_peer(*ip, CeaseSubcode::PeerDeconfigured)
+                    .await;
             }
         }
 
@@ -985,7 +988,9 @@ impl BgpServer {
                 }
                 _ => {
                     info!(%ip, "peer config changed -- restarting session");
-                    self.shutdown_and_remove_peer(ip).await;
+                    // RFC 4486 Section 4: the peer stays configured.
+                    self.shutdown_and_remove_peer(ip, CeaseSubcode::OtherConfigurationChange)
+                        .await;
                     self.spawn_and_start_peer(ip, new_cfg.clone());
                     continue;
                 }
@@ -1371,23 +1376,32 @@ impl BgpServer {
         info!(%peer_ip, passive = config.passive_mode, admin_down = config.admin_down, total_peers = self.peers.len(), "peer added");
     }
 
-    /// Tear down a peer session and drop it.
-    pub(crate) async fn shutdown_and_remove_peer(&mut self, peer_ip: IpAddr) {
+    /// Tear down a peer session with a Cease `subcode` and drop it.
+    pub(crate) async fn shutdown_and_remove_peer(
+        &mut self,
+        peer_ip: IpAddr,
+        subcode: CeaseSubcode,
+    ) {
         let Some(entry) = self.peers.get(&peer_ip) else {
             return;
         };
 
-        let _ = entry
-            .peer_tx
-            .send(PeerOp::Shutdown(CeaseSubcode::PeerDeconfigured));
+        let _ = entry.peer_tx.send(PeerOp::Shutdown(subcode.clone()));
 
         // BMP PeerDown only if a PeerUp was emitted for this peer.
         if let Some(identity) = entry.bmp_session {
+            let reason = match subcode {
+                CeaseSubcode::PeerDeconfigured => PeerDownReason::PeerDeConfigured,
+                other => PeerDownReason::LocalNotification(NotificationMessage::new(
+                    BgpError::Cease(other),
+                    Vec::new(),
+                )),
+            };
             self.broadcast_bmp(BmpOp::PeerDown {
                 peer_ip,
                 peer_as: identity.peer_as,
                 peer_bgp_id: identity.peer_bgp_id,
-                reason: PeerDownReason::PeerDeConfigured,
+                reason,
                 use_4byte_asn: identity.use_4byte_asn,
             });
         }
