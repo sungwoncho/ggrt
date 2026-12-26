@@ -28,8 +28,10 @@ use ggrt::bgp::grpc::proto::{
 use ggrt::bgp::wire::msg::{AfiSafiMask, MessageFormat, BGP_HEADER_SIZE_BYTES, MAX_MESSAGE_SIZE};
 use ggrt::bgp::wire::msg_update::UpdateMessage;
 use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code};
+use ggrt::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use ggrt::conf::bgp::BmpConfig;
 use ggrt::net::{IpNetwork, Ipv4Net};
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 #[tokio::test]
@@ -598,6 +600,7 @@ fn same_attr_updates(count: u32, per_update: usize) -> (Vec<u8>, Vec<u8>) {
 /// field and the UPDATE.
 async fn read_route_monitoring_update(
     bmp_server: &mut FakeBmpServer,
+    add_path: AfiSafiMask,
 ) -> Option<(u16, UpdateMessage)> {
     let (message_type, body) = bmp_server.read_message().await;
     if message_type != BmpMessageType::RouteMonitoring.as_u8() {
@@ -605,7 +608,7 @@ async fn read_route_monitoring_update(
     }
     let format = MessageFormat {
         use_4byte_asn: true,
-        add_path: AfiSafiMask::NONE,
+        add_path,
         afi_safis: AfiSafiMask::ALL,
         is_ebgp: false,
         enhanced_rr: false,
@@ -651,7 +654,9 @@ async fn test_initial_dump_large_announcement_is_split() {
     setup_bmp_monitoring(&mut server, &mut bmp_server).await;
     let mut announced = 0;
     while announced < count as usize {
-        let Some((length, update)) = read_route_monitoring_update(&mut bmp_server).await else {
+        let Some((length, update)) =
+            read_route_monitoring_update(&mut bmp_server, AfiSafiMask::NONE).await
+        else {
             continue;
         };
         assert!(length <= MAX_MESSAGE_SIZE, "UPDATE of {length} octets");
@@ -701,7 +706,9 @@ async fn test_route_monitoring_large_update_is_split() {
         peer.send_raw(&withdraw).await;
         let mut withdrawn = 0;
         while withdrawn < 1800 {
-            let Some((length, update)) = read_route_monitoring_update(&mut bmp_server).await else {
+            let Some((length, update)) =
+                read_route_monitoring_update(&mut bmp_server, AfiSafiMask::NONE).await
+            else {
                 continue;
             };
             // Mirrored announcements were coalesced too
@@ -721,5 +728,108 @@ async fn test_route_monitoring_large_update_is_split() {
     assert!(
         coalesced > 0,
         "withdrawals were never coalesced, test proves nothing"
+    );
+}
+
+/// Read Route Monitoring until `count` announced NLRI arrive, as
+/// (path ID, prefix).
+async fn read_announced_path_ids(
+    bmp_server: &mut FakeBmpServer,
+    add_path: AfiSafiMask,
+    count: usize,
+) -> BTreeSet<(Option<u32>, String)> {
+    let mut announced = Vec::new();
+    while announced.len() < count {
+        let Some((_, update)) = read_route_monitoring_update(bmp_server, add_path).await else {
+            continue;
+        };
+        announced.extend(
+            update
+                .nlri_list()
+                .into_iter()
+                .map(|nlri| (nlri.path_id.map(u32::from), nlri.prefix.to_string())),
+        );
+    }
+    announced.into_iter().collect()
+}
+
+/// RFC 7854 Section 4.6 and RFC 7911 Section 3: Route Monitoring for an
+/// ADD-PATH peer carries the path IDs the peer sent, both live and in the
+/// dump to a new collector. Paths with the same attributes stay distinct.
+#[tokio::test]
+async fn test_route_monitoring_addpath_path_ids() {
+    let mut bmp_server = FakeBmpServer::new().await;
+    let mut server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+    setup_bmp_monitoring(&mut server, &mut bmp_server).await;
+    let mut fake = FakePeer::new("127.0.0.2:0", 65001).await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                port: Some(fake.port() as u32),
+                add_path_receive: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    fake.accept_and_handshake(
+        65001,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            build_multiprotocol_capability_ipv4_unicast(),
+            build_addpath_capability_ipv4_unicast(),
+        ]),
+    )
+    .await;
+    let _peer_up = bmp_server.read_peer_up().await;
+
+    let attrs = [
+        attr_origin_igp(),
+        attr_as_path_empty(),
+        attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+        attr_local_pref(100),
+    ];
+    let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
+    // Paths 1 and 2 of 10.0.0.0/24 in one UPDATE, path 3 in another
+    let nlri = |path_id: u32| {
+        let mut nlri = path_id.to_be_bytes().to_vec();
+        nlri.extend_from_slice(&[24, 10, 0, 0]);
+        nlri
+    };
+    fake.send_raw(&build_raw_update(
+        &[],
+        &attrs,
+        &[nlri(1), nlri(2)].concat(),
+        None,
+    ))
+    .await;
+    fake.send_raw(&build_raw_update(&[], &attrs, &nlri(3), None))
+        .await;
+
+    let add_path = AfiSafiMask::NONE.with(&AfiSafi::new(Afi::Ipv4, Safi::Unicast));
+    let expected: BTreeSet<(Option<u32>, String)> = [1, 2, 3]
+        .into_iter()
+        .map(|path_id| (Some(path_id), "10.0.0.0/24".to_string()))
+        .collect();
+    assert_eq!(
+        read_announced_path_ids(&mut bmp_server, add_path, 3).await,
+        expected
+    );
+
+    // Dump to a collector added later
+    let mut dump_server = FakeBmpServer::new().await;
+    setup_bmp_monitoring(&mut server, &mut dump_server).await;
+    let _peer_up = dump_server.read_peer_up().await;
+    assert_eq!(
+        read_announced_path_ids(&mut dump_server, add_path, 3).await,
+        expected
     );
 }
