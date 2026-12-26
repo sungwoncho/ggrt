@@ -320,8 +320,9 @@ link-local and multicast addresses:
 
 - On an IPv6 session with extended next hop (RFC 8950), IPv4 routes get
   the IPv6 address.
-- If we have no address in a route's family, eBGP keeps the route's next
-  hop, and a `next-hop-self` peer isn't sent the route.
+- If we have no address in a route's family, eBGP and `next-hop-self` peers
+  aren't sent the route. Exception: eBGP peers get a route we originate if it
+  has its own next hop.
 - A dual-stack listener reports IPv4 sessions as `::ffff:a.b.c.d`. We store
   them as plain IPv4.
 

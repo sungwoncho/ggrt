@@ -461,7 +461,8 @@ fn checked_next_hop(
 }
 
 /// eBGP: rewrite to the local address. If it doesn't fit the route's family,
-/// keep an explicit next hop (e.g. IPv6 route over an IPv4 session).
+/// keep the explicit next hop of a local route. A learned one may be
+/// unreachable for the peer (RFC 4271 Section 5.1.3, RFC 2545 Section 3).
 fn build_ebgp_next_hop(
     path: &Path,
     local_next_hop: IpAddr,
@@ -472,10 +473,10 @@ fn build_ebgp_next_hop(
     if next_hop_fits_prefix(prefix, &local, ipv6_for_ipv4) {
         return Some(local);
     }
-    if path.next_hop().is_unspecified() {
+    if !path.source().is_local() || path.next_hop().is_unspecified() {
         warn!(
             %prefix,
-            "filtering cross-family route without explicit next hop"
+            "filtering route: no local address of its family to use as next hop"
         );
         return None;
     }
@@ -536,7 +537,8 @@ fn build_ibgp_next_hop(
 
 /// Build the NEXT_HOP for export to a peer
 /// RFC 4271 Section 5.1.3: Rewrite NEXT_HOP to local interface address
-/// RFC 2545/4760: Cross-family (e.g., IPv6 route over IPv4 session) must preserve explicit next hop
+/// RFC 2545/4760: Cross-family (e.g., IPv6 route over IPv4 session) preserves a
+/// local route's explicit next hop
 /// RFC 7947: Route servers preserve NEXT_HOP unchanged
 fn build_export_next_hop(
     path: &Path,
@@ -590,7 +592,7 @@ fn build_export_next_hop(
 }
 
 /// Build export attributes from a post-policy path. Returns None if next hop
-/// cannot be built (cross-family routes without explicit next hop).
+/// cannot be built (cross-family routes without a usable next hop).
 fn build_export_attrs(
     path: &Path,
     ctx: &PeerExportContext,
@@ -1633,9 +1635,21 @@ mod tests {
                 expected: Some(local_v6),
             },
             TestCase {
-                name: "eBGP: IPv4 route over IPv6 session -> preserve IPv4 NH",
+                name: "eBGP: learned IPv4 route over IPv6 session -> filtered",
                 prefix: "10.0.0.0/24",
                 path_source: ebgp_learned,
+                path_next_hop: v4_nh,
+                peer_asn: 65001,
+                rs_client: false,
+                next_hop_self: false,
+                local_next_hop: "2001:db8::1",
+                extended_next_hop: false,
+                expected: None,
+            },
+            TestCase {
+                name: "eBGP: local IPv4 route with IPv4 NH over IPv6 session -> preserve",
+                prefix: "10.0.0.0/24",
+                path_source: RouteSource::Local,
                 path_next_hop: v4_nh,
                 peer_asn: 65001,
                 rs_client: false,
@@ -1807,10 +1821,22 @@ mod tests {
                 expected: Some(NextHopAddr::Ipv6(interface_v6)),
             },
             TestCase {
-                name: "IPv4 session, eBGP: IPv6 route, no interface IPv6 -> preserve",
+                name: "IPv4 session, eBGP: learned IPv6 route, no interface IPv6 -> filtered",
                 ipv6_session: false,
                 prefix: "2001:db8:1::/48",
                 path_source: ebgp_learned,
+                path_next_hop: path_v6_nh,
+                peer_asn: 65001,
+                next_hop_self: false,
+                interface_addr: false,
+                extended_next_hop: false,
+                expected: None,
+            },
+            TestCase {
+                name: "IPv4 session, eBGP: local IPv6 route, no interface IPv6 -> preserve",
+                ipv6_session: false,
+                prefix: "2001:db8:1::/48",
+                path_source: RouteSource::Local,
                 path_next_hop: path_v6_nh,
                 peer_asn: 65001,
                 next_hop_self: false,
@@ -1879,10 +1905,22 @@ mod tests {
                 expected: Some(NextHopAddr::Ipv4(interface_v4)),
             },
             TestCase {
-                name: "IPv6 session, eBGP: IPv4 route, no interface IPv4 -> preserve",
+                name: "IPv6 session, eBGP: learned IPv4 route, no interface IPv4 -> filtered",
                 ipv6_session: true,
                 prefix: "10.1.0.0/24",
                 path_source: ebgp_learned,
+                path_next_hop: path_v4_nh,
+                peer_asn: 65001,
+                next_hop_self: false,
+                interface_addr: false,
+                extended_next_hop: false,
+                expected: None,
+            },
+            TestCase {
+                name: "IPv6 session, eBGP: local IPv4 route, no interface IPv4 -> preserve",
+                ipv6_session: true,
+                prefix: "10.1.0.0/24",
+                path_source: RouteSource::Local,
                 path_next_hop: path_v4_nh,
                 peer_asn: 65001,
                 next_hop_self: false,

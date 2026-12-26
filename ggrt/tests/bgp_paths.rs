@@ -37,9 +37,10 @@ pub use utils::*;
 use ggrt::bgp::grpc::proto::{
     self, add_route_request,
     extended_community::{Community, TwoOctetAsSpecific},
+    remove_route_request,
     tunnel_encap_sub_tlv::SubTlv,
     AddIpRouteRequest, AddRouteRequest, AsPathSegment, BgpState, ExtendedCommunity,
-    ListRoutesRequest, Origin, SessionConfig, UnknownAttribute,
+    ListRoutesRequest, Origin, RemoveRouteRequest, SessionConfig, UnknownAttribute,
 };
 use ggrt::bgp::wire::community;
 use ggrt::bgp::wire::ext_community::*;
@@ -427,6 +428,90 @@ async fn test_next_hop_rewrite_to_ebgp() {
             )],
         ),
     ])
+    .await;
+}
+
+#[tokio::test]
+async fn test_ebgp_filters_learned_cross_family_next_hop() {
+    // RFC 4271 Section 5.1.3, RFC 2545 Section 3: S2 has no IPv6 address for
+    // its IPv4 session with S3. S3 may not reach the next hop S2 learned, so
+    // only a route S2 originates itself, with its own next hop, is sent.
+    //
+    // Topology: S1(AS65001) -> S2(AS65001) -> S3(AS65002), IPv4 sessions
+    //                          iBGP           eBGP
+    let [server1, server2, server3] = chain_servers(
+        [
+            start_test_server(test_config(65001, 1)).await,
+            start_test_server(test_config(65001, 2)).await,
+            start_test_server(test_config(65002, 3)).await,
+        ],
+        PeerConfig {
+            afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+            ..PeerConfig::default()
+        },
+    )
+    .await;
+
+    let prefix = "2001:db8:e::/48";
+    for (server, next_hop) in [
+        (&server2, "2001:db8:ffff::2"),
+        (&server1, "2001:db8:ffff::1"),
+    ] {
+        announce_route(
+            server,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: next_hop.to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+    poll_until(
+        || async {
+            let routes = server2
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await;
+            routes.is_ok_and(|routes| routes.len() == 1 && routes[0].paths.len() == 2)
+        },
+        "S2 should have its own path and the one from S1",
+    )
+    .await;
+    poll_rib(&[(
+        &server3,
+        vec![expected_route(
+            prefix,
+            PathParams {
+                next_hop: "2001:db8:ffff::2".to_string(),
+                ..PathParams::from_peer(&server2)
+            },
+        )],
+    )])
+    .await;
+
+    // S2's best path is now the learned one, so S3 loses the route.
+    server2
+        .client
+        .remove_route(RemoveRouteRequest {
+            key: Some(remove_route_request::Key::Prefix(prefix.to_string())),
+        })
+        .await
+        .unwrap();
+    poll_route_withdrawal(&[&server3]).await;
+    poll_rib(&[(
+        &server2,
+        vec![expected_route(
+            prefix,
+            PathParams {
+                next_hop: "2001:db8:ffff::1".to_string(),
+                peer_addr: server1.addr.to_string(),
+                origin: Some(Origin::Igp),
+                local_pref: Some(100),
+                ..Default::default()
+            },
+        )],
+    )])
     .await;
 }
 
