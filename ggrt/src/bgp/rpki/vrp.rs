@@ -17,6 +17,7 @@
 use crate::conf::bgp::RpkiValidationConfig;
 use crate::net::prefix::{Prefix, PrefixTrie};
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
+use std::collections::BTreeSet;
 
 /// A Validated ROA Payload entry.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -24,13 +25,6 @@ pub struct Vrp {
     pub prefix: IpNetwork,
     pub max_length: u8,
     pub origin_as: u32,
-}
-
-impl Vrp {
-    /// Returns true if this VRP covers a route with the given prefix length and origin AS.
-    fn covers(&self, route_prefix_len: u8, origin_as: u32) -> bool {
-        route_prefix_len <= self.max_length && self.origin_as != 0 && origin_as == self.origin_as
-    }
 }
 
 /// RPKI route origin validation result per RFC 6811 Section 2.
@@ -77,10 +71,13 @@ pub fn rpki_validation_to_config(state: RpkiValidation) -> RpkiValidationConfig 
     }
 }
 
+/// (origin AS, max length) of each VRP on one prefix.
+type PrefixVrps = BTreeSet<(u32, u8)>;
+
 /// Table of VRPs indexed by prefix for efficient covering-prefix lookups.
 pub struct VrpTable {
-    ipv4: PrefixTrie<Ipv4Net, Vec<Vrp>>,
-    ipv6: PrefixTrie<Ipv6Net, Vec<Vrp>>,
+    ipv4: PrefixTrie<Ipv4Net, PrefixVrps>,
+    ipv6: PrefixTrie<Ipv6Net, PrefixVrps>,
 }
 
 impl VrpTable {
@@ -95,8 +92,8 @@ impl VrpTable {
     pub fn add(&mut self, vrps: &[Vrp]) {
         for vrp in vrps {
             match vrp.prefix {
-                IpNetwork::V4(net) => add_entry(&mut self.ipv4, net, vrp.clone()),
-                IpNetwork::V6(net) => add_entry(&mut self.ipv6, net, vrp.clone()),
+                IpNetwork::V4(net) => add_entry(&mut self.ipv4, net, vrp),
+                IpNetwork::V6(net) => add_entry(&mut self.ipv6, net, vrp),
             }
         }
     }
@@ -122,38 +119,17 @@ impl VrpTable {
             return RpkiValidation::NotFound;
         }
 
-        let covering = self.covering_vrps(prefix);
-        if covering.is_empty() {
-            return RpkiValidation::NotFound;
-        }
-
-        let route_prefix_len = prefix.prefix_len();
-        let matched = covering
-            .iter()
-            .any(|vrp| vrp.covers(route_prefix_len, origin_as));
-
-        if matched {
-            RpkiValidation::Valid
-        } else {
-            RpkiValidation::Invalid
+        match prefix {
+            IpNetwork::V4(net) => validate_in(&self.ipv4, &net, origin_as),
+            IpNetwork::V6(net) => validate_in(&self.ipv6, &net, origin_as),
         }
     }
 
     pub fn covering_vrps(&self, prefix: IpNetwork) -> Vec<Vrp> {
-        let mut result = Vec::new();
         match prefix {
-            IpNetwork::V4(net) => {
-                for (_key, vrps) in self.ipv4.covering(&net) {
-                    result.extend_from_slice(vrps);
-                }
-            }
-            IpNetwork::V6(net) => {
-                for (_key, vrps) in self.ipv6.covering(&net) {
-                    result.extend_from_slice(vrps);
-                }
-            }
+            IpNetwork::V4(net) => covering_in(&self.ipv4, &net, IpNetwork::V4),
+            IpNetwork::V6(net) => covering_in(&self.ipv6, &net, IpNetwork::V6),
         }
-        result
     }
 
     /// Total number of prefix entries (trie nodes with values) across both AFIs.
@@ -172,23 +148,60 @@ impl Default for VrpTable {
     }
 }
 
-fn add_entry<K: Prefix>(trie: &mut PrefixTrie<K, Vec<Vrp>>, key: K, vrp: Vrp) {
+fn add_entry<K: Prefix>(trie: &mut PrefixTrie<K, PrefixVrps>, key: K, vrp: &Vrp) {
+    let entry = (vrp.origin_as, vrp.max_length);
     if let Some(vrps) = trie.get_mut(&key) {
-        if !vrps.contains(&vrp) {
-            vrps.push(vrp);
-        }
+        vrps.insert(entry);
     } else {
-        trie.insert(key, vec![vrp]);
+        trie.insert(key, BTreeSet::from([entry]));
     }
 }
 
-fn remove_entry<K: Prefix>(trie: &mut PrefixTrie<K, Vec<Vrp>>, key: &K, vrp: &Vrp) {
+fn remove_entry<K: Prefix>(trie: &mut PrefixTrie<K, PrefixVrps>, key: &K, vrp: &Vrp) {
     if let Some(vrps) = trie.get_mut(key) {
-        vrps.retain(|existing| existing != vrp);
+        vrps.remove(&(vrp.origin_as, vrp.max_length));
         if vrps.is_empty() {
             trie.remove(key);
         }
     }
+}
+
+fn validate_in<K: Prefix>(
+    trie: &PrefixTrie<K, PrefixVrps>,
+    route: &K,
+    origin_as: u32,
+) -> RpkiValidation {
+    let covering = trie.covering(route);
+    if covering.is_empty() {
+        return RpkiValidation::NotFound;
+    }
+    let matching = (origin_as, route.prefix_len())..=(origin_as, u8::MAX);
+    if covering
+        .iter()
+        .any(|(_, vrps)| vrps.range(matching.clone()).next().is_some())
+    {
+        RpkiValidation::Valid
+    } else {
+        RpkiValidation::Invalid
+    }
+}
+
+fn covering_in<K: Prefix>(
+    trie: &PrefixTrie<K, PrefixVrps>,
+    route: &K,
+    to_network: fn(K) -> IpNetwork,
+) -> Vec<Vrp> {
+    trie.covering(route)
+        .into_iter()
+        .flat_map(|(key, vrps)| {
+            let prefix = to_network(*key);
+            vrps.iter().map(move |&(origin_as, max_length)| Vrp {
+                prefix,
+                max_length,
+                origin_as,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -219,54 +232,56 @@ mod tests {
     }
 
     #[test]
-    fn test_vrp_covers() {
+    fn test_validate_one_vrp() {
         let cases = [
             (
                 "exact prefix len",
                 vrp(v4(10, 0, 0, 0, 8), 24, 65001),
-                8,
+                v4(10, 0, 0, 0, 8),
                 65001,
-                true,
+                RpkiValidation::Valid,
             ),
             (
                 "less than max_length",
                 vrp(v4(10, 0, 0, 0, 8), 24, 65001),
-                16,
+                v4(10, 0, 0, 0, 16),
                 65001,
-                true,
+                RpkiValidation::Valid,
             ),
             (
                 "equal to max_length",
                 vrp(v4(10, 0, 0, 0, 8), 24, 65001),
-                24,
+                v4(10, 0, 0, 0, 24),
                 65001,
-                true,
+                RpkiValidation::Valid,
             ),
             (
                 "beyond max_length",
                 vrp(v4(10, 0, 0, 0, 8), 24, 65001),
-                25,
+                v4(10, 0, 0, 0, 25),
                 65001,
-                false,
+                RpkiValidation::Invalid,
             ),
             (
                 "wrong origin AS",
                 vrp(v4(10, 0, 0, 0, 8), 24, 65001),
-                16,
+                v4(10, 0, 0, 0, 16),
                 65002,
-                false,
+                RpkiValidation::Invalid,
             ),
             (
                 "VRP origin AS 0",
                 vrp(v4(10, 0, 0, 0, 8), 24, 0),
-                16,
+                v4(10, 0, 0, 0, 16),
                 65001,
-                false,
+                RpkiValidation::Invalid,
             ),
         ];
 
-        for (name, entry, route_len, origin_as, expected) in cases {
-            assert_eq!(entry.covers(route_len, origin_as), expected, "{name}");
+        for (name, entry, route, origin_as, expected) in cases {
+            let mut table = VrpTable::new();
+            table.add(&[entry]);
+            assert_eq!(table.validate(route, origin_as), expected, "{name}");
         }
     }
 
