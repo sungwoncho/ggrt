@@ -38,10 +38,10 @@ use ggrt::conf::bgp::{
     AddPathSend, Afi, AfiSafi, AfiSafiConfig, BgpConfig, BmpConfig, LlgrConfig, MaxPrefixAction,
     MaxPrefixSetting, PeerAddr, PeerConfig as ConfPeerConfig, PrefixMatchConfig, Safi,
 };
-use ggrt::conf::fs::prev_path_for;
-use ggrt::conf::language::{lines, Root, Service};
-use ggrt::conf::language_bgp::{
-    BgpServiceBody, BodyStmt, FamilyBlock, FamilyDirective, LsLinkBlock, LsNlriKind, LsNodeBlock,
+use ggrt::conf::fs::{prev_path_for, ConfigChange};
+use ggrt::conf::lang::{lines, Root, Service};
+use ggrt::conf::lang_bgp::{
+    BgpServiceBody, BgpStmt, FamilyBlock, FamilyDirective, LsLinkBlock, LsNlriKind, LsNodeBlock,
     LsPrefixBlock, OriginateLsBlock, OriginateLsRoute, OriginateRoute, PeerBlock, PeerStmt,
     PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, Setting,
 };
@@ -1792,20 +1792,38 @@ async fn test_apply_config_expected_hash() {
 
     let mut candidate = server.read_conf();
     candidate.bmp_servers.clear();
+    let mut change = ConfigChange {
+        text: candidate.to_conf_str().unwrap(),
+        expected_hash: Some(start.hash),
+        check_only: false,
+    };
     let err = server
         .client
-        .apply_config(candidate.to_conf_str().unwrap(), Some(start.hash))
+        .apply_config(change.clone())
         .await
         .expect_err("stale expected hash");
     assert_eq!(err.code(), Code::Aborted, "{}", err.message());
     assert_eq!(server.client.get_config().await.unwrap(), current);
     assert_eq!(server.read_conf().bmp_servers.len(), 1);
 
-    let hash = server
-        .client
-        .apply_config(candidate.to_conf_str().unwrap(), Some(current.hash))
-        .await
-        .unwrap();
+    // Only checked: nothing changes, and a bad config is refused.
+    change.expected_hash = Some(current.hash.clone());
+    change.check_only = true;
+    let hash = server.client.apply_config(change.clone()).await.unwrap();
+    assert_eq!(hash, current.hash);
+    let mut asn_change = candidate.clone();
+    asn_change.asn = 65099;
+    let bad = ConfigChange {
+        text: asn_change.to_conf_str().unwrap(),
+        ..change.clone()
+    };
+    let err = server.client.apply_config(bad).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{}", err.message());
+    assert_eq!(server.client.get_config().await.unwrap(), current);
+    assert_eq!(server.read_conf().bmp_servers.len(), 1);
+
+    change.check_only = false;
+    let hash = server.client.apply_config(change).await.unwrap();
     let after = server.client.get_config().await.unwrap();
     assert_eq!(after.hash, hash);
     assert!(server.read_conf().bmp_servers.is_empty());
@@ -2543,7 +2561,7 @@ async fn test_added_routes_survive_restart() {
 /// Validates that the brace-format text produced by ggsh's per-block AST
 /// (via `Display`) round-trips through the daemon's ApplyConfig and lands
 /// in both `self.config` and on-disk `ggrt.conf`. The candidate is built
-/// directly from `ggrt::conf::language_bgp` types to mirror what the
+/// directly from `ggrt::conf::lang_bgp` types to mirror what the
 /// `apply_set_*` functions in `ggsh/src/cmd_configure.rs` produce.
 #[tokio::test]
 async fn test_ggsh_set_then_commit_persists() {
@@ -2587,14 +2605,14 @@ async fn test_ggsh_set_then_commit_persists() {
     };
     let body = BgpServiceBody {
         items: lines([
-            BodyStmt::Setting(Setting::Asn(asn)),
-            BodyStmt::Setting(Setting::RouterId(router_id)),
-            BodyStmt::Setting(Setting::ListenAddr(listen_addr.clone())),
-            BodyStmt::Setting(Setting::SysName("test-bgpgg-127.0.0.1".to_string())),
-            BodyStmt::Setting(Setting::SysDescr("test bgpgg router".to_string())),
-            BodyStmt::Peer(peer),
-            BodyStmt::Policy(policy),
-            BodyStmt::PrefixList(prefix_list),
+            BgpStmt::Setting(Setting::Asn(asn)),
+            BgpStmt::Setting(Setting::RouterId(router_id)),
+            BgpStmt::Setting(Setting::ListenAddr(listen_addr.clone())),
+            BgpStmt::Setting(Setting::SysName("test-bgpgg-127.0.0.1".to_string())),
+            BgpStmt::Setting(Setting::SysDescr("test bgpgg router".to_string())),
+            BgpStmt::Peer(peer),
+            BgpStmt::Policy(policy),
+            BgpStmt::PrefixList(prefix_list),
         ]),
     };
     let candidate = Root {
@@ -2714,4 +2732,37 @@ async fn test_config_originate_route() {
         err.message()
     );
     poll_route_withdrawal(&[&server]).await;
+}
+
+#[tokio::test]
+async fn test_add_route_host_bits_masked() {
+    let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
+
+    // Both are 10.0.0.0/24 on the wire, so they are one route.
+    for prefix in ["10.0.0.1/24", "10.0.0.2/24"] {
+        announce_route(
+            &server1,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+    poll_until(
+        || async { has_route(&server2, "10.0.0.0/24").await },
+        "server2 never learned 10.0.0.0/24",
+    )
+    .await;
+
+    // Removing by any spelling of the prefix removes the route.
+    server1
+        .client
+        .remove_route(RemoveRouteRequest {
+            key: Some(remove_route_request::Key::Prefix("10.0.0.7/24".to_string())),
+        })
+        .await
+        .unwrap();
+    poll_route_withdrawal(&[&server2]).await;
 }
