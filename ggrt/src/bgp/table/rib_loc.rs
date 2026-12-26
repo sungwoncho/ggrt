@@ -1237,6 +1237,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_refused_ls_routes_taken_when_room_frees() {
+        let mut loc_rib = Rib::new(LocRibConfig { max_ls_entries: 1 });
+        let attrs = PathAttrs::clone(&create_test_path(test_peer_ip(), test_bgp_id()).attrs);
+        let key1 = ls_key(test_ls_nlri(1));
+        let key2 = ls_key(test_ls_nlri(2));
+        let key3 = ls_key(test_ls_nlri(3));
+        loc_rib
+            .add_local_route(key1.clone(), attrs.clone())
+            .unwrap();
+        assert!(loc_rib
+            .add_local_route(key2.clone(), attrs.clone())
+            .is_err());
+        assert!(loc_rib.add_local_route(key3.clone(), attrs).is_err());
+        loc_rib.remove_local_route(&key3);
+
+        // Still full: nothing to take, and key2 stays refused.
+        assert!(loc_rib.take_refused().is_empty());
+
+        loc_rib.remove_local_route(&key1);
+        let taken = loc_rib.take_refused();
+        let keys: Vec<&RouteKey> = taken.local.keys().collect();
+        assert_eq!(keys, [&key2]);
+        assert!(loc_rib.take_refused().is_empty());
+    }
+
     fn med_path(peer: u8, bgp_id: u8, asn: u32, med: u32) -> Arc<Path> {
         let peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, peer));
         create_test_path_with(peer_ip, Ipv4Addr::new(9, 9, 9, bgp_id), |path| {

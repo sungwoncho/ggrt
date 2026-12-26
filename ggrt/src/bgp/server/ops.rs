@@ -1095,6 +1095,26 @@ impl BgpServer {
         )
     }
 
+    /// Add the BGP-LS routes refused at max-ls-entries whose family has
+    /// room again: our own first, then the peers' in address order. Those
+    /// that don't fit are refused again and wait for more room.
+    pub(super) fn install_refused_routes(&mut self) -> RouteDelta {
+        let refused = self.rib.take_refused();
+        let mut delta = RouteDelta::new();
+        for (key, attrs) in refused.local {
+            if let Ok(added) = self.rib.add_local_route(key, attrs) {
+                delta.extend(added);
+            }
+        }
+        let mut peers: Vec<(IpAddr, HashSet<RouteKey>)> = refused.peers.into_iter().collect();
+        peers.sort_by_key(|(peer_ip, _)| *peer_ip);
+        for (peer_ip, keys) in peers {
+            let keys: Vec<RouteKey> = keys.into_iter().collect();
+            delta.extend(self.reapply_import_policy(peer_ip, Some(&keys)));
+        }
+        delta
+    }
+
     /// Re-run import policy on every peer's adj-rib-in, on the routes at
     /// `keys` or on all of them.
     pub(super) fn reevaluate_routes(&mut self, keys: Option<&[RouteKey]>) -> RouteDelta {

@@ -227,7 +227,7 @@ bgp-ls {
 }
 ```
 
-`instance-id` is the Identifier of the BGP-LS routes we originate. `max-ls-entries` caps the BGP-LS routes we keep (default 0, no limit).
+`instance-id` is the Identifier of the BGP-LS routes we originate. `max-ls-entries` caps the BGP-LS routes we keep (default 0, no limit). A route over the cap, ours or a peer's, is refused and goes in once routes are removed and there is room.
 
 ### Originate BGP-LS routes
 

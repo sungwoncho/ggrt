@@ -37,7 +37,9 @@ impl BgpServer {
     }
 
     /// Installs best route changes and propagates them to peers.
-    pub(crate) async fn apply_delta(&mut self, delta: RouteDelta) {
+    pub(crate) async fn apply_delta(&mut self, mut delta: RouteDelta) {
+        // A removal may make room for BGP-LS routes refused at the limit.
+        delta.extend(self.install_refused_routes());
         self.install_best_routes(&delta.best_changed);
         self.propagate_routes(delta).await;
     }

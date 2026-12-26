@@ -273,6 +273,33 @@ pub struct Rib<A: PathIdAllocator = BitmapPathIdAllocator> {
     track_nhs: bool,
     routes_by_nh: RoutesByNextHop,
     adj_rib_out: HashMap<IpAddr, AdjRibOut>,
+    /// BGP-LS routes refused at the max-ls-entries limit, to try again
+    /// once there is room.
+    refused: Refused,
+}
+
+/// BGP-LS routes the Loc-RIB refused at its limit.
+#[derive(Debug, Default)]
+pub struct Refused {
+    /// Our own routes, with their attributes.
+    pub local: HashMap<RouteKey, PathAttrs>,
+    /// The keys of each peer's routes.
+    pub peers: HashMap<IpAddr, HashSet<RouteKey>>,
+}
+
+impl Refused {
+    pub fn is_empty(&self) -> bool {
+        self.local.is_empty() && self.peers.is_empty()
+    }
+
+    fn remove_peer_key(&mut self, peer_ip: IpAddr, key: &RouteKey) {
+        if let Some(keys) = self.peers.get_mut(&peer_ip) {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.peers.remove(&peer_ip);
+            }
+        }
+    }
 }
 
 impl Default for Rib {
@@ -297,6 +324,7 @@ impl<A: PathIdAllocator> Rib<A> {
             track_nhs: false,
             routes_by_nh: HashMap::new(),
             adj_rib_out: HashMap::new(),
+            refused: Refused::default(),
         }
     }
 
@@ -405,7 +433,8 @@ impl<A: PathIdAllocator> Rib<A> {
     }
 
     /// Add a locally originated route.
-    /// Returns Err if the route was rejected (e.g. max LS entries reached).
+    /// Returns Err if the route was rejected (max LS entries reached): it
+    /// is kept to add once there is room, see `take_refused`.
     pub fn add_local_route(
         &mut self,
         key: RouteKey,
@@ -417,23 +446,64 @@ impl<A: PathIdAllocator> Rib<A> {
             local_pref: path_attrs.local_pref.or(Some(DEFAULT_LOCAL_PREF)),
             ..path_attrs
         }));
-        if !self.upsert_path(
-            &key,
-            AcceptedPath {
-                path,
-                igp_metric: 0,
-            },
-        ) {
+        let accepted = AcceptedPath {
+            path: Arc::clone(&path),
+            igp_metric: 0,
+        };
+        if !self.upsert_path(&key, accepted) {
+            self.refused
+                .local
+                .insert(key, PathAttrs::clone(&path.attrs));
             return Err(LocRibError::MaxLsEntriesReached {
                 limit: self.config.max_ls_entries,
             });
         }
+        self.refused.local.remove(&key);
         Ok(self.delta_at(&key, old_best.as_ref()))
+    }
+
+    /// Take the refused BGP-LS routes of the families that have room again.
+    pub fn take_refused(&mut self) -> Refused {
+        if self.refused.is_empty() {
+            return Refused::default();
+        }
+        let has_room = |rib: &Self, key: &RouteKey| {
+            let limit = rib.config.max_ls_entries as usize;
+            limit == 0 || rib.loc().routes(Some(key.afi_safi())).count() < limit
+        };
+        let mut room: HashMap<AfiSafi, bool> = HashMap::new();
+        let mut room_for = |rib: &Self, key: &RouteKey| {
+            *room
+                .entry(key.afi_safi())
+                .or_insert_with(|| has_room(rib, key))
+        };
+        let mut taken = Refused::default();
+        let local = std::mem::take(&mut self.refused.local);
+        for (key, attrs) in local {
+            if room_for(self, &key) {
+                taken.local.insert(key, attrs);
+            } else {
+                self.refused.local.insert(key, attrs);
+            }
+        }
+        let peers = std::mem::take(&mut self.refused.peers);
+        for (peer_ip, keys) in peers {
+            for key in keys {
+                let refused = if room_for(self, &key) {
+                    &mut taken
+                } else {
+                    &mut self.refused
+                };
+                refused.peers.entry(peer_ip).or_default().insert(key);
+            }
+        }
+        taken
     }
 
     /// Remove a locally originated route.
     pub fn remove_local_route(&mut self, key: &RouteKey) -> RouteDelta {
         info!(key = ?key, "removing local route from Loc-RIB");
+        self.refused.local.remove(key);
         let old_best = self.loc().get_best_path(key).cloned();
         let removed = self.edit(key, None, false, |dest, path_ids| {
             dest.remove_paths(path_ids, |path| path.attrs.source == RouteSource::Local)
@@ -581,6 +651,7 @@ impl<A: PathIdAllocator> Rib<A> {
                 PendingRoute::Withdraw((key, remote_path_id)) => {
                     info!(route_key = ?key, peer_ip = %peer_ip, "withdrawing route from Loc-RIB");
                     self.remove_peer_path(key, peer_ip, *remote_path_id);
+                    self.refused.remove_peer_key(peer_ip, key);
                 }
                 PendingRoute::Announce(RoutePath {
                     key,
@@ -592,6 +663,7 @@ impl<A: PathIdAllocator> Rib<A> {
                         ImportDecision::Reject => {
                             debug!(route_key = ?key, peer_ip = %peer_ip, "route rejected on import");
                             self.remove_peer_path(key, peer_ip, received.remote_path_id);
+                            self.refused.remove_peer_key(peer_ip, key);
                             continue;
                         }
                         ImportDecision::Wait => continue,
@@ -599,9 +671,15 @@ impl<A: PathIdAllocator> Rib<A> {
                     let path = Arc::new(path);
                     if self.upsert_path(key, AcceptedPath { path, igp_metric }) {
                         info!(route_key = ?key, peer_ip = %peer_ip, "adding route to Loc-RIB");
+                        self.refused.remove_peer_key(peer_ip, key);
                     } else {
                         warn!(route_key = ?key, peer_ip = %peer_ip, "route rejected: max LS entries reached");
                         rejected.insert(key.clone());
+                        self.refused
+                            .peers
+                            .entry(peer_ip)
+                            .or_default()
+                            .insert(key.clone());
                     }
                 }
             }
@@ -683,6 +761,7 @@ impl<A: PathIdAllocator> Rib<A> {
         self.peer_keys.remove(&peer_ip);
         self.routes_by_nh
             .retain(|(source, _), _| source.peer_ip() != Some(peer_ip));
+        self.refused.peers.remove(&peer_ip);
         delta
     }
 
