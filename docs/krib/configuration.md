@@ -25,10 +25,11 @@ table. We never change routes at other metrics.
 
 Installing routes needs root, or `CAP_NET_ADMIN`, and works on Linux
 only for now. IPv4 routes with an IPv6 next hop (RFC 8950) need Linux
-5.2 or later. On FreeBSD the daemon exits at startup if there is a
-`service krib` block. On Linux without the permission, it logs an error
-for the routes it can't install and keeps running, unless it finds
-routes left from a crash that it can't delete: then it exits.
+5.2 or later: on an older kernel we log a warning and don't install them.
+On FreeBSD the daemon exits at startup if there is a `service krib`
+block. On Linux without the permission, it logs an error for the routes
+it can't install and keeps running, unless it finds routes left from a
+crash that it can't delete: then it exits.
 
 We delete our routes when we stop, and any left from a crash when we
 start. When a link goes down, the kernel deletes our routes through it;

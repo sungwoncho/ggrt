@@ -97,6 +97,9 @@ pub struct LinuxKernel {
     /// drops the events of our own writes.
     port_id: Arc<AtomicU32>,
     recv_buf: Vec<u8>,
+    /// Whether the kernel reads `RTA_VIA`. None until the first route that
+    /// needs it.
+    reads_via: Option<bool>,
 }
 
 impl LinuxKernel {
@@ -107,7 +110,24 @@ impl LinuxKernel {
             socket,
             port_id,
             recv_buf: vec![0u8; RECV_BUF_LEN],
+            reads_via: None,
         })
+    }
+
+    /// Fails with `Unsupported` if the kernel can't route IPv4 through an IPv6
+    /// gateway. Before 5.2 it ignores `RTA_VIA` in `RTA_MULTIPATH`, and would
+    /// add the route without its gateway.
+    async fn check_via(&mut self) -> Result<(), KernelError> {
+        let reads_via = match self.reads_via {
+            Some(reads_via) => reads_via,
+            None => probe_reads_via(self.request(&encode_via_probe()).await)?,
+        };
+        self.reads_via = Some(reads_via);
+        if reads_via {
+            Ok(())
+        } else {
+            Err(KernelError::Unsupported)
+        }
     }
 
     /// Sends a request and reads its ACK.
@@ -232,8 +252,25 @@ impl Kernel for LinuxKernel {
         metric: u32,
         routes: &[KernelRoute],
     ) -> Vec<Result<(), KernelError>> {
-        let requests = routes.iter().map(|route| encode_add(metric, route));
-        self.request_all(&requests.collect::<Vec<_>>()).await
+        let via_check = if routes.iter().any(needs_via) {
+            self.check_via().await
+        } else {
+            Ok(())
+        };
+        let refusal = |route| via_check.clone().err().filter(|_| needs_via(route));
+        let requests: Vec<Vec<u8>> = routes
+            .iter()
+            .filter(|route| refusal(route).is_none())
+            .map(|route| encode_add(metric, route))
+            .collect();
+        let mut written = self.request_all(&requests).await.into_iter();
+        routes
+            .iter()
+            .filter_map(|route| match refusal(route) {
+                Some(err) => Some(Err(err)),
+                None => written.next(),
+            })
+            .collect()
     }
 
     async fn delete_routes(
@@ -438,6 +475,48 @@ fn encode_add(metric: u32, route: &KernelRoute) -> Vec<u8> {
     let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
     write_header(&mut buf, RTM_NEWROUTE, flags as u16);
     buf
+}
+
+/// Whether an add of this route has an `RTA_VIA`: IPv4 with an IPv6 gateway.
+fn needs_via(route: &KernelRoute) -> bool {
+    match (&route.prefix, &route.nhs) {
+        (IpNetwork::V4(_), KernelNextHops::Inline(nhs)) => {
+            nhs.iter().any(|nh| nh.gateway.addr.is_ipv6())
+        }
+        _ => false,
+    }
+}
+
+/// A route add that every kernel refuses: `RTA_VIA` has no address, and the
+/// interface doesn't exist. The error tells whether the kernel reads
+/// `RTA_VIA`.
+fn encode_via_probe() -> Vec<u8> {
+    let prefix = IpNetwork::V4(Ipv4Net {
+        addr: Ipv4Addr::new(192, 0, 2, 0),
+        prefix_length: 32,
+    });
+    let mut buf = encode_rtmsg(u32::MAX, &prefix, RT_SCOPE_UNIVERSE, RTN_UNICAST);
+    let mut nh = vec![0u8; RTNH_LEN];
+    nh[4..].copy_from_slice(&i32::MAX.to_ne_bytes());
+    push_attr(&mut nh, RTA_VIA, &(AF_INET6 as u16).to_ne_bytes());
+    let len = nh.len() as u16;
+    nh[..2].copy_from_slice(&len.to_ne_bytes());
+    push_attr(&mut buf, RTA_MULTIPATH, &nh);
+    // Without `NLM_F_CREATE`, it can't add a route.
+    write_header(&mut buf, RTM_NEWROUTE, (NLM_F_REQUEST | NLM_F_ACK) as u16);
+    buf
+}
+
+/// Whether the kernel reads `RTA_VIA`, from the result of `encode_via_probe`.
+/// Fails if it doesn't tell.
+fn probe_reads_via(result: Result<(), KernelError>) -> Result<bool, KernelError> {
+    match result {
+        // It found the missing address.
+        Err(KernelError::Io(libc::EINVAL)) => Ok(true),
+        // It got as far as the interface or the route.
+        Ok(()) | Err(KernelError::Io(libc::ENODEV) | KernelError::NotFound) => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 /// The gateway attribute of a next hop for `prefix`.
@@ -807,6 +886,66 @@ mod tests {
         assert!(!attrs
             .iter()
             .any(|(attr_type, _)| *attr_type == RTA_GATEWAY || *attr_type == RTA_OIF));
+    }
+
+    #[test]
+    fn test_probe_reads_via() {
+        let cases = [
+            (Err(KernelError::Io(libc::EINVAL)), Ok(true)),
+            (Err(KernelError::Io(libc::ENODEV)), Ok(false)),
+            (Err(KernelError::NotFound), Ok(false)),
+            (Err(KernelError::Permission), Err(KernelError::Permission)),
+            (
+                Err(KernelError::Io(libc::ENOBUFS)),
+                Err(KernelError::Io(libc::ENOBUFS)),
+            ),
+        ];
+        for (result, expected) in cases {
+            assert_eq!(probe_reads_via(result.clone()), expected, "{:?}", result);
+        }
+    }
+
+    /// Without root the kernel refuses the probe before reading it.
+    #[tokio::test]
+    async fn test_via_probe_on_this_kernel() {
+        let mut kernel = LinuxKernel::new().unwrap();
+        let result = probe_reads_via(kernel.request(&encode_via_probe()).await);
+        assert!(
+            matches!(result, Ok(true) | Err(KernelError::Permission)),
+            "{:?}",
+            result
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ipv6_gateways_refused_on_old_kernel() {
+        // No such interface, so the kernel refuses what we send it.
+        let ifindex = i32::MAX as u32;
+        let routes = [
+            route("10.0.0.0/24", "2001:db8::1", ifindex),
+            route("10.0.1.0/24", "192.0.2.1", ifindex),
+            ecmp_route(
+                "10.0.2.0/24",
+                &[("192.0.2.1", ifindex), ("fe80::1", ifindex)],
+            ),
+            route("2001:db8:1::/48", "2001:db8::1", ifindex),
+        ];
+        // (whether the kernel reads `RTA_VIA`, routes refused without asking)
+        let cases = [
+            (true, [false, false, false, false]),
+            (false, [true, false, true, false]),
+        ];
+        for (reads_via, expected) in cases {
+            let mut kernel = LinuxKernel::new().unwrap();
+            kernel.reads_via = Some(reads_via);
+            let results = kernel.add_routes(20, &routes).await;
+            assert!(results.iter().all(Result::is_err), "{:?}", results);
+            let refused: Vec<bool> = results
+                .iter()
+                .map(|result| *result == Err(KernelError::Unsupported))
+                .collect();
+            assert_eq!(refused, expected, "reads_via {}", reads_via);
+        }
     }
 
     #[test]
