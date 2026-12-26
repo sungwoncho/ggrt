@@ -1203,6 +1203,44 @@ mod tests {
     }
 
     #[test]
+    fn test_max_ls_entries_withdraw_then_refused() {
+        // At the cap, a batch withdraws key1, fills its place with key2, then
+        // re-announces key1, which is refused. key1 was removed, so it must
+        // be in the delta for peers to get the withdraw.
+        let mut loc_rib = Rib::new(LocRibConfig { max_ls_entries: 1 });
+        let key1 = ls_key(test_ls_nlri(1));
+        let key2 = ls_key(test_ls_nlri(2));
+        assert!(loc_rib.announce_path(
+            key1.clone(),
+            create_test_path(test_peer_ip(), test_bgp_id())
+        ));
+
+        let routes = vec![
+            PendingRoute::Withdraw((key1.clone(), None)),
+            PendingRoute::Announce(RoutePath {
+                key: key2.clone(),
+                path: create_test_path(test_peer_ip(), test_bgp_id()),
+            }),
+            PendingRoute::Announce(RoutePath {
+                key: key1.clone(),
+                path: create_test_path(test_peer_ip(), test_bgp_id()),
+            }),
+        ];
+        let delta = loc_rib.apply_peer_update(test_peer_ip(), &routes, |_, _| true);
+
+        assert!(loc_rib.loc().get_best_path(&key1).is_none());
+        assert!(loc_rib.loc().get_best_path(&key2).is_some());
+        for key in [&key1, &key2] {
+            assert!(delta.changed.contains(key), "{key:?} not changed");
+            assert!(delta.best_changed.contains(key), "{key:?} best not changed");
+        }
+
+        // A key refused with no path before stays out of the delta.
+        let key3 = ls_key(test_ls_nlri(3));
+        assert!(!loc_rib.announce_path(key3, create_test_path(test_peer_ip(), test_bgp_id())));
+    }
+
+    #[test]
     fn test_max_ls_entries_does_not_affect_ip() {
         let mut loc_rib = Rib::new(LocRibConfig { max_ls_entries: 1 });
 
