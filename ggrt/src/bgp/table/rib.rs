@@ -726,8 +726,7 @@ impl<A: PathIdAllocator> Rib<A> {
     }
 
     /// Keep the peer's stale paths of the families for which `keep` returns
-    /// true, received and accepted alike. A path dropped from the accepted
-    /// paths is dropped as received too.
+    /// true for both the received and the accepted copy.
     fn edit_stale(
         &mut self,
         peer_ip: IpAddr,
@@ -737,43 +736,39 @@ impl<A: PathIdAllocator> Rib<A> {
         let mut delta = RouteDelta::new();
         for afi_safi in afi_safis {
             self.edit_peer(Some(*afi_safi), peer_ip, |dest, path_ids| {
+                let old_best = dest.best().cloned();
                 let mut stale_ids = Vec::new();
-                dest.received.retain_mut(|path| {
+                let mut dropped_ids = Vec::new();
+                for path in &mut dest.received {
                     if !path.stale || !path.is_from_peer(peer_ip) {
-                        return true;
+                        continue;
                     }
                     stale_ids.push(path.remote_path_id);
-                    keep(path)
-                });
-                let old_best = dest.best().cloned();
+                    if !keep(path) {
+                        dropped_ids.push(path.remote_path_id);
+                    }
+                }
                 let mut visited = false;
-                let mut freed = Vec::new();
-                let mut dropped = Vec::new();
-                dest.accepted.retain_mut(|AcceptedPath { path, .. }| {
+                for AcceptedPath { path, .. } in &mut dest.accepted {
                     if !path.is_from_peer(peer_ip) || !stale_ids.contains(&path.remote_path_id) {
-                        return true;
+                        continue;
                     }
                     visited = true;
-                    if keep(path) {
-                        return true;
+                    if !keep(path) {
+                        dropped_ids.push(path.remote_path_id);
                     }
-                    freed.extend(path.local_path_id);
-                    dropped.push(path.remote_path_id);
-                    false
-                });
-                if !visited {
-                    return;
                 }
-                // RFC 9494 Section 4.2: NO_LLGR set by import policy removes
-                // the path as received too, or a re-import brings it back.
-                dest.received.retain(|path| {
-                    !path.stale
-                        || !path.is_from_peer(peer_ip)
-                        || !dropped.contains(&path.remote_path_id)
-                });
-                rank_paths(&mut dest.accepted);
-                path_ids.free_all(freed);
-                delta.record(dest, old_best.as_ref());
+                // The copies can differ, e.g. import policy adds or removes
+                // NO_LLGR (RFC 9494 Section 4.2). Drop both or neither.
+                let dropped = |path: &Path| {
+                    path.is_from_peer(peer_ip) && dropped_ids.contains(&path.remote_path_id)
+                };
+                dest.received.retain(|path| !dropped(path));
+                dest.remove_paths(path_ids, dropped);
+                if visited {
+                    rank_paths(&mut dest.accepted);
+                    delta.record(dest, old_best.as_ref());
+                }
             });
         }
         delta
@@ -1171,9 +1166,22 @@ mod tests {
         let routes = vec![
             announce(1, Some(PathId::from(1))),
             announce(1, Some(PathId::from(2))),
+            announce(1, Some(PathId::from(3))),
             announce_with(2, None, vec![community::NO_LLGR]),
         ];
         update(&mut rib, routes, true);
+        // A new version with NO_LLGR whose next hop is still pending.
+        rib.apply_update(
+            test_peer_ip(),
+            &mut vec![announce_with(
+                1,
+                Some(PathId::from(3)),
+                vec![community::NO_LLGR],
+            )],
+            &HashMap::new(),
+            |_| {},
+            |_, _| ImportDecision::Wait,
+        );
         rib.mark_stale(test_peer_ip(), v4());
         update(&mut rib, vec![announce(1, Some(PathId::from(1)))], true);
 

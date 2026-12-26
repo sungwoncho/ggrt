@@ -1133,15 +1133,16 @@ async fn test_import_policy_change_applies_to_stale_routes() {
     }
 }
 
-/// RFC 9494 Section 4.2: a path that import policy tagged NO_LLGR is removed
-/// at the start of the LLGR phase and stays gone after a policy change.
+/// RFC 9494 Section 4.2: a path marked NO_LLGR, by import policy or by a peer
+/// whose tag the policy strips, is removed at the start of the LLGR phase and
+/// stays gone after a policy change.
 #[tokio::test]
-async fn test_llgr_policy_no_llgr_not_restored() {
+async fn test_llgr_policy_changes_no_llgr() {
     let (server, mut fake) = setup_llgr(1, 600).await;
     server
         .client
         .add_policy(
-            "tag-no-llgr".to_string(),
+            "edit-no-llgr".to_string(),
             vec![
                 StatementConfig {
                     conditions: Some(ConditionsConfig {
@@ -1151,6 +1152,17 @@ async fn test_llgr_policy_no_llgr_not_restored() {
                     actions: Some(ActionsConfig {
                         accept: Some(true),
                         add_communities: vec![NO_LLGR.to_string()],
+                        ..Default::default()
+                    }),
+                },
+                StatementConfig {
+                    conditions: Some(ConditionsConfig {
+                        prefix: Some("10.3.0.0/24".to_string()),
+                        ..Default::default()
+                    }),
+                    actions: Some(ActionsConfig {
+                        accept: Some(true),
+                        remove_communities: vec![NO_LLGR.to_string()],
                         ..Default::default()
                     }),
                 },
@@ -1165,7 +1177,7 @@ async fn test_llgr_policy_no_llgr_not_restored() {
         )
         .await
         .unwrap();
-    apply_policy_to_common_families(&server, "127.0.0.2", "import", "tag-no-llgr").await;
+    apply_policy_to_common_families(&server, "127.0.0.2", "import", "edit-no-llgr").await;
 
     fake.send_raw(&build_raw_update(
         &[],
@@ -1178,6 +1190,18 @@ async fn test_llgr_policy_no_llgr_not_restored() {
         None,
     ))
     .await;
+    fake.send_raw(&build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_2byte(vec![65002]),
+            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+            &attr_communities(&[NO_LLGR]),
+        ],
+        &[24, 10, 3, 0],
+        None,
+    ))
+    .await;
     let list = || async {
         server
             .client
@@ -1186,12 +1210,12 @@ async fn test_llgr_policy_no_llgr_not_restored() {
             .unwrap_or_default()
     };
     poll_until(
-        || async { list().await.len() == 2 },
+        || async { list().await.len() == 3 },
         "Timeout waiting for routes",
     )
     .await;
 
-    // GR expires after 1 s: 10.0.0.0/24 gets LLGR_STALE, 10.2.0.0/24 goes.
+    // GR expires after 1 s: 10.0.0.0/24 gets LLGR_STALE, the others go.
     drop(fake);
     poll_llgr_stale(&server, "10.0.0.0/24").await;
     assert_eq!(list().await.len(), 1);
@@ -1203,7 +1227,7 @@ async fn test_llgr_policy_no_llgr_not_restored() {
             routes.len() == 1 && route_has_prefix(&routes[0], "10.0.0.0/24")
         },
         Duration::from_secs(2),
-        "10.2.0.0/24 came back after the import policy changed",
+        "a NO_LLGR route came back after the import policy changed",
     )
     .await;
 }
