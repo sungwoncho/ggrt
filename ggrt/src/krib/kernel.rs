@@ -200,6 +200,8 @@ pub enum KernelError {
     Unsupported,
     /// Any other errno.
     Io(i32),
+    /// Our socket to the kernel failed: the write may still have worked.
+    Socket(i32),
 }
 
 /// Our route as the kernel's table has it. One with a group has no next hops
@@ -234,7 +236,7 @@ impl KernelError {
             KernelError::NotFound => "NotFound",
             KernelError::Permission => "Permission",
             KernelError::Unsupported => "Unsupported",
-            KernelError::Io(_) => "Io",
+            KernelError::Io(_) | KernelError::Socket(_) => "Io",
         }
     }
 }
@@ -248,6 +250,10 @@ impl fmt::Display for KernelError {
             KernelError::Permission => write!(f, "permission denied"),
             KernelError::Unsupported => write!(f, "not supported on this OS"),
             KernelError::Io(errno) => write!(f, "{}", io::Error::from_raw_os_error(*errno)),
+            KernelError::Socket(errno) => {
+                let err = io::Error::from_raw_os_error(*errno);
+                write!(f, "netlink socket failed: {}", err)
+            }
         }
     }
 }

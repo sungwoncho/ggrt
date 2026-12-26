@@ -55,6 +55,7 @@ tikv-jemallocator = { version = "0.6", optional = true }
 
 [dev-dependencies]
 rand = "0.8"
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [build-dependencies]

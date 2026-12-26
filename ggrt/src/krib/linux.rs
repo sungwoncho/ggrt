@@ -159,7 +159,7 @@ impl LinuxKernel {
     /// Sends a message. After a socket error we open a new socket, so no
     /// reply is left to be read as the next request's.
     async fn send(&mut self, message: &[u8]) -> Result<(), KernelError> {
-        let result = self.socket.send(message).await;
+        let result = self.socket.send(message).await.map_err(socket_error);
         if result.is_err() {
             self.reopen();
         }
@@ -169,7 +169,11 @@ impl LinuxKernel {
     /// Reads replies into `recv_buf`. After a socket error we open a new
     /// socket, as in `send`.
     async fn recv(&mut self) -> Result<usize, KernelError> {
-        let result = self.socket.recv(&mut self.recv_buf).await;
+        let result = self
+            .socket
+            .recv(&mut self.recv_buf)
+            .await
+            .map_err(socket_error);
         if result.is_err() {
             self.reopen();
         }
@@ -308,6 +312,14 @@ impl Kernel for LinuxKernel {
         let socket = open_event_socket(self.port_id.load(Ordering::Relaxed))?;
         tokio::spawn(watch(socket, self.port_id.clone(), events_tx));
         Ok(())
+    }
+}
+
+/// The error of a failed send or receive, told apart from the kernel's replies.
+fn socket_error(err: KernelError) -> KernelError {
+    match err {
+        KernelError::Io(errno) => KernelError::Socket(errno),
+        err => err,
     }
 }
 

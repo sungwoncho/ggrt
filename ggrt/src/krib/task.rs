@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use tokio::sync::mpsc;
+use tokio::time::{sleep_until, Duration, Instant};
 use tracing::{error, warn};
 
 use super::iface::{InterfaceIndex, InterfaceInfo};
@@ -32,6 +33,10 @@ use crate::net::IpNetwork;
 /// Most groups or routes written to the kernel at once. Ops are handled
 /// between chunks.
 const WRITE_CHUNK: usize = 1000;
+
+/// Wait after a failed delete or a socket error before we read our routes and
+/// groups again.
+const READ_AGAIN_DELAY: Duration = Duration::from_secs(5);
 
 /// Starts the krib task. To install routes, krib first deletes our routes
 /// and next hop groups left in the kernel. Then it reads interfaces and
@@ -61,6 +66,7 @@ pub async fn start<B: Kernel>(
         ifaces,
         watchers: Vec::new(),
         install_failures: BTreeMap::new(),
+        read_again_at: None,
     };
     task.rib.set_up_ifaces(up_ifaces(&task.ifaces));
     tokio::spawn(task.run());
@@ -78,6 +84,9 @@ struct KribTask<B: Kernel> {
     watchers: Vec<mpsc::UnboundedSender<KribEvent>>,
     /// Failed installs since start, per error reason.
     install_failures: BTreeMap<&'static str, u64>,
+    /// When to read our routes and groups again: the kernel may have others
+    /// than we think.
+    read_again_at: Option<Instant>,
 }
 
 impl<B: Kernel> KribTask<B> {
@@ -86,11 +95,22 @@ impl<B: Kernel> KribTask<B> {
     async fn run(mut self) {
         self.read_routes().await;
         loop {
+            if self.read_again_at.is_some_and(|at| at <= Instant::now()) {
+                self.read_again_at = None;
+                self.read_routes().await;
+                self.read_nh_groups().await;
+            }
             if self.rib.has_work() && self.ops.is_empty() {
                 self.write_next().await;
                 continue;
             }
-            let Some(op) = self.ops.recv().await else {
+            let read_again_at = self.read_again_at;
+            let op = tokio::select! {
+                op = self.ops.recv() => op,
+                () = sleep_until(read_again_at.unwrap_or_else(Instant::now)),
+                    if read_again_at.is_some() => continue,
+            };
+            let Some(op) = op else {
                 break;
             };
             if self.handle_op(op).await {
@@ -200,7 +220,10 @@ impl<B: Kernel> KribTask<B> {
         match self.kernel.routes().await {
             Ok(routes) => self.rib.replace_kernel_routes(routes),
             Err(KernelError::Unsupported) => {}
-            Err(err) => warn!(%err, "failed to read kernel routes"),
+            Err(err) => {
+                warn!(%err, "failed to read kernel routes");
+                self.read_again_after(&err);
+            }
         }
     }
 
@@ -211,8 +234,23 @@ impl<B: Kernel> KribTask<B> {
         }
         match self.nh_mgr.read_groups(&mut self.kernel).await {
             Ok(groups) => self.rib.check_nh_groups(&groups),
-            Err(err) => warn!(%err, "failed to read next hop groups"),
+            Err(err) => {
+                warn!(%err, "failed to read next hop groups");
+                self.read_again_after(&err);
+            }
         }
+    }
+
+    /// After a socket error, we don't know what the kernel has.
+    fn read_again_after(&mut self, err: &KernelError) {
+        if matches!(err, KernelError::Socket(_)) {
+            self.read_again_later();
+        }
+    }
+
+    fn read_again_later(&mut self) {
+        self.read_again_at
+            .get_or_insert_with(|| Instant::now() + READ_AGAIN_DELAY);
     }
 
     fn send_nh_changes(&mut self) {
@@ -280,6 +318,7 @@ impl<B: Kernel> KribTask<B> {
                 Ok(installed) => self.rib.set_fib_state(&prefix, installed),
                 Err(err) => {
                     failed_installs.add(prefix, &err);
+                    self.read_again_after(&err);
                     *self.install_failures.entry(err.reason()).or_default() += 1;
                     // A failed replace leaves the old route in the kernel.
                     let failed = FibState::Failed(err);
@@ -296,7 +335,7 @@ impl<B: Kernel> KribTask<B> {
     }
 
     /// Deletes our routes for these prefixes, each then set to its state. A
-    /// route that fails stays installed.
+    /// route that fails stays installed, and is tried again later.
     async fn delete(&mut self, deletes: Vec<(IpNetwork, FibState)>) {
         let RouteInstall::On { metric } = self.route_install else {
             return;
@@ -308,13 +347,19 @@ impl<B: Kernel> KribTask<B> {
                 Ok(()) | Err(KernelError::NotFound) => {
                     self.rib.set_fib_state(&prefix, state);
                 }
-                Err(err) => warn!(%prefix, %err, "failed to delete route"),
+                Err(err) => {
+                    warn!(%prefix, %err, "failed to delete route");
+                    self.read_again_later();
+                }
             }
         }
     }
 
     /// Deletes every installed route, and our next hop groups.
     async fn delete_installed(&mut self) {
+        if self.read_again_at.is_some() {
+            self.read_routes().await;
+        }
         let installed = self
             .rib
             .installed_prefixes()
@@ -389,12 +434,13 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
     use tokio::sync::oneshot;
+    use tokio::time::sleep;
 
     use crate::krib::iface::iface_index;
     use crate::krib::{
         FibNextHop, FibRoute, FibRouteKind, Gateway, KernelNextHop, KernelNextHops, KernelRoute,
         KribChange, MemoryKernel, NextHop, NextHopState, NextHopUpdate, ProtocolRoute, RouteLookup,
-        RouteProtocol, Via, Weight,
+        RouteProtocol, SocketFault, Via, Weight,
     };
 
     fn net(s: &str) -> IpNetwork {
@@ -506,6 +552,7 @@ mod tests {
             ifaces: Vec::new(),
             watchers: Vec::new(),
             install_failures: BTreeMap::new(),
+            read_again_at: None,
         };
         task.read_ifaces().await.unwrap();
         task.read_routes().await;
@@ -1514,6 +1561,119 @@ mod tests {
             task.rib.fib_state(&prefix),
             &FibState::Failed(KernelError::Unreachable)
         );
+    }
+
+    /// The clock is paused: a sleep only moves it on, once krib is idle.
+    #[tokio::test(start_paused = true)]
+    async fn test_socket_errors() {
+        struct Case {
+            name: &'static str,
+            fault: SocketFault,
+            /// Sent while the socket fails.
+            changes: Vec<KribChange>,
+            /// Sent once it works again.
+            later: Vec<KribChange>,
+            /// Gateways of our routes in the kernel in the end.
+            kernel: Vec<(&'static str, &'static str)>,
+        }
+        // Before, the kernel has 10.0.0.0/24 through 192.0.2.1.
+        let old = ("10.0.0.0/24", "192.0.2.1");
+        let cases = || {
+            [
+                Case {
+                    name: "delete not sent",
+                    fault: SocketFault::Send,
+                    changes: vec![remove("10.0.0.0/24")],
+                    later: vec![],
+                    kernel: vec![],
+                },
+                Case {
+                    name: "delete done, reply lost",
+                    fault: SocketFault::Reply,
+                    changes: vec![remove("10.0.0.0/24")],
+                    later: vec![],
+                    kernel: vec![],
+                },
+                Case {
+                    name: "add not sent",
+                    fault: SocketFault::Send,
+                    changes: vec![set("10.0.1.0/24", "192.0.2.2")],
+                    later: vec![],
+                    kernel: vec![old, ("10.0.1.0/24", "192.0.2.2")],
+                },
+                Case {
+                    name: "add done, reply lost",
+                    fault: SocketFault::Reply,
+                    changes: vec![set("10.0.1.0/24", "192.0.2.2")],
+                    later: vec![],
+                    kernel: vec![old, ("10.0.1.0/24", "192.0.2.2")],
+                },
+                Case {
+                    name: "add done, reply lost, then withdrawn",
+                    fault: SocketFault::Reply,
+                    changes: vec![set("10.0.1.0/24", "192.0.2.1")],
+                    later: vec![remove("10.0.1.0/24")],
+                    kernel: vec![old],
+                },
+                Case {
+                    name: "replace not sent",
+                    fault: SocketFault::Send,
+                    changes: vec![set("10.0.0.0/24", "192.0.2.2")],
+                    later: vec![],
+                    kernel: vec![("10.0.0.0/24", "192.0.2.2")],
+                },
+            ]
+        };
+        for (mode, new_kernel) in [
+            ("inline", MemoryKernel::new as fn() -> MemoryKernel),
+            ("groups", MemoryKernel::with_nh_groups),
+        ] {
+            for case in cases() {
+                let name = format!("{}, {}", case.name, mode);
+                let kernel = connect(new_kernel());
+                let krib = start(kernel.clone(), RouteInstall::On { metric: 20 })
+                    .await
+                    .unwrap();
+                krib.update(vec![set(old.0, old.1)]);
+                sleep(Duration::from_millis(1)).await;
+                assert_eq!(kernel.routes().len(), 1, "{}", name);
+
+                kernel.set_socket_fault(Some(case.fault));
+                krib.update(case.changes);
+                // Long enough for the first retries to fail too.
+                sleep(READ_AGAIN_DELAY * 2 + Duration::from_secs(1)).await;
+                kernel.set_socket_fault(None);
+                krib.update(case.later);
+                sleep(READ_AGAIN_DELAY).await;
+
+                let gateways: HashMap<IpNetwork, IpAddr> = kernel
+                    .route_nhs()
+                    .into_iter()
+                    .map(|(prefix, nhs)| (prefix, nhs[0].gateway.addr))
+                    .collect();
+                let expected: HashMap<IpNetwork, IpAddr> = case
+                    .kernel
+                    .iter()
+                    .map(|(prefix, gateway)| (net(prefix), gateway.parse().unwrap()))
+                    .collect();
+                assert_eq!(gateways, expected, "{}", name);
+                let stats = krib.stats().await.unwrap();
+                assert_eq!(stats.routes_installed, expected.len(), "{}", name);
+
+                let writes = kernel.route_writes();
+                sleep(READ_AGAIN_DELAY * 3).await;
+                assert_eq!(kernel.route_writes(), writes, "{}: settled", name);
+
+                // Shutdown finds a route whose reply was lost.
+                kernel.set_socket_fault(Some(SocketFault::Reply));
+                krib.update(vec![set("10.0.2.0/24", "192.0.2.1")]);
+                sleep(Duration::from_millis(1)).await;
+                assert!(kernel.routes().contains_key(&net("10.0.2.0/24")));
+                kernel.set_socket_fault(None);
+                krib.shutdown().await;
+                assert!(kernel.routes().is_empty(), "{}", name);
+            }
+        }
     }
 
     #[tokio::test]
