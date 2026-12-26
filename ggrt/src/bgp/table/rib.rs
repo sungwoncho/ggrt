@@ -76,10 +76,13 @@ impl Destination {
         }
     }
 
-    /// Remove the path `peer_ip` sent with `remote_path_id`.
+    /// Remove the path `peer_ip` sent with `remote_path_id`, or all of its
+    /// paths when `remote_path_id` is None.
     fn remove_received(&mut self, peer_ip: IpAddr, remote_path_id: Option<PathId>) {
-        self.received
-            .retain(|path| !path.is_from_peer(peer_ip) || path.remote_path_id != remote_path_id);
+        self.received.retain(|path| {
+            !(path.is_from_peer(peer_ip)
+                && remote_path_id.is_none_or(|id| path.remote_path_id == Some(id)))
+        });
     }
 
     /// Insert or update an accepted path.
@@ -1040,6 +1043,15 @@ mod tests {
                 },
                 vec![(key(1), Some(PathId::from(1))), (key(2), None)],
                 vec![(key(1), Some(PathId::from(1))), (key(2), None)],
+            ),
+            (
+                "withdraw without path ID, then reimport",
+                |rib| {
+                    update(rib, vec![PendingRoute::Withdraw((key(1), None))], true);
+                    rib.reimport(test_peer_ip(), None, |_| {}, |_, _| true);
+                },
+                vec![(key(2), None)],
+                vec![(key(2), None)],
             ),
             (
                 "import rejects",
