@@ -1036,7 +1036,7 @@ pub(super) fn read_path_attribute(
                     attr_hex = %format_bytes_hex(attr_bytes),
                     "attribute flag error per RFC 7606 Section 3(c)"
                 );
-                if attr_type_code == attr_type_code::MP_REACH_NLRI {
+                if is_mp_nlri_attr(attr_type_code) {
                     return Err(err);
                 }
                 let action = match attr_type_code {
@@ -1057,7 +1057,7 @@ pub(super) fn read_path_attribute(
                     attr_hex = %format_bytes_hex(attr_bytes),
                     "malformed attribute length per RFC 7606"
                 );
-                if attr_type_code == attr_type_code::MP_REACH_NLRI {
+                if is_mp_nlri_attr(attr_type_code) {
                     return Err(err);
                 }
                 let malformed_result = PathAttrResult::Malformed(malformed_attr_action(
@@ -1079,8 +1079,8 @@ pub(super) fn read_path_attribute(
             match parse_attr_value(&attr_type, attr_data, format) {
                 Some(value) => value,
                 None => {
-                    // RFC 7606 Section 7.11: MP_REACH_NLRI -> session reset
-                    if attr_type_code == attr_type_code::MP_REACH_NLRI {
+                    // RFC 7606 Section 5.3 and 7.11: session reset
+                    if is_mp_nlri_attr(attr_type_code) {
                         return Err(optional_attribute_error(attr_bytes));
                     }
                     let malformed_result = PathAttrResult::Malformed(malformed_attr_action(
@@ -1133,16 +1133,22 @@ pub(super) fn read_path_attribute(
     Ok((PathAttrResult::Parsed(attribute), total_offset as u16))
 }
 
+/// MP_REACH_NLRI or MP_UNREACH_NLRI. Treat-as-withdraw needs their NLRI, so
+/// errors in them reset the session (RFC 7606 Section 5.3).
+fn is_mp_nlri_attr(type_code: u8) -> bool {
+    matches!(
+        type_code,
+        attr_type_code::MP_REACH_NLRI | attr_type_code::MP_UNREACH_NLRI
+    )
+}
+
 /// Record an attribute's type code. Returns false for a duplicate, which is
 /// discarded (RFC 7606 Section 3(g)), and Err for a duplicate MP attribute.
 fn first_of_type(seen_type_codes: &mut HashSet<u8>, type_code: u8) -> Result<bool, ParserError> {
     if seen_type_codes.insert(type_code) {
         return Ok(true);
     }
-    if matches!(
-        type_code,
-        attr_type_code::MP_REACH_NLRI | attr_type_code::MP_UNREACH_NLRI
-    ) {
+    if is_mp_nlri_attr(type_code) {
         return Err(ParserError::BgpError {
             error: BgpError::UpdateMessageError(UpdateMessageError::MalformedAttributeList),
             data: Vec::new(),
