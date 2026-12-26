@@ -37,7 +37,10 @@ use crate::bgp::wire::large_community::LargeCommunity;
 use crate::bgp::wire::msg_update::{NextHopAddr, Origin};
 use crate::bgp::wire::msg_update_types::{Aggregator, AsPathSegment, AsPathSegmentType};
 use crate::bgp::wire::multiprotocol::{Afi, Safi};
-use crate::conf::bgp::{AfiSafiConfig, BgpConfig, PeerConfig, TelemetrySink, TunnelSetConfig};
+use crate::conf::bgp::{
+    AfiSafiConfig, BgpConfig, DefinedSetsConfig, PeerConfig, PolicyDefinitionConfig, TelemetrySink,
+    TunnelEncapActionConfig, TunnelSetConfig,
+};
 use crate::conf::fs::{write_service_block, WRITE_LOCK_TIMEOUT};
 use crate::conf::language::{remove_stmts, set_stmt};
 use crate::conf::language_bgp::{
@@ -299,17 +302,86 @@ async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: 
         server.telemetry.set_sink(build_telemetry_sink(&config));
     }
 
-    let policies_changed = old_config.policy_definitions != config.policy_definitions
-        || old_config.defined_sets != config.defined_sets;
+    let mut peers = refresh_peer_ips;
+    for peer_ip in server.peers.keys() {
+        if !peers.contains(peer_ip) && peer_policies_changed(&old_config, &config, *peer_ip) {
+            peers.push(*peer_ip);
+        }
+    }
     server.config = config;
-    let peers = if policies_changed {
-        server.peers.keys().copied().collect()
-    } else {
-        refresh_peer_ips
-    };
     if !peers.is_empty() {
         refresh_peers(server, &peers).await;
     }
+}
+
+/// Whether a policy the peer uses in `new`, or a defined set one of them
+/// uses, differs from `old`.
+fn peer_policies_changed(old: &BgpConfig, new: &BgpConfig, peer_ip: IpAddr) -> bool {
+    let Some(peer) = new.find_peer(peer_ip) else {
+        return false;
+    };
+    let names: HashSet<&String> = peer
+        .afi_safis
+        .iter()
+        .flat_map(|family| family.import_policy.iter().chain(&family.export_policy))
+        .collect();
+    names.into_iter().any(|name| {
+        let old_defs = named(&old.policy_definitions, name, |def| &def.name);
+        let new_defs = named(&new.policy_definitions, name, |def| &def.name);
+        old_defs != new_defs
+            || new_defs
+                .iter()
+                .flat_map(|def| policy_set_names(def))
+                .any(|set| defined_set_changed(&old.defined_sets, &new.defined_sets, set))
+    })
+}
+
+/// The entries of `items` called `name`.
+fn named<'a, T>(items: &'a [T], name: &str, key: impl Fn(&T) -> &String) -> Vec<&'a T> {
+    items.iter().filter(|item| key(item) == name).collect()
+}
+
+/// Names of the defined sets a policy's statements match on or set.
+fn policy_set_names(def: &PolicyDefinitionConfig) -> Vec<&String> {
+    let mut names = Vec::new();
+    for statement in &def.statements {
+        let conds = &statement.conditions;
+        for set_ref in [
+            &conds.match_prefix_set,
+            &conds.match_neighbor_set,
+            &conds.match_as_path_set,
+            &conds.match_community_set,
+            &conds.match_ext_community_set,
+            &conds.match_large_community_set,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            names.push(&set_ref.set_name);
+        }
+        if let Some(TunnelEncapActionConfig::Set(name)) = &statement.actions.tunnel_encap {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Whether a defined set of any kind called `name` differs between `old`
+/// and `new`.
+fn defined_set_changed(old: &DefinedSetsConfig, new: &DefinedSetsConfig, name: &str) -> bool {
+    named(&old.prefix_sets, name, |set| &set.name) != named(&new.prefix_sets, name, |set| &set.name)
+        || named(&old.neighbor_sets, name, |set| &set.name)
+            != named(&new.neighbor_sets, name, |set| &set.name)
+        || named(&old.as_path_sets, name, |set| &set.name)
+            != named(&new.as_path_sets, name, |set| &set.name)
+        || named(&old.community_sets, name, |set| &set.name)
+            != named(&new.community_sets, name, |set| &set.name)
+        || named(&old.ext_community_sets, name, |set| &set.name)
+            != named(&new.ext_community_sets, name, |set| &set.name)
+        || named(&old.large_community_sets, name, |set| &set.name)
+            != named(&new.large_community_sets, name, |set| &set.name)
+        || named(&old.tunnel_sets, name, |set| &set.name)
+            != named(&new.tunnel_sets, name, |set| &set.name)
 }
 
 /// Rebuild the peers' policies, re-run import on their Adj-RIB-In and
@@ -970,11 +1042,119 @@ mod tests {
     use super::*;
     use crate::bgp::wire::ext_community::from_encapsulation;
     use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP};
-    use crate::conf::bgp::TelemetryConfig;
-    use crate::conf::language_bgp::ORIGINATE_LS_EXAMPLE;
+    use crate::conf::bgp::{
+        ActionsConfig, ConditionsConfig, MatchOptionConfig, MatchSetRefConfig, PrefixMatchConfig,
+        PrefixSetConfig, StatementConfig, TelemetryConfig, TunnelConfig,
+    };
+    use crate::conf::language_bgp::{TunnelEndpointConfig, TunnelTypeConfig, ORIGINATE_LS_EXAMPLE};
     use std::net::Ipv4Addr;
     use thin_vec::thin_vec;
     use AsPathSegmentType::{AsSequence, AsSet};
+
+    #[test]
+    fn test_peer_policies_changed() {
+        let peer_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let base = {
+            let mut config = BgpConfig::new(65000, Ipv4Addr::new(1, 1, 1, 1));
+            let mut family = AfiSafiConfig::new(Afi::Ipv4, Safi::Unicast);
+            family.export_policy = vec!["used".to_string()];
+            config.peers.push(PeerConfig {
+                addr: Some("10.0.0.1".parse().unwrap()),
+                afi_safis: vec![family],
+                ..Default::default()
+            });
+            let mut used = PolicyDefinitionConfig {
+                name: "used".to_string(),
+                statements: vec![StatementConfig {
+                    name: None,
+                    conditions: ConditionsConfig::default(),
+                    actions: ActionsConfig::default(),
+                }],
+            };
+            used.statements[0].conditions.match_prefix_set = Some(MatchSetRefConfig {
+                set_name: "used-set".to_string(),
+                match_option: MatchOptionConfig::Any,
+            });
+            used.statements[0].actions.tunnel_encap =
+                Some(TunnelEncapActionConfig::Set("used-tunnels".to_string()));
+            let unused = PolicyDefinitionConfig {
+                name: "unused".to_string(),
+                statements: Vec::new(),
+            };
+            config.policy_definitions = vec![used, unused];
+            for name in ["used-set", "unused-set"] {
+                config.defined_sets.prefix_sets.push(PrefixSetConfig {
+                    name: name.to_string(),
+                    prefixes: Vec::new(),
+                });
+            }
+            config.defined_sets.tunnel_sets.push(TunnelSetConfig {
+                name: "used-tunnels".to_string(),
+                tunnels: Vec::new(),
+            });
+            config
+        };
+        fn prefix() -> Vec<PrefixMatchConfig> {
+            vec![PrefixMatchConfig {
+                prefix: "10.0.0.0/8".to_string(),
+                masklength_range: None,
+            }]
+        }
+        struct TestCase {
+            desc: &'static str,
+            change: fn(&mut BgpConfig),
+            want: bool,
+        }
+        let cases = [
+            TestCase {
+                desc: "nothing",
+                change: |_| {},
+                want: false,
+            },
+            TestCase {
+                desc: "unused policy",
+                change: |config| config.policy_definitions[1].statements.clear(),
+                want: false,
+            },
+            TestCase {
+                desc: "unused set",
+                change: |config| config.defined_sets.prefix_sets[1].prefixes = prefix(),
+                want: false,
+            },
+            TestCase {
+                desc: "used policy",
+                change: |config| config.policy_definitions[0].statements.clear(),
+                want: true,
+            },
+            TestCase {
+                desc: "used policy removed",
+                change: |config| {
+                    config.policy_definitions.remove(0);
+                },
+                want: true,
+            },
+            TestCase {
+                desc: "used set",
+                change: |config| config.defined_sets.prefix_sets[0].prefixes = prefix(),
+                want: true,
+            },
+            TestCase {
+                desc: "used tunnel-set",
+                change: |config| {
+                    config.defined_sets.tunnel_sets[0].tunnels = vec![TunnelConfig::new(
+                        TunnelTypeConfig::IpInIp,
+                        TunnelEndpointConfig::NextHop,
+                    )]
+                },
+                want: true,
+            },
+        ];
+        for TestCase { desc, change, want } in cases {
+            let mut new = base.clone();
+            change(&mut new);
+            assert_eq!(peer_policies_changed(&base, &new, peer_ip), want, "{desc}");
+        }
+    }
 
     #[test]
     fn test_session_effect() {
