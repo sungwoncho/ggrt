@@ -55,8 +55,8 @@ How our routes look in the kernel.
 - krib keeps links and addresses, read again on every link or address
   event. They change rarely.
 - A link is up when it is admin up and has carrier.
-- If the event socket drops messages (`ENOBUFS`), krib reads everything
-  again.
+- If the event socket drops messages (`ENOBUFS`), krib opens a new one and
+  reads everything again. The events left in the old one are out of date.
 
 ## Rib
 
@@ -995,6 +995,9 @@ We log a warning when we don't use a route for this reason.
 ### Config
 
 - `service krib { }` turns installs and next hop tracking on.
-- `metric <n>`: default 20, not 0. Takes effect at restart.
+- `metric <n>`: default 20, not 0. Can't change while the daemon runs.
+- `retain-fib <bool>`: default true. Can change while the daemon runs. When BGP
+  stops, it asks krib for the value in use.
+- krib has its own `GetConfig` and `ApplyConfig` calls for its block.
 
 What comes next: [krib future work](future-work.md).

@@ -21,10 +21,12 @@ use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::Helper;
 
-use ggrt::conf::language_bgp::{
-    BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, RpkiCacheKey, ServerGracefulRestartKey,
-    TopKey,
+use ggrt::conf::lang_bgp::{
+    BgpKey, BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, RpkiCacheKey,
+    ServerGracefulRestartKey,
 };
+use ggrt::conf::lang_krib::KribKey;
+use ggrt::krib::grpc::proto::RouteState;
 
 use crate::grammar::Node;
 
@@ -43,15 +45,26 @@ pub enum BgpggCommand {
     RpkiValidate,
 }
 
+/// Commands about krib.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KribCommand {
+    /// args: [prefix], optional
+    Routes,
+    RoutesInState(RouteState),
+    NextHops,
+}
+
 /// Top-level service kind (for `(config)> service <kind>`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ServiceKind {
     Bgp,
+    Krib,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
     Bgpgg(BgpggCommand),
+    Krib(KribCommand),
     Version,
     Configure,
     Exit,
@@ -62,7 +75,7 @@ pub enum Command {
     ShowRunningConfig,
     ShowCandidate,
 
-    SetTop(TopKey),                    // args: [value]
+    SetTop(BgpKey),                    // args: [value]
     SetTopOriginate,                   // args: [prefix, nexthop]
     SetPeer(PeerKey),                  // args: [addr, value]
     SetPeerFamily(FamilyDirectiveKey), // args: [addr, afi, safi, name]
@@ -78,8 +91,9 @@ pub enum Command {
     SetTelemetryPrometheusListen,      // args: [addr]
     /// args: [value]
     SetGracefulRestart(ServerGracefulRestartKey),
+    SetKrib(KribKey), // args: [value]
 
-    UnsetTop(TopKey),                             // args: []
+    UnsetTop(BgpKey),                             // args: []
     UnsetTopOriginate,                            // args: [prefix]
     UnsetPeer,                                    // args: [addr]
     UnsetPeerSetting(PeerKey),                    // args: [addr]
@@ -102,6 +116,7 @@ pub enum Command {
     UnsetGracefulRestart,                         // args: []
     /// args: []
     UnsetGracefulRestartSetting(ServerGracefulRestartKey),
+    UnsetKrib(KribKey), // args: []
 }
 
 pub struct HelpEntry {
@@ -318,6 +333,26 @@ mod tests {
                 bgpgg(B::RpkiValidate),
                 vec!["10.0.0.0/24", "65001"],
             ),
+            (
+                "show krib routes",
+                Command::Krib(KribCommand::Routes),
+                vec![],
+            ),
+            (
+                "show krib routes 10.0.0.0/24",
+                Command::Krib(KribCommand::Routes),
+                vec!["10.0.0.0/24"],
+            ),
+            (
+                "show krib routes failed",
+                Command::Krib(KribCommand::RoutesInState(RouteState::Failed)),
+                vec![],
+            ),
+            (
+                "show krib nexthops",
+                Command::Krib(KribCommand::NextHops),
+                vec![],
+            ),
             ("show version", Command::Version, vec![]),
             ("exit", Command::Exit, vec![]),
             ("quit", Command::Exit, vec![]),
@@ -358,6 +393,7 @@ mod tests {
     fn test_parse_config_root_commands() {
         for (input, expected) in [
             ("service bgp", Command::EnterService(ServiceKind::Bgp)),
+            ("service krib", Command::EnterService(ServiceKind::Krib)),
             ("commit", Command::Commit),
             ("exit", Command::Exit),
             ("show diff", Command::ShowDiff),
@@ -383,11 +419,11 @@ mod tests {
     #[test]
     fn test_parse_config_bgp_top_settings() {
         let (cmd, args) = parse_cfg_bgp("asn 65001");
-        assert_eq!(cmd, Command::SetTop(TopKey::Asn));
+        assert_eq!(cmd, Command::SetTop(BgpKey::Asn));
         assert_eq!(args, vec!["65001".to_string()]);
 
         let (cmd, args) = parse_cfg_bgp("router-id 1.2.3.4");
-        assert_eq!(cmd, Command::SetTop(TopKey::RouterId));
+        assert_eq!(cmd, Command::SetTop(BgpKey::RouterId));
         assert_eq!(args, vec!["1.2.3.4".to_string()]);
 
         let (cmd, args) = parse_cfg_bgp("originate 10.0.0.0/24 nexthop 192.168.1.1");
@@ -506,7 +542,7 @@ mod tests {
     #[test]
     fn test_parse_config_bgp_unset() {
         let (cmd, args) = parse_cfg_bgp("unset asn");
-        assert_eq!(cmd, Command::UnsetTop(TopKey::Asn));
+        assert_eq!(cmd, Command::UnsetTop(BgpKey::Asn));
         assert!(args.is_empty());
 
         let (cmd, args) = parse_cfg_bgp("unset peer 10.0.0.1");
@@ -629,7 +665,7 @@ mod tests {
             ("", vec!["show", "configure", "exit", "quit"]),
             ("sh", vec!["show"]),
             ("co", vec!["configure"]),
-            ("show ", vec!["bgp", "rpki", "version"]),
+            ("show ", vec!["bgp", "krib", "rpki", "version"]),
             ("show bgp ", vec!["summary", "info", "peers", "routes"]),
             ("show bgp s", vec!["summary"]),
             ("show rpki ", vec!["caches", "roa", "validate"]),
