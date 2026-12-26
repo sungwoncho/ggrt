@@ -8,8 +8,7 @@ Nothing here is built yet. In order:
 1. [FreeBSD route writes](#freebsd-route-writes)
 2. [Fast external fallover](#fast-external-fallover)
 3. [Restarts](#restarts), then BGP graceful restart as restarting speaker
-4. [Others' next hop objects](#others-next-hop-objects)
-5. `ggsh show krib` and `show interfaces`
+4. `ggsh show krib` and `show interfaces`
 
 Later, when needed: a second protocol with admin distance, BGP
 multipath, VRFs, redistribution and the [other items](#later).
@@ -36,16 +35,6 @@ link stay in use, and the peer still shows as established.
 - When a single-hop eBGP session's interface goes down, BGP drops the
   session at once.
 - On by default, with a per-peer switch to turn it off.
-
-## Others' next hop objects
-
-With `nexthop_compat_mode=0` the kernel lists a route through a next hop
-object by id only, and we skip the route. To resolve through it, krib reads
-others' next hop objects too (`ip nexthop show`, and next hop events), and an
-object that changes marks its routes changed.
-
-This also covers an object that someone deletes: the kernel then deletes its
-IPv4 routes without telling us, and we keep resolving through them.
 
 ## Restarts
 

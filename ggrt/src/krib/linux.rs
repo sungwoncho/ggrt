@@ -33,15 +33,15 @@ use tracing::warn;
 use super::iface::{read_ifaces, InterfaceIndex, InterfaceInfo};
 use super::kernel::{
     FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent,
-    KernelEventSender, NextHopGroupId, NextHopId, NextHopObject, Via, WATCH_RETRY,
+    KernelEventSender, NextHopGroupId, NextHopId, NextHopObject, OtherNextHop, Via, WATCH_RETRY,
 };
 use super::linux_netlink::{
     align, encode_batch, io_error, nlmsgerr_result, parse_nlmsgs, parse_rtattrs, push_attr,
     read_batch_replies, read_u16, read_u32, write_header, NetlinkSocket, NLMSG_HDRLEN,
 };
 use super::linux_nh::{
-    decode_nh, encode_delete_nh, encode_group, encode_nh, is_ours, NHMSG_LEN, RTM_DELNEXTHOP,
-    RTM_GETNEXTHOP, RTM_NEWNEXTHOP,
+    decode_nh, decode_nh_id, decode_other_nh, encode_delete_nh, encode_group, encode_nh, is_ours,
+    NHMSG_LEN, RTM_DELNEXTHOP, RTM_GETNEXTHOP, RTM_NEWNEXTHOP,
 };
 use super::{KernelNextHop, KernelNextHops, KernelRoute, Weight};
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
@@ -271,6 +271,17 @@ impl Kernel for LinuxKernel {
             .await
     }
 
+    async fn other_nhs(&mut self) -> Result<Vec<(NextHopGroupId, OtherNextHop)>, KernelError> {
+        let nhs = self
+            .dump(RTM_GETNEXTHOP, NHMSG_LEN, RTM_NEWNEXTHOP, decode_other_nh)
+            .await;
+        match nhs {
+            // Before Linux 5.3.
+            Err(KernelError::Io(libc::EOPNOTSUPP)) => Ok(Vec::new()),
+            nhs => nhs,
+        }
+    }
+
     async fn create_nh(&mut self, id: NextHopId, gateway: &Gateway) -> Result<(), KernelError> {
         self.request(&encode_nh(id, gateway, CREATE_FLAGS)).await
     }
@@ -388,7 +399,8 @@ async fn watch(mut socket: NetlinkSocket, own: Arc<AtomicU32>, events_tx: Kernel
 
 /// The events in a datagram: one `InterfacesChanged` for any link or
 /// address messages, one `NextHopGroupsChanged` for any about our next
-/// hops, and a route event for each route message.
+/// hops, and an event for each message about a route or another program's next
+/// hop.
 fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
     let mut events = Vec::new();
     let mut ifaces_changed = false;
@@ -396,7 +408,14 @@ fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
     for message in parse_nlmsgs(buf) {
         match message.msg_type {
             RTM_NEWLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR => ifaces_changed = true,
-            RTM_NEWNEXTHOP | RTM_DELNEXTHOP => nh_groups_changed |= is_ours(message.payload),
+            RTM_NEWNEXTHOP | RTM_DELNEXTHOP if is_ours(message.payload) => nh_groups_changed = true,
+            RTM_NEWNEXTHOP => {
+                let decoded = decode_other_nh(message.payload);
+                events.extend(decoded.map(|(id, nh)| KernelEvent::OtherNextHopSet(id, nh)))
+            }
+            RTM_DELNEXTHOP => {
+                events.extend(decode_nh_id(message.payload).map(KernelEvent::OtherNextHopDeleted))
+            }
             RTM_NEWROUTE => {
                 let event = if message.flags & NLM_F_REPLACE as u16 != 0 {
                     KernelEvent::RouteReplaced
@@ -572,7 +591,7 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
         ours,
         kind,
         nhs,
-        nh_group: nh_id.filter(|_| ours),
+        nh_group: nh_id,
     })
 }
 
@@ -652,6 +671,7 @@ mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::fib_route;
+    use crate::krib::linux_nh::{NHA_ID, NHA_OIF};
     use libc::RTPROT_STATIC;
     use std::slice;
     use FibRouteKind::{Blackhole, Prohibit, Unicast, Unreachable};
@@ -980,6 +1000,11 @@ mod tests {
             write_header(&mut msg, msg_type, 0);
             msg
         };
+        let mut other_nh = vec![0, 0, RTPROT_STATIC, 0, 0, 0, 0, 0];
+        push_attr(&mut other_nh, NHA_ID, &7u32.to_ne_bytes());
+        push_attr(&mut other_nh, NHA_OIF, &2u32.to_ne_bytes());
+        let other_nh_id = NextHopGroupId::new(7).unwrap();
+        let other_nh_via = OtherNextHop::Via(Via::Interface(iface_index(2)));
         let route = other_route("10.0.0.0/8", RTN_UNICAST, 0, &[]);
         let decoded = decode_route(&route).unwrap();
         let mut replaced = message(RTM_NEWROUTE, &route);
@@ -1015,11 +1040,16 @@ mod tests {
             ),
             (
                 "another program's next hop",
-                vec![message(
-                    RTM_DELNEXTHOP,
-                    &[0, 0, RTPROT_STATIC, 0, 0, 0, 0, 0],
-                )],
-                vec![],
+                vec![
+                    message(RTM_NEWNEXTHOP, &other_nh),
+                    message(RTM_NEWROUTE, &route),
+                    message(RTM_DELNEXTHOP, &other_nh),
+                ],
+                vec![
+                    KernelEvent::OtherNextHopSet(other_nh_id, other_nh_via),
+                    KernelEvent::RouteAdded(decoded.clone()),
+                    KernelEvent::OtherNextHopDeleted(other_nh_id),
+                ],
             ),
             (
                 "interfaces first",

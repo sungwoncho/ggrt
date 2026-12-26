@@ -176,6 +176,14 @@ impl<B: Kernel> KribTask<B> {
                 self.read_nh_groups().await;
                 true
             }
+            KernelEvent::OtherNextHopSet(id, nh) => {
+                self.rib.other_nh_set(id, nh);
+                true
+            }
+            KernelEvent::OtherNextHopDeleted(id) => {
+                self.rib.other_nh_deleted(id);
+                true
+            }
         };
         if !known_routes {
             self.read_routes().await;
@@ -195,8 +203,13 @@ impl<B: Kernel> KribTask<B> {
         Ok(true)
     }
 
-    /// Reads all the kernel's routes.
+    /// Reads all the kernel's routes, and before them the next hops they can
+    /// use by id. One created in between has an event.
     async fn read_routes(&mut self) {
+        match self.kernel.other_nhs().await {
+            Ok(nhs) => self.rib.replace_other_nhs(nhs),
+            Err(err) => warn!(%err, "failed to read other programs' next hops"),
+        }
         match self.kernel.routes().await {
             Ok(routes) => self.rib.replace_kernel_routes(routes),
             Err(KernelError::Unsupported) => {}
@@ -393,8 +406,8 @@ mod tests {
     use crate::krib::iface::iface_index;
     use crate::krib::{
         FibNextHop, FibRoute, FibRouteKind, Gateway, KernelNextHop, KernelNextHops, KernelRoute,
-        KribChange, MemoryKernel, NextHop, NextHopState, NextHopUpdate, ProtocolRoute, RouteLookup,
-        RouteProtocol, Via, Weight,
+        KribChange, MemoryKernel, NextHop, NextHopState, NextHopUpdate, OtherNextHop,
+        ProtocolRoute, RouteLookup, RouteProtocol, Via, Weight,
     };
 
     fn net(s: &str) -> IpNetwork {
@@ -886,6 +899,128 @@ mod tests {
             task.rib.kernel_lookup(addr),
             Some(other_route("10.255.0.0/16", 0, "192.0.2.2"))
         );
+    }
+
+    #[tokio::test]
+    async fn test_routes_by_next_hop_id() {
+        let nh_id = |id| NextHopGroupId::new(id).unwrap();
+        let gateway = |addr: &str| Gateway {
+            addr: addr.parse().unwrap(),
+            ifindex: iface_index(2),
+            onlink: false,
+        };
+        let via = |addr: &str| OtherNextHop::Via(Via::Gateway(gateway(addr)));
+        let group = |members: &[u32]| {
+            let members = members.iter().map(|id| (nh_id(*id), Weight::ONE));
+            OtherNextHop::Group(members.collect())
+        };
+        // The kernel lists no next hops of its own.
+        let add_route = |kernel: &MemoryKernel, id, notify| {
+            let route = FibRoute {
+                nhs: Vec::new(),
+                nh_group: Some(nh_id(id)),
+                ..other_route("10.255.0.0/16", 0, "192.0.2.1")
+            };
+            kernel.add_other_route(route, notify);
+        };
+
+        let kernel = connected_kernel();
+        kernel.add_other_route(other_route("10.0.0.0/8", 0, "192.0.2.254"), false);
+        kernel.set_other_nh(nh_id(1), via("192.0.2.1"), false);
+        add_route(&kernel, 1, false);
+        let (mut task, _client) = new_task_with_client(&kernel).await;
+        let recursive = NextHop::Recursive("10.255.0.1".parse().unwrap());
+        task.rib.apply(vec![KribChange::Set(ProtocolRoute {
+            protocol: RouteProtocol::Bgp,
+            prefix: net("10.99.0.0/24"),
+            nhs: BTreeMap::from([(recursive, Weight::ONE)]),
+        })]);
+
+        // (name, what another program does, gateways of our route)
+        type Change<'a> = &'a dyn Fn();
+        let steps: [(_, Change, &[&str]); 12] = [
+            ("read at start", &|| {}, &["192.0.2.1"]),
+            (
+                "next hop replaced",
+                &|| kernel.set_other_nh(nh_id(1), via("192.0.2.2"), true),
+                &["192.0.2.2"],
+            ),
+            (
+                "route moves to a new group",
+                &|| {
+                    kernel.set_other_nh(nh_id(2), via("192.0.2.3"), true);
+                    kernel.set_other_nh(nh_id(3), group(&[1, 2]), true);
+                    add_route(&kernel, 3, true);
+                },
+                &["192.0.2.2", "192.0.2.3"],
+            ),
+            (
+                "next hop of the group replaced",
+                &|| kernel.set_other_nh(nh_id(2), via("192.0.2.4"), true),
+                &["192.0.2.2", "192.0.2.4"],
+            ),
+            (
+                "events lost",
+                &|| {
+                    kernel.set_other_nh(nh_id(2), via("192.0.2.5"), false);
+                    kernel.lose_route_events();
+                },
+                &["192.0.2.2", "192.0.2.5"],
+            ),
+            (
+                "next hop of the group deleted",
+                &|| {
+                    kernel.delete_other_nh(nh_id(1));
+                    kernel.set_other_nh(nh_id(3), group(&[2]), true);
+                },
+                &["192.0.2.5"],
+            ),
+            (
+                "blackhole",
+                &|| kernel.set_other_nh(nh_id(2), OtherNextHop::Blackhole, true),
+                &[],
+            ),
+            (
+                "one we can't use",
+                &|| kernel.set_other_nh(nh_id(2), OtherNextHop::Unusable, true),
+                &["192.0.2.254"],
+            ),
+            (
+                "usable again",
+                &|| kernel.set_other_nh(nh_id(2), via("192.0.2.6"), true),
+                &["192.0.2.6"],
+            ),
+            (
+                "group deleted, with the route",
+                &|| kernel.delete_other_nh(nh_id(3)),
+                &["192.0.2.254"],
+            ),
+            (
+                "id used again, without the route",
+                &|| kernel.set_other_nh(nh_id(3), via("192.0.2.7"), true),
+                &["192.0.2.254"],
+            ),
+            (
+                "route added again",
+                &|| add_route(&kernel, 3, true),
+                &["192.0.2.7"],
+            ),
+        ];
+        for (name, change, gateways) in steps {
+            change();
+            handle_queued_ops(&mut task).await;
+            write_all(&mut task).await;
+            let expected: HashMap<IpNetwork, KernelRoute> = (!gateways.is_empty())
+                .then(|| {
+                    (
+                        net("10.99.0.0/24"),
+                        installed_ecmp("10.99.0.0/24", gateways),
+                    )
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(kernel.routes(), expected, "{}", name);
+        }
     }
 
     #[tokio::test]

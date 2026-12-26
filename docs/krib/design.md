@@ -107,7 +107,8 @@ enum Route {
     // from a protocol: we select among these and install one
     Protocol { protocol: RouteProtocol, metric: u32, group: Arc<NextHopGroup> },
     // already in the kernel: only used to resolve next hops
-    Kernel { metric: u32, kind: FibRouteKind, nhs: Vec<FibNextHop> },
+    // nh_group: the next hop or group it uses by id, if any
+    Kernel { metric: u32, kind: FibRouteKind, nhs: Vec<FibNextHop>, nh_group: Option<NextHopGroupId> },
 }
 
 struct NextHopGroup {                 // shared by routes with the same next hops
@@ -183,6 +184,18 @@ We leave it alone, and the kernel uses the one with the lower metric.
 
 **When an interface goes up or down**, we resolve again the next hops that
 are reached through it.
+
+### Others' next hop objects
+
+Other programs' routes can point to next hop objects too, e.g.
+`ip route add 10.255.0.0/16 nhid 10`. krib reads others' next hops and groups
+before it reads the routes, and follows their changes, because the kernel
+sends no event for the routes:
+
+| Someone runs | The kernel | krib |
+|---|---|---|
+| `ip nexthop replace id 10 via 192.0.2.9 dev eth0` | moves the routes that use it, also through a group | does the same |
+| `ip nexthop del id 10` | deletes the routes that use it, and takes it out of its groups | does the same |
 
 ### When a route changes
 
@@ -534,9 +547,8 @@ Say BGP gives us `20.0.0.0/24` with next hop `10.5.0.1`, and two routes cover
 - We never use the default route. It covers every address, so a next hop that
   is gone would still look reachable.
 - A route in the kernel can point to a next hop by id (`nhid 10`). By default
-  the kernel also tells us the gateway, and we use the route. With
-  `nexthop_compat_mode=0` it tells us only the id, and we skip the route.
-  Looking up the id is future work.
+  the kernel also tells us the gateway. With `nexthop_compat_mode=0` it tells
+  us only the id, and we [look up the next hop](#others-next-hop-objects).
 - A route in the kernel can have an `onlink` gateway: one that no connected
   subnet covers, common on unnumbered links. We write our route with `onlink`
   too, or the kernel would refuse it.
@@ -714,6 +726,7 @@ pub trait Kernel: Send + 'static {
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError>;
     // next hops and groups; Unsupported by default
     async fn nh_objects(&mut self) -> Result<Vec<NextHopObject>, KernelError>;
+    async fn other_nhs(&mut self) -> Result<Vec<(NextHopGroupId, OtherNextHop)>, KernelError>; // others'; none by default
     async fn create_nh(&mut self, id: NextHopId, gateway: &Gateway) -> Result<(), KernelError>;
     async fn create_nh_group(&mut self, id: NextHopGroupId, members: &[(NextHopId, Weight)]) -> Result<(), KernelError>;
     async fn replace_nh_group(&mut self, id: NextHopGroupId, members: &[(NextHopId, Weight)]) -> Result<(), KernelError>;
@@ -730,6 +743,15 @@ pub enum KernelEvent {
     RouteDeleted(FibRoute),
     RoutesLost,             // ENOBUFS: read everything again
     NextHopGroupsChanged,   // another process changed ours: read them again
+    OtherNextHopSet(NextHopGroupId, OtherNextHop), // another process's own, added or replaced
+    OtherNextHopDeleted(NextHopGroupId), // and the routes that use it
+}
+
+enum OtherNextHop {
+    Via(Via),
+    Blackhole,
+    Group(Vec<(NextHopGroupId, Weight)>),
+    Unusable,               // e.g. with encapsulation
 }
 ```
 

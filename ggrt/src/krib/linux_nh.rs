@@ -22,7 +22,7 @@ use std::num::NonZeroU32;
 use libc::{AF_INET, AF_INET6, AF_UNSPEC, NLM_F_ACK, NLM_F_REQUEST};
 
 use super::iface::InterfaceIndex;
-use super::kernel::{Gateway, NextHopGroupId, NextHopId, NextHopObject};
+use super::kernel::{Gateway, NextHopGroupId, NextHopId, NextHopObject, OtherNextHop, Via};
 use super::linux::{ip_addr, RTNH_F_ONLINK, RTPROT_GGRT};
 use super::linux_netlink::{parse_rtattrs, push_attr, read_u32, write_header, NLMSG_HDRLEN};
 use super::Weight;
@@ -31,10 +31,12 @@ use super::Weight;
 pub(super) const RTM_NEWNEXTHOP: u16 = 104;
 pub(super) const RTM_DELNEXTHOP: u16 = 105;
 pub(super) const RTM_GETNEXTHOP: u16 = 106;
-const NHA_ID: u16 = 1;
+pub(super) const NHA_ID: u16 = 1;
 const NHA_GROUP: u16 = 2;
-const NHA_OIF: u16 = 5;
+const NHA_BLACKHOLE: u16 = 4;
+pub(super) const NHA_OIF: u16 = 5;
 const NHA_GATEWAY: u16 = 6;
+const NHA_ENCAP: u16 = 8;
 
 /// Size of `struct nhmsg`.
 pub(super) const NHMSG_LEN: usize = 8;
@@ -98,54 +100,107 @@ pub(super) fn is_ours(payload: &[u8]) -> bool {
     payload.len() >= NHMSG_LEN && payload[2] == RTPROT_GGRT
 }
 
+/// The attributes of a next hop message.
+#[derive(Default)]
+struct NextHopAttrs {
+    id: Option<NonZeroU32>,
+    ifindex: Option<InterfaceIndex>,
+    gateway: Option<IpAddr>,
+    onlink: bool,
+    blackhole: bool,
+    encap: bool,
+    /// Each member's id and weight.
+    group: Option<Vec<(NonZeroU32, Weight)>>,
+}
+
+/// None if the payload is too short.
+fn decode_attrs(payload: &[u8]) -> Option<NextHopAttrs> {
+    if payload.len() < NHMSG_LEN {
+        return None;
+    }
+    let mut attrs = NextHopAttrs {
+        onlink: read_u32(&payload[4..]) & u32::from(RTNH_F_ONLINK) != 0,
+        ..NextHopAttrs::default()
+    };
+    for (attr_type, data) in parse_rtattrs(&payload[NHMSG_LEN..]) {
+        match attr_type {
+            NHA_ID if data.len() >= 4 => attrs.id = NonZeroU32::new(read_u32(data)),
+            NHA_OIF if data.len() >= 4 => attrs.ifindex = InterfaceIndex::new(read_u32(data)),
+            NHA_GATEWAY => attrs.gateway = ip_addr(data),
+            NHA_BLACKHOLE => attrs.blackhole = true,
+            NHA_ENCAP => attrs.encap = true,
+            NHA_GROUP => {
+                let (members, _) = data.as_chunks::<NEXTHOP_GRP_LEN>();
+                let members = members.iter().filter_map(|member| {
+                    let id = NonZeroU32::new(read_u32(member))?;
+                    Some((id, Weight::from_kernel(member[4])))
+                });
+                attrs.group = Some(members.collect());
+            }
+            _ => {}
+        }
+    }
+    Some(attrs)
+}
+
+/// The id in an `RTM_NEWNEXTHOP` or `RTM_DELNEXTHOP` payload.
+pub(super) fn decode_nh_id(payload: &[u8]) -> Option<NextHopGroupId> {
+    decode_attrs(payload)?.id.map(NextHopGroupId::from)
+}
+
 /// A next hop or group of ours, from an `RTM_NEWNEXTHOP` payload.
 pub(super) fn decode_nh(payload: &[u8]) -> Option<NextHopObject> {
     if !is_ours(payload) {
         return None;
     }
-    let nh_flags = read_u32(&payload[4..]);
-    let mut id = None;
-    let mut ifindex = None;
-    let mut gateway = None;
-    let mut group = None;
-    for (attr_type, data) in parse_rtattrs(&payload[NHMSG_LEN..]) {
-        match attr_type {
-            NHA_ID if data.len() >= 4 => id = NonZeroU32::new(read_u32(data)),
-            NHA_OIF if data.len() >= 4 => ifindex = InterfaceIndex::new(read_u32(data)),
-            NHA_GATEWAY => gateway = ip_addr(data),
-            NHA_GROUP => {
-                let (members, _) = data.as_chunks::<NEXTHOP_GRP_LEN>();
-                group = Some(
-                    members
-                        .iter()
-                        .filter_map(|member| {
-                            let id = NonZeroU32::new(read_u32(member))?;
-                            Some((id.into(), Weight::from_kernel(member[4])))
-                        })
-                        .collect(),
-                );
-            }
-            _ => {}
+    let attrs = decode_attrs(payload)?;
+    let id = attrs.id?;
+    Some(match attrs.group {
+        Some(members) => {
+            let members = members.into_iter().map(|(id, weight)| (id.into(), weight));
+            NextHopObject::Group(id.into(), members.collect())
         }
-    }
-    let id = id?;
-    Some(match group {
-        Some(members) => NextHopObject::Group(id.into(), members),
         None => {
             let gateway = Gateway {
-                addr: gateway?,
-                ifindex: ifindex?,
-                onlink: nh_flags & u32::from(RTNH_F_ONLINK) != 0,
+                addr: attrs.gateway?,
+                ifindex: attrs.ifindex?,
+                onlink: attrs.onlink,
             };
             NextHopObject::NextHop(id.into(), gateway)
         }
     })
 }
 
+/// Another program's next hop or group, from an `RTM_NEWNEXTHOP` payload.
+pub(super) fn decode_other_nh(payload: &[u8]) -> Option<(NextHopGroupId, OtherNextHop)> {
+    if is_ours(payload) {
+        return None;
+    }
+    let attrs = decode_attrs(payload)?;
+    let nh = match (attrs.group, attrs.ifindex, attrs.gateway) {
+        (Some(members), ..) => {
+            let members = members.into_iter().map(|(id, weight)| (id.into(), weight));
+            OtherNextHop::Group(members.collect())
+        }
+        _ if attrs.blackhole => OtherNextHop::Blackhole,
+        _ if attrs.encap => OtherNextHop::Unusable,
+        (_, Some(ifindex), Some(addr)) => OtherNextHop::Via(Via::Gateway(Gateway {
+            addr,
+            ifindex,
+            onlink: attrs.onlink,
+        })),
+        (_, Some(ifindex), None) => OtherNextHop::Via(Via::Interface(ifindex)),
+        // For bridge forwarding entries (`fdb`), not routes.
+        (_, None, _) => OtherNextHop::Unusable,
+    };
+    Some((attrs.id?.into(), nh))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
+    use libc::RTPROT_STATIC;
 
     fn gateway(addr: &str, ifindex: u32, onlink: bool) -> Gateway {
         Gateway {
@@ -219,6 +274,66 @@ mod tests {
             assert_eq!(read_u32(&buf) as usize, buf.len(), "{}", name);
             assert_eq!(buf[4..6], msg_type.to_ne_bytes(), "{}", name);
             assert_eq!(buf[NLMSG_HDRLEN..], payload, "{}", name);
+        }
+    }
+
+    /// Another program's next hop with id 7 and these attributes.
+    fn other_nh(attrs: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut payload = vec![0, 0, RTPROT_STATIC, 0, 0, 0, 0, 0];
+        push_attr(&mut payload, NHA_ID, &7u32.to_ne_bytes());
+        for (attr_type, data) in attrs {
+            push_attr(&mut payload, *attr_type, data);
+        }
+        payload
+    }
+
+    #[test]
+    fn test_decode_other_nh() {
+        let oif = (NHA_OIF, &2u32.to_ne_bytes()[..]);
+        let via = |gateway| Some(OtherNextHop::Via(Via::Gateway(gateway)));
+        let mut onlink = other_nh(&[oif, (NHA_GATEWAY, &[192, 0, 2, 1])]);
+        onlink[4] = RTNH_F_ONLINK;
+        let mut ours = other_nh(&[oif]);
+        ours[2] = RTPROT_GGRT;
+        let cases = [
+            (
+                "gateway",
+                other_nh(&[oif, (NHA_GATEWAY, &[192, 0, 2, 1])]),
+                via(gateway("192.0.2.1", 2, false)),
+            ),
+            ("onlink", onlink, via(gateway("192.0.2.1", 2, true))),
+            (
+                "interface",
+                other_nh(&[oif]),
+                Some(OtherNextHop::Via(Via::Interface(iface_index(2)))),
+            ),
+            (
+                "blackhole",
+                other_nh(&[(NHA_BLACKHOLE, &[])]),
+                Some(OtherNextHop::Blackhole),
+            ),
+            (
+                "encapsulation",
+                other_nh(&[oif, (NHA_GATEWAY, &[192, 0, 2, 1]), (NHA_ENCAP, &[])]),
+                Some(OtherNextHop::Unusable),
+            ),
+            (
+                "group",
+                other_nh(&[(
+                    NHA_GROUP,
+                    &[&8u32.to_ne_bytes()[..], &[2, 0, 0, 0]].concat(),
+                )]),
+                Some(OtherNextHop::Group(vec![(
+                    group_id(8),
+                    Weight::new(3).unwrap(),
+                )])),
+            ),
+            ("ours", ours, None),
+            ("too short", vec![0; 4], None),
+        ];
+        for (name, payload, expected) in cases {
+            let expected = expected.map(|nh| (group_id(7), nh));
+            assert_eq!(decode_other_nh(&payload), expected, "{}", name);
         }
     }
 

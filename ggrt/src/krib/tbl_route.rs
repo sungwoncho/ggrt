@@ -45,6 +45,8 @@ pub enum Route {
         metric: u32,
         kind: FibRouteKind,
         nhs: Vec<FibNextHop>,
+        /// The next hop or group it uses.
+        nh_group: Option<NextHopGroupId>,
     },
 }
 
@@ -76,6 +78,7 @@ impl From<FibRoute> for Route {
             metric: route.metric,
             kind: route.kind,
             nhs: route.nhs,
+            nh_group: route.nh_group,
         }
     }
 }
@@ -158,6 +161,43 @@ impl Destination {
         self.routes.len() != before
     }
 
+    /// Removes the kernel's routes that use a next hop or group. Returns false
+    /// if there is none.
+    pub fn remove_kernel_nh_group(&mut self, id: NextHopGroupId) -> bool {
+        let before = self.routes.len();
+        self.routes.retain(
+            |route| !matches!(route, Route::Kernel { nh_group, .. } if *nh_group == Some(id)),
+        );
+        self.routes.len() != before
+    }
+
+    /// Sets what the kernel's routes that use a next hop or group do with
+    /// traffic. Returns false if none changed.
+    pub fn set_kernel_nhs(
+        &mut self,
+        id: NextHopGroupId,
+        new_kind: FibRouteKind,
+        new_nhs: &[FibNextHop],
+    ) -> bool {
+        let mut changed = false;
+        for route in &mut self.routes {
+            if let Route::Kernel {
+                kind,
+                nhs,
+                nh_group,
+                ..
+            } = route
+            {
+                if *nh_group == Some(id) && (*kind, nhs.as_slice()) != (new_kind, new_nhs) {
+                    *kind = new_kind;
+                    *nhs = new_nhs.to_vec();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Replaces the kernel's routes with those of `other`. Returns false if
     /// they are the same.
     pub fn replace_kernel(&mut self, other: Destination) -> bool {
@@ -211,6 +251,17 @@ impl Destination {
                 Route::Protocol { .. } => &[],
             })
             .map(|next_hop| next_hop.via.ifindex())
+            .collect()
+    }
+
+    /// Next hops and groups that the kernel's routes use.
+    pub fn kernel_nh_groups(&self) -> HashSet<NextHopGroupId> {
+        self.routes
+            .iter()
+            .filter_map(|route| match route {
+                Route::Kernel { nh_group, .. } => *nh_group,
+                Route::Protocol { .. } => None,
+            })
             .collect()
     }
 
@@ -299,13 +350,18 @@ impl RouteTable {
     pub fn kernel_lookup(&self, addr: IpAddr) -> Option<FibRoute> {
         self.covering(addr)
             .find_map(|(prefix, dest)| match dest.kernel_routes().next()? {
-                Route::Kernel { metric, kind, nhs } => Some(FibRoute {
+                Route::Kernel {
+                    metric,
+                    kind,
+                    nhs,
+                    nh_group,
+                } => Some(FibRoute {
                     prefix,
                     metric: *metric,
                     ours: false,
                     kind: *kind,
                     nhs: nhs.clone(),
-                    nh_group: None,
+                    nh_group: *nh_group,
                 }),
                 Route::Protocol { .. } => None,
             })
@@ -330,6 +386,7 @@ mod tests {
                 }),
                 weight: Weight::ONE,
             }],
+            nh_group: None,
         }
     }
 
@@ -400,6 +457,7 @@ mod tests {
                     metric: 0,
                     kind: FibRouteKind::Blackhole,
                     nhs: Vec::new(),
+                    nh_group: None,
                 },
             ),
         ];
