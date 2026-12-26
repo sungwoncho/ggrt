@@ -822,6 +822,10 @@ Which one we use depends on the peer:
 - A link-local address is sent as `LinkLocal` on the session's interface. If
   we don't know the interface, we use the global address, or send `Remove`
   without one.
+- Some routers put a link-local address in the global field too. We never look
+  it up like a global one: every interface has `fe80::/64`. From a
+  `multihop true` peer it can be of a link the peer isn't on, so we use it
+  only if the peer's own address is link-local, else we send `Remove`.
 
 The session's interface: the peer's interface (`fe80::2%eth1`), else the
 one with our session address. While the session is down, the last

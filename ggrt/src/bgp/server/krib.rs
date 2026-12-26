@@ -187,7 +187,9 @@ fn makes_loop(prefix: &IpNetwork, metric: u32, lookups: &[RouteLookup]) -> bool 
 /// - From a multihop peer, we prefer the global one.
 /// - From a direct peer, we prefer the link-local one.
 ///
-/// A link-local address needs `iface`, the interface of the peer's session.
+/// A link-local address needs `iface`, the interface of the peer's session. A
+/// multihop peer can send one from another link in both fields: we use it only
+/// if the peer's own address is link-local.
 /// None if no address is usable, or the route is local.
 pub(super) fn forwarding_nh(
     source: RouteSource,
@@ -197,10 +199,16 @@ pub(super) fn forwarding_nh(
     if source.is_local() {
         return None;
     }
+    // A multihop peer's session can run on a loopback.
+    let on_peer_link = !source.is_multihop()
+        || matches!(source.peer_ip(), Some(IpAddr::V6(addr)) if addr.is_unicast_link_local());
     let (global, link_local) = match next_hop {
         NextHopAddr::Ipv4(addr) => (Some(IpAddr::V4(addr)), None),
         NextHopAddr::Ipv6(addr) if addr.is_unicast_link_local() => (None, Some(addr)),
         NextHopAddr::Ipv6(addr) => (Some(IpAddr::V6(addr)), None),
+        NextHopAddr::Ipv6WithLinkLocal(global, link_local) if global.is_unicast_link_local() => {
+            (None, on_peer_link.then_some(link_local))
+        }
         NextHopAddr::Ipv6WithLinkLocal(global, link_local) => {
             let global = Some(IpAddr::V6(global)).filter(|addr| !addr.is_unspecified());
             (global, Some(link_local))
@@ -264,7 +272,7 @@ impl BgpServer {
                 }
                 None => {
                     warn!(%peer_ip, route = ?route_path.key,
-                        "route not used: link-local next hop without an interface");
+                        "route not used: link-local next hop on an unknown link");
                 }
             }
         }

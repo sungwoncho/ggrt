@@ -1380,33 +1380,6 @@ async fn test_tcp_md5_mismatching_keys() {
     std::fs::remove_file(&key_b).ok();
 }
 
-/// Build raw MP_REACH_NLRI attribute with 32-byte IPv6 next-hop (global + link-local).
-fn attr_mp_reach_ipv6_with_link_local(
-    global: Ipv6Addr,
-    link_local: Ipv6Addr,
-    prefix_len: u8,
-    prefix_bytes: &[u8],
-) -> Vec<u8> {
-    let mut value = Vec::new();
-    value.extend_from_slice(&2u16.to_be_bytes()); // AFI = IPv6
-    value.push(1); // SAFI = Unicast
-    value.push(32); // Next hop length = 32 (global + link-local)
-    value.extend_from_slice(&global.octets());
-    value.extend_from_slice(&link_local.octets());
-    value.push(0); // Reserved
-    value.push(prefix_len);
-    value.extend_from_slice(prefix_bytes);
-
-    // Flags: Optional, non-transitive, extended-length not needed for small payloads
-    let mut attr = vec![
-        attr_flags::OPTIONAL,
-        attr_type_code::MP_REACH_NLRI,
-        value.len() as u8,
-    ];
-    attr.extend_from_slice(&value);
-    attr
-}
-
 /// Routes from an eBGP peer with a link-local next hop reach iBGP peers
 /// without the link-local, which is only valid on the eBGP peer's link.
 #[tokio::test]
