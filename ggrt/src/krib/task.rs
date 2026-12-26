@@ -143,15 +143,12 @@ impl<B: Kernel> KribTask<B> {
     async fn handle_kernel_event(&mut self, event: KernelEvent) {
         let known_routes = match event {
             KernelEvent::InterfacesChanged => {
-                match self.read_ifaces().await {
-                    // A link going down, or its last address going away,
-                    // deletes its routes without an event.
-                    Ok(true) => self.read_routes().await,
-                    Ok(false) => {}
-                    Err(err) => warn!(%err, "failed to read interfaces"),
+                if let Err(err) = self.read_ifaces().await {
+                    warn!(%err, "failed to read interfaces");
                 }
                 true
             }
+            KernelEvent::LinkState(ifindex, state) => self.rib.link_state_changed(ifindex, state),
             KernelEvent::RouteAdded(route) => self.rib.kernel_route_added(route),
             KernelEvent::RouteReplaced(route) => self.rib.kernel_route_replaced(route),
             KernelEvent::RouteDeleted(route) => self.rib.kernel_route_deleted(&route),
@@ -162,17 +159,16 @@ impl<B: Kernel> KribTask<B> {
         }
     }
 
-    /// Reads the kernel's interfaces again. Returns true if they changed. On
-    /// failure, keeps the old ones.
-    async fn read_ifaces(&mut self) -> Result<bool, KernelError> {
+    /// Reads the kernel's interfaces again. On failure, keeps the old ones.
+    async fn read_ifaces(&mut self) -> Result<(), KernelError> {
         let ifaces = self.kernel.ifaces().await?;
         if self.ifaces == ifaces {
-            return Ok(false);
+            return Ok(());
         }
         self.ifaces = ifaces;
         self.rib.set_up_ifaces(up_ifaces(&self.ifaces));
         self.send_event(KribEvent::InterfacesChanged(self.ifaces.clone()));
-        Ok(true)
+        Ok(())
     }
 
     /// Reads all the kernel's routes.
@@ -692,7 +688,7 @@ mod tests {
             let kernel = connected_kernel();
             kernel.set_ifaces(vec![eth0.clone(), eth1.clone()]);
             kernel.add_other_route(connected_route("198.51.100.0/24", 3), false);
-            let mut task = new_task(&kernel).await;
+            let (mut task, _client) = new_task_with_client(&kernel).await;
             task.handle_op(KribOp::BestRouteChange(vec![
                 set("10.0.0.0/24", "192.0.2.1"),
                 set("10.0.1.0/24", "198.51.100.1"),
@@ -704,8 +700,7 @@ mod tests {
             kernel.remove_route(&lost);
             kernel.delete_other_route(subnet.prefix, subnet.metric, false);
             kernel.set_ifaces(vec![broken, eth1.clone()]);
-            task.handle_kernel_event(KernelEvent::InterfacesChanged)
-                .await;
+            handle_queued_ops(&mut task).await;
             task.write_routes().await;
             let kept_route = installed_on("10.0.1.0/24", "198.51.100.1", 3);
             assert_eq!(
@@ -715,10 +710,10 @@ mod tests {
                 name
             );
 
-            kernel.add_other_route(subnet.clone(), false);
+            // It tells us about the subnet it adds again.
             kernel.set_ifaces(vec![eth0.clone(), eth1.clone()]);
-            task.handle_kernel_event(KernelEvent::InterfacesChanged)
-                .await;
+            kernel.add_other_route(subnet.clone(), true);
+            handle_queued_ops(&mut task).await;
             task.write_routes().await;
             assert_eq!(
                 kernel.routes(),
@@ -729,6 +724,68 @@ mod tests {
                 "{}",
                 name
             );
+        }
+    }
+
+    /// Only a change that can delete routes without an event makes us read
+    /// the whole table.
+    #[tokio::test]
+    async fn test_iface_change_reads_routes_only_if_some_can_be_lost() {
+        let link = |index: u32, addrs: &[&str], up: bool| InterfaceInfo {
+            up,
+            ..iface(index, &format!("eth{}", index), addrs)
+        };
+        let used = link(2, &["192.0.2.10"], true);
+        let unused = link(3, &["fe80::1"], true);
+        // (name, eth2, eth3, whether routes are read)
+        let cases = [
+            (
+                "unused link added",
+                Some(used.clone()),
+                Some(unused.clone()),
+                false,
+            ),
+            (
+                "IPv4 address added",
+                Some(used.clone()),
+                Some(link(3, &["fe80::1", "198.51.100.10"], true)),
+                false,
+            ),
+            (
+                "IPv4 address deleted",
+                Some(used.clone()),
+                Some(unused.clone()),
+                true,
+            ),
+            (
+                "IPv6 address deleted",
+                Some(used.clone()),
+                Some(link(3, &[], true)),
+                false,
+            ),
+            (
+                "unused link down",
+                Some(used.clone()),
+                Some(link(3, &[], false)),
+                false,
+            ),
+            ("unused link gone", Some(used.clone()), None, false),
+            (
+                "used link down",
+                Some(link(2, &["192.0.2.10"], false)),
+                None,
+                true,
+            ),
+            ("used link up", Some(used), None, false),
+            ("used link gone", None, None, true),
+        ];
+        let kernel = connected_kernel();
+        let (mut task, _client) = new_task_with_client(&kernel).await;
+        for (name, eth2, eth3, read) in cases {
+            let reads_before = kernel.route_reads();
+            kernel.set_ifaces(eth2.into_iter().chain(eth3).collect());
+            handle_queued_ops(&mut task).await;
+            assert_eq!(kernel.route_reads() > reads_before, read, "{}", name);
         }
     }
 

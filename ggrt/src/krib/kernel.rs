@@ -35,6 +35,9 @@ pub(super) const WATCH_RETRY: Duration = Duration::from_secs(1);
 pub enum KernelEvent {
     /// Interfaces or their addresses changed. Read them again.
     InterfacesChanged,
+    /// A link's state, sent on each change to it. The kernel can delete the
+    /// routes through a link that isn't up without an event.
+    LinkState(InterfaceIndex, LinkState),
     /// Another process added or replaced a route in the main table. Our
     /// writes are filtered out.
     RouteAdded(FibRoute),
@@ -42,8 +45,20 @@ pub enum KernelEvent {
     RouteReplaced(FibRoute),
     /// Another process deleted a route in the main table, or the kernel did.
     RouteDeleted(FibRoute),
-    /// Route events were lost. Read routes again.
+    /// Route events were lost, or the kernel may have deleted routes without
+    /// one. Read routes again.
     RoutesLost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    /// Admin up, with carrier.
+    Up,
+    NoCarrier,
+    /// Admin down.
+    Down,
+    /// The interface was deleted.
+    Gone,
 }
 
 /// Sends kernel events to krib, in the same queue as its clients' ops. Doesn't
@@ -222,6 +237,7 @@ pub trait Kernel: Send + 'static {
     fn ifaces(&mut self) -> impl Future<Output = Result<Vec<InterfaceInfo>, KernelError>> + Send;
 
     /// Sends `events` each change in the kernel, until krib is gone: to
-    /// interfaces, and to routes others make.
+    /// interfaces, and to routes others make. If the kernel can delete routes
+    /// without an event, a `LinkState` or `RoutesLost` has to tell krib.
     fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError>;
 }

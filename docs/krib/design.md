@@ -159,11 +159,20 @@ krib follows every route in the main table, connected subnets included.
 - Each route is unicast with next hops, or blackhole, unreachable or
   prohibit. Other tables and cached routes are left out.
 
-**Updates** come as kernel events. krib reads every route again when
-interfaces change and after lost events. A link going down deletes its
-routes without a message, so only a read shows what's gone. It also reads
-them again when an event doesn't tell which of several routes with the same
-prefix and metric changed.
+**Updates** come as kernel events. Some changes don't have one, so krib
+reads every route again when:
+
+- a link that others' routes or our next hops use loses carrier, goes down
+  or is deleted: Linux can delete the routes through it without a message,
+- an IPv4 address is deleted: routes with that source address go with it,
+  and after the last address every IPv4 route through the interface,
+- an event doesn't tell which of several routes with the same prefix and
+  metric changed,
+- events were lost.
+
+Other interface changes cost no read, so containers or tunnels that come and
+go don't hold up our writes. Each interface's own `fe80::/64` doesn't count as
+a route that uses it.
 
 **If someone else deletes or changes our route**, we put it back. Say we
 installed `10.0.0.0/24 via 192.0.2.1 proto 210 metric 20`:

@@ -14,11 +14,15 @@
 
 //! In-memory kernel, for tests and dry runs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::mem;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::iface::InterfaceInfo;
-use super::kernel::{fib_route, FibRoute, Kernel, KernelError, KernelEvent, KernelEventSender};
+use super::iface::{InterfaceIndex, InterfaceInfo};
+use super::kernel::{
+    fib_route, FibRoute, Kernel, KernelError, KernelEvent, KernelEventSender, LinkState,
+};
 use super::KernelRoute;
 use crate::net::IpNetwork;
 
@@ -31,6 +35,8 @@ struct MemoryState {
     errors: HashMap<IpNetwork, KernelError>,
     ifaces: Vec<InterfaceInfo>,
     subscribers: Vec<KernelEventSender>,
+    /// How many times all routes were read.
+    route_reads: usize,
 }
 
 /// Kernel routes kept in memory. Clones share the same state.
@@ -102,6 +108,11 @@ impl MemoryKernel {
         self.lock().notify(KernelEvent::RoutesLost);
     }
 
+    /// How many times all routes were read.
+    pub fn route_reads(&self) -> usize {
+        self.lock().route_reads
+    }
+
     /// Fails every add of `prefix` with `error`, or stops failing with `None`.
     /// `Permission` also fails the startup delete.
     pub fn set_error(&self, prefix: IpNetwork, error: Option<KernelError>) {
@@ -115,13 +126,40 @@ impl MemoryKernel {
     /// Replaces the interfaces and tells subscribers.
     pub fn set_ifaces(&self, ifaces: Vec<InterfaceInfo>) {
         let mut state = self.lock();
-        state.ifaces = ifaces;
+        let before = mem::replace(&mut state.ifaces, ifaces.clone());
         state.notify(KernelEvent::InterfacesChanged);
+        for iface in &ifaces {
+            let link_state = if iface.up {
+                LinkState::Up
+            } else {
+                LinkState::Down
+            };
+            state.notify(KernelEvent::LinkState(iface.index, link_state));
+        }
+        for old in &before {
+            if !ifaces.iter().any(|iface| iface.index == old.index) {
+                state.notify(KernelEvent::LinkState(old.index, LinkState::Gone));
+            }
+        }
+        // As on Linux, which deletes routes with an IPv4 address without an
+        // event.
+        if !ipv4_addrs(&before).is_subset(&ipv4_addrs(&ifaces)) {
+            state.notify(KernelEvent::RoutesLost);
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, MemoryState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Each interface's IPv4 addresses.
+fn ipv4_addrs(ifaces: &[InterfaceInfo]) -> HashSet<(InterfaceIndex, IpAddr)> {
+    ifaces
+        .iter()
+        .flat_map(|iface| iface.addrs.iter().map(|addr| (iface.index, *addr)))
+        .filter(|(_, addr)| addr.is_ipv4())
+        .collect()
 }
 
 impl MemoryState {
@@ -185,7 +223,8 @@ impl Kernel for MemoryKernel {
     }
 
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
-        let state = self.lock();
+        let mut state = self.lock();
+        state.route_reads += 1;
         let ours = state
             .routes
             .values()

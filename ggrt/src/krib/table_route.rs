@@ -143,6 +143,26 @@ impl Destination {
         self.routes.len() != before
     }
 
+    /// Removes the kernel's routes that go only through an interface. Returns
+    /// false if there is none.
+    pub fn remove_kernel_through(&mut self, ifindex: InterfaceIndex) -> bool {
+        let before = self.routes.len();
+        self.routes.retain(|route| match route {
+            Route::Kernel { nhs, .. } => {
+                nhs.is_empty() || nhs.iter().any(|nh| nh.via.ifindex() != ifindex)
+            }
+            Route::Protocol { .. } => true,
+        });
+        self.routes.len() != before
+    }
+
+    /// Removes one of the kernel's routes. Returns false if it isn't there.
+    pub fn remove_kernel_route(&mut self, removed: &Route) -> bool {
+        let before = self.routes.len();
+        self.routes.retain(|route| route != removed);
+        self.routes.len() != before
+    }
+
     /// Replaces the kernel's routes with those of `other`. Returns false if
     /// they are the same.
     pub fn replace_kernel(&mut self, other: Destination) -> bool {

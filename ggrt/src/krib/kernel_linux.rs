@@ -19,12 +19,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use libc::{
-    AF_INET, AF_INET6, AF_UNSPEC, NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
-    NLM_F_REPLACE, NLM_F_REQUEST, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY,
-    RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE,
-    RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_GETROUTE, RTM_NEWADDR,
-    RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE,
-    RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
+    AF_INET, AF_INET6, AF_UNSPEC, IFF_RUNNING, IFF_UP, NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK,
+    NLM_F_CREATE, NLM_F_DUMP, NLM_F_REPLACE, NLM_F_REQUEST, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH,
+    RTA_OIF, RTA_PRIORITY, RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR,
+    RTMGRP_IPV6_ROUTE, RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED,
+    RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST,
+    RTN_UNREACHABLE, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
 use tokio::time::sleep;
 use tracing::warn;
@@ -32,7 +32,7 @@ use tracing::warn;
 use super::iface::{read_ifaces, InterfaceIndex, InterfaceInfo};
 use super::kernel::{
     FibNextHop, FibRoute, FibRouteKind, Kernel, KernelError, KernelEvent, KernelEventSender,
-    Neighbor, Via, WATCH_RETRY,
+    LinkState, Neighbor, Via, WATCH_RETRY,
 };
 use super::netlink::{
     align, io_error, nlmsgerr_result, parse_nlmsgs, parse_rtattrs, push_attr, read_u16, read_u32,
@@ -46,6 +46,8 @@ pub const RTPROT_GGRT: u8 = 210;
 
 /// Size of `struct rtmsg`.
 const RTMSG_LEN: usize = 12;
+/// Size of `struct ifinfomsg`.
+const IFINFOMSG_LEN: usize = 16;
 /// Size of `struct rtnexthop`.
 const RTNH_LEN: usize = 8;
 
@@ -268,13 +270,27 @@ async fn watch(mut socket: NetlinkSocket, own: Arc<AtomicU32>, events_tx: Kernel
 }
 
 /// The events in a datagram: one `InterfacesChanged` for any link or
-/// address messages, and a route event for each route message.
+/// address messages, then link states, deleted IPv4 addresses and route
+/// changes in order.
 fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
     let mut events = Vec::new();
     let mut ifaces_changed = false;
     for message in parse_nlmsgs(buf) {
         match message.msg_type {
-            RTM_NEWLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR => ifaces_changed = true,
+            RTM_NEWLINK | RTM_DELLINK => {
+                ifaces_changed = true;
+                events.extend(decode_link_state(message.msg_type, message.payload));
+            }
+            RTM_NEWADDR => ifaces_changed = true,
+            RTM_DELADDR => {
+                ifaces_changed = true;
+                // The kernel deletes IPv4 routes with this source address, and
+                // every one through the interface after its last address,
+                // without an event. It tells us about IPv6 routes.
+                if message.payload.first() == Some(&(AF_INET as u8)) {
+                    events.push(KernelEvent::RoutesLost);
+                }
+            }
             RTM_NEWROUTE => {
                 let event = if message.flags & NLM_F_REPLACE as u16 != 0 {
                     KernelEvent::RouteReplaced
@@ -293,6 +309,26 @@ fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
         events.insert(0, KernelEvent::InterfacesChanged);
     }
     events
+}
+
+/// The link's state in an `RTM_NEWLINK` or `RTM_DELLINK` payload. None for
+/// a message about a bridge port: a port that leaves its bridge isn't gone.
+fn decode_link_state(msg_type: u16, payload: &[u8]) -> Option<KernelEvent> {
+    if payload.len() < IFINFOMSG_LEN || i32::from(payload[0]) != AF_UNSPEC {
+        return None;
+    }
+    let ifindex = InterfaceIndex::new(read_u32(&payload[4..]))?;
+    let flags = read_u32(&payload[8..]);
+    let state = if msg_type == RTM_DELLINK {
+        LinkState::Gone
+    } else if flags & IFF_UP as u32 == 0 {
+        LinkState::Down
+    } else if flags & IFF_RUNNING as u32 == 0 {
+        LinkState::NoCarrier
+    } else {
+        LinkState::Up
+    };
+    Some(KernelEvent::LinkState(ifindex, state))
 }
 
 /// An add or replace of our route with kernel metric `metric`. Its next
@@ -780,16 +816,49 @@ mod tests {
         let decoded = decode_route(&route).unwrap();
         let mut replaced = message(RTM_NEWROUTE, &route);
         write_header(&mut replaced, RTM_NEWROUTE, NLM_F_REPLACE as u16);
+        // `struct ifinfomsg` of the link with index 3.
+        let link = |msg_type: u16, family: i32, flags: i32| {
+            let mut payload = vec![0u8; IFINFOMSG_LEN];
+            payload[0] = family as u8;
+            payload[4..8].copy_from_slice(&3u32.to_ne_bytes());
+            payload[8..12].copy_from_slice(&(flags as u32).to_ne_bytes());
+            message(msg_type, &payload)
+        };
+        let link_state = |state| KernelEvent::LinkState(iface_index(3), state);
         let cases = [
             (
-                "link",
-                vec![message(RTM_NEWLINK, &[])],
+                "link states, in order",
+                vec![
+                    link(RTM_NEWLINK, AF_UNSPEC, IFF_UP | IFF_RUNNING),
+                    link(RTM_NEWLINK, AF_UNSPEC, IFF_UP),
+                    link(RTM_NEWLINK, AF_UNSPEC, 0),
+                    link(RTM_DELLINK, AF_UNSPEC, 0),
+                ],
+                vec![
+                    KernelEvent::InterfacesChanged,
+                    link_state(LinkState::Up),
+                    link_state(LinkState::NoCarrier),
+                    link_state(LinkState::Down),
+                    link_state(LinkState::Gone),
+                ],
+            ),
+            (
+                "port left its bridge",
+                vec![link(RTM_DELLINK, libc::AF_BRIDGE, IFF_UP | IFF_RUNNING)],
                 vec![KernelEvent::InterfacesChanged],
             ),
             (
                 "addresses, once",
-                vec![message(RTM_NEWADDR, &[]), message(RTM_DELADDR, &[])],
+                vec![
+                    message(RTM_NEWADDR, &[AF_INET as u8]),
+                    message(RTM_DELADDR, &[AF_INET6 as u8]),
+                ],
                 vec![KernelEvent::InterfacesChanged],
+            ),
+            (
+                "IPv4 address deleted",
+                vec![message(RTM_DELADDR, &[AF_INET as u8])],
+                vec![KernelEvent::InterfacesChanged, KernelEvent::RoutesLost],
             ),
             (
                 "route deleted",
