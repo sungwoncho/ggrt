@@ -267,12 +267,14 @@ peer task owns both and picks one:
 
 - An incoming connection is handed to the peer task, never handled by the
   server.
-- While our own dialed connection is still opening, an incoming one is held
-  as a candidate.
+- An incoming connection that arrives while our dial is still in flight
+  starts the session at once: we send our OPEN on it. The dial goes on, and
+  if it completes before OpenConfirm it is held as a candidate.
+- An incoming connection while we use our own dialed connection is held as a
+  candidate.
 - When the peer's first OPEN arrives, the side with the higher BGP ID wins
   (higher ASN on a tie, RFC 6286). The losing connection gets a CEASE.
-- If the dial fails, or the dialed connection dies first, the held one takes
-  over.
+- If the connection in use dies first, the held one takes over.
 - A new connection from the peer while its own earlier one is still opening
   is held too. The peer only dials again once it has given up the earlier
   one, for example after a reboot. When the peer's OPEN arrives on the new

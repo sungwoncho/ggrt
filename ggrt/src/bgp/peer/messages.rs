@@ -336,6 +336,8 @@ impl Peer {
         &mut self,
         params: &BgpOpenParams,
     ) -> Result<(), io::Error> {
+        // Past OpenSent a late dial is no collision candidate.
+        self.dial = None;
         let peer_asn = params.peer_asn;
         let peer_capabilities = &params.peer_capabilities;
         // RFC 5492: a capability is used only if both sides advertised it.

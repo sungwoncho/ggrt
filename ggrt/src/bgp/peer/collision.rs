@@ -20,12 +20,15 @@
 //! |---------------------------------------------------------|-------------------------------------------------------|
 //! | Idle                                                    | start the session on it                               |
 //! | Idle, auto-restart off or manually stopped              | close it                                              |
-//! | Connect or Active, no connection yet                    | run the session on it                                 |
+//! | Connect or Active, no connection yet                    | run the session on it; a dial in flight goes on       |
 //! | Connect, Active or OpenSent, on our outbound connection | wait: both sides connected, the peer's OPEN picks one |
 //! | OpenSent or OpenConfirm, on an inbound connection       | wait: the peer may have reconnected                   |
 //! | Anything else before Established                        | close it                                              |
 //! | Established, no graceful restart                        | close it with a Cease                                 |
 //! | Established, graceful restart                           | send our OPEN, wait: the peer may have restarted      |
+//!
+//! Our dial completing in Connect or OpenSent while the session runs on an
+//! accepted connection is held the same way. In OpenConfirm it is closed.
 //!
 //! A held connection ends with the first of:
 //! - Collision: the peer's OPEN on either connection. The connection dialed by
@@ -37,8 +40,8 @@
 //! - GR restart: the peer's OPEN, then KEEPALIVE, on it. It replaces the
 //!   session without NOTIFICATION, so routes are kept (RFC 4724). The losing
 //!   side of a simultaneous dial closes its connection before that.
-//! - `conn` closes or the dial ends: a held collision or reconnect takes over. A
-//!   GR restart is dropped with the session.
+//! - `conn` closes: a held collision or reconnect takes over. A GR restart is
+//!   dropped with the session.
 //! - Anything else on the held connection: it is dropped.
 
 use super::fsm::{BgpState, FsmEvent};
@@ -53,12 +56,14 @@ use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMes
 use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::utils::ParserError;
 use crate::telemetry::Unit;
+use std::io;
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::TcpStream;
 
 /// A connection held next to `conn`.
 pub(super) enum PendingConn {
-    /// Accepted while `conn` is dialed and before OpenConfirm.
+    /// Dialed or accepted the other way from `conn`, before OpenConfirm.
     Collision(PeerConn),
     /// Accepted in OpenSent or OpenConfirm while `conn` is also inbound.
     Reconnect(PeerConn),
@@ -148,9 +153,9 @@ impl Peer {
         }
     }
 
-    /// Hold an accepted connection as a collision.
+    /// Hold a connection as a collision with `conn`.
     pub(super) fn hold_collision(&mut self, tcp_tx: OwnedWriteHalf, tcp_rx: OwnedReadHalf) {
-        debug!(peer_ip = %self.addr, "collision: holding accepted connection");
+        debug!(peer_ip = %self.addr, "collision: holding second connection");
         self.collision_event(metrics::COLLISION_DETECTED_COUNT);
         self.conn_pending = Some(PendingConn::Collision(PeerConn::new(tcp_tx, tcp_rx)));
     }
@@ -176,6 +181,34 @@ impl Peer {
         self.conn_pending = Some(PendingConn::GrRestart { conn, open: None });
     }
 
+    /// Our dial completed or gave up after we went on with an accepted
+    /// connection.
+    pub(super) fn on_late_dial(&mut self, result: Option<io::Result<TcpStream>>) {
+        self.dial = None;
+        let stream = match result {
+            Some(Ok(stream)) => stream,
+            Some(Err(e)) => {
+                debug!(peer_ip = %self.addr, error = %e, "TCP connection failed");
+                return;
+            }
+            None => {
+                debug!(peer_ip = %self.addr, "ConnectRetryTimer expired, dial cancelled");
+                return;
+            }
+        };
+        let holds = matches!(self.fsm.state(), BgpState::Connect | BgpState::OpenSent)
+            && self.conn.is_some()
+            && !self.conn_dialed
+            && self.conn_pending.is_none();
+        if !holds {
+            debug!(peer_ip = %self.addr, "dropping dialed connection");
+            return;
+        }
+        info!(peer_ip = %self.addr, "TCP connection established");
+        let (tcp_rx, tcp_tx) = stream.into_split();
+        self.hold_collision(tcp_tx, tcp_rx);
+    }
+
     /// True if a collision is held.
     pub(super) fn collision_held(&self) -> bool {
         matches!(self.conn_pending, Some(PendingConn::Collision(_)))
@@ -196,8 +229,8 @@ impl Peer {
         if !self.collision_held() {
             return false;
         }
-        if self.local_wins_collision(open) {
-            self.drop_collision_dialed_wins();
+        if self.conn_wins_collision(open) {
+            self.drop_collision();
             return false;
         }
         self.collision_lost(None).await;
@@ -217,8 +250,8 @@ impl Peer {
         match message {
             Some(BgpMessage::Open(open)) => match self.conn_pending {
                 Some(PendingConn::Collision(_)) => {
-                    if self.local_wins_collision(&open) {
-                        self.drop_collision_dialed_wins();
+                    if self.conn_wins_collision(&open) {
+                        self.drop_collision();
                     } else {
                         self.collision_lost(Some(open)).await;
                     }
@@ -267,21 +300,10 @@ impl Peer {
         let Some(PendingConn::Collision(conn)) = self.conn_pending.take() else {
             return false;
         };
-        info!(peer_ip = %self.addr, "dialed connection lost, promoting accepted connection");
-        self.continue_on(conn, vec![]).await;
+        info!(peer_ip = %self.addr, "connection lost, promoting held connection");
+        let dialed = !self.conn_dialed;
+        self.continue_on(conn, dialed, vec![]).await;
         true
-    }
-
-    /// Our dial failed or timed out: continue on a held collision, or process
-    /// `event`.
-    pub(super) async fn on_dial_ended(&mut self, event: FsmEvent) {
-        match self.conn_pending.take() {
-            Some(PendingConn::Collision(conn)) => {
-                info!(peer_ip = %self.addr, "dial did not complete, using accepted connection");
-                self.continue_on(conn, vec![]).await;
-            }
-            _ => self.try_process_event(&event).await,
-        }
     }
 
     /// RFC 4271 6.8 / RFC 6286 2.3: true if the connection we dialed wins the
@@ -298,10 +320,25 @@ impl Peer {
         self.local_config.asn > remote_asn
     }
 
-    /// The dialed connection won the collision: drop the held one silently.
-    fn drop_collision_dialed_wins(&mut self) {
-        info!(peer_ip = %self.addr, "collision: dialed connection wins, dropping accepted connection");
-        self.collision_event(metrics::COLLISION_DIALED_WINS_COUNT);
+    /// True if `conn` wins the collision with the held connection.
+    fn conn_wins_collision(&self, open: &OpenMessage) -> bool {
+        self.local_wins_collision(open) == self.conn_dialed
+    }
+
+    /// Metric for the side that won a collision.
+    fn collision_winner_metric(dialed_wins: bool) -> &'static str {
+        if dialed_wins {
+            metrics::COLLISION_DIALED_WINS_COUNT
+        } else {
+            metrics::COLLISION_ACCEPTED_WINS_COUNT
+        }
+    }
+
+    /// `conn` won the collision: drop the held one silently.
+    fn drop_collision(&mut self) {
+        info!(peer_ip = %self.addr, dialed = self.conn_dialed,
+            "collision: current connection wins, dropping held connection");
+        self.collision_event(Self::collision_winner_metric(self.conn_dialed));
         self.conn_pending = None;
     }
 
@@ -311,8 +348,10 @@ impl Peer {
         let Some(PendingConn::Collision(conn)) = self.conn_pending.take() else {
             return;
         };
-        info!(peer_ip = %self.addr, "collision: accepted connection wins, closing dialed connection");
-        self.collision_event(metrics::COLLISION_ACCEPTED_WINS_COUNT);
+        let dialed = !self.conn_dialed;
+        info!(peer_ip = %self.addr, dialed,
+            "collision: held connection wins, closing current connection");
+        self.collision_event(Self::collision_winner_metric(dialed));
         if !self.fsm.timers.delay_open_timer_running() {
             // An OPEN went out on `conn`. With DelayOpen none did, so it
             // closes silently.
@@ -323,7 +362,7 @@ impl Peer {
             let _ = self.send_notification(notif);
         }
         let received = open.map(BgpMessage::Open).into_iter().collect();
-        self.continue_on(conn, received).await;
+        self.continue_on(conn, dialed, received).await;
     }
 
     /// Drop `conn` for the held reconnect and restart the handshake on it. `open`
@@ -354,7 +393,7 @@ impl Peer {
             self.try_process_event(&event).await;
         }
         let received = open.map(BgpMessage::Open).into_iter().collect();
-        self.continue_on(conn, received).await;
+        self.continue_on(conn, false, received).await;
     }
 
     /// The peer finished OPEN + KEEPALIVE on the held GR restart: drop the
@@ -376,14 +415,14 @@ impl Peer {
             BgpMessage::Open(open),
             BgpMessage::Keepalive(KeepaliveMessage {}),
         ];
-        self.continue_on(conn, received).await;
+        self.continue_on(conn, false, received).await;
     }
 
     /// Make `conn` the session's connection, start the handshake on it as if
     /// it just connected, then replay what the peer already sent on it.
-    async fn continue_on(&mut self, conn: PeerConn, received: Vec<BgpMessage>) {
+    async fn continue_on(&mut self, conn: PeerConn, dialed: bool, received: Vec<BgpMessage>) {
         self.conn = Some(conn);
-        self.conn_dialed = false;
+        self.conn_dialed = dialed;
         if self.fsm.state() == BgpState::OpenSent {
             if let Err(e) = self.send_open() {
                 error!(peer_ip = %self.addr, error = %e, "failed to send OPEN on new connection");

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::fsm::{BgpState, FsmEvent};
+use super::state_connect::wait_dial;
 use super::{Peer, PeerError, PeerOp};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
@@ -43,6 +44,7 @@ impl Peer {
                 }
             };
             let pending_rx = self.conn_pending.as_mut().map(|p| &mut p.conn_mut().msg_rx);
+            let dial = self.dial.as_mut();
 
             tokio::select! {
                 result = conn.msg_rx.recv() => {
@@ -112,6 +114,10 @@ impl Peer {
 
                 result = async { match pending_rx { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
                     self.on_pending_msg(result).await;
+                }
+
+                result = wait_dial(dial) => {
+                    self.on_late_dial(result);
                 }
 
                 Some(msg) = self.peer_rx.recv() => {
@@ -452,6 +458,7 @@ pub(super) mod tests {
             conn: Some(PeerConn::new(tcp_tx, tcp_rx)),
             conn_pending: None,
             conn_dialed: false,
+            dial: None,
             asn: Some(65001),
             bgp_id: Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),
             session_type: Some(SessionType::Ebgp),
