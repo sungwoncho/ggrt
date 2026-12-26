@@ -17,6 +17,7 @@ mod common;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{poll_until_ok, Ggrt};
@@ -288,6 +289,76 @@ async fn test_interactive_exit() {
     drop(pty);
     let _ = drain.join();
     assert!(status.success(), "ggsh exit -> non-zero status: {}", status);
+}
+
+/// Each line of a multi-line paste runs as its own command, also after one
+/// that fails.
+#[tokio::test]
+async fn test_interactive_paste() {
+    // Written when the editor starts reading a line.
+    const READING: &str = "\x1b[?2004h";
+
+    let ggrt = Ggrt::new(SEED_EMPTY).await;
+    let (mut pty, mut child) = ggrt.ggsh_pty();
+
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let mut reader = pty.try_clone().expect("dup pty");
+    let drain_output = output.clone();
+    let drain = std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        while let Ok(len @ 1..) = reader.read(&mut chunk) {
+            drain_output.lock().unwrap().extend(&chunk[..len]);
+        }
+    });
+    let printed = || String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+
+    poll_until_ok(Duration::from_secs(5), || {
+        let text = printed();
+        async move { text.contains(READING).then_some(()).ok_or(text) }
+    })
+    .await
+    .expect("ggsh did not start reading");
+
+    // Terminals send line breaks as CR and wrap the paste in markers.
+    let lines = [
+        "configure",
+        "service bgp",
+        "\toriginate 10.7.1.0/24 nexthop 192.0.2.1",
+        "",
+        "bogus",
+        "originate 10.7.2.0/24 nexthop 192.0.2.1",
+        "commit",
+        "exit",
+        "exit",
+        "exit",
+        "",
+    ];
+    let paste = format!("\x1b[200~{}\x1b[201~\r", lines.join("\r"));
+    pty.write_all(paste.as_bytes()).unwrap();
+
+    let status = poll_until_ok(Duration::from_secs(10), || {
+        let polled = child.try_wait().ok().flatten().ok_or_else(&printed);
+        async move { polled }
+    })
+    .await;
+    if status.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    drop(pty);
+    let _ = drain.join();
+    let status = status.expect("ggsh did not run the pasted exits");
+    assert!(status.success(), "ggsh paste -> {}", status);
+
+    let text = printed();
+    assert!(text.contains("ggsh(config-bgp)> bogus\r\n% "), "{:?}", text);
+
+    let originate = ggrt.read_ggrt_conf().originate;
+    let prefixes: Vec<String> = originate
+        .iter()
+        .map(|route| route.prefix.to_string())
+        .collect();
+    assert_eq!(prefixes, ["10.7.1.0/24", "10.7.2.0/24"], "{:?}", text);
 }
 
 #[tokio::test]
