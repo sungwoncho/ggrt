@@ -20,7 +20,7 @@ use super::utils::ParserError;
 pub use super::msg_open_types::OptionalParam;
 
 use super::msg_open_types::{BgpCapabiltyCode, Capability, OptParamType, OptParamVal, BGP_VERSION};
-use super::msg_update_types::{AS_TRANS, MAX_2BYTE_ASN};
+use super::msg_update_types::AS_TRANS;
 
 /// Parse the Optional Parameters area of a BGP OPEN message (RFC 5492).
 fn read_optional_parameters(bytes: Vec<u8>) -> Result<Vec<OptionalParam>, ParserError> {
@@ -139,9 +139,17 @@ fn validate_bgp_identifier(bgp_identifier: u32) -> Result<(), ParserError> {
     Ok(())
 }
 
+/// My Autonomous System value for an ASN: AS_TRANS if it needs four octets
+/// (RFC 6793).
+pub(crate) fn two_octet_asn(asn: u32) -> u16 {
+    u16::try_from(asn).unwrap_or(AS_TRANS)
+}
+
 #[derive(Debug, Clone)]
 pub struct OpenMessage {
     pub version: u8,
+    /// My Autonomous System field: AS_TRANS or the 2-octet ASN (RFC 6793).
+    pub my_as: u16,
     pub asn: u32,
     pub hold_time: u16,
     pub bgp_identifier: u32,
@@ -162,6 +170,7 @@ impl OpenMessage {
     pub fn new(asn: u32, hold_time: u16, bgp_identifier: u32) -> Self {
         OpenMessage {
             version: BGP_VERSION,
+            my_as: two_octet_asn(asn),
             asn,
             hold_time,
             bgp_identifier,
@@ -190,6 +199,7 @@ impl OpenMessage {
 
         OpenMessage {
             version: BGP_VERSION,
+            my_as: two_octet_asn(asn),
             asn,
             hold_time,
             bgp_identifier,
@@ -251,6 +261,7 @@ impl OpenMessage {
 
         Ok(OpenMessage {
             version,
+            my_as: asn_2byte,
             asn,
             hold_time,
             bgp_identifier,
@@ -271,14 +282,8 @@ impl Message for OpenMessage {
         // Version
         bytes.push(self.version);
 
-        // RFC 6793: ASN field (2 bytes)
-        // If ASN > 65535, write AS_TRANS (23456)
-        let asn_2byte = if self.asn > MAX_2BYTE_ASN {
-            AS_TRANS.to_be_bytes()
-        } else {
-            (self.asn as u16).to_be_bytes()
-        };
-        bytes.extend_from_slice(&asn_2byte);
+        // My Autonomous System
+        bytes.extend_from_slice(&self.my_as.to_be_bytes());
 
         // Hold time
         bytes.extend_from_slice(&self.hold_time.to_be_bytes());
@@ -441,7 +446,7 @@ mod tests {
                     param_type: OptParamType::Capabilities,
                     param_len: 7,
                     param_value: OptParamVal::Capabilities(vec![Capability {
-                        code: BgpCapabiltyCode::Unknown,
+                        code: BgpCapabiltyCode::Unknown(10),
                         len: 5,
                         val: vec![0x01, 0x02, 0x03, 0x04, 0x05],
                     }]),
@@ -550,7 +555,7 @@ mod tests {
                 param_type: OptParamType::Capabilities,
                 param_len: 7,
                 param_value: OptParamVal::Capabilities(vec![Capability {
-                    code: BgpCapabiltyCode::Unknown,
+                    code: BgpCapabiltyCode::Unknown(10),
                     len: 5,
                     val: vec![0x01, 0x02, 0x03, 0x04, 0x05],
                 }]),
@@ -622,6 +627,31 @@ mod tests {
         assert_eq!(parsed.hold_time, 180);
         assert_eq!(parsed.bgp_identifier, 0x01010101);
         assert_eq!(parsed.optional_params_len, 0);
+    }
+
+    #[test]
+    fn test_from_bytes_to_bytes_unchanged() {
+        let four_octet_asn = [2, 6, 65, 4, 0, 0, 0xfd, 0xea]; // 65002
+        let test_cases = [
+            ("no capabilities", 65002, vec![]),
+            ("2-octet ASN", 65002, four_octet_asn.to_vec()),
+            ("AS_TRANS", AS_TRANS, four_octet_asn.to_vec()),
+            (
+                "unknown capabilities",
+                65002,
+                vec![2, 7, 0, 0, 73, 1, 9, 222, 0],
+            ),
+        ];
+        for (name, my_as, params) in test_cases {
+            let mut message = vec![BGP_VERSION];
+            message.extend_from_slice(&my_as.to_be_bytes());
+            message.extend_from_slice(&[0, 180, 1, 1, 1, 1, params.len() as u8]);
+            message.extend_from_slice(&params);
+
+            let open_message = OpenMessage::from_bytes(message.clone()).unwrap();
+            assert_eq!(open_message.asn, 65002, "{name}");
+            assert_eq!(open_message.to_bytes(), message, "{name}");
+        }
     }
 
     #[test]

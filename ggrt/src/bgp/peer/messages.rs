@@ -20,7 +20,7 @@ use crate::bgp::server::ops::ServerOp;
 use crate::bgp::wire::msg::{BgpMessage, Message};
 use crate::bgp::wire::msg_keepalive::KeepaliveMessage;
 use crate::bgp::wire::msg_notification::{BgpError, NotificationMessage, OpenMessageError};
-use crate::bgp::wire::msg_open::OpenMessage;
+use crate::bgp::wire::msg_open::{two_octet_asn, OpenMessage};
 use crate::bgp::wire::msg_open_types::LlgrEntry;
 use crate::bgp::wire::msg_open_types::{AddPathMode, BgpCapabiltyCode, Capability, OptionalParam};
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
@@ -217,6 +217,7 @@ fn create_open_message(
 
     OpenMessage {
         version: 4,
+        my_as: two_octet_asn(asn),
         asn,
         hold_time,
         bgp_identifier: u32::from(router_id),
@@ -1036,6 +1037,7 @@ mod tests {
     fn test_extract_capabilities_split_params() {
         let open_msg = OpenMessage {
             version: 4,
+            my_as: 65001,
             asn: 65001,
             hold_time: 180,
             bgp_identifier: u32::from(Ipv4Addr::new(1, 1, 1, 1)),
@@ -1084,6 +1086,7 @@ mod tests {
         }]);
         let open_msg = OpenMessage {
             version: 4,
+            my_as: 65002,
             asn: 65002,
             hold_time: 180,
             bgp_identifier: u32::from(Ipv4Addr::new(2, 2, 2, 2)),

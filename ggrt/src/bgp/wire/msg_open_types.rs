@@ -164,6 +164,7 @@ impl ExtendedNextHopCapability {
 }
 
 #[derive(Debug, PartialEq, Clone)]
+#[repr(u8)]
 pub(crate) enum BgpCapabiltyCode {
     Multiprotocol = 1,
     RouteRefresh = 2,
@@ -173,7 +174,7 @@ pub(crate) enum BgpCapabiltyCode {
     AddPath = 69,
     EnhancedRouteRefresh = 70,
     Llgr = 71,
-    Unknown,
+    Unknown(u8),
 }
 
 impl From<u8> for BgpCapabiltyCode {
@@ -187,7 +188,7 @@ impl From<u8> for BgpCapabiltyCode {
             69 => BgpCapabiltyCode::AddPath,
             70 => BgpCapabiltyCode::EnhancedRouteRefresh,
             71 => BgpCapabiltyCode::Llgr,
-            _ => BgpCapabiltyCode::Unknown,
+            val => BgpCapabiltyCode::Unknown(val),
         }
     }
 }
@@ -203,7 +204,7 @@ impl BgpCapabiltyCode {
             BgpCapabiltyCode::AddPath => 69,
             BgpCapabiltyCode::EnhancedRouteRefresh => 70,
             BgpCapabiltyCode::Llgr => 71,
-            BgpCapabiltyCode::Unknown => 0,
+            BgpCapabiltyCode::Unknown(val) => *val,
         }
     }
 }
