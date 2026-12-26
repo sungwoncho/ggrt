@@ -25,7 +25,7 @@ use libc::{
     RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE,
     RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_GETROUTE, RTM_NEWADDR,
     RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE,
-    RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
+    RTPROT_KERNEL, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
 use tokio::time::sleep;
 use tracing::warn;
@@ -48,6 +48,9 @@ use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 
 /// Kernel protocol ID of our routes (`proto ggrt`).
 pub const RTPROT_GGRT: u8 = 210;
+
+/// Kernel protocol ID of routes from IPv6 router advertisements.
+const RTPROT_RA: u8 = 9;
 
 /// Size of `struct rtmsg`.
 const RTMSG_LEN: usize = 12;
@@ -566,10 +569,13 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
         _ => Vec::new(),
     };
     let ours = protocol == RTPROT_GGRT;
+    let connected = matches!(protocol, RTPROT_KERNEL | RTPROT_RA)
+        && nhs.iter().any(|nh| matches!(nh.via, Via::Interface(_)));
     Some(FibRoute {
         prefix,
         metric,
         ours,
+        connected,
         kind,
         nhs,
         nh_group: nh_id.filter(|_| ours),
@@ -1164,6 +1170,56 @@ mod tests {
                 "{}",
                 name
             );
+        }
+    }
+
+    #[test]
+    fn test_decode_connected() {
+        let on_link = (RTA_OIF, 2u32.to_ne_bytes().to_vec());
+        let gateway = (RTA_GATEWAY, vec![192, 0, 2, 1]);
+        // (name, protocol, type, attributes, connected)
+        let cases = [
+            (
+                "address's subnet",
+                RTPROT_KERNEL,
+                RTN_UNICAST,
+                vec![on_link.clone()],
+                true,
+            ),
+            (
+                "on-link prefix from a router advertisement",
+                RTPROT_RA,
+                RTN_UNICAST,
+                vec![on_link.clone()],
+                true,
+            ),
+            (
+                "gateway from a router advertisement",
+                RTPROT_RA,
+                RTN_UNICAST,
+                vec![on_link.clone(), gateway],
+                false,
+            ),
+            (
+                "static route out of an interface",
+                RTPROT_STATIC,
+                RTN_UNICAST,
+                vec![on_link],
+                false,
+            ),
+            (
+                "unreachable from the kernel",
+                RTPROT_KERNEL,
+                RTN_UNREACHABLE,
+                vec![],
+                false,
+            ),
+        ];
+        for (name, protocol, route_type, attrs, expected) in cases {
+            let mut payload = other_route("10.0.0.0/8", route_type, 0, &attrs);
+            payload[5] = protocol;
+            let decoded = decode_route(&payload).unwrap();
+            assert_eq!(decoded.connected, expected, "{}", name);
         }
     }
 

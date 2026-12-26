@@ -597,6 +597,7 @@ service bgp {
   router-id 1.1.1.1
   listen-addr [::]:13179
   originate 2001:db8:99::/48 nexthop 2001:db8:ffff::1
+  originate 2001:db8:200::/64 nexthop 2001:db8:ffff::1
   originate 10.99.0.0/24 nexthop 192.168.1.1
   peer peer2 {
     addr fe80::2%$VETH1
@@ -656,6 +657,16 @@ CONF
         exit 1
     fi
     echo "  not written again"
+
+    # NS2 gets an address in a subnet NS1 announces: the kernel's connected
+    # route, at metric 256, replaces ours until the address is gone.
+    local ours_200="ip netns exec $NS2 ip -6 route show 2001:db8:200::/64 proto 210 | grep -q ."
+    poll_until "2001:db8:200::/64 not installed" 15 "$ours_200"
+    ip netns exec "$NS2" ip -6 addr add 2001:db8:200::2/64 dev "$VETH2" nodad
+    poll_until "route for a connected subnet still installed" 15 "! $ours_200"
+    ip netns exec "$NS2" ip -6 addr del 2001:db8:200::2/64 dev "$VETH2"
+    poll_until "route not installed after the subnet was disconnected" 15 "$ours_200"
+    echo "  not installed while the subnet is connected"
 
     # The session's interface is renamed while the session stays up. The
     # link down deletes our routes; they come back through the renamed link.

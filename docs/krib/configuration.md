@@ -23,6 +23,10 @@ objects, also with protocol 210: `ip nexthop show proto 210`. The
 metric is ours: we may replace or delete any route at it in the main
 table. We never change routes at other metrics.
 
+A route for a subnet one of our interfaces is on isn't installed while
+the interface is up, whatever the metrics: the host keeps reaching that
+subnet directly.
+
 Installing routes needs root, or `CAP_NET_ADMIN`, and works on Linux
 only for now. IPv4 routes with an IPv6 next hop (RFC 8950) need Linux
 5.2 or later. On FreeBSD the daemon exits at startup if there is a

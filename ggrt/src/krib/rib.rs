@@ -250,11 +250,21 @@ impl Rib {
         self.next_hops.take_changed()
     }
 
-    /// Sets which interfaces are up.
+    /// Sets which interfaces are up. Our routes whose prefix becomes or stops
+    /// being a connected subnet have to be written.
     pub fn set_up_ifaces(&mut self, up_ifaces: HashSet<InterfaceIndex>) {
         for ifindex in &self.up_ifaces ^ &up_ifaces {
             if let Some(routes) = self.iface_routes.get(&ifindex) {
                 self.to_resolve.extend(routes);
+                for prefix in routes {
+                    let Some(dest) = self.routes.get(prefix) else {
+                        continue;
+                    };
+                    let was_connected = dest.is_connected(&self.up_ifaces);
+                    if dest.selected().is_some() && dest.is_connected(&up_ifaces) != was_connected {
+                        self.changed_prefixes.insert(*prefix);
+                    }
+                }
             }
             self.next_hops.iface_changed(&ifindex);
         }
@@ -388,7 +398,8 @@ impl Rib {
     }
 
     /// Changes the kernel's routes for a prefix with `update`, which returns
-    /// whether it changed any.
+    /// whether it changed any. If the prefix becomes or stops being a
+    /// connected subnet, our route has to be written.
     fn update_kernel_routes(
         &mut self,
         prefix: IpNetwork,
@@ -396,8 +407,12 @@ impl Rib {
     ) {
         let dest = self.routes.get_or_insert(prefix);
         let before = dest.ifaces();
+        let was_connected = dest.is_connected(&self.up_ifaces);
         let updated = update(dest);
         let after = dest.ifaces();
+        if dest.selected().is_some() && dest.is_connected(&self.up_ifaces) != was_connected {
+            self.changed_prefixes.insert(prefix);
+        }
         self.routes.remove_if_empty(&prefix);
         if !updated {
             return;
@@ -515,8 +530,18 @@ impl Rib {
         }
     }
 
-    /// Why the kernel refused the group of our route for `prefix`.
+    /// Whether the prefix is the subnet of an interface that is up.
+    fn is_connected(&self, prefix: &IpNetwork) -> bool {
+        let dest = self.routes.get(prefix);
+        dest.is_some_and(|dest| dest.is_connected(&self.up_ifaces))
+    }
+
+    /// Why the kernel refused the group of our route for `prefix`. None for a
+    /// connected subnet, whose route we don't install.
     fn group_error(&self, prefix: &IpNetwork) -> Option<&KernelError> {
+        if self.is_connected(prefix) {
+            return None;
+        }
         let (_, group) = self.routes.get(prefix)?.selected()?;
         self.groups.error(group)
     }
@@ -592,8 +617,12 @@ impl Rib {
     }
 
     /// What to write to the kernel for `prefix`. None if there is no route,
-    /// nothing resolves, or the kernel refused its group.
+    /// nothing resolves, the kernel refused its group, or the prefix is a
+    /// connected subnet.
     pub fn kernel_route(&self, prefix: &IpNetwork) -> Option<KernelRoute> {
+        if self.is_connected(prefix) {
+            return None;
+        }
         let (_, group) = self.routes.get(prefix)?.selected()?;
         let nhs = match self.nh_mode() {
             NextHopMode::Group => KernelNextHops::Group(self.groups.installed_id(group)?),
@@ -743,6 +772,7 @@ mod tests {
             prefix: net(prefix),
             metric,
             ours: false,
+            connected: gateway.is_none(),
             kind: FibRouteKind::Unicast,
             nhs: vec![FibNextHop {
                 via: gateway.map_or(Via::Interface(ifindex), |gateway| {
@@ -1320,6 +1350,69 @@ mod tests {
                 .into_iter()
                 .collect();
             assert_eq!(gateways(&rib, "10.0.0.0/24"), expected, "{}", name);
+            assert_consistent(&rib, name);
+        }
+    }
+
+    #[test]
+    fn test_connected_subnet_on_two_ifaces() {
+        let subnet = "10.5.0.0/16";
+        let on = |ifindex| kernel_route(subnet, 256, None, ifindex);
+        let mut rib = rib();
+        rib.apply(vec![
+            set(Bgp, subnet, "192.0.2.5"),
+            KribChange::Set(ProtocolRoute {
+                protocol: Bgp,
+                prefix: net("20.0.0.0/24"),
+                nhs: BTreeMap::from([(recursive("10.5.0.1"), Weight::ONE)]),
+            }),
+        ]);
+        take_changed_prefixes(&mut rib);
+
+        // (name, interfaces with an address in the subnet, prefixes to write,
+        // the gateway of our route for the subnet, and of the route with a
+        // next hop inside it)
+        let direct = |ifindex| Some(("10.5.0.1", ifindex));
+        let ours = Some(("192.0.2.5", 1));
+        let steps = [
+            (
+                "on both",
+                vec![1, 2],
+                vec!["10.5.0.0/16", "20.0.0.0/24"],
+                None,
+                direct(1),
+            ),
+            (
+                "on the second",
+                vec![2],
+                vec!["20.0.0.0/24"],
+                None,
+                direct(2),
+            ),
+            (
+                "on neither",
+                vec![],
+                vec!["10.5.0.0/16", "20.0.0.0/24"],
+                ours,
+                ours,
+            ),
+        ];
+        for (name, ifindexes, to_write, subnet_gateway, inside_gateway) in steps {
+            let mut kernel_routes = vec![kernel_route("192.0.2.0/24", 0, None, 1)];
+            kernel_routes.extend(ifindexes.into_iter().map(on));
+            rib.replace_kernel_routes(kernel_routes);
+            assert_eq!(take_changed_prefixes(&mut rib), to_write, "{}", name);
+            for (prefix, expected) in [(subnet, subnet_gateway), ("20.0.0.0/24", inside_gateway)] {
+                let expected: Vec<_> = expected
+                    .map(|(addr, ifindex)| (addr.to_string(), ifindex))
+                    .into_iter()
+                    .collect();
+                let written = match rib.kernel_route(&net(prefix)) {
+                    Some(_) => gateways(&rib, prefix),
+                    None => Vec::new(),
+                };
+                assert_eq!(written, expected, "{} {}", name, prefix);
+            }
             assert_consistent(&rib, name);
         }
     }

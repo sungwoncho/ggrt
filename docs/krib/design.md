@@ -42,7 +42,8 @@ How our routes look in the kernel.
 - When we write a route, it replaces any route for that prefix at our
   metric, even someone else's. Their routes at other metrics stay.
 - Others' routes never take part in selection. The kernel picks between
-  theirs and ours by metric.
+  theirs and ours by metric, except for
+  [connected subnets](#connected-subnets).
 - On Linux 5.3+ our routes point to next hop objects, which are ours too:
   see [Next hop objects](#next-hop-objects).
 - An IPv4 route with an IPv6 gateway uses `RTA_VIA` (Linux 5.2+).
@@ -107,7 +108,7 @@ enum Route {
     // from a protocol: we select among these and install one
     Protocol { protocol: RouteProtocol, metric: u32, group: Arc<NextHopGroup> },
     // already in the kernel: only used to resolve next hops
-    Kernel { metric: u32, kind: FibRouteKind, nhs: Vec<FibNextHop> },
+    Kernel { metric: u32, connected: bool, kind: FibRouteKind, nhs: Vec<FibNextHop> },
 }
 
 struct NextHopGroup {                 // shared by routes with the same next hops
@@ -184,6 +185,29 @@ We leave it alone, and the kernel uses the one with the lower metric.
 **When an interface goes up or down**, we resolve again the next hops that
 are reached through it.
 
+### Connected subnets
+
+We don't install a route for the subnet of one of our interfaces while the
+interface is up, whatever the metrics. Say eth0 has `2001:db8:1::10/64`,
+and a peer on it announces `2001:db8:1::/64`:
+
+| Route | Metric |
+|---|---|
+| `2001:db8:1::/64 dev eth0 proto kernel` | 256 |
+| `2001:db8:1::/64 via 2001:db8:1::11 proto 210` | 20 |
+
+Ours would win, and send the whole subnet's traffic through that one
+router, whose own address would then resolve through its route (RFC 4271
+Section 9.1.2.1).
+
+- A route is connected when the kernel or a router advertisement added it,
+  with no gateway. A static route out of an interface isn't.
+- When a prefix becomes a connected subnet, we delete our route for it.
+  When it stops being one, or its interface goes down, we install ours.
+- While it is connected, next hops don't resolve through our route for it:
+  they are directly on the subnet.
+- More specific routes inside the subnet are installed.
+
 ### When a route changes
 
 We install a route with the gateway its next hop is reached through. When
@@ -237,6 +261,7 @@ A prefix of ours must be written to the kernel when:
 
 - its selected route changed,
 - one of its next hops resolves differently,
+- it became or stopped being a [connected subnet](#connected-subnets),
 - or the kernel lost or changed our route.
 
 With [next hop objects](#next-hop-objects), a next hop that resolves
@@ -268,7 +293,7 @@ write it once, with the last route.
 |---|---|---|
 | yes | no | add |
 | yes | yes | replace |
-| no | yes | delete |
+| no, or a connected subnet | yes | delete |
 
 **When the kernel refuses a new route**, we log it and set the prefix's
 `fib_state` to `Failed`. While it is `Failed`, next hops can't go through
@@ -676,8 +701,9 @@ resolve(next_hop):
   return answers[next_hop]
 ```
 
-Three routes are always skipped: the default route, a route the kernel
-refused, and a route whose own next hop is `current`.
+Four routes are always skipped: the default route, a route the kernel
+refused, ours for a [connected subnet](#connected-subnets), and a route
+whose own next hop is `current`.
 
 For example, `10.5.0.1` is covered by our route `10.5.0.0/16`, which has next
 hop `10.9.0.1`:
