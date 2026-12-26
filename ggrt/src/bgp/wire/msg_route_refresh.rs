@@ -14,7 +14,7 @@
 
 use super::msg::{Message, MessageType};
 use super::msg_notification::{BgpError, MessageHeaderError, RouteRefreshMessageError};
-use super::multiprotocol::{Afi, Safi};
+use super::multiprotocol::{Afi, AfiSafi, Safi};
 use super::utils::ParserError;
 
 /// RFC 7313: ROUTE-REFRESH message subtypes
@@ -52,36 +52,41 @@ impl RouteRefreshSubtype {
     }
 }
 
+/// A ROUTE-REFRESH message. AFI and SAFI are the codes on the wire, so a
+/// request for a family we don't know can be ignored (RFC 2918 Section 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteRefreshMessage {
-    pub afi: Afi,
-    pub safi: Safi,
+    pub afi: u16,
+    pub safi: u8,
     pub subtype: RouteRefreshSubtype,
 }
 
 impl RouteRefreshMessage {
-    pub fn new(afi: Afi, safi: Safi) -> Self {
+    pub fn with_subtype(afi: Afi, safi: Safi, subtype: RouteRefreshSubtype) -> Self {
         RouteRefreshMessage {
-            afi,
-            safi,
-            subtype: RouteRefreshSubtype::Normal,
+            afi: afi as u16,
+            safi: safi as u8,
+            subtype,
         }
+    }
+
+    pub fn new(afi: Afi, safi: Safi) -> Self {
+        Self::with_subtype(afi, safi, RouteRefreshSubtype::Normal)
     }
 
     pub fn new_borr(afi: Afi, safi: Safi) -> Self {
-        RouteRefreshMessage {
-            afi,
-            safi,
-            subtype: RouteRefreshSubtype::BoRR,
-        }
+        Self::with_subtype(afi, safi, RouteRefreshSubtype::BoRR)
     }
 
     pub fn new_eorr(afi: Afi, safi: Safi) -> Self {
-        RouteRefreshMessage {
-            afi,
-            safi,
-            subtype: RouteRefreshSubtype::EoRR,
-        }
+        Self::with_subtype(afi, safi, RouteRefreshSubtype::EoRR)
+    }
+
+    /// The requested family, or None if we don't know the AFI or SAFI.
+    pub fn afi_safi(&self) -> Option<AfiSafi> {
+        let afi = Afi::try_from(self.afi).ok()?;
+        let safi = Safi::try_from(self.safi).ok()?;
+        Some(AfiSafi::new(afi, safi))
     }
 
     /// Parse a ROUTE-REFRESH message body.
@@ -109,20 +114,20 @@ impl RouteRefreshMessage {
                 });
             }
 
+            // RFC 4271 Section 6.1: the Data field holds the erroneous
+            // Length field, which counts the 19-byte header too.
+            let length = full_msg.len() as u16;
             return Err(ParserError::BgpError {
                 error: BgpError::MessageHeaderError(MessageHeaderError::BadMessageLength),
-                data: (body.len() as u16).to_be_bytes().to_vec(),
+                data: length.to_be_bytes().to_vec(),
             });
         }
 
-        let afi_val = u16::from_be_bytes([body[0], body[1]]);
-        let subtype = RouteRefreshSubtype::from(body[2]);
-        let safi_val = body[3];
-
-        let afi = Afi::try_from(afi_val)?;
-        let safi = Safi::try_from(safi_val)?;
-
-        Ok(RouteRefreshMessage { afi, safi, subtype })
+        Ok(RouteRefreshMessage {
+            afi: u16::from_be_bytes([body[0], body[1]]),
+            subtype: RouteRefreshSubtype::from(body[2]),
+            safi: body[3],
+        })
     }
 }
 
@@ -133,9 +138,9 @@ impl Message for RouteRefreshMessage {
 
     fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(self.afi as u16).to_be_bytes());
+        bytes.extend_from_slice(&self.afi.to_be_bytes());
         bytes.push(self.subtype.as_u8());
-        bytes.push(self.safi as u8);
+        bytes.push(self.safi);
         bytes
     }
 }
@@ -218,8 +223,10 @@ mod tests {
         for (body, expected_afi, expected_safi, expected_subtype) in cases {
             let full_msg = build_rr_msg(&body);
             let msg = RouteRefreshMessage::from_bytes(body, &full_msg, false).unwrap();
-            assert_eq!(msg.afi, expected_afi);
-            assert_eq!(msg.safi, expected_safi);
+            assert_eq!(
+                msg.afi_safi(),
+                Some(AfiSafi::new(expected_afi, expected_safi))
+            );
             assert_eq!(msg.subtype, expected_subtype);
         }
     }
@@ -237,6 +244,25 @@ mod tests {
             let full_msg = build_rr_msg(&body);
             let parsed = RouteRefreshMessage::from_bytes(body, &full_msg, false).unwrap();
             assert_eq!(parsed, msg);
+        }
+    }
+
+    #[test]
+    fn test_route_refresh_parse_unknown_family() {
+        // RFC 2918 Section 4: an unknown <AFI, SAFI> must parse so the
+        // peer can ignore it; it is not an error.
+        let cases = vec![
+            (vec![0x00, 0x01, 0x00, 0x80], 1, 128), // VPNv4
+            (vec![0x00, 0x19, 0x00, 0x46], 25, 70), // EVPN
+            (vec![0x00, 0x03, 0x00, 0x01], 3, 1),   // AFI 3
+            (vec![0x00, 0x01, 0x01, 0x85], 1, 133), // flowspec BoRR
+        ];
+        for (body, afi, safi) in cases {
+            let full_msg = build_rr_msg(&body);
+            let msg = RouteRefreshMessage::from_bytes(body.clone(), &full_msg, true).unwrap();
+            assert_eq!((msg.afi, msg.safi), (afi, safi));
+            assert_eq!(msg.afi_safi(), None, "body: {:?}", body);
+            assert_eq!(msg.to_bytes(), body);
         }
     }
 
@@ -310,6 +336,9 @@ mod tests {
                     );
                     if matches!(error, BgpError::RouteRefreshMessageError(_)) {
                         assert_eq!(data, full_msg, "data must be the complete message");
+                    } else {
+                        // RFC 4271 Section 6.1: the message's Length field.
+                        assert_eq!(data, full_msg[16..18], "body: {:?}", body);
                     }
                 }
                 other => panic!("expected BgpError, got {:?}", other),

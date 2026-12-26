@@ -23,7 +23,7 @@ use crate::bgp::wire::msg_notification::{BgpError, NotificationMessage, OpenMess
 use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::msg_open_types::LlgrEntry;
 use crate::bgp::wire::msg_open_types::{AddPathMode, BgpCapabiltyCode, Capability, OptionalParam};
-use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
+use crate::bgp::wire::msg_route_refresh::{RouteRefreshMessage, RouteRefreshSubtype};
 use crate::bgp::wire::msg_update_types::MAX_2BYTE_ASN;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::LlgrConfig;
@@ -542,7 +542,7 @@ impl Peer {
             }
             BgpMessage::RouteRefresh(msg) => {
                 self.statistics.route_refresh_received += 1;
-                info!(peer_ip = %self.addr, afi = ?msg.afi, safi = ?msg.safi, "received ROUTE_REFRESH");
+                info!(peer_ip = %self.addr, afi = msg.afi, safi = msg.safi, "received ROUTE_REFRESH");
             }
         }
     }
@@ -589,8 +589,7 @@ impl Peer {
                 return Ok(None);
             }
             BgpMessage::RouteRefresh(msg) => {
-                self.handle_route_refresh(msg.afi, msg.safi, msg.subtype)
-                    .await;
+                self.handle_route_refresh(msg).await;
                 return Ok(None);
             }
         }
@@ -611,7 +610,7 @@ impl Peer {
     }
 
     /// Handle received ROUTE_REFRESH message
-    async fn handle_route_refresh(&mut self, afi: Afi, safi: Safi, subtype: RouteRefreshSubtype) {
+    async fn handle_route_refresh(&mut self, msg: &RouteRefreshMessage) {
         // RFC 2918: ROUTE_REFRESH capability must be negotiated
         if !self.capabilities.route_refresh {
             warn!(peer_ip = %self.addr,
@@ -619,17 +618,21 @@ impl Peer {
             return;
         }
 
-        // Validate against negotiated AFI/SAFIs
-        let requested = AfiSafi::new(afi, safi);
-        if !self.capabilities.supports_afi_safi(&requested) {
+        // RFC 2918 Section 4: ignore a request for an <AFI, SAFI> not
+        // advertised to the peer, including families we don't know.
+        let Some(requested) = msg
+            .afi_safi()
+            .filter(|afi_safi| self.capabilities.supports_afi_safi(afi_safi))
+        else {
             warn!(peer_ip = %self.addr,
-                  afi = ?afi,
-                  safi = ?safi,
+                  afi = msg.afi,
+                  safi = msg.safi,
                   "ROUTE_REFRESH for non-negotiated AFI/SAFI");
             return;
-        }
+        };
+        let (afi, safi) = (requested.afi, requested.safi);
 
-        match subtype {
+        match msg.subtype {
             RouteRefreshSubtype::Normal => {
                 let _ = self.server_tx.send(ServerOp::RouteRefresh {
                     peer_ip: self.addr,

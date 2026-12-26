@@ -262,11 +262,8 @@ impl Peer {
                                 continue;
                             }
 
-                            let refresh_msg = RouteRefreshMessage {
-                                afi,
-                                safi,
-                                subtype,
-                            };
+                            let refresh_msg =
+                                RouteRefreshMessage::with_subtype(afi, safi, subtype);
                             info!(peer_ip = %peer_ip, ?afi, ?safi, ?subtype, "queued ROUTE_REFRESH");
                             self.send_queue
                                 .push(QueuedMessage::RouteRefresh(refresh_msg.serialize()));
