@@ -263,9 +263,12 @@ async fn test_collision_connect_state() {
     // Collision: peer initiates incoming while server is in Connect with DelayOpen
     let mut incoming_peer = peer.connect_again(&server).await;
 
-    // DelayOpen timer expires, server sends OPEN on outgoing connection
-    peer.read_open().await;
-    peer.send_open(65002, Ipv4Addr::new(3, 3, 3, 3), 300).await;
+    // DelayOpen timer expires, server sends OPEN on outgoing connection. Under
+    // load the server may resolve the collision first and close the outgoing
+    // connection without ever sending its OPEN.
+    if peer.try_read_open().await.is_some() {
+        peer.send_open(65002, Ipv4Addr::new(3, 3, 3, 3), 300).await;
+    }
 
     // Server resolves collision: local(1.1.1.1) < remote(3.3.3.3) -> switch to incoming, drop outgoing
     // Outgoing connection gets closed (may or may not receive NOTIFICATION before close)
