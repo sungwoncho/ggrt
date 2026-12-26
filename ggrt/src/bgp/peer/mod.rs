@@ -686,6 +686,8 @@ pub struct Peer {
     send_queue: Vec<QueuedMessage>,
     /// MinRouteAdvertisementIntervalTimer from config
     mrai_interval: Duration,
+    /// mrai_interval with jitter for the current wait
+    mrai_wait: Duration,
     /// OPEN message sent to peer (for BMP PeerUp)
     sent_open: Option<OpenMessage>,
     /// OPEN message received from peer (for BMP PeerUp)
@@ -734,6 +736,7 @@ impl Peer {
             mrai_interval: Duration::from_secs(
                 config.min_route_advertisement_interval_secs.unwrap_or(0),
             ),
+            mrai_wait: Duration::ZERO,
             last_update_sent: None,
             send_queue: Vec::new(),
             peer_rx,
@@ -877,11 +880,11 @@ impl Peer {
     /// Whether the peer should keep using our routes after we stop, until we are
     /// back or its restart timer expires. It does that only if the session ends
     /// without a NOTIFICATION (RFC 4724 Section 4).
-    fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
+    async fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
         *subcode == CeaseSubcode::AdministrativeShutdown
-            && self.krib.retains_fib()
             && self.config.graceful_restart.enabled
             && self.capabilities.graceful_restart.is_some()
+            && self.krib.retains_fib().await == Some(true)
     }
 
     /// Operator stop: no automatic restart, and no GR restart timer, since
@@ -1326,6 +1329,7 @@ pub mod test_helpers {
             established_at: None,
             session_num: 0,
             mrai_interval: Duration::from_secs(0),
+            mrai_wait: Duration::ZERO,
             last_update_sent: None,
             send_queue: Vec::new(),
             sent_open: None,

@@ -259,6 +259,9 @@ stateDiagram-v2
   up to 120 seconds (RFC 4271 Section 8.1.1). Failures from collisions
   don't count.
 - A passive peer never dials. It waits for the peer to connect.
+- The ConnectRetry, KEEPALIVE and MRAI timers wait a new random 75-100%
+  of their configured time each time they start, so peers don't all fire
+  at once (RFC 4271 Section 10).
 
 ### Collisions (RFC 4271 Section 6.8)
 

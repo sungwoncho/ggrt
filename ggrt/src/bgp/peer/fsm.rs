@@ -14,6 +14,7 @@
 
 //! This module implements the BGP FSM.
 
+use std::hash::{BuildHasher, RandomState};
 use std::time::{Duration, Instant};
 
 use super::BgpOpenParams;
@@ -21,6 +22,15 @@ use crate::bgp::wire::msg_notification::{CeaseSubcode, NotificationMessage};
 
 #[cfg(test)]
 use super::PeerCapabilities;
+
+/// `time` shortened by a new random 0-25%, so timers of many peers drift
+/// apart (RFC 4271 Section 10).
+pub(super) fn jitter(time: Duration) -> Duration {
+    // Each RandomState has new random keys, so its hash of nothing is random.
+    let random = RandomState::new().hash_one(());
+    let factor = 0.75 + 0.25 * (random as f64 / u64::MAX as f64);
+    Duration::try_from_secs_f64(time.as_secs_f64() * factor).unwrap_or(time)
+}
 
 /// BGP FSM states
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -140,11 +150,17 @@ pub struct FsmTimers {
     /// Last time ConnectRetry timer was started
     pub connect_retry_started: Option<Instant>,
 
+    /// connect_retry_time with jitter for the current wait
+    connect_retry_wait: Duration,
+
     /// Last time Hold timer was started/reset
     pub hold_timer_started: Option<Instant>,
 
     /// Last time Keepalive timer was started/reset
     pub keepalive_timer_started: Option<Instant>,
+
+    /// keepalive_time with jitter for the current wait
+    keepalive_wait: Duration,
 
     /// Last time DelayOpen timer was started
     pub delay_open_timer_started: Option<Instant>,
@@ -158,8 +174,10 @@ impl FsmTimers {
             keepalive_time: Duration::from_secs(60), // 1/3 of hold_time
             delay_open_time,
             connect_retry_started: None,
+            connect_retry_wait: Duration::from_secs(120),
             hold_timer_started: None,
             keepalive_timer_started: None,
+            keepalive_wait: Duration::from_secs(60),
             delay_open_timer_started: None,
         }
     }
@@ -175,7 +193,7 @@ impl FsmTimers {
     /// Check if ConnectRetry timer has expired
     pub fn connect_retry_expired(&self) -> bool {
         if let Some(started) = self.connect_retry_started {
-            started.elapsed() >= self.connect_retry_time
+            started.elapsed() >= self.connect_retry_wait
         } else {
             false
         }
@@ -193,7 +211,7 @@ impl FsmTimers {
     /// Check if Keepalive timer has expired
     pub fn keepalive_timer_expired(&self) -> bool {
         if let Some(started) = self.keepalive_timer_started {
-            started.elapsed() >= self.keepalive_time
+            started.elapsed() >= self.keepalive_wait
         } else {
             false
         }
@@ -202,6 +220,7 @@ impl FsmTimers {
     /// Start ConnectRetry timer
     pub fn start_connect_retry(&mut self) {
         self.connect_retry_started = Some(Instant::now());
+        self.connect_retry_wait = jitter(self.connect_retry_time);
     }
 
     /// Stop ConnectRetry timer
@@ -233,11 +252,12 @@ impl FsmTimers {
     /// Start Keepalive timer. No-op when HoldTime is zero.
     pub fn start_keepalive_timer(&mut self) {
         self.keepalive_timer_started = self.timer_start();
+        self.keepalive_wait = jitter(self.keepalive_time);
     }
 
     /// Reset Keepalive timer. No-op when HoldTime is zero.
     pub fn reset_keepalive_timer(&mut self) {
-        self.keepalive_timer_started = self.timer_start();
+        self.start_keepalive_timer();
     }
 
     /// Stop Keepalive timer
@@ -533,6 +553,46 @@ impl Fsm {
 mod tests {
     use super::*;
     use crate::bgp::wire::msg_notification::{BgpError, MessageHeaderError, OpenMessageError};
+    use std::collections::HashSet;
+
+    #[test]
+    fn test_timer_jitter() {
+        // RFC 4271 Section 10: ConnectRetry and Keepalive wait a new random
+        // 75-100% of their time each time they start.
+        let time = Duration::from_secs(100);
+        let mut timers = FsmTimers {
+            connect_retry_time: time,
+            keepalive_time: time,
+            ..Default::default()
+        };
+        let mut retry_waits = HashSet::new();
+        let mut keepalive_waits = HashSet::new();
+        for _ in 0..1000 {
+            timers.start_connect_retry();
+            retry_waits.insert(timers.connect_retry_wait);
+            timers.reset_keepalive_timer();
+            keepalive_waits.insert(timers.keepalive_wait);
+        }
+        for (name, waits) in [
+            ("ConnectRetry", retry_waits),
+            ("Keepalive", keepalive_waits),
+        ] {
+            assert!(waits.len() > 900, "{name}: {} distinct waits", waits.len());
+            assert!(
+                waits
+                    .iter()
+                    .all(|wait| *wait >= time.mul_f64(0.75) && *wait <= time),
+                "{name}: wait out of range"
+            );
+            assert!(waits.iter().any(|wait| *wait < time.mul_f64(0.8)), "{name}");
+            assert!(
+                waits.iter().any(|wait| *wait > time.mul_f64(0.95)),
+                "{name}"
+            );
+        }
+        assert_eq!(jitter(Duration::ZERO), Duration::ZERO);
+        assert!(jitter(Duration::MAX) >= Duration::MAX.mul_f64(0.75));
+    }
 
     #[test]
     fn test_initial_state() {

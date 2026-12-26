@@ -101,7 +101,7 @@ impl Peer {
     fn send_queue_if_mrai_open(&mut self) -> bool {
         let mrai_open = self
             .last_update_sent
-            .is_none_or(|sent| sent.elapsed() >= self.mrai_interval);
+            .is_none_or(|sent| sent.elapsed() >= self.mrai_wait);
         if !mrai_open || self.send_queue.is_empty() {
             return true;
         }
@@ -148,7 +148,7 @@ impl Peer {
             let next_send_time = if !self.send_queue.is_empty() {
                 Some(
                     self.last_update_sent
-                        .map_or_else(Instant::now, |t| t + self.mrai_interval),
+                        .map_or_else(Instant::now, |t| t + self.mrai_wait),
                 )
             } else {
                 None
@@ -293,7 +293,7 @@ impl Peer {
                         }
                         PeerOp::Shutdown(subcode) => {
                             info!(peer_ip = %peer_ip, "shutdown requested");
-                            let reason = if self.keeps_routes_over_stop(&subcode) {
+                            let reason = if self.keeps_routes_over_stop(&subcode).await {
                                 PeerDownReason::LocalNoNotification(None)
                             } else {
                                 let notif =
@@ -986,6 +986,7 @@ mod tests {
             let mut peer = create_test_peer_with_state(BgpState::Established).await;
             peer.session_num = 2;
             peer.mrai_interval = mrai_interval;
+            peer.mrai_wait = mrai_interval;
             peer.last_update_sent = last_update_sent;
             let (peer_tx, peer_rx) = mpsc::unbounded_channel();
             peer.peer_rx = peer_rx;
@@ -1002,6 +1003,15 @@ mod tests {
 
             assert_eq!(peer.statistics.update_sent, sent, "{name}: sent");
             assert_eq!(peer.send_queue.len(), queued, "{name}: queued");
+            // RFC 4271 Section 10: the next wait is 75-100% of MRAI
+            if sent > 0 {
+                assert!(
+                    peer.mrai_wait >= mrai_interval.mul_f64(0.75)
+                        && peer.mrai_wait <= mrai_interval,
+                    "{name}: MRAI wait {:?}",
+                    peer.mrai_wait
+                );
+            }
         }
     }
 
