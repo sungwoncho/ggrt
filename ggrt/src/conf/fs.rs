@@ -19,7 +19,7 @@
 //! `service <kind> { ... }` block and leaves the rest of the file byte for
 //! byte, including blocks of daemons it can't parse.
 
-use crate::conf::language::blocks;
+use crate::conf::lang::blocks;
 use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Write};
@@ -75,6 +75,33 @@ pub fn read_service_block(path: &Path, kind: &str) -> io::Result<Option<String>>
     let range = find_service_block(&text, kind)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(range.map(|range| text[range].to_string()))
+}
+
+/// A config text and its hash.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigSnapshot {
+    pub hash: String,
+    pub text: String,
+}
+
+impl ConfigSnapshot {
+    pub fn new(text: String) -> Self {
+        ConfigSnapshot {
+            hash: config_hash(&text),
+            text,
+        }
+    }
+}
+
+/// A new `service` block to apply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigChange {
+    /// Empty for no block.
+    pub text: String,
+    /// Fail unless the running config has this hash.
+    pub expected_hash: Option<String>,
+    /// Change nothing, only check it.
+    pub check_only: bool,
 }
 
 /// 64-bit FNV-1a hash of a config text.

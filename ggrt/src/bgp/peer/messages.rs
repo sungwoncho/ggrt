@@ -572,9 +572,9 @@ impl Peer {
                     metrics::NOTIFICATION_RECEIVED_COUNT,
                     1,
                     Unit::Count,
-                    &[("Peer", &self.addr), ("Code", &notif.error().error_code())],
+                    &[("Peer", &self.addr), ("Code", &notif.code())],
                     &[&["Peer"], &["Code"], &["Peer", "Code"]],
-                    &[("Subcode", &notif.error().error_subcode())],
+                    &[("Subcode", &notif.subcode())],
                 );
                 // RFC 5492: if peer doesn't understand capabilities, suppress them on retry.
                 if matches!(
