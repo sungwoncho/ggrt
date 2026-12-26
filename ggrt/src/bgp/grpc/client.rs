@@ -22,12 +22,10 @@ use super::proto::{
     AddRouteRequest,
     // RPKI
     AddRpkiCacheRequest,
-    ApplyConfigRequest,
     DefinedSetConfig,
     DefinedSetInfo,
     DisablePeerRequest,
     EnablePeerRequest,
-    GetConfigRequest,
     GetPeerRequest,
     GetRpkiValidationRequest,
     GetRpkiValidationResponse,
@@ -55,8 +53,9 @@ use super::proto::{
     SetPolicyAssignmentRequest,
     StatementConfig,
 };
-use super::{config_chunks, CONFIG_CHUNK_BYTES};
-use crate::bgp::server::ConfigSnapshot;
+use crate::conf::fs::{ConfigChange, ConfigSnapshot};
+use crate::conf::grpc::proto::GetConfigRequest;
+use crate::conf::grpc::{change_to_stream, config_from_stream};
 use hyper_util::rt::TokioIo;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -64,6 +63,7 @@ use std::path::PathBuf;
 use tokio::net::UnixStream;
 use tokio_stream::StreamExt;
 use tonic::transport::{Channel, Endpoint, Uri};
+use tonic::Streaming;
 use tower::service_fn;
 
 /// Channel to `unix:<path>` or a URL such as `http://host:port`.
@@ -127,6 +127,19 @@ impl BgpClient {
             .await?
             .into_inner()
             .routes)
+    }
+
+    /// Stream routes one at a time, without collecting them.
+    pub async fn routes_stream(
+        &self,
+        req: ListRoutesRequest,
+    ) -> Result<Streaming<Route>, tonic::Status> {
+        Ok(self
+            .inner
+            .clone()
+            .list_routes_stream(req)
+            .await?
+            .into_inner())
     }
 
     /// List routes using streaming.
@@ -326,49 +339,17 @@ impl BgpClient {
 
     /// Fetch the running `service bgp { ... }` text and its hash.
     pub async fn get_config(&self) -> Result<ConfigSnapshot, tonic::Status> {
-        let mut stream = self
-            .inner
-            .clone()
-            .get_config(GetConfigRequest {})
-            .await?
-            .into_inner();
-        let mut config = ConfigSnapshot {
-            hash: String::new(),
-            text: String::new(),
-        };
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            if config.hash.is_empty() {
-                config.hash = chunk.hash;
-            }
-            config.text.push_str(&chunk.text);
-        }
-        Ok(config)
+        let stream = self.inner.clone().get_config(GetConfigRequest {}).await?;
+        config_from_stream(stream.into_inner()).await
     }
 
-    /// Replace the whole config with `text`. With `expected_hash`, the daemon
-    /// rejects it with ABORTED unless the running config still has it.
-    /// Returns the new hash.
-    pub async fn apply_config(
-        &self,
-        text: String,
-        expected_hash: Option<String>,
-    ) -> Result<String, tonic::Status> {
-        let requests: Vec<ApplyConfigRequest> = config_chunks(&text, CONFIG_CHUNK_BYTES)
-            .into_iter()
-            .enumerate()
-            .map(|(i, chunk)| ApplyConfigRequest {
-                expected_hash: if i == 0 { expected_hash.clone() } else { None },
-                text: chunk.to_string(),
-            })
-            .collect();
-        let resp = self
-            .inner
-            .clone()
-            .apply_config(tokio_stream::iter(requests))
-            .await?
-            .into_inner();
-        Ok(resp.hash)
+    /// Replace the whole config. The daemon rejects it with ABORTED if the
+    /// running config doesn't have the expected hash. Returns the running
+    /// config's hash.
+    pub async fn apply_config(&self, change: ConfigChange) -> Result<String, tonic::Status> {
+        let requests = change_to_stream(change);
+        let resp = self.inner.clone().apply_config(requests).await?;
+        Ok(resp.into_inner().hash)
     }
 
     /// Add a BMP server destination

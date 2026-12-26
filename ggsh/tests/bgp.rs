@@ -16,7 +16,9 @@ mod common;
 
 use std::fs;
 use std::io::{Read, Write};
+use std::mem;
 use std::os::unix::fs::PermissionsExt;
+use std::process::Stdio;
 use std::time::Duration;
 
 use common::{poll_until_ok, Ggrt};
@@ -24,6 +26,7 @@ use ggrt::bgp::grpc::proto::{
     add_route_request, extended_community, AddIpRouteRequest, AddRouteRequest, ExtendedCommunity,
     LargeCommunity, Origin, SessionConfig,
 };
+use ggrt::conf::fs::ConfigChange;
 use tonic::Code;
 
 /// Seed for read-only/show tests: includes a configured peer so
@@ -75,12 +78,42 @@ fn assert_all_modes(ggrt: &Ggrt, cmd: &str, expected: &[&str]) {
     }
 }
 
+/// Run `ggsh` with `args`, discard its output and return its peak RSS in
+/// KiB, read from its own rusage.
+// wait4 reaps the child: std's wait would drop its rusage.
+#[allow(clippy::zombie_processes)]
+fn ggsh_peak_rss_kib(ggrt: &Ggrt, args: &[&str]) -> i64 {
+    let child = ggrt
+        .ggsh_command()
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ggsh");
+    let mut status = 0;
+    // SAFETY: wait4 writes only into the zeroed rusage and status we own;
+    // the pid is our own unreaped child.
+    let mut usage: libc::rusage = unsafe { mem::zeroed() };
+    let pid = unsafe { libc::wait4(child.id() as libc::pid_t, &mut status, 0, &mut usage) };
+    assert_eq!(pid, child.id() as libc::pid_t, "wait4 ggsh");
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "ggsh {:?} exited with status {}",
+        args,
+        status
+    );
+    usage.ru_maxrss
+}
+
 /// Regression: show commands must work when the RIB is bigger than
-/// tonic's 4 MB unary decode limit.
+/// tonic's 4 MB unary decode limit, and `show bgp routes` must print routes
+/// as they arrive instead of holding the whole table (about 12 MB of large
+/// communities here) in ggsh.
 #[tokio::test]
 async fn show_bgp_large_table() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;
-    let num_routes: u32 = 4000;
+    let num_routes: u32 = 5000;
     let large_communities: Vec<LargeCommunity> = (0..200)
         .map(|i| LargeCommunity {
             global_admin: 65000,
@@ -88,19 +121,23 @@ async fn show_bgp_large_table() {
             local_data_2: i,
         })
         .collect();
-    let routes: Vec<AddRouteRequest> = (0..num_routes)
-        .map(|i| AddRouteRequest {
-            route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
-                prefix: format!("10.{}.{}.0/24", i / 256, i % 256),
-                next_hop: "192.0.2.1".to_string(),
-                origin: Origin::Igp as i32,
-                large_communities: large_communities.clone(),
-                ..Default::default()
-            }))),
-        })
-        .collect();
-    let added = ggrt.client.add_route_stream(routes).await.unwrap();
-    assert_eq!(added, num_routes as u64);
+    // In batches: a child's peak RSS starts from ours, so keep ours small.
+    for batch in (0..num_routes).collect::<Vec<_>>().chunks(500) {
+        let routes: Vec<AddRouteRequest> = batch
+            .iter()
+            .map(|i| AddRouteRequest {
+                route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
+                    prefix: format!("10.{}.{}.0/24", i / 256, i % 256),
+                    next_hop: "192.0.2.1".to_string(),
+                    origin: Origin::Igp as i32,
+                    large_communities: large_communities.clone(),
+                    ..Default::default()
+                }))),
+            })
+            .collect();
+        let added = ggrt.client.add_route_stream(routes).await.unwrap();
+        assert_eq!(added, batch.len() as u64);
+    }
 
     let summary = format!("RIB entries {}, {} paths", num_routes, num_routes);
     let cases: &[(&[&str], &str)] = &[
@@ -112,6 +149,19 @@ async fn show_bgp_large_table() {
         ),
         (&["show", "bgp", "routes", "ipv4"], "10.15.159.0/24"),
     ];
+    // Before reading any output: that raises our peak RSS, and so the child's.
+    let baseline = ggsh_peak_rss_kib(&ggrt, &["show", "version"]);
+    for (args, _) in &cases[1..] {
+        let peak = ggsh_peak_rss_kib(&ggrt, args);
+        assert!(
+            peak < baseline + 8 * 1024,
+            "ggsh {:?} peaked at {} KiB, {} KiB without routes",
+            args,
+            peak,
+            baseline
+        );
+    }
+
     for (args, expected) in cases {
         let out = ggrt.ggsh_cmd(args);
         assert!(out.contains(expected), "{:?} missing {:?}", args, expected);
@@ -159,6 +209,15 @@ async fn show_bgp_routes() {
     // No assertion on content -- empty RIB, just verify the command runs
     // cleanly in every mode (the harness asserts exit 0).
     assert_all_modes(&ggrt, "show bgp routes", &[]);
+}
+
+/// Without `service krib`, krib tracks no next hops and has no routes of ours.
+#[tokio::test]
+async fn show_krib() {
+    let ggrt = Ggrt::new(SEED_WITH_PEER).await;
+    assert_all_modes(&ggrt, "show krib nexthops", &["No next hops"]);
+    assert_all_modes(&ggrt, "show krib routes installed", &["No routes"]);
+    assert_all_modes(&ggrt, "show krib routes 198.51.100.0/24", &["No routes"]);
 }
 
 /// The Encapsulation extended community shows its tunnel type by name for
@@ -466,6 +525,11 @@ commit
 async fn apply_config_hashes() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;
     let start = ggrt.client.get_config().await.unwrap();
+    let change = |text: &str, expected_hash: Option<&str>| ConfigChange {
+        text: text.to_string(),
+        expected_hash: expected_hash.map(str::to_string),
+        check_only: false,
+    };
 
     let trunk = SEED_EMPTY.trim_end_matches("}\n");
     let text_a = format!(
@@ -474,7 +538,7 @@ async fn apply_config_hashes() {
     );
     let hash_a = ggrt
         .client
-        .apply_config(text_a, Some(start.hash.clone()))
+        .apply_config(change(&text_a, Some(&start.hash)))
         .await
         .unwrap();
     assert_ne!(hash_a, start.hash);
@@ -486,7 +550,7 @@ async fn apply_config_hashes() {
     );
     let err = ggrt
         .client
-        .apply_config(text_b, Some(start.hash))
+        .apply_config(change(&text_b, Some(&start.hash)))
         .await
         .expect_err("stale expected hash");
     assert_eq!(err.code(), Code::Aborted, "{}", err.message());
@@ -505,7 +569,7 @@ async fn apply_config_hashes() {
     }
     let big = format!("{}  prefix-list big {{\n{}  }}\n}}\n", trunk, entries);
     assert!(big.len() > 4 * 1024 * 1024);
-    ggrt.client.apply_config(big.clone(), None).await.unwrap();
+    ggrt.client.apply_config(change(&big, None)).await.unwrap();
     let got = ggrt.client.get_config().await.unwrap();
     assert_eq!(got.text.matches("/32").count(), 260_000);
 }
@@ -567,4 +631,78 @@ show candidate
         .collect();
     addrs.sort();
     assert_eq!(addrs, vec!["192.0.2.60", "192.0.2.70"]);
+}
+
+/// Changes to `service krib` and what a commit does with them.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn configure_krib() {
+    const KRIB: &str = "service krib {\n}\n";
+    const NO_RETAIN: &str = "service krib {\n  retain-fib false\n}\n";
+    const EDGE1: &str =
+        "service bgp\npeer edge1 addr 192.0.2.1\npeer edge1 remote-as 65043\nexit\n";
+
+    // (krib's block, commands, expected output, krib's block after, whether
+    // edge1 is added)
+    let cases = [
+        (
+            KRIB,
+            "service krib\nretain-fib false\nshow diff\nshow candidate\ncommit\n".to_string(),
+            "+ service krib retain-fib false",
+            NO_RETAIN,
+            false,
+        ),
+        (
+            NO_RETAIN,
+            "service krib\nunset retain-fib\nshow diff\ncommit\n".to_string(),
+            "- service krib retain-fib false",
+            KRIB,
+            false,
+        ),
+        (
+            KRIB,
+            format!("{}service krib\nretain-fib false\ncommit\n", EDGE1),
+            "",
+            NO_RETAIN,
+            true,
+        ),
+        (
+            KRIB,
+            "service krib\nunset metric\ncommit\n".to_string(),
+            "metric not set",
+            KRIB,
+            false,
+        ),
+        // Refused, and BGP's part isn't applied either.
+        (
+            KRIB,
+            format!("{}service krib\nmetric 30\ncommit\n", EDGE1),
+            "commit failed: changing 'metric' requires daemon restart",
+            KRIB,
+            false,
+        ),
+        (
+            "",
+            format!("{}service krib\nretain-fib false\ncommit\n", EDGE1),
+            "commit failed: adding 'service krib' requires daemon restart",
+            "",
+            false,
+        ),
+    ];
+    for (before, commands, output, after, adds_edge1) in cases {
+        let ggrt = Ggrt::new(&format!("{}{}", before, SEED_EMPTY)).await;
+        let shown = ggrt.ggsh(&format!("configure\n{}", commands));
+        assert!(shown.contains(output), "{:?}: {}", commands, shown);
+
+        let file = fs::read_to_string(ggrt.config_path()).unwrap();
+        let bgp = file.strip_prefix(after);
+        let bgp = bgp.unwrap_or_else(|| panic!("{:?}: {}", commands, file));
+        assert_eq!(bgp != SEED_EMPTY, adds_edge1, "{:?}: {}", commands, file);
+        assert_eq!(bgp.contains("edge1"), adds_edge1, "{:?}", commands);
+        let peers = ggrt.client.get_peers().await.unwrap();
+        assert_eq!(peers.len(), usize::from(adds_edge1), "{:?}", commands);
+
+        let running = ggrt.ggsh("configure\nshow running-config\n");
+        assert!(running.contains(after), "{:?}: {}", commands, running);
+    }
 }

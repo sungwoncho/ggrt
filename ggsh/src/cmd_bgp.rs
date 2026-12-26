@@ -298,33 +298,14 @@ pub async fn show_peer_rib(
         safi,
     };
 
-    let routes = client.list_routes_stream(req).await?;
-    print_routes(&routes);
-    Ok(())
+    print_routes(client, req, None).await
 }
 
 async fn show_route(
     client: &BgpClient,
     prefix: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let routes = client
-        .list_routes_stream(ListRoutesRequest::default())
-        .await?;
-
-    let filtered: Vec<_> = if let Some(prefix) = prefix {
-        routes
-            .into_iter()
-            .filter(|r| match &r.key {
-                Some(route::Key::Prefix(p)) => p == prefix,
-                _ => false,
-            })
-            .collect()
-    } else {
-        routes
-    };
-
-    print_routes(&filtered);
-    Ok(())
+    print_routes(client, ListRoutesRequest::default(), prefix).await
 }
 
 pub async fn show_bgp_route(
@@ -358,66 +339,81 @@ async fn show_route_filtered(
         ..Default::default()
     };
 
-    let routes = client.list_routes_stream(req).await?;
-    print_routes(&routes);
+    print_routes(client, req, None).await
+}
+
+/// Print the routes `req` selects as they arrive, only `prefix` if given.
+async fn print_routes(
+    client: &BgpClient,
+    req: ListRoutesRequest,
+    prefix: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut stream = client.routes_stream(req).await?;
+    let mut count = 0usize;
+    while let Some(route) = stream.message().await? {
+        if let Some(prefix) = prefix {
+            if !matches!(&route.key, Some(route::Key::Prefix(p)) if p == prefix) {
+                continue;
+            }
+        }
+        print_route(&route);
+        count += 1;
+    }
+
+    if count == 0 {
+        println!("No routes");
+    } else {
+        println!("\nTotal routes: {}", count);
+    }
     Ok(())
 }
 
-fn print_routes(routes: &[Route]) {
-    if routes.is_empty() {
-        println!("No routes");
-        return;
-    }
+fn print_route(route: &Route) {
+    let prefix_str = match &route.key {
+        Some(route::Key::Prefix(p)) => p.clone(),
+        Some(route::Key::LsNlri(nlri)) => format_ls_nlri(nlri),
+        None => "unknown".to_string(),
+    };
 
-    for route in routes {
-        let prefix_str = match &route.key {
-            Some(route::Key::Prefix(p)) => p.clone(),
-            Some(route::Key::LsNlri(nlri)) => format_ls_nlri(nlri),
-            None => "unknown".to_string(),
+    let marker = if route.paths.len() > 1 { ">" } else { " " };
+    println!("{} {}", marker, prefix_str);
+
+    for (idx, path) in route.paths.iter().enumerate() {
+        let best = if route.paths.len() > 1 && idx == 0 {
+            " [best]"
+        } else {
+            ""
         };
 
-        let marker = if route.paths.len() > 1 { ">" } else { " " };
-        println!("{} {}", marker, prefix_str);
+        // Prefer link-local next-hop when available (IPv6 link-local peering)
+        let next_hop_display = path
+            .link_local_next_hop
+            .as_deref()
+            .unwrap_or(&path.next_hop);
+        let mut via_parts = vec![format!("via {}", next_hop_display)];
 
-        for (idx, path) in route.paths.iter().enumerate() {
-            let best = if route.paths.len() > 1 && idx == 0 {
-                " [best]"
-            } else {
-                ""
-            };
+        if let Some(locpref) = path.local_pref {
+            via_parts.push(format!("lp {}", locpref));
+        }
+        if let Some(med) = path.med {
+            via_parts.push(format!("med {}", med));
+        }
 
-            // Prefer link-local next-hop when available (IPv6 link-local peering)
-            let next_hop_display = path
-                .link_local_next_hop
-                .as_deref()
-                .unwrap_or(&path.next_hop);
-            let mut via_parts = vec![format!("via {}", next_hop_display)];
+        let as_path_str = format_as_path(&path.as_path);
+        if as_path_str != "-" {
+            via_parts.push(format!("path {}", as_path_str));
+        }
 
-            if let Some(locpref) = path.local_pref {
-                via_parts.push(format!("lp {}", locpref));
-            }
-            if let Some(med) = path.med {
-                via_parts.push(format!("med {}", med));
-            }
+        println!("    {}{}", via_parts.join("  "), best);
 
-            let as_path_str = format_as_path(&path.as_path);
-            if as_path_str != "-" {
-                via_parts.push(format!("path {}", as_path_str));
-            }
-
-            println!("    {}{}", via_parts.join("  "), best);
-
-            let communities = format_communities(path);
-            if !communities.is_empty() {
-                println!("        communities: {}", communities);
-            }
-            for tunnel in &path.tunnel_encap {
-                println!("        tunnel: {}", format_tunnel(tunnel));
-            }
+        let communities = format_communities(path);
+        if !communities.is_empty() {
+            println!("        communities: {}", communities);
+        }
+        for tunnel in &path.tunnel_encap {
+            println!("        tunnel: {}", format_tunnel(tunnel));
         }
     }
-
-    println!("\nTotal routes: {}", routes.len());
 }
 
 /// Time since `established_at_ms`, as `[Nd ]hh:mm:ss`.
