@@ -61,6 +61,19 @@ fn defined_set_type(set: &DefinedSetConfig) -> DefinedSetType {
     }
 }
 
+/// The name of `stmt` if it is a defined set of `set_type`.
+fn defined_set_stmt_name(set_type: DefinedSetType, stmt: &BodyStmt) -> Option<&String> {
+    match (set_type, stmt) {
+        (DefinedSetType::PrefixSet, BodyStmt::PrefixList(set)) => Some(&set.name),
+        (DefinedSetType::AsPathSet, BodyStmt::AsPathSet(set)) => Some(&set.name),
+        (DefinedSetType::CommunitySet, BodyStmt::CommunitySet(set)) => Some(&set.name),
+        (DefinedSetType::ExtCommunitySet, BodyStmt::ExtCommunitySet(set)) => Some(&set.name),
+        (DefinedSetType::NeighborSet, BodyStmt::NeighborSet(set)) => Some(&set.name),
+        (DefinedSetType::LargeCommunitySet, BodyStmt::LargeCommunitySet(set)) => Some(&set.name),
+        _ => None,
+    }
+}
+
 // Management operations that can be sent to the BGP server
 pub enum MgmtOp {
     AddPeer {
@@ -135,6 +148,7 @@ pub enum MgmtOp {
     // Policy Management
     AddDefinedSet {
         set: DefinedSetConfig,
+        replace: bool,
         response: oneshot::Sender<Result<(), Error>>,
     },
     RemoveDefinedSet {
@@ -301,8 +315,12 @@ impl BgpServer {
             MgmtOp::GetBmpServers { response } => {
                 self.handle_get_bmp_servers(response);
             }
-            MgmtOp::AddDefinedSet { set, response } => {
-                self.handle_add_defined_set(set, response).await;
+            MgmtOp::AddDefinedSet {
+                set,
+                replace,
+                response,
+            } => {
+                self.handle_add_defined_set(set, replace, response).await;
             }
             MgmtOp::RemoveDefinedSet {
                 set_type,
@@ -958,13 +976,13 @@ impl BgpServer {
     async fn handle_add_defined_set(
         &mut self,
         set: DefinedSetConfig,
+        replace: bool,
         response: oneshot::Sender<Result<(), Error>>,
     ) {
-        if self
-            .policy_ctx
-            .defined_sets
-            .contains(defined_set_type(&set), set.name())
-        {
+        let set_type = defined_set_type(&set);
+        let name = set.name().to_string();
+        let exists = self.policy_ctx.defined_sets.contains(set_type, &name);
+        if exists && !replace {
             let _ = response.send(Err(Error::AlreadyExists(format!(
                 "defined set '{}' already exists",
                 set.name()
@@ -978,7 +996,12 @@ impl BgpServer {
                 return;
             }
         };
-        let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, block);
+        // A commit rebuilds the policies that use the set.
+        let is_set = |stmt: &BodyStmt| defined_set_stmt_name(set_type, stmt) == Some(&name);
+        let edit = |body: &mut BgpServiceBody| match exists {
+            true => set_stmt(&mut body.items, block, is_set),
+            false => push_block(&mut body.items, block),
+        };
         let _ = response.send(change_config(self, edit).await);
     }
 
@@ -1001,18 +1024,7 @@ impl BgpServer {
         // Idempotent: succeeds even if the set doesn't exist.
         let edit = |body: &mut BgpServiceBody| {
             remove_stmts(&mut body.items, |stmt| {
-                let set_name = match (set_type, stmt) {
-                    (DefinedSetType::PrefixSet, BodyStmt::PrefixList(set)) => &set.name,
-                    (DefinedSetType::AsPathSet, BodyStmt::AsPathSet(set)) => &set.name,
-                    (DefinedSetType::CommunitySet, BodyStmt::CommunitySet(set)) => &set.name,
-                    (DefinedSetType::ExtCommunitySet, BodyStmt::ExtCommunitySet(set)) => &set.name,
-                    (DefinedSetType::NeighborSet, BodyStmt::NeighborSet(set)) => &set.name,
-                    (DefinedSetType::LargeCommunitySet, BodyStmt::LargeCommunitySet(set)) => {
-                        &set.name
-                    }
-                    _ => return false,
-                };
-                *set_name == name
+                defined_set_stmt_name(set_type, stmt) == Some(&name)
             });
         };
         let _ = response.send(change_config(self, edit).await);
