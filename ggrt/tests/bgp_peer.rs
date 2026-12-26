@@ -31,6 +31,7 @@ use ggrt::net::IpNetwork;
 use std::collections::HashSet;
 use std::fs;
 use std::net::Ipv4Addr;
+use std::time::Instant;
 use tokio::io::AsyncWriteExt;
 
 #[tokio::test]
@@ -757,6 +758,54 @@ async fn test_delay_open() {
         start.elapsed().as_secs() >= delay_secs,
         "OPEN sent before delay_open_time elapsed"
     );
+}
+
+/// A KEEPALIVE, UPDATE or ROUTE-REFRESH while the DelayOpen timer runs in
+/// Connect moves the session to Idle (RFC 4271 Section 8.2.2), so the next dial
+/// waits for the idle hold time instead of following at once.
+#[tokio::test]
+async fn test_delay_open_unexpected_message_goes_idle() {
+    let idle_hold_secs = 2;
+    let cases = [
+        ("keepalive", build_raw_keepalive(None)),
+        ("update", build_raw_update(&[], &[], &[], None)),
+        ("route_refresh", build_raw_route_refresh(1, 0, 1)),
+    ];
+    for (name, msg) in cases {
+        let server = start_test_server(bgp_config(
+            65001,
+            "127.0.0.1:0",
+            Ipv4Addr::new(1, 1, 1, 1),
+            90,
+        ))
+        .await;
+        let mut peer = FakePeer::new("127.0.0.2:0", 65002).await;
+        server
+            .client
+            .add_peer(
+                "127.0.0.2".to_string(),
+                Some(SessionConfig {
+                    port: Some(peer.port() as u32),
+                    delay_open_time_secs: Some(60),
+                    idle_hold_time_secs: Some(idle_hold_secs),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        peer.accept().await;
+        peer.send_raw(&msg).await;
+        assert_conn_closed(peer.stream.as_mut().unwrap()).await;
+        let closed = Instant::now();
+
+        peer.accept().await;
+        assert!(
+            closed.elapsed() >= Duration::from_millis(idle_hold_secs * 1000 - 200),
+            "{name}: redialed after {:?}, before the idle hold time",
+            closed.elapsed()
+        );
+    }
 }
 
 /// A session established while the DelayOpen timer runs must negotiate the

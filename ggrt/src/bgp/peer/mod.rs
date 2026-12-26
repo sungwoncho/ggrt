@@ -877,11 +877,11 @@ impl Peer {
     /// Whether the peer should keep using our routes after we stop, until we are
     /// back or its restart timer expires. It does that only if the session ends
     /// without a NOTIFICATION (RFC 4724 Section 4).
-    fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
+    async fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
         *subcode == CeaseSubcode::AdministrativeShutdown
-            && self.krib.retains_fib()
             && self.config.graceful_restart.enabled
             && self.capabilities.graceful_restart.is_some()
+            && self.krib.retains_fib().await == Some(true)
     }
 
     /// Operator stop: no automatic restart, and no GR restart timer, since
@@ -1209,9 +1209,14 @@ impl Peer {
                         BgpMessage::Notification(notif) => {
                             self.handle_notification_received(&notif).await;
                         }
-                        _ => {
-                            error!(peer_ip = %self.addr, "unexpected message while waiting for DelayOpen");
-                            self.disconnect(true, PeerDownReason::RemoteNoNotification);
+                        // RFC 4271 Section 8.2.2: Events 26-27 -> Idle. ROUTE-REFRESH
+                        // has no event of its own and is handled like an UPDATE.
+                        BgpMessage::Keepalive(_) => {
+                            self.try_process_event(&FsmEvent::BgpKeepaliveReceived)
+                                .await;
+                        }
+                        BgpMessage::Update(_) | BgpMessage::RouteRefresh(_) => {
+                            self.try_process_event(&FsmEvent::BgpUpdateReceived).await;
                         }
                     }
                 }
