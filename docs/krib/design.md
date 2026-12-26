@@ -165,6 +165,12 @@ routes without a message, so only a read shows what's gone. It also reads
 them again when an event doesn't tell which of several routes with the same
 prefix and metric changed.
 
+If IPv6 routes are deleted during a read, Linux silently skips some that
+are still there. krib then reads again, until no IPv6 route is deleted
+during a read. After 5 reads it takes the last one, plus the IPv6 routes
+only earlier ones had. Any of those that are really gone go with their own
+event.
+
 **If someone else deletes or changes our route**, we put it back. Say we
 installed `10.0.0.0/24 via 192.0.2.1 proto 210 metric 20`:
 

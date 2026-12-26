@@ -160,21 +160,30 @@ impl NetlinkSocket {
     pub(super) async fn recv(&self, buf: &mut [u8]) -> Result<usize, KernelError> {
         loop {
             let mut guard = self.fd.readable().await.map_err(io_error)?;
-            let result = guard.try_io(|inner| {
-                // SAFETY: `buf` is valid for `buf.len()` bytes.
-                let len =
-                    unsafe { libc::recv(inner.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-                if len < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(len as usize)
-                }
-            });
-            match result {
+            match guard.try_io(|inner| recv_nonblocking(inner.get_ref(), buf)) {
                 Ok(result) => return result.map_err(io_error),
                 Err(_would_block) => continue,
             }
         }
+    }
+
+    /// Receives a datagram if one is waiting.
+    pub(super) fn try_recv(&self, buf: &mut [u8]) -> Result<Option<usize>, KernelError> {
+        match recv_nonblocking(self.fd.get_ref(), buf) {
+            Ok(len) => Ok(Some(len)),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(io_error(err)),
+        }
+    }
+}
+
+fn recv_nonblocking(fd: &OwnedFd, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: `buf` is valid for `buf.len()` bytes.
+    let len = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+    if len < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(len as usize)
     }
 }
 
