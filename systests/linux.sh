@@ -489,8 +489,8 @@ CONF
     ip netns exec "$NS2" ip route add 10.98.0.0/24 via 10.200.0.1 proto 210 metric 7
     ip netns exec "$NS2" ip -6 route add 2001:db8:98::/48 dev "$VETH2" proto 210
     ip netns exec "$NS2" ip route add 10.97.0.0/24 via 10.200.0.1 proto static
-    ip netns exec "$NS2" ip nexthop add id 210000500 via 10.200.0.1 dev "$VETH2" proto 210
-    ip netns exec "$NS2" ip nexthop add id 210000000 via 10.200.0.1 dev "$VETH2" proto static
+    ip netns exec "$NS2" ip nexthop add id 2100000500 via 10.200.0.1 dev "$VETH2" proto 210
+    ip netns exec "$NS2" ip nexthop add id 2100000000 via 10.200.0.1 dev "$VETH2" proto static
 
     ip netns exec "$NS2" "$daemon" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
     PEER2_PID=$!
@@ -511,11 +511,11 @@ CONF
         echo "Failed: static route deleted at startup"
         exit 1
     fi
-    if ip netns exec "$NS2" ip nexthop show id 210000500 2>/dev/null | grep -q via; then
+    if ip netns exec "$NS2" ip nexthop show id 2100000500 2>/dev/null | grep -q via; then
         echo "Failed: leftover next hop not deleted at startup"
         exit 1
     fi
-    if ! ip netns exec "$NS2" ip nexthop show id 210000000 | grep -q via; then
+    if ! ip netns exec "$NS2" ip nexthop show id 2100000000 | grep -q via; then
         echo "Failed: next hop of another program deleted or replaced"
         exit 1
     fi

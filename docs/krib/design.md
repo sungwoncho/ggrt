@@ -384,9 +384,9 @@ Say 100,000 BGP routes have next hop `10.255.0.1`, which is reached through
 `192.0.2.1`. krib writes one next hop, one group, and the routes:
 
 ```
-ip nexthop add id 210000000 via 192.0.2.1 dev eth0 protocol 210
-ip nexthop add id 210000001 group 210000000 protocol 210
-ip route add 20.0.0.0/24 nhid 210000001 proto 210 metric 20
+ip nexthop add id 2100000000 via 192.0.2.1 dev eth0 protocol 210
+ip nexthop add id 2100000001 group 2100000000 protocol 210
+ip route add 20.0.0.0/24 nhid 2100000001 proto 210 metric 20
 ...
 ```
 
@@ -394,8 +394,8 @@ When OSPF moves `10.255.0.1` to gateway `192.0.2.9`, two writes move all
 100,000 routes:
 
 ```
-ip nexthop add id 210000002 via 192.0.2.9 dev eth0 protocol 210
-ip nexthop replace id 210000001 group 210000002 protocol 210
+ip nexthop add id 2100000002 via 192.0.2.9 dev eth0 protocol 210
+ip nexthop replace id 2100000001 group 2100000002 protocol 210
 ```
 
 A route always points to a group, even if there is only one gateway.
@@ -418,8 +418,12 @@ table each time a group changes.
 
 - We write next hops first, then groups, then routes. We delete a group after
   the last route that uses it.
-- All programs on the host share the ids. Ours start at 210000000. If another
+- All programs on the host share the ids. Ours start at 2100000000. If another
   program has an id already, we take the next one.
+- FRR's zebra keeps a copy of the next hops and groups of other programs. If we
+  replace a group, it writes the old one back. It ignores ids with bit 28 or 29
+  set, so all of ours have them. The cost: zebra doesn't learn routes that use
+  our groups, so FRR can't redistribute them, and it logs an error for each.
 - If the kernel refuses a group, no route that points to it can be installed.
   All of them become `Failed`, and we delete any that are in the kernel, as
   they would still use the old gateway. We try the group again when its gateways
@@ -444,8 +448,8 @@ struct InstalledNextHop {
 In the example above, after OSPF moves `10.255.0.1` to `192.0.2.9`:
 
 1. `192.0.2.9` isn't in `nh_by_gateway`, so we create a next hop for it, with
-   id 210000002. If another group had one already, we would use that id.
-2. We replace group 210000001, which now lists 210000002.
+   id 2100000002. If another group had one already, we would use that id.
+2. We replace group 2100000001, which now lists 2100000002.
 3. `gateways_by_group` says that the group had `192.0.2.1` before. No other
    group has it, so we delete that next hop from the kernel.
 
