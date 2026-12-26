@@ -856,6 +856,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_apply_peer_update_no_per_route_info_logs() {
+        let mut loc_rib = Rib::default();
+        let peer_ip = test_peer_ip();
+        let key = RouteKey::Prefix(create_test_prefix());
+        let announce = PendingRoute::Announce(RoutePath {
+            key: key.clone(),
+            path: create_test_path(peer_ip, test_bgp_id()),
+        });
+        let withdraw = PendingRoute::Withdraw((key, None));
+
+        for (name, pending) in [("announce", announce), ("withdraw", withdraw)] {
+            let (_, logs) =
+                info_logs(|| loc_rib.apply_peer_update(peer_ip, &[pending], |_, _| ACCEPT));
+            assert_eq!(logs, "", "{name}");
+        }
+    }
+
     /// Regression test: when a better path (lower bgp_id) arrives after a worse one,
     /// best_changed must include the prefix so adj-rib-out gets updated.
     #[test]

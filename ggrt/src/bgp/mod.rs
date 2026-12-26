@@ -39,8 +39,8 @@ pub use rpki::manager::RpkiCacheState;
 pub use rpki::vrp::{RpkiValidation, Vrp};
 pub use server::ops_mgmt::PolicyInfoResponse;
 pub use server::{
-    AdminState, ConfigSnapshot, Error, GetPeerResponse, GetPeersResponse, PolicyDirection,
-    ResetType, Server, ServerInfo, Table,
+    AdminState, ConfigChange, ConfigSnapshot, Error, GetPeerResponse, GetPeersResponse,
+    PolicyDirection, ResetType, Server, ServerInfo, Table,
 };
 pub use table::{rank_paths, AcceptedPath, Path, PathAttrs, Route, RouteKey, RouteSource};
 pub use wire::bgpls_attr::LsAttr;
@@ -59,9 +59,13 @@ pub(crate) mod test_helpers {
     use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
     use crate::bgp::wire::msg_update_types::PathId;
     use crate::net::{IpNetwork, Ipv4Net};
+    use std::io;
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use thin_vec::{thin_vec, ThinVec};
+    use tracing::level_filters::LevelFilter;
+    use tracing::subscriber::with_default;
+    use tracing_subscriber::FmtSubscriber;
 
     /// Sequential path ID allocator for tests. Starts at 1, increments.
     /// Tracks freed IDs so tests can assert free() was called.
@@ -180,5 +184,32 @@ pub(crate) mod test_helpers {
             addr: Ipv4Addr::new(10, 0, i, 0),
             prefix_length: 24,
         })
+    }
+
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Run `f` on this thread and return what it logged at INFO or above
+    /// (the daemon's default log level).
+    pub fn info_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer_buf = Arc::clone(&buf);
+        let collector = FmtSubscriber::builder()
+            .with_max_level(LevelFilter::INFO)
+            .with_ansi(false)
+            .with_writer(move || LogBuf(Arc::clone(&writer_buf)))
+            .finish();
+        let result = with_default(collector, f);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+        (result, logs)
     }
 }
