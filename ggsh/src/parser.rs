@@ -21,10 +21,12 @@ use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::Helper;
 
-use ggrt::conf::language_bgp::{
-    BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, RpkiCacheKey, ServerGracefulRestartKey,
-    TopKey,
+use ggrt::conf::lang_bgp::{
+    BgpKey, BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, RpkiCacheKey,
+    ServerGracefulRestartKey,
 };
+use ggrt::conf::lang_krib::KribKey;
+use ggrt::krib::grpc::proto::RouteState;
 
 use crate::grammar::Node;
 
@@ -43,15 +45,26 @@ pub enum BgpggCommand {
     RpkiValidate,
 }
 
+/// Commands about krib.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KribCommand {
+    /// args: [prefix], optional
+    Routes,
+    RoutesInState(RouteState),
+    NextHops,
+}
+
 /// Top-level service kind (for `(config)> service <kind>`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ServiceKind {
     Bgp,
+    Krib,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
     Bgpgg(BgpggCommand),
+    Krib(KribCommand),
     Version,
     Configure,
     Exit,
@@ -62,7 +75,7 @@ pub enum Command {
     ShowRunningConfig,
     ShowCandidate,
 
-    SetTop(TopKey),                    // args: [value]
+    SetTop(BgpKey),                    // args: [value]
     SetTopOriginate,                   // args: [prefix, nexthop]
     SetPeer(PeerKey),                  // args: [addr, value]
     SetPeerFamily(FamilyDirectiveKey), // args: [addr, afi, safi, name]
@@ -78,8 +91,9 @@ pub enum Command {
     SetTelemetryPrometheusListen,      // args: [addr]
     /// args: [value]
     SetGracefulRestart(ServerGracefulRestartKey),
+    SetKrib(KribKey), // args: [value]
 
-    UnsetTop(TopKey),                             // args: []
+    UnsetTop(BgpKey),                             // args: []
     UnsetTopOriginate,                            // args: [prefix]
     UnsetPeer,                                    // args: [addr]
     UnsetPeerSetting(PeerKey),                    // args: [addr]
@@ -102,6 +116,7 @@ pub enum Command {
     UnsetGracefulRestart,                         // args: []
     /// args: []
     UnsetGracefulRestartSetting(ServerGracefulRestartKey),
+    UnsetKrib(KribKey), // args: []
 }
 
 pub struct HelpEntry {
@@ -141,6 +156,27 @@ impl Hinter for TabCompleter {
 impl Highlighter for TabCompleter {}
 impl Validator for TabCompleter {}
 impl Helper for TabCompleter {}
+
+/// Split a line into words. Double quotes work as in ggrt.conf: a quoted
+/// word can hold spaces, and there is no escape for `"`.
+pub fn split_words(line: &str) -> Result<Vec<&str>, String> {
+    let mut words = Vec::new();
+    let mut rest = line.trim_start();
+    while !rest.is_empty() {
+        let (word, after) = if let Some(quoted) = rest.strip_prefix('"') {
+            quoted.split_once('"').ok_or("unterminated quoted string")?
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            rest.split_at(end)
+        };
+        if word.contains('"') {
+            return Err("'\"' inside a word".to_string());
+        }
+        words.push(word);
+        rest = after.trim_start();
+    }
+    Ok(words)
+}
 
 pub fn parse(tree: &[Node], tokens: &[&str]) -> ParseResult {
     if tokens.is_empty() {
@@ -219,7 +255,9 @@ pub fn parse(tree: &[Node], tokens: &[&str]) -> ParseResult {
 }
 
 pub fn completions(tree: &[Node], input: &str) -> Vec<String> {
-    let tokens: Vec<&str> = input.split_whitespace().collect();
+    let Ok(tokens) = split_words(input) else {
+        return vec![];
+    };
     let completing_next = input.ends_with(' ');
     let mut nodes = tree;
 
@@ -318,6 +356,26 @@ mod tests {
                 bgpgg(B::RpkiValidate),
                 vec!["10.0.0.0/24", "65001"],
             ),
+            (
+                "show krib routes",
+                Command::Krib(KribCommand::Routes),
+                vec![],
+            ),
+            (
+                "show krib routes 10.0.0.0/24",
+                Command::Krib(KribCommand::Routes),
+                vec!["10.0.0.0/24"],
+            ),
+            (
+                "show krib routes failed",
+                Command::Krib(KribCommand::RoutesInState(RouteState::Failed)),
+                vec![],
+            ),
+            (
+                "show krib nexthops",
+                Command::Krib(KribCommand::NextHops),
+                vec![],
+            ),
             ("show version", Command::Version, vec![]),
             ("exit", Command::Exit, vec![]),
             ("quit", Command::Exit, vec![]),
@@ -355,9 +413,32 @@ mod tests {
     }
 
     #[test]
+    fn test_split_words() {
+        let cases: [(&str, Result<&[&str], &str>); 9] = [
+            ("", Ok(&[])),
+            ("  show \t bgp ", Ok(&["show", "bgp"])),
+            (
+                "sys-descr \"ggrt  edge router\"",
+                Ok(&["sys-descr", "ggrt  edge router"]),
+            ),
+            ("\"my nets\" 10.0.0.0/8", Ok(&["my nets", "10.0.0.0/8"])),
+            ("sys-name \"\"", Ok(&["sys-name", ""])),
+            ("sys-name \"a b\"c", Ok(&["sys-name", "a b", "c"])),
+            ("sys-name a#{b}", Ok(&["sys-name", "a#{b}"])),
+            ("sys-name \"a b", Err("unterminated quoted string")),
+            ("sys-name a\"b c\"", Err("'\"' inside a word")),
+        ];
+        for (line, expected) in cases {
+            let expected = expected.map(<[&str]>::to_vec).map_err(str::to_string);
+            assert_eq!(split_words(line), expected, "{:?}", line);
+        }
+    }
+
+    #[test]
     fn test_parse_config_root_commands() {
         for (input, expected) in [
             ("service bgp", Command::EnterService(ServiceKind::Bgp)),
+            ("service krib", Command::EnterService(ServiceKind::Krib)),
             ("commit", Command::Commit),
             ("exit", Command::Exit),
             ("show diff", Command::ShowDiff),
@@ -383,11 +464,11 @@ mod tests {
     #[test]
     fn test_parse_config_bgp_top_settings() {
         let (cmd, args) = parse_cfg_bgp("asn 65001");
-        assert_eq!(cmd, Command::SetTop(TopKey::Asn));
+        assert_eq!(cmd, Command::SetTop(BgpKey::Asn));
         assert_eq!(args, vec!["65001".to_string()]);
 
         let (cmd, args) = parse_cfg_bgp("router-id 1.2.3.4");
-        assert_eq!(cmd, Command::SetTop(TopKey::RouterId));
+        assert_eq!(cmd, Command::SetTop(BgpKey::RouterId));
         assert_eq!(args, vec!["1.2.3.4".to_string()]);
 
         let (cmd, args) = parse_cfg_bgp("originate 10.0.0.0/24 nexthop 192.168.1.1");
@@ -506,7 +587,7 @@ mod tests {
     #[test]
     fn test_parse_config_bgp_unset() {
         let (cmd, args) = parse_cfg_bgp("unset asn");
-        assert_eq!(cmd, Command::UnsetTop(TopKey::Asn));
+        assert_eq!(cmd, Command::UnsetTop(BgpKey::Asn));
         assert!(args.is_empty());
 
         let (cmd, args) = parse_cfg_bgp("unset peer 10.0.0.1");
@@ -629,7 +710,7 @@ mod tests {
             ("", vec!["show", "configure", "exit", "quit"]),
             ("sh", vec!["show"]),
             ("co", vec!["configure"]),
-            ("show ", vec!["bgp", "rpki", "version"]),
+            ("show ", vec!["bgp", "krib", "rpki", "version"]),
             ("show bgp ", vec!["summary", "info", "peers", "routes"]),
             ("show bgp s", vec!["summary"]),
             ("show rpki ", vec!["caches", "roa", "validate"]),
@@ -646,6 +727,15 @@ mod tests {
                 input
             );
         }
+    }
+
+    #[test]
+    fn test_completions_after_quoted_word() {
+        let root = grammar::tree_config_bgp();
+        let peer = completions(&root, "peer edge remote");
+        assert_eq!(peer, vec!["remote-as"]);
+        assert_eq!(completions(&root, "peer \"edge one\" remote"), peer);
+        assert!(completions(&root, "peer \"edge remote").is_empty());
     }
 
     #[test]
