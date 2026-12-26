@@ -15,8 +15,12 @@
 mod utils;
 pub use utils::*;
 
+#[cfg(target_os = "linux")]
+use ggrt::bgp::grpc::channel;
 use ggrt::bgp::grpc::BgpClient;
 use ggrt::conf::testutil::TempDir;
+#[cfg(target_os = "linux")]
+use ggrt::krib::grpc::proto::{krib_service_client::KribServiceClient, ListNextHopsRequest};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -108,4 +112,43 @@ async fn test_daemon_survives_fd_exhaustion() {
     drop(clients);
     poll_until(serves, "gRPC never recovered").await;
     assert!(daemon.0.try_wait().unwrap().is_none());
+}
+
+// With only `service krib`, ggrtd serves krib's gRPC service, and removes
+// the socket on SIGTERM.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_grpc_without_bgp() {
+    let dir = TempDir::new().unwrap();
+    let config = dir.path().join("ggrt.conf");
+    fs::write(&config, "service krib {}\n").unwrap();
+    let socket = dir.path().join("ggrtd.sock");
+    let child = Command::new(env!("CARGO_BIN_EXE_ggrtd"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--grpc-socket")
+        .arg(&socket)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut daemon = Daemon(child);
+
+    let url = format!("unix:{}", socket.display());
+    let serves_krib = || async {
+        match channel(url.clone()).await {
+            Ok(channel) => KribServiceClient::new(channel)
+                .list_next_hops(ListNextHopsRequest {})
+                .await
+                .is_ok(),
+            Err(_) => false,
+        }
+    };
+    poll_until(serves_krib, "krib's gRPC never came up").await;
+
+    // SAFETY: kill(2) on our own child's pid.
+    let rc = unsafe { libc::kill(daemon.0.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "kill: {}", io::Error::last_os_error());
+    assert!(daemon.0.wait().unwrap().success());
+    assert!(!socket.exists());
 }
