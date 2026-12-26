@@ -18,6 +18,7 @@
 //! timer management, backoff, and error reporting.
 
 use crate::bgp::log::{debug, error, info, warn};
+use crate::bgp::rpki::known_hosts::{check_host_key, HostKeyStatus};
 use crate::bgp::rpki::manager::{CacheEvent, RtrCacheConfig, RtrTransport, SshTransport, VrpBatch};
 use crate::bgp::rpki::rtr::{
     self, CacheResponse, EndOfData, ErrorCode, ErrorReport, Message, ResetQuery, RtrReadError,
@@ -31,6 +32,7 @@ use russh::client::{self, AuthResult, Handle, Msg};
 use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
 use russh::ChannelStream;
 use std::collections::HashSet;
+use std::fs;
 use std::future::pending;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::io::AsRawFd;
@@ -845,24 +847,31 @@ impl client::Handler for SshHandler {
     ) -> Result<bool, Self::Error> {
         match &self.known_hosts_file {
             Some(path) => {
-                match russh::keys::known_hosts::check_known_hosts_path(
-                    &self.host,
-                    self.port,
-                    server_public_key,
-                    path,
-                ) {
-                    Ok(found) => {
-                        if !found {
-                            warn!(
-                                path = %path,
-                                host = %self.host,
-                                "SSH server key not found in known_hosts"
-                            );
-                        }
-                        Ok(found)
-                    }
+                let contents = match fs::read(path) {
+                    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                     Err(err) => {
-                        error!(path = %path, %err, "SSH known_hosts verification failed");
+                        error!(path = %path, %err, "failed to read SSH known_hosts");
+                        return Ok(false);
+                    }
+                };
+                let host = &self.host;
+                match check_host_key(&contents, host, self.port, server_public_key) {
+                    HostKeyStatus::Known => Ok(true),
+                    HostKeyStatus::Revoked(line) => {
+                        error!(path = %path, line, %host, "SSH server key is revoked in known_hosts");
+                        Ok(false)
+                    }
+                    HostKeyStatus::Changed(line) => {
+                        error!(
+                            path = %path,
+                            line,
+                            %host,
+                            "SSH server key does not match known_hosts"
+                        );
+                        Ok(false)
+                    }
+                    HostKeyStatus::NotFound => {
+                        warn!(path = %path, %host, "SSH server key not found in known_hosts");
                         Ok(false)
                     }
                 }

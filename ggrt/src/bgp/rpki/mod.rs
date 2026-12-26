@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod known_hosts;
 pub mod manager;
 pub mod rtr;
 pub mod session;
