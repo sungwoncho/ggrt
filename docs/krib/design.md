@@ -541,11 +541,12 @@ resolve(next_hop):
 
     else if route is ours:
       if a next hop of route is in waiting:
-        answers[every next hop in waiting] = LOOP
+        lowest = lowest next hop in waiting, from the one that route needs on
+        answers[every next hop in waiting] = LOOP(lowest)
       else if a next hop of route has no answer:
         add that next hop to waiting, to resolve it first
-      else if the answer of a next hop of route is LOOP:
-        answers[current] = LOOP
+      else if the answer of a next hop of route is LOOP(lowest):
+        answers[current] = LOOP(lowest)
       else if a next hop of route has neighbors:
         answers[current] = neighbors of all next hops of route
       else if the answer of a next hop of route is BLACKHOLE:
@@ -674,7 +675,10 @@ hop of every path it receives.
 ```rust
 pub enum NextHopState {
     Unreachable,
-    Loop,
+    Loop {
+        /// The lowest next hop of the loop itself.
+        lowest: NextHop,
+    },
     Reachable {
         metric: u32,
         /// Each address we looked up to resolve it, and the route it matched.
@@ -727,6 +731,10 @@ In BGP, a next hop is in one of these states:
 | `Pending`: krib hasn't sent a state yet | what krib sends, or `Unreachable` after 30 seconds | not used yet |
 | `Reachable` | what krib sends | used |
 | `Unreachable`, `Loop` | what krib sends | not used |
+
+One exception: a `Reachable` next hop stays so if krib sends `Loop` with
+another next hop as the lowest. See
+[Two routes that need each other](#two-routes-that-need-each-other).
 
 While a next hop is `Pending`, the peer's old path stays in use. Say the peer
 moves `10.0.0.0/24` from `10.255.0.1` to `10.255.0.2`, which BGP hasn't seen
@@ -808,8 +816,14 @@ So BGP keeps one of the two:
 - If one is already in use when the other arrives, the first one stays.
 - If both become usable at the same time, BGP drops the route with the lowest
   next hop. Here that is `10.2.0.0/16`, because `10.1.0.1` is lower than
-  `10.2.0.1`. Then it subscribes to `10.2.0.1` again, so that krib sends
-  its state once more. It isn't in a loop anymore, so `10.1.0.0/16` stays.
+  `10.2.0.1`. Then krib sends the new state of `10.2.0.1`. It isn't in a loop
+  anymore, so `10.1.0.0/16` stays.
+
+A route that is only reached through the loop isn't dropped. Say
+`20.0.0.0/24` has next hop `10.1.0.5`. krib sends BGP `Loop` for `10.1.0.5`
+too, with `10.1.0.1` as the lowest next hop of the loop itself. So BGP drops
+only `10.2.0.0/16`, and peers get no withdrawal for `20.0.0.0/24`. It is out
+of the kernel until the loop is gone.
 
 Why not drop both? Two routes like these are almost always a misconfiguration,
 but there are two reasons to keep one:
