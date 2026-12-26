@@ -158,6 +158,7 @@ pub(super) fn extract_capabilities(open_msg: &OpenMessage) -> PeerCapabilities {
     {
         match cap.code {
             BgpCapabiltyCode::Multiprotocol => {
+                capabilities.multiprotocol_advertised = true;
                 if let Ok(afi_safi) =
                     crate::bgp::wire::multiprotocol::afi_safi_from_capability_bytes(&cap.val)
                 {
@@ -380,9 +381,10 @@ impl Peer {
         let negotiated = PeerCapabilities::negotiate(&local_capabilities, peer_capabilities);
 
         // RFC 5492 Section 5: reject if peer advertised multiprotocol but
-        // none overlap with ours. Skip the check when peer sent no multiprotocol
-        // caps — base BGP-4 (RFC 4271) carries IPv4 Unicast without capabilities.
-        if negotiated.multiprotocol.is_empty() && !peer_capabilities.multiprotocol.is_empty() {
+        // none overlap with ours, also when we know none of its AFI/SAFIs
+        // (RFC 4760 Section 8). Skip the check when peer sent no multiprotocol
+        // caps: base BGP-4 (RFC 4271) carries IPv4 Unicast without capabilities.
+        if negotiated.multiprotocol.is_empty() && peer_capabilities.multiprotocol_advertised {
             warn!(peer_ip = %self.addr, "no common AFI/SAFI with peer");
             let data: Vec<u8> = local_capabilities
                 .afi_safis()

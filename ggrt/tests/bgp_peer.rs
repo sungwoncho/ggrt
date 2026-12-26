@@ -2764,34 +2764,59 @@ async fn test_retry_open_without_capabilities() {
 
 /// RFC 5492 Section 5: send NOTIFICATION Unsupported Capability (code 2,
 /// subcode 7) when peer's multiprotocol capabilities have no overlap with ours.
+/// Only a peer without any implies IPv4 Unicast.
 #[tokio::test]
 async fn test_no_common_afi_safi_sends_unsupported_capability() {
-    let server = setup_server_with_passive_peer().await;
-    let mut peer = FakePeer::connect(None, &server).await;
+    let ipv4_unicast = build_multiprotocol_capability_ipv4_unicast();
+    let ls = vec![1, 4, 0x40, 0x04, 0, 71];
+    let vpnv4 = vec![1, 4, 0, 1, 0, 128];
+    let evpn = vec![1, 4, 0, 25, 0, 70];
+    let flowspec = vec![1, 4, 0, 1, 0, 133];
 
-    let _server_open = peer.read_open().await;
+    // (name, peer's multiprotocol capabilities, accepted)
+    let cases = vec![
+        ("known, not ours", vec![ls], false),
+        ("unknown SAFI", vec![vpnv4.clone()], false),
+        ("unknown AFI", vec![evpn.clone()], false),
+        (
+            "several unknown",
+            vec![vpnv4.clone(), evpn, flowspec],
+            false,
+        ),
+        ("unknown and ours", vec![vpnv4, ipv4_unicast.clone()], true),
+        ("none", vec![], true),
+    ];
 
-    // Send OPEN with only BGP-LS multiprotocol (AFI=16388 SAFI=71) — no overlap
-    // with server's default IPv4/IPv6 Unicast.
-    let mp_ls = vec![1, 4, 0x40, 0x04, 0x00, 0x47]; // Multiprotocol AFI=16388 SAFI=71
-    let four_byte_asn = build_capability_4byte_asn(65002);
-    let open = build_raw_open(
-        65002,
-        300,
-        u32::from(Ipv4Addr::new(2, 2, 2, 2)),
-        RawOpenOptions {
-            capabilities: Some(vec![mp_ls, four_byte_asn]),
-            ..Default::default()
-        },
-    );
-    peer.send_raw(&open).await;
+    for (name, mut capabilities, accepted) in cases {
+        let server = setup_server_with_passive_peer().await;
+        let mut peer = FakePeer::connect(None, &server).await;
+        peer.read_open().await;
 
-    let notif = peer.read_notification().await;
-    assert_eq!(
-        notif.error(),
-        &BgpError::OpenMessageError(OpenMessageError::UnsupportedCapability),
-        "should send Unsupported Capability when no common AFI/SAFI"
-    );
+        capabilities.push(build_capability_4byte_asn(65002));
+        let open = build_raw_open(
+            65002,
+            300,
+            u32::from(Ipv4Addr::new(2, 2, 2, 2)),
+            RawOpenOptions {
+                capabilities: Some(capabilities),
+                ..Default::default()
+            },
+        );
+        peer.send_raw(&open).await;
+
+        if accepted {
+            peer.read_keepalive().await;
+            continue;
+        }
+
+        let notif = peer.read_notification().await;
+        assert_eq!(
+            notif.error(),
+            &BgpError::OpenMessageError(OpenMessageError::UnsupportedCapability),
+            "{name}"
+        );
+        assert_eq!(notif.data(), ipv4_unicast, "{name}");
+    }
 }
 
 /// RFC 5492 Section 5: after a peer rejects our capabilities, we send a bare

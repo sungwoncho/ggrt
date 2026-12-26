@@ -130,6 +130,9 @@ fn negotiate_add_path(
 pub struct PeerCapabilities {
     /// Multiprotocol extensions (RFC 4760)
     pub multiprotocol: HashSet<AfiSafi>,
+    /// Whether any Multiprotocol capability was advertised, even if only for
+    /// AFI/SAFIs we don't know
+    pub multiprotocol_advertised: bool,
     /// Route Refresh capability (RFC 2918)
     pub route_refresh: bool,
     /// Enhanced Route Refresh capability (RFC 7313)
@@ -159,6 +162,8 @@ impl PeerCapabilities {
                 .intersection(&peer.multiprotocol)
                 .copied()
                 .collect(),
+            multiprotocol_advertised: local.multiprotocol_advertised
+                && peer.multiprotocol_advertised,
             route_refresh: local.route_refresh && peer.route_refresh,
             enhanced_route_refresh: local.enhanced_route_refresh && peer.enhanced_route_refresh,
             four_octet_asn: local.four_octet_asn.and(peer.four_octet_asn),
@@ -877,11 +882,11 @@ impl Peer {
     /// Whether the peer should keep using our routes after we stop, until we are
     /// back or its restart timer expires. It does that only if the session ends
     /// without a NOTIFICATION (RFC 4724 Section 4).
-    fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
+    async fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
         *subcode == CeaseSubcode::AdministrativeShutdown
-            && self.krib.retains_fib()
             && self.config.graceful_restart.enabled
             && self.capabilities.graceful_restart.is_some()
+            && self.krib.retains_fib().await == Some(true)
     }
 
     /// Operator stop: no automatic restart, and no GR restart timer, since
