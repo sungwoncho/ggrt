@@ -511,19 +511,32 @@ async fn apply_config_hashes() {
 }
 
 /// A commit after someone else changed the config fails, replays the typed
-/// commands on the new config and shows the diff. The next commit applies.
+/// commands on the new config and shows the diff. The next commit applies,
+/// also when what a command removes is already gone.
 #[tokio::test]
 async fn configure_commit_conflict() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;
+    ggrt.client
+        .add_peer(
+            "192.0.2.80".into(),
+            Some(SessionConfig {
+                asn: Some(65088),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("add_peer");
+    let gone = ggrt.read_ggrt_conf().peers[0].name.clone();
 
-    let mut ggsh = ggrt.ggsh_spawn(
+    let mut ggsh = ggrt.ggsh_spawn(&format!(
         "configure
 service bgp
+unset peer {gone}
 peer edge60 addr 192.0.2.60
 peer edge60 remote-as 65043
 show candidate
 ",
-    );
+    ));
     let mut stdout = ggsh.stdout.take().unwrap();
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
@@ -544,6 +557,11 @@ show candidate
         .await
         .expect("add_peer");
 
+    ggrt.client
+        .remove_peer("192.0.2.80".into())
+        .await
+        .expect("remove_peer");
+
     let stdin = ggsh.stdin.as_mut().unwrap();
     stdin.write_all(b"commit\ncommit\n").unwrap();
     drop(ggsh.stdin.take());
@@ -558,6 +576,11 @@ show candidate
 
     let out = String::from_utf8_lossy(&out);
     assert!(stderr.contains("config changed"), "stderr: {}", stderr);
+    assert!(
+        stderr.contains(&format!("peer {gone} not found")),
+        "stderr: {}",
+        stderr
+    );
     assert!(out.contains("+ "), "expected a diff, got: {}", out);
     let mut addrs: Vec<String> = ggrt
         .read_ggrt_conf()

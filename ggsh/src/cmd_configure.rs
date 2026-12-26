@@ -99,57 +99,59 @@ pub async fn commit_configure(shell: &mut Shell) -> Result<(), String> {
             Ok(())
         }
         Err(status) if status.code() == Code::Aborted => {
-            rebase_candidate(shell).await?;
-            show_diff(shell).await?;
-            Err(
-                "config changed since configure: your commands were applied to the new \
-                 config, review the diff and commit again"
-                    .into(),
-            )
+            let skipped = rebase_candidate(shell).await?;
+            let message = conflict_message(&skipped);
+            show_diff(shell)
+                .await
+                .map_err(|err| format!("{}\n{}", message, err))?;
+            Err(message)
         }
         Err(status) => Err(format!("commit failed: {}", status.message())),
     }
 }
 
-/// Fetch the current config and replay the typed commands on it.
-async fn rebase_candidate(shell: &mut Shell) -> Result<(), String> {
+fn conflict_message(skipped: &[String]) -> String {
+    if skipped.is_empty() {
+        return "config changed since configure: your commands were applied to the new \
+                config, review the diff and commit again"
+            .into();
+    }
+    format!(
+        "config changed since configure: your commands were applied to the new config, \
+         except those that failed on it:\n  {}\nreview the diff and commit again",
+        skipped.join("\n  ")
+    )
+}
+
+/// Fetch the current config and replay the typed commands on it. Returns
+/// the errors of the commands left out.
+async fn rebase_candidate(shell: &mut Shell) -> Result<Vec<String>, String> {
     let config = fetch_config(shell).await?;
     rebase_onto(shell, config)
 }
 
-/// Replay the typed commands on `config`. If a command fails, the
-/// candidate stays as it was.
-fn rebase_onto(shell: &mut Shell, config: ConfigSnapshot) -> Result<(), String> {
-    let old = shell.candidate.take();
-    let edits = old
+/// Replay the typed commands on `config`. Commands that fail on it are
+/// left out, and their errors returned.
+fn rebase_onto(shell: &mut Shell, config: ConfigSnapshot) -> Result<Vec<String>, String> {
+    let edits = shell
+        .candidate
         .as_ref()
         .map(|candidate| candidate.edits.clone())
         .unwrap_or_default();
-    let replayed = replay_edits(shell, config, edits);
-    if replayed.is_err() {
-        shell.candidate = old;
-    }
-    replayed
-}
-
-fn replay_edits(
-    shell: &mut Shell,
-    config: ConfigSnapshot,
-    edits: Vec<(Command, Vec<String>)>,
-) -> Result<(), String> {
     start_candidate(shell, config)?;
-    for (cmd, args) in &edits {
-        apply_edit(shell, *cmd, args).map_err(|e| {
-            format!(
-                "config changed since configure and a command failed on the new config: {}",
-                e
-            )
-        })?;
+
+    let mut applied = Vec::new();
+    let mut skipped = Vec::new();
+    for (cmd, args) in edits {
+        match apply_edit(shell, cmd, &args) {
+            Ok(()) => applied.push((cmd, args)),
+            Err(err) => skipped.push(err),
+        }
     }
     if let Some(candidate) = shell.candidate.as_mut() {
-        candidate.edits = edits;
+        candidate.edits = applied;
     }
-    Ok(())
+    Ok(skipped)
 }
 
 pub async fn show_running_config(shell: &mut Shell) -> Result<(), String> {
@@ -1113,7 +1115,7 @@ mod tests {
             &["edge1", "65002"],
         );
         // A fresh config with a peer someone else added.
-        rebase_onto(
+        let skipped = rebase_onto(
             &mut shell,
             ConfigSnapshot {
                 hash: "v2".into(),
@@ -1121,6 +1123,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(skipped.is_empty(), "skipped: {:?}", skipped);
         let candidate = shell.candidate.as_ref().unwrap();
         assert_eq!(candidate.running_config_hash, "v2");
         assert_eq!(candidate.edits.len(), 3);
@@ -1129,23 +1132,48 @@ mod tests {
             assert!(text.contains(want), "{} missing from:\n{}", want, text);
         }
 
-        // Someone else removed the peer: the unset fails on replay and the
-        // candidate, hash and edits stay as they were.
+        // Someone else removed the peer and set cloudwatch-emf: the commands
+        // that fail are left out, the ones around them stay.
         type_edit(&mut shell, Command::UnsetPeer, &["edge9"]);
-        let before = shell.candidate.as_ref().unwrap().config.to_string();
-        let err = rebase_onto(
+        type_edit(&mut shell, Command::SetTelemetryJson, &[]);
+        type_edit(&mut shell, Command::SetTop(TopKey::RouterId), &["2.2.2.2"]);
+        let skipped = rebase_onto(
             &mut shell,
             ConfigSnapshot {
                 hash: "v3".into(),
-                text: "service bgp {\n  asn 1\n  router-id 1.1.1.1\n}\n".into(),
+                text: "service bgp {\n  asn 1\n  router-id 1.1.1.1\n  telemetry {\n    cloudwatch-emf {\n      namespace prod\n    }\n  }\n}\n".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(skipped.len(), 2, "skipped: {:?}", skipped);
+        assert_eq!(skipped[0], "peer edge9 not found");
+        assert!(skipped[1].contains("mutually exclusive"), "{}", skipped[1]);
+        let candidate = shell.candidate.as_ref().unwrap();
+        assert_eq!(candidate.running_config_hash, "v3");
+        assert_eq!(candidate.edits.len(), 4);
+        let text = candidate.config.to_string();
+        for want in [
+            "asn 65001",
+            "peer edge1",
+            "router-id 2.2.2.2",
+            "cloudwatch-emf",
+        ] {
+            assert!(text.contains(want), "{} missing from:\n{}", want, text);
+        }
+
+        // A config that doesn't parse leaves the candidate as it was.
+        let err = rebase_onto(
+            &mut shell,
+            ConfigSnapshot {
+                hash: "v4".into(),
+                text: "service bgp {".into(),
             },
         )
         .unwrap_err();
-        assert!(err.contains("config changed"), "got: {}", err);
+        assert!(err.contains("failed to parse config"), "got: {}", err);
         let candidate = shell.candidate.as_ref().unwrap();
-        assert_eq!(candidate.running_config_hash, "v2");
-        assert_eq!(candidate.edits.len(), 4);
-        assert_eq!(candidate.config.to_string(), before);
+        assert_eq!(candidate.running_config_hash, "v3");
+        assert_eq!(candidate.config.to_string(), text);
     }
 
     #[test]

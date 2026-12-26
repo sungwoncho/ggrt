@@ -85,7 +85,7 @@ Total routes: 1
 
 `configure` fetches the daemon's running config, and editing happens against an in-memory candidate copy of it. `commit` sends the whole candidate to the daemon, which validates it, writes `ggrt.conf`, then applies it. If validation or the write fails, nothing changes. `exit` discards the candidate.
 
-There is no lock: several ggsh sessions and gRPC clients can change config at once. If the config changed since `configure`, `commit` fails, ggsh fetches the new config, replays the commands you typed on it and shows the diff. Review it and `commit` again.
+There is no lock: several ggsh sessions and gRPC clients can change config at once. If the config changed since `configure`, `commit` fails, ggsh fetches the new config, replays the commands you typed on it and shows the diff. Commands that fail on the new config, like an `unset` of something that's already gone, are left out and listed. Review the diff and `commit` again.
 
 ```
 ggsh> configure
