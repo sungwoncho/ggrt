@@ -24,6 +24,7 @@ use libc::{
     SOCK_NONBLOCK, SOCK_RAW, SOL_SOCKET, SO_RCVBUF,
 };
 use tokio::io::unix::AsyncFd;
+use tokio::task::consume_budget;
 use tracing::warn;
 
 use super::kernel::KernelError;
@@ -137,7 +138,10 @@ impl NetlinkSocket {
         Ok(())
     }
 
+    /// Sends a message. The kernel handles it before this returns, so the
+    /// socket is always ready: the budget lets other tasks run.
     pub(super) async fn send(&self, buf: &[u8]) -> Result<(), KernelError> {
+        consume_budget().await;
         loop {
             let mut guard = self.fd.writable().await.map_err(io_error)?;
             let result = guard.try_io(|inner| {
@@ -157,7 +161,9 @@ impl NetlinkSocket {
         }
     }
 
+    /// Receives a datagram. Takes from the budget like `send`.
     pub(super) async fn recv(&self, buf: &mut [u8]) -> Result<usize, KernelError> {
+        consume_budget().await;
         loop {
             let mut guard = self.fd.readable().await.map_err(io_error)?;
             let result = guard.try_io(|inner| {

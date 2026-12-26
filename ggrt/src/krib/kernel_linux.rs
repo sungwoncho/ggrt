@@ -519,6 +519,7 @@ mod tests {
     use crate::krib::kernel::fib_route;
     use libc::RTPROT_STATIC;
     use std::slice;
+    use tokio::task::yield_now;
     use FibRouteKind::{Blackhole, Prohibit, Unicast, Unreachable};
 
     /// `RTA_NH_ID`, a next hop object's id.
@@ -955,5 +956,31 @@ mod tests {
         let addr: Ipv6Addr = "2001:db8::1".parse().unwrap();
         assert_eq!(ipv6(&addr.octets()), Some(addr));
         assert_eq!(ipv6(&[0; 4]), None);
+    }
+
+    /// Deleting many routes lets other tasks on the thread run. The routes
+    /// don't exist, so the deletes fail, with or without root.
+    #[tokio::test]
+    async fn test_delete_routes_yields() {
+        let mut kernel = LinuxKernel::new().unwrap();
+        let prefixes = vec![net("192.0.2.0/24"); 1000];
+        // The first request waits for the socket to become ready.
+        kernel.delete_routes(u32::MAX, &prefixes[..1]).await;
+
+        let turns = Arc::new(AtomicU32::new(0));
+        let counter = turns.clone();
+        let other = tokio::spawn(async move {
+            loop {
+                counter.fetch_add(1, Ordering::Relaxed);
+                yield_now().await;
+            }
+        });
+        let results = kernel.delete_routes(u32::MAX, &prefixes).await;
+        let turns = turns.load(Ordering::Relaxed);
+        other.abort();
+
+        assert_eq!(results.len(), prefixes.len());
+        assert!(results.iter().all(|result| result.is_err()));
+        assert!(turns >= 5, "other task ran {} times", turns);
     }
 }

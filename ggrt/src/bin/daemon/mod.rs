@@ -62,8 +62,9 @@ unsafe impl Sync for MallocConf {}
 static MALLOC_CONF: MallocConf =
     MallocConf(c"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000".as_ptr());
 
-/// How long shutdown waits for krib to delete our routes.
-const KRIB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long shutdown waits for krib to delete our routes. A full table
+/// takes about 20 seconds, longer on a slow machine.
+const KRIB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Runs krib with `service krib` and BGP with `service bgp` until SIGTERM
 /// or SIGINT. With `need_bgp`, a config without `service bgp` is an error.
