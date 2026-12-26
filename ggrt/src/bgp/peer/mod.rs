@@ -1006,18 +1006,15 @@ impl Peer {
         self.fsm.timers.stop_delay_open_timer();
 
         if had_connection {
-            // Connection-collision rejection is normal protocol behavior, not
-            // peer oscillation -- skip damping so the loser reconnects on its
-            // normal idle-hold deadline instead of the doubled backoff.
+            // A collision loss is not peer oscillation: the loser reconnects
+            // on the base idle hold. Connection Rejected is damped (RFC 4486
+            // Section 4).
             let is_collision = matches!(
                 &reason,
                 PeerDownReason::RemoteNotification(n)
                     if matches!(
                         n.error(),
-                        BgpError::Cease(
-                            CeaseSubcode::ConnectionRejected
-                                | CeaseSubcode::ConnectionCollisionResolution
-                        )
+                        BgpError::Cease(CeaseSubcode::ConnectionCollisionResolution)
                     )
             );
             if apply_damping && !is_collision {
