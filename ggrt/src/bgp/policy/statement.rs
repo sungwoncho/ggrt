@@ -622,9 +622,9 @@ impl Condition {
             },
             Condition::PrefixSet(set, match_opt) => match route_key {
                 RouteKey::Prefix(prefix) => match match_opt {
-                    MatchOptionConfig::Any => set.prefixes.iter().any(|pm| pm.contains(prefix)),
-                    MatchOptionConfig::All => set.prefixes.iter().all(|pm| pm.contains(prefix)),
-                    MatchOptionConfig::Invert => !set.prefixes.iter().any(|pm| pm.contains(prefix)),
+                    MatchOptionConfig::Any => set.matches_any(prefix),
+                    MatchOptionConfig::All => set.matches_all(prefix),
+                    MatchOptionConfig::Invert => !set.matches_any(prefix),
                 },
                 RouteKey::LinkState(_) => false,
             },
@@ -828,7 +828,7 @@ fn add_conditions(
             .ok_or_else(|| format!("prefix-set '{}' not found", match_set.set_name))?;
 
         stmt = stmt.when(Condition::PrefixSet(
-            Arc::new(prefix_set.clone()),
+            prefix_set.clone(),
             match_set.match_option,
         ));
     }
@@ -1174,7 +1174,7 @@ mod tests {
     };
     use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP, MPLS_IN_UDP};
     use crate::conf::bgp::{PolicyDefinitionConfig, TunnelConfig, TunnelSetConfig};
-    use crate::conf::language_bgp::{TunnelEndpointConfig, TunnelTypeConfig};
+    use crate::conf::lang_bgp::{TunnelEndpointConfig, TunnelTypeConfig};
     use crate::net::Ipv4Net;
     use std::net::{IpAddr, Ipv4Addr};
     use thin_vec::thin_vec;
