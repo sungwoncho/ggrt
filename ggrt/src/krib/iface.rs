@@ -68,7 +68,7 @@ impl InterfaceInfo {
 }
 
 /// Every interface by index, with its addresses in the kernel's order.
-pub(super) fn read_ifaces() -> io::Result<Vec<InterfaceInfo>> {
+pub(crate) fn read_ifaces() -> io::Result<Vec<InterfaceInfo>> {
     let mut list: *mut ifaddrs = ptr::null_mut();
     // SAFETY: getifaddrs fills `list`, freed below.
     if unsafe { getifaddrs(&mut list) } != 0 {

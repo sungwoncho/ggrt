@@ -135,7 +135,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `addr` | IP | Required. Peer address, with `%<interface>` for a link-local address. |
 | `remote-as` | ASN | Required. Peer ASN. |
 | `port` | u16 | TCP port (default 179). |
-| `md5-key-file` | path | TCP MD5 key file (RFC 2385). Mode 600 recommended. The peer stays down if we can't use the file, see below. |
+| `md5-key-file` | path | TCP MD5 key file (RFC 2385). Mode 600 recommended. The peer stays down if we can't use the file, see below. On FreeBSD it needs the `tcpmd5` kernel module, and sessions with link-local peers don't come up. |
 | `ttl-min` | u8 | RFC 5082 GTSM minimum TTL. |
 | `multihop` | bool | Whether the peer may be several hops away. `false`: it must be on a subnet of one of our interfaces, and we send with TTL 1. `true`: we send with TTL 255. Unset: `false` for eBGP, `true` for iBGP. With `ttl-min`, we always send with TTL 255. |
 | `local-addr` | IP | Source IP of our connections to the peer. Unset, the OS picks it. |
@@ -167,7 +167,7 @@ A peer cannot be both `rr-client` and `rs-client`. `rs-client` is also incompati
 If the `md5-key-file` is missing, unreadable or empty, we log an error and the peer stays down. After you fix the file:
 
 - We read it each time we connect to the peer, so our next attempt uses the key.
-- For connections from the peer, we read it only at startup and when a commit adds the peer or resets its session. Until then we drop them, so a peer with `passive true` stays down. Remove the peer and add it again.
+- For connections from the peer, we read it only at startup and when a commit adds the peer or resets its session, and on FreeBSD also when our addresses change. Until then we drop them, so a peer with `passive true` stays down. Remove the peer and add it again.
 
 ### Family Block
 

@@ -44,6 +44,8 @@ use tokio::sync::{mpsc, oneshot};
 
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 pub use bsd::BsdKernel;
+#[cfg(target_os = "freebsd")]
+pub(crate) use iface::read_ifaces;
 pub use iface::{InterfaceIndex, InterfaceInfo, InterfaceName};
 pub use kernel::{
     FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent, NextHopGroupId,

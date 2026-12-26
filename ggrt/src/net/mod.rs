@@ -38,7 +38,7 @@ pub use bsd::apply_tcp_md5;
 pub use linux::apply_tcp_md5;
 
 #[cfg(target_os = "freebsd")]
-pub use bsd::remove_tcp_md5;
+pub use bsd::{add_tcp_md5_key, enable_tcp_md5, is_tcp_md5_signed, remove_tcp_md5_key};
 
 /// The highest IP TTL. GTSM (RFC 5082) sends with it.
 pub const TTL_MAX: u8 = 255;
@@ -256,7 +256,7 @@ pub async fn create_and_bind_tcp_socket(
     // Apply TCP MD5 key before connect
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     if let Some(key) = md5_key {
-        apply_tcp_md5(socket.as_raw_fd(), remote_addr.ip(), key)?;
+        apply_tcp_md5(socket.as_raw_fd(), remote_addr, key)?;
     }
 
     // Before connect, so the SYN has it too.

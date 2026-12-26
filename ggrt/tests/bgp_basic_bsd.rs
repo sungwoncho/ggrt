@@ -20,9 +20,13 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{BgpState, SessionConfig};
+use std::fs;
 use std::io::Write;
-use std::net::Ipv4Addr;
-use std::process::Command;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::process::{Command, Stdio};
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpSocket, TcpStream};
+use tokio::time::timeout;
 
 // Test that TCP MD5 keys are cleaned up from SADB when a peer is removed.
 // BSD only: Uses PF_KEY/SADB API. Linux TCP-MD5 uses socket options that are automatically cleaned up.
@@ -31,7 +35,7 @@ async fn test_tcp_md5_cleanup_on_peer_removal() {
     // Flush SADB before test to start with clean state
     Command::new("setkey")
         .args(["-c"])
-        .stdin(std::process::Stdio::piped())
+        .stdin(Stdio::piped())
         .spawn()
         .and_then(|mut child| {
             if let Some(mut stdin) = child.stdin.take() {
@@ -159,10 +163,10 @@ async fn test_tcp_md5_cleanup_on_peer_removal() {
     .await;
 
     // Cleanup - remove key file and flush SADB to avoid polluting other tests
-    std::fs::remove_file(&key_path).ok();
+    fs::remove_file(&key_path).ok();
     Command::new("setkey")
         .args(["-c"])
-        .stdin(std::process::Stdio::piped())
+        .stdin(Stdio::piped())
         .spawn()
         .and_then(|mut child| {
             if let Some(mut stdin) = child.stdin.take() {
@@ -172,4 +176,107 @@ async fn test_tcp_md5_cleanup_on_peer_removal() {
             child.wait()
         })
         .ok();
+}
+
+// The address of peers in test_tcp_md5_on_every_local_address.
+const MD5_PEER: &str = "127.0.0.15";
+
+// Runs setkey commands.
+fn setkey(commands: &str) {
+    let mut child = Command::new("setkey")
+        .arg("-c")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(commands.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+// Whether the kernel has a key for connections from MD5_PEER to `local`.
+fn has_md5_key(local: &str) -> bool {
+    let output = Command::new("setkey").arg("-D").output().unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.split_whitespace().eq([MD5_PEER, local]))
+}
+
+// Connects from MD5_PEER without a signature. None if nothing answers.
+async fn connect_unsigned(local: &str, port: u16) -> Option<TcpStream> {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket
+        .bind(format!("{MD5_PEER}:0").parse().unwrap())
+        .unwrap();
+    let addr = SocketAddr::new(local.parse().unwrap(), port);
+    match timeout(Duration::from_secs(2), socket.connect(addr)).await {
+        Ok(result) => Some(result.unwrap()),
+        Err(_) => None,
+    }
+}
+
+// A key covers one pair of addresses in the kernel. We store it for each of
+// our addresses, also those we get later, and close unsigned connections that
+// the kernel lets in.
+#[tokio::test]
+async fn test_tcp_md5_on_every_local_address() {
+    let ifconfig = |action: &str| {
+        let args = ["lo0", "inet", "127.0.0.30/32", action];
+        Command::new("ifconfig").args(args).status().unwrap()
+    };
+    ifconfig("-alias");
+    let key_path = write_key_file("every-address", b"every-address-secret");
+    let server = start_test_server(bgp_config(
+        65001,
+        "[::]:0",
+        Ipv4Addr::new(13, 13, 13, 13),
+        90,
+    ))
+    .await;
+    server
+        .client
+        .add_peer(
+            MD5_PEER.to_string(),
+            Some(SessionConfig {
+                md5_key_file: Some(key_path.clone()),
+                passive_mode: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let addrs = ["127.0.0.13", "127.0.0.14", "127.0.0.30"];
+    for addr in addrs {
+        if addr == "127.0.0.30" {
+            assert!(ifconfig("alias").success());
+        }
+        poll_until(|| async { has_md5_key(addr) }, "key should be stored").await;
+        let conn = connect_unsigned(addr, server.bgp_port).await;
+        assert!(conn.is_none(), "unsigned connection to {}", addr);
+    }
+
+    // Without the key, the kernel accepts it.
+    setkey(&format!(
+        "deleteall {MD5_PEER} 127.0.0.14 tcp;\ndeleteall 127.0.0.14 {MD5_PEER} tcp;\n"
+    ));
+    let mut conn = connect_unsigned("127.0.0.14", server.bgp_port)
+        .await
+        .unwrap();
+    let received = timeout(Duration::from_secs(5), conn.read_u8()).await;
+    assert!(
+        received.unwrap().is_err(),
+        "should be closed without an OPEN"
+    );
+
+    server
+        .client
+        .remove_peer(MD5_PEER.to_string())
+        .await
+        .unwrap();
+    for addr in addrs {
+        poll_until(|| async { !has_md5_key(addr) }, "key should be removed").await;
+    }
+    ifconfig("-alias");
+    fs::remove_file(&key_path).ok();
 }
