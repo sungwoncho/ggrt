@@ -73,6 +73,18 @@ impl<'a> AdjRibIn<'a> {
     pub fn family_counts(&self) -> PerFamily<usize> {
         self.keys.map(PeerKeys::counts).unwrap_or_default()
     }
+
+    /// Path count across all families. With ADD-PATH (RFC 7911 Section 2)
+    /// each path ID at a prefix is a route of its own, so this can exceed
+    /// `len`.
+    pub fn paths_len(&self) -> usize {
+        self.family_path_counts().total()
+    }
+
+    /// Path count per family. Zero counts included.
+    pub fn family_path_counts(&self) -> PerFamily<usize> {
+        self.keys.map(PeerKeys::path_counts).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -207,6 +219,12 @@ mod tests {
             assert_eq!(got, want, "{name}");
             let routes = want.iter().map(|(key, _, _)| key).collect::<HashSet<_>>();
             assert_eq!(adj_rib_in.len(), routes.len(), "{name}: count");
+            assert_eq!(adj_rib_in.paths_len(), want.len(), "{name}: path count");
+            assert_eq!(
+                adj_rib_in.family_path_counts().ipv4_unicast,
+                want.len(),
+                "{name}: IPv4 path count"
+            );
             assert!(rib.loc().is_empty(), "{name}: Loc-RIB");
         }
     }

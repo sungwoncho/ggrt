@@ -82,9 +82,9 @@ impl BgpServer {
                     uptime_secs: established
                         .and_then(|conn| conn.state_changed_at)
                         .map(|at| at.elapsed().as_secs()),
-                    adj_rib_in_total: adj_rib_in.len(),
+                    adj_rib_in_total: adj_rib_in.paths_len(),
                     adj_rib_out_total: adj_rib_out.map_or(0, AdjRibOut::len),
-                    adj_rib_in_families: labeled(adj_rib_in.family_counts()),
+                    adj_rib_in_families: labeled(adj_rib_in.family_path_counts()),
                     adj_rib_out_families: labeled(
                         adj_rib_out
                             .map(AdjRibOut::family_counts)

@@ -224,38 +224,65 @@ fn index_nhs(
     }
 }
 
-/// The keys a peer sent paths for, per family.
-pub(super) type PeerKeys = PerFamily<HashSet<RouteKey>>;
+/// The keys a peer sent paths for, per family, each with the number of
+/// paths the peer has there, and those numbers summed per family.
+#[derive(Debug, Default)]
+pub(super) struct PeerKeys {
+    keys: PerFamily<HashMap<RouteKey, usize>>,
+    paths: PerFamily<usize>,
+}
 
 impl PeerKeys {
     /// Keys of one family, or all.
     pub(super) fn keys(&self, family: Option<AfiSafi>) -> impl Iterator<Item = &RouteKey> {
-        self.select(family).into_iter().flatten()
+        self.keys
+            .select(family)
+            .into_iter()
+            .flat_map(|keys| keys.keys())
     }
 
+    /// Key count per family.
     pub(super) fn counts(&self) -> PerFamily<usize> {
         PerFamily {
-            ipv4_unicast: self.ipv4_unicast.len(),
-            ipv6_unicast: self.ipv6_unicast.len(),
-            link_state: self.link_state.len(),
+            ipv4_unicast: self.keys.ipv4_unicast.len(),
+            ipv6_unicast: self.keys.ipv6_unicast.len(),
+            link_state: self.keys.link_state.len(),
         }
+    }
+
+    /// Path count per family: with ADD-PATH, a key can hold several.
+    pub(super) fn path_counts(&self) -> PerFamily<usize> {
+        self.paths
+    }
+
+    /// Record that the peer now has `paths` paths at `key`.
+    fn set(&mut self, key: &RouteKey, paths: usize) {
+        let keys = self.keys.of_key_mut(key);
+        let old = keys.get(key).copied().unwrap_or(0);
+        if paths == 0 {
+            keys.remove(key);
+        } else if let Some(count) = keys.get_mut(key) {
+            *count = paths;
+        } else {
+            keys.insert(key.clone(), paths);
+        }
+        let total = self.paths.of_key_mut(key);
+        *total = *total + paths - old;
     }
 }
 
-/// Keep `key` in the peer's index exactly when the peer has a path there.
+/// Keep `key` in the peer's index exactly when the peer has a path there,
+/// with the number of its paths.
 fn index_key(
     peer_keys: &mut HashMap<IpAddr, PeerKeys>,
     peer_ip: IpAddr,
     key: &RouteKey,
-    sent: bool,
+    paths: usize,
 ) {
-    if sent {
-        let keys = peer_keys.entry(peer_ip).or_default().of_key_mut(key);
-        if !keys.contains(key) {
-            keys.insert(key.clone());
-        }
+    if paths > 0 {
+        peer_keys.entry(peer_ip).or_default().set(key, paths);
     } else if let Some(keys) = peer_keys.get_mut(&peer_ip) {
-        keys.of_key_mut(key).remove(key);
+        keys.set(key, 0);
     }
 }
 
@@ -372,8 +399,8 @@ impl<A: PathIdAllocator> Rib<A> {
         }
         let empty = dest.is_empty();
         if let Some(peer_ip) = peer_ip {
-            let sent = dest.received_from(peer_ip).next().is_some();
-            index_key(&mut self.peer_keys, peer_ip, key, sent);
+            let paths = dest.received_from(peer_ip).count();
+            index_key(&mut self.peer_keys, peer_ip, key, paths);
         }
         if empty {
             self.routes.remove(key);

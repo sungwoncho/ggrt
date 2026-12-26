@@ -20,6 +20,7 @@ pub use utils::bmp::*;
 pub use utils::*;
 
 use ggrt::bgp::bmp::msg::MessageType as BmpMessageType;
+use ggrt::bgp::bmp::msg_statistics::StatType;
 use ggrt::bgp::bmp::msg_termination::TerminationReason;
 use ggrt::bgp::bmp::utils::PEER_HEADER_SIZE;
 use ggrt::bgp::grpc::proto::{
@@ -31,6 +32,7 @@ use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code};
 use ggrt::conf::bgp::BmpConfig;
 use ggrt::net::{IpNetwork, Ipv4Net};
 use std::net::Ipv4Addr;
+use tokio::time::timeout;
 
 #[tokio::test]
 async fn test_add_bmp_server_sends_initiation() {
@@ -434,8 +436,6 @@ async fn test_bmp_termination_on_remove() {
 
 #[tokio::test]
 async fn test_bmp_statistics() {
-    use ggrt::bgp::bmp::msg_statistics::StatType;
-
     let mut bmp_server = FakeBmpServer::new().await;
     let server1 = start_test_server(test_config(65001, 1)).await;
     let server2 = start_test_server(test_config(65002, 2)).await;
@@ -722,4 +722,107 @@ async fn test_route_monitoring_large_update_is_split() {
         coalesced > 0,
         "withdrawals were never coalesced, test proves nothing"
     );
+}
+
+/// RFC 7854 Section 4.8 stat type 7 counts routes in the Adj-RIB-In, and
+/// with ADD-PATH each path ID at a prefix is a route of its own (RFC 7911
+/// Section 2): paths added or withdrawn at a prefix already held change it.
+#[tokio::test]
+async fn test_bmp_statistics_count_add_path_paths() {
+    let mut bmp_server = FakeBmpServer::new().await;
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+    server
+        .client
+        .add_bmp_server(bmp_server.addr(), Some(1))
+        .await
+        .unwrap();
+    bmp_server.accept().await;
+    bmp_server.read_initiation().await;
+
+    let mut fake = FakePeer::new("127.0.0.2:0", 65001).await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                port: Some(fake.port() as u32),
+                add_path_receive: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    fake.accept_and_handshake(
+        65001,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            build_multiprotocol_capability_ipv4_unicast(),
+            build_addpath_capability_ipv4_unicast(),
+        ]),
+    )
+    .await;
+    // Statistics Reports follow the peer's PeerUp.
+    timeout(Duration::from_secs(10), async {
+        while bmp_server.read_message().await.0 != BmpMessageType::PeerUpNotification.as_u8() {}
+    })
+    .await
+    .expect("no PeerUp");
+
+    let nlri = |path_id: u32, prefix: &[u8]| {
+        let mut nlri = path_id.to_be_bytes().to_vec();
+        nlri.extend_from_slice(prefix);
+        nlri
+    };
+    let attrs = [
+        attr_origin_igp(),
+        attr_as_path_empty(),
+        attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+        attr_local_pref(100),
+    ];
+    let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
+    let announce =
+        |path_id: u32, prefix: &[u8]| build_raw_update(&[], &attrs, &nlri(path_id, prefix), None);
+    let withdraw =
+        |path_id: u32, prefix: &[u8]| build_raw_update(&nlri(path_id, prefix), &[], &[], None);
+    let stat = |count: u64| ExpectedStatistics {
+        peer_addr: "127.0.0.2".parse().unwrap(),
+        peer_as: 65001,
+        peer_bgp_id: u32::from(Ipv4Addr::new(2, 2, 2, 2)),
+        stats: vec![(StatType::RoutesInAdjRibIn as u16, count)],
+    };
+
+    // (name, UPDATEs, expected stat 7)
+    let p1: &[u8] = &[24, 10, 0, 0];
+    let p2: &[u8] = &[24, 10, 0, 1];
+    let cases: Vec<(&str, Vec<Vec<u8>>, u64)> = vec![
+        (
+            "3 paths at one prefix, 1 at another",
+            vec![
+                announce(1, p1),
+                announce(2, p1),
+                announce(3, p1),
+                announce(1, p2),
+            ],
+            4,
+        ),
+        ("withdraw one path", vec![withdraw(2, p1)], 3),
+        ("add a path at a held prefix", vec![announce(7, p2)], 4),
+    ];
+    for (name, updates, want) in cases {
+        for update in updates {
+            fake.send_raw(&update).await;
+        }
+        timeout(
+            Duration::from_secs(10),
+            bmp_server.wait_for_statistics(&stat(want)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{name}: no Statistics Report with {want} routes"));
+    }
 }
