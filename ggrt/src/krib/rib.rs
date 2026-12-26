@@ -453,7 +453,7 @@ impl Rib {
     pub(super) fn take_group_writes(&mut self, max: usize) -> Vec<GroupWrite> {
         let next_hops = &self.next_hops;
         let resolve = |group: &NextHopGroup| resolve_group(next_hops, group);
-        let (writes, moved) = self.groups.take_changed(max, resolve);
+        let (writes, moved) = self.groups.take_changed(max, self.routes.count(), resolve);
         self.write_routes_of(&moved);
         writes
     }
@@ -573,10 +573,10 @@ impl Rib {
         let old_group = mem::replace(&mut dest.fib_state, state).nh_group();
         if old_group != nh_group {
             if let Some(id) = nh_group {
-                self.groups.inc_routes(id);
+                self.groups.inc_routes(id, prefix);
             }
             if let Some(id) = old_group {
-                self.groups.dec_routes(id);
+                self.groups.dec_routes(id, prefix);
             }
         }
         // Next hops don't resolve through a refused route.
