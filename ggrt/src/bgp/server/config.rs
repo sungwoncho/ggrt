@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! BGP-side commit orchestration. `commit_config` validates the new config,
-//! writes `ggrt.conf`, then applies it in memory. Also converts between
-//! `originate` and `originate-ls` config and Loc-RIB routes.
+//! BGP-side commit orchestration. `start_change` validates the new config and
+//! writes `ggrt.conf` off the server loop, then `finish_change` applies it in
+//! memory. Also converts between `originate` and `originate-ls` config and
+//! Loc-RIB routes.
 
 use super::Error;
 use super::{rpki_cache_to_transport, BgpServer, SERVICE_KIND};
@@ -38,7 +39,7 @@ use crate::bgp::wire::msg_update::{NextHopAddr, Origin};
 use crate::bgp::wire::msg_update_types::{Aggregator, AsPathSegment, AsPathSegmentType};
 use crate::bgp::wire::multiprotocol::{Afi, Safi};
 use crate::conf::bgp::{AfiSafiConfig, BgpConfig, PeerConfig, TelemetrySink, TunnelSetConfig};
-use crate::conf::fs::{write_service_block, WRITE_LOCK_TIMEOUT};
+use crate::conf::fs::{config_hash, write_service_block, WRITE_LOCK_TIMEOUT};
 use crate::conf::language::{remove_stmts, set_stmt};
 use crate::conf::language_bgp::{
     is_printable_word, AsSegment, AsSegmentType, BgpServiceBody, BodyStmt, LsAttrItem, LsLinkBlock,
@@ -48,10 +49,13 @@ use crate::conf::language_bgp::{
 use crate::net::IpNetwork;
 use crate::telemetry::{EmfSink, JsonSink, Sink, Unit};
 use std::collections::HashSet;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::oneshot;
+use tokio::task::{self, JoinHandle};
 
 /// A validated config and the policies built from it.
 pub(crate) struct ValidatedConfig {
@@ -59,27 +63,65 @@ pub(crate) struct ValidatedConfig {
     policy_ctx: PolicyContext,
 }
 
-/// Commit a whole `service bgp` block, plus reload metrics.
-pub(crate) async fn commit_config(
-    server: &mut BgpServer,
+/// Who hears about a config change once it's applied or has failed.
+pub(crate) enum ChangeReply {
+    Done(oneshot::Sender<Result<(), Error>>),
+    /// Also starts the peer if it's stopped.
+    StartPeer(IpAddr, oneshot::Sender<Result<(), Error>>),
+    /// A whole-config commit: the new config's hash, plus reload metrics.
+    Commit(Instant, oneshot::Sender<Result<String, Error>>),
+}
+
+impl ChangeReply {
+    pub(crate) fn send(self, server: &mut BgpServer, result: Result<(), Error>) {
+        match self {
+            ChangeReply::Done(response) => {
+                let _ = response.send(result);
+            }
+            ChangeReply::StartPeer(peer_ip, response) => {
+                if result.is_ok() {
+                    server.start_stopped_peer(peer_ip);
+                }
+                let _ = response.send(result);
+            }
+            ChangeReply::Commit(start, response) => {
+                let name = if result.is_ok() {
+                    metrics::CONFIG_RELOAD_SUCCESS_COUNT
+                } else {
+                    metrics::CONFIG_RELOAD_FAILURE_COUNT
+                };
+                server.telemetry.metric(
+                    name,
+                    1,
+                    Unit::Count,
+                    &[],
+                    &[],
+                    &[("DurationMs", &start.elapsed().as_millis())],
+                );
+                let hash = result.map(|()| config_hash(&block_text(&server.config_body)));
+                let _ = response.send(hash);
+            }
+        }
+    }
+}
+
+/// A validated config change whose block is being written to `ggrt.conf`.
+pub(crate) struct PendingChange {
+    validated: ValidatedConfig,
     body: BgpServiceBody,
-) -> Result<(), Error> {
-    let start = Instant::now();
-    let result = apply_body(server, body).await;
-    let name = if result.is_ok() {
-        metrics::CONFIG_RELOAD_SUCCESS_COUNT
-    } else {
-        metrics::CONFIG_RELOAD_FAILURE_COUNT
-    };
-    server.telemetry.metric(
-        name,
-        1,
-        Unit::Count,
-        &[],
-        &[],
-        &[("DurationMs", &start.elapsed().as_millis())],
-    );
-    result
+    reply: ChangeReply,
+    write: JoinHandle<io::Result<()>>,
+}
+
+impl PendingChange {
+    /// Wait until the file is written.
+    pub(crate) async fn written(&mut self) -> Result<(), Error> {
+        let result = (&mut self.write).await.unwrap_or_else(|e| Err(e.into()));
+        result.map_err(|e| {
+            error!(error = %e, "failed to write ggrt.conf");
+            Error::Internal(format!("failed to write ggrt.conf: {}", e))
+        })
+    }
 }
 
 /// Change the `service bgp` block with `edit` and apply it, unless it
@@ -87,23 +129,57 @@ pub(crate) async fn commit_config(
 pub(crate) async fn change_config(
     server: &mut BgpServer,
     edit: impl FnOnce(&mut BgpServiceBody),
-) -> Result<(), Error> {
+    reply: ChangeReply,
+) {
     let mut body = server.config_body.clone();
     edit(&mut body);
     if body == server.config_body {
-        return Ok(());
+        reply.send(server, Ok(()));
+        return;
     }
-    apply_body(server, body).await
+    start_change(server, body, reply).await;
 }
 
-/// Validate, write and apply a `service bgp` block. A failed validation or
-/// write changes nothing.
-async fn apply_body(server: &mut BgpServer, body: BgpServiceBody) -> Result<(), Error> {
-    let new_config = BgpConfig::from_body(&body).map_err(Error::InvalidArgument)?;
-    let validated = validate_config(&server.config, new_config)?;
-    write_config(server, &block_text(&body))?;
-    apply_config(server, validated, body).await;
-    Ok(())
+/// Validate a `service bgp` block and start writing it to `ggrt.conf`.
+/// Without a config file, apply it at once. A failed validation or write
+/// changes nothing.
+pub(crate) async fn start_change(server: &mut BgpServer, body: BgpServiceBody, reply: ChangeReply) {
+    let validated = BgpConfig::from_body(&body)
+        .map_err(Error::InvalidArgument)
+        .and_then(|config| validate_config(&server.config, config));
+    let validated = match validated {
+        Ok(validated) => validated,
+        Err(e) => {
+            reply.send(server, Err(e));
+            return;
+        }
+    };
+    let Some(path) = server.config_path.clone() else {
+        apply_config(server, validated, body).await;
+        reply.send(server, Ok(()));
+        return;
+    };
+    let text = block_text(&body);
+    let write = task::spawn_blocking(move || {
+        write_service_block(&path, SERVICE_KIND, &text, WRITE_LOCK_TIMEOUT)
+    });
+    server.pending_change = Some(PendingChange {
+        validated,
+        body,
+        reply,
+        write,
+    });
+}
+
+/// Apply the pending change if its write succeeded, and reply.
+pub(crate) async fn finish_change(server: &mut BgpServer, written: Result<(), Error>) {
+    let Some(change) = server.pending_change.take() else {
+        return;
+    };
+    if written.is_ok() {
+        apply_config(server, change.validated, change.body).await;
+    }
+    change.reply.send(server, written);
 }
 
 /// The text of the `service bgp` block `body`, as written to `ggrt.conf`.
@@ -146,18 +222,6 @@ fn validate_policy_refs(config: &BgpConfig, policy_ctx: &PolicyContext) -> Resul
         }
     }
     Ok(())
-}
-
-/// Write the `service bgp` block `text` to `ggrt.conf`. No-op without a
-/// config file.
-fn write_config(server: &BgpServer, text: &str) -> Result<(), Error> {
-    let Some(path) = &server.config_path else {
-        return Ok(());
-    };
-    write_service_block(path, SERVICE_KIND, text, WRITE_LOCK_TIMEOUT).map_err(|e| {
-        error!(error = %e, "failed to write ggrt.conf");
-        Error::Internal(format!("failed to write ggrt.conf: {}", e))
-    })
 }
 
 /// What a peer config change means for the running session.
@@ -378,7 +442,8 @@ pub(crate) async fn save_originates(
     server: &mut BgpServer,
     ip_entries: Vec<(IpNetwork, OriginateRoute)>,
     ls_entries: Vec<(LsNlri, OriginateLsRoute)>,
-) -> Result<(), Error> {
+    reply: ChangeReply,
+) {
     let identifier = server.config.bgp_ls.instance_id;
     info!(
         count = ip_entries.len() + ls_entries.len(),
@@ -398,27 +463,19 @@ pub(crate) async fn save_originates(
             });
         }
     };
-    change_config(server, edit).await
+    change_config(server, edit, reply).await;
 }
 
-/// Remove the `originate` or `originate-ls` entry for a route and save the
-/// config. Returns whether there was one. A BGP-LS key must be canonical.
-pub(crate) async fn remove_originate(
-    server: &mut BgpServer,
-    key: &RouteKey,
-) -> Result<bool, Error> {
+/// The `service bgp` block without the `originate` or `originate-ls` entry
+/// for a route. `None` if there is no entry. A BGP-LS key must be canonical.
+pub(crate) fn without_originate(server: &BgpServer, key: &RouteKey) -> Option<BgpServiceBody> {
     let identifier = server.config.bgp_ls.instance_id;
-    let mut removed = false;
-    let edit = |body: &mut BgpServiceBody| {
-        removed = remove_stmts(&mut body.items, |stmt| match key {
-            RouteKey::Prefix(prefix) => ip_stmt_key(stmt).as_ref() == Some(prefix),
-            RouteKey::LinkState(nlri) => {
-                ls_stmt_key(stmt, identifier).as_ref() == Some(nlri.as_ref())
-            }
-        });
-    };
-    change_config(server, edit).await?;
-    Ok(removed)
+    let mut body = server.config_body.clone();
+    let removed = remove_stmts(&mut body.items, |stmt| match key {
+        RouteKey::Prefix(prefix) => ip_stmt_key(stmt).as_ref() == Some(prefix),
+        RouteKey::LinkState(nlri) => ls_stmt_key(stmt, identifier).as_ref() == Some(nlri.as_ref()),
+    });
+    removed.then_some(body)
 }
 
 fn ip_key(entry: &OriginateRoute) -> Option<IpNetwork> {

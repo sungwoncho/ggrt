@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use super::config::{
-    block_text, canonical_ls_nlri, change_config, commit_config, remove_originate, save_originates,
+    block_text, canonical_ls_nlri, change_config, save_originates, start_change, without_originate,
+    ChangeReply,
 };
 use super::metrics::STATS_TIMEOUT;
 use super::Error;
@@ -25,6 +26,7 @@ use crate::bgp::log::info;
 use crate::bgp::peer::{PeerOp, PeerStatistics};
 use crate::bgp::policy::DefinedSetType;
 use crate::bgp::table::{PathAttrs, Rib, Route, RouteKey};
+use crate::bgp::wire::bgpls_nlri::LsNlri;
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
@@ -43,6 +45,7 @@ use crate::net::IpNetwork;
 use crate::conf::fs::config_hash;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -207,11 +210,57 @@ pub enum MgmtOp {
     },
 }
 
+impl MgmtOp {
+    /// Whether the op may change the config, and so must wait for a change
+    /// that is still being written.
+    pub(super) fn changes_config(&self) -> bool {
+        match self {
+            MgmtOp::AddPeer { .. }
+            | MgmtOp::RemovePeer { .. }
+            | MgmtOp::DisablePeer { .. }
+            | MgmtOp::EnablePeer { .. }
+            | MgmtOp::AddRoutes { .. }
+            | MgmtOp::RemoveRoute { .. }
+            | MgmtOp::AddBmpServer { .. }
+            | MgmtOp::RemoveBmpServer { .. }
+            | MgmtOp::AddDefinedSet { .. }
+            | MgmtOp::RemoveDefinedSet { .. }
+            | MgmtOp::AddPolicy { .. }
+            | MgmtOp::RemovePolicy { .. }
+            | MgmtOp::SetPolicyAssignment { .. }
+            | MgmtOp::SetPeerGracefulShutdown { .. }
+            | MgmtOp::AddRpkiCache { .. }
+            | MgmtOp::RemoveRpkiCache { .. }
+            | MgmtOp::ApplyConfig { .. } => true,
+            MgmtOp::ResetPeer { .. }
+            | MgmtOp::GetPeers { .. }
+            | MgmtOp::GetPeer { .. }
+            | MgmtOp::GetRoutes { .. }
+            | MgmtOp::GetRoutesStream { .. }
+            | MgmtOp::GetPeersStream { .. }
+            | MgmtOp::GetServerInfo { .. }
+            | MgmtOp::GetBmpServers { .. }
+            | MgmtOp::ListDefinedSets { .. }
+            | MgmtOp::ListPolicies { .. }
+            | MgmtOp::GetRpkiCaches { .. }
+            | MgmtOp::GetRpkiValidation { .. }
+            | MgmtOp::GetConfig { .. }
+            | MgmtOp::Shutdown { .. } => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PolicyInfoResponse {
     pub name: String,
     pub statements: Vec<StatementConfig>,
 }
+
+/// `originate` and `originate-ls` entries with the routes they stand for.
+type OriginateEntries = (
+    Vec<(IpNetwork, OriginateRoute)>,
+    Vec<(LsNlri, OriginateLsRoute)>,
+);
 
 impl BgpServer {
     pub(crate) async fn handle_mgmt_op(&mut self, req: MgmtOp) {
@@ -243,10 +292,10 @@ impl BgpServer {
                     .await;
             }
             MgmtOp::AddRoutes { routes, response } => {
-                let _ = response.send(self.handle_add_routes(routes).await);
+                self.handle_add_routes(routes, response).await;
             }
             MgmtOp::RemoveRoute { key, response } => {
-                let _ = response.send(self.handle_remove_route(*key).await);
+                self.handle_remove_route(*key, response).await;
             }
             MgmtOp::GetPeers { response } => {
                 self.handle_get_peers(response);
@@ -383,10 +432,15 @@ impl BgpServer {
                 text,
                 expected_hash,
                 response,
-            } => {
-                let result = self.handle_apply_config(text, expected_hash).await;
-                let _ = response.send(result);
-            }
+            } => match self.parse_new_config(&text, expected_hash) {
+                Ok(body) => {
+                    let reply = ChangeReply::Commit(Instant::now(), response);
+                    start_change(self, body, reply).await;
+                }
+                Err(e) => {
+                    let _ = response.send(Err(e));
+                }
+            },
             // Handled by the server loop, which exits after it.
             MgmtOp::Shutdown { response } => {
                 let _ = response.send(Ok(()));
@@ -394,13 +448,13 @@ impl BgpServer {
         }
     }
 
-    /// Replace the whole config with `text` if the running config still
-    /// has `expected_hash`. Returns the new hash.
-    async fn handle_apply_config(
-        &mut self,
-        text: String,
+    /// The `service bgp` block in `text`, if the running config still has
+    /// `expected_hash`.
+    fn parse_new_config(
+        &self,
+        text: &str,
         expected_hash: Option<String>,
-    ) -> Result<String, Error> {
+    ) -> Result<BgpServiceBody, Error> {
         let current = config_hash(&block_text(&self.config_body));
         if let Some(expected) = expected_hash {
             if expected != current {
@@ -411,13 +465,10 @@ impl BgpServer {
             }
         }
         let invalid = |e: String| Error::InvalidArgument(format!("failed to parse config: {}", e));
-        let root = parse(&text).map_err(|e| invalid(e.to_string()))?;
-        let body = root
-            .bgp()
+        let root = parse(text).map_err(|e| invalid(e.to_string()))?;
+        root.bgp()
             .cloned()
-            .ok_or_else(|| invalid("missing 'service bgp' block".to_string()))?;
-        commit_config(self, body).await?;
-        Ok(config_hash(&block_text(&self.config_body)))
+            .ok_or_else(|| invalid("missing 'service bgp' block".to_string()))
     }
 
     async fn handle_add_peer(
@@ -434,7 +485,7 @@ impl BgpServer {
         config.fill_name();
         let block = peer_block_from_config(&config);
         let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, BodyStmt::Peer(block));
-        let _ = response.send(change_config(self, edit).await);
+        change_config(self, edit, ChangeReply::Done(response)).await;
     }
 
     async fn handle_remove_peer(
@@ -457,7 +508,7 @@ impl BgpServer {
                 |stmt| matches!(stmt, BodyStmt::Peer(peer) if peer.name == name),
             );
         };
-        let _ = response.send(change_config(self, edit).await);
+        change_config(self, edit, ChangeReply::Done(response)).await;
     }
 
     async fn handle_disable_peer(
@@ -465,12 +516,9 @@ impl BgpServer {
         peer_ip: IpAddr,
         response: oneshot::Sender<Result<(), Error>>,
     ) {
-        let result = self
-            .change_peer_config(peer_ip, |block| {
-                block.set(PeerKey::AdminDown, Setting::AdminDown(true))
-            })
+        let edit = |block: &mut PeerBlock| block.set(PeerKey::AdminDown, Setting::AdminDown(true));
+        self.change_peer_config(peer_ip, edit, ChangeReply::Done(response))
             .await;
-        let _ = response.send(result);
     }
 
     async fn handle_set_peer_graceful_shutdown(
@@ -479,15 +527,14 @@ impl BgpServer {
         enabled: bool,
         response: oneshot::Sender<Result<(), Error>>,
     ) {
-        let result = self
-            .change_peer_config(peer_ip, |block| match enabled {
-                true => block.set(PeerKey::GracefulShutdown, Setting::GracefulShutdown(true)),
-                false => {
-                    block.unset(PeerKey::GracefulShutdown);
-                }
-            })
+        let edit = |block: &mut PeerBlock| match enabled {
+            true => block.set(PeerKey::GracefulShutdown, Setting::GracefulShutdown(true)),
+            false => {
+                block.unset(PeerKey::GracefulShutdown);
+            }
+        };
+        self.change_peer_config(peer_ip, edit, ChangeReply::Done(response))
             .await;
-        let _ = response.send(result);
     }
 
     /// Clear admin-down, and start a session stopped at runtime (e.g. by
@@ -497,15 +544,15 @@ impl BgpServer {
         peer_ip: IpAddr,
         response: oneshot::Sender<Result<(), Error>>,
     ) {
-        let result = self
-            .change_peer_config(peer_ip, |block| {
-                block.unset(PeerKey::AdminDown);
-            })
+        let edit = |block: &mut PeerBlock| {
+            block.unset(PeerKey::AdminDown);
+        };
+        self.change_peer_config(peer_ip, edit, ChangeReply::StartPeer(peer_ip, response))
             .await;
-        if result.is_err() {
-            let _ = response.send(result);
-            return;
-        }
+    }
+
+    /// Start a peer that is down for any reason.
+    pub(super) fn start_stopped_peer(&mut self, peer_ip: IpAddr) {
         let stopped = self
             .peers
             .get(&peer_ip)
@@ -517,7 +564,6 @@ impl BgpServer {
                 .is_some_and(|cfg| cfg.passive_mode);
             self.admin_start_peer(peer_ip, passive);
         }
-        let _ = response.send(Ok(()));
     }
 
     /// Change a configured peer's `peer` block with `edit`.
@@ -525,18 +571,18 @@ impl BgpServer {
         &mut self,
         peer_ip: IpAddr,
         edit: impl FnOnce(&mut PeerBlock),
-    ) -> Result<(), Error> {
-        let name = self
-            .config
-            .find_peer(peer_ip)
-            .map(|peer| peer.name.clone())
-            .ok_or(Error::PeerNotFound(peer_ip))?;
+        reply: ChangeReply,
+    ) {
+        let Some(name) = self.config.find_peer(peer_ip).map(|peer| peer.name.clone()) else {
+            reply.send(self, Err(Error::PeerNotFound(peer_ip)));
+            return;
+        };
         let edit = |body: &mut BgpServiceBody| {
             if let Some(block) = body.peers_mut().find(|block| block.name == name) {
                 edit(block);
             }
         };
-        change_config(self, edit).await
+        change_config(self, edit, reply).await;
     }
 
     async fn handle_reset_peer(
@@ -663,7 +709,27 @@ impl BgpServer {
         let _ = response.send(Ok(()));
     }
 
-    async fn handle_add_routes(&mut self, routes: Vec<(RouteKey, PathAttrs)>) -> Result<(), Error> {
+    async fn handle_add_routes(
+        &mut self,
+        routes: Vec<(RouteKey, PathAttrs)>,
+        response: oneshot::Sender<Result<(), Error>>,
+    ) {
+        match self.originate_entries(routes) {
+            Ok((ip_entries, ls_entries)) => {
+                let reply = ChangeReply::Done(response);
+                save_originates(self, ip_entries, ls_entries, reply).await;
+            }
+            Err(e) => {
+                let _ = response.send(Err(e));
+            }
+        }
+    }
+
+    /// The config entries that originate `routes`.
+    fn originate_entries(
+        &self,
+        routes: Vec<(RouteKey, PathAttrs)>,
+    ) -> Result<OriginateEntries, Error> {
         let identifier = self.config.bgp_ls.instance_id;
         let mut ip_entries = Vec::new();
         let mut ls_entries = Vec::new();
@@ -682,10 +748,14 @@ impl BgpServer {
                 }
             }
         }
-        save_originates(self, ip_entries, ls_entries).await
+        Ok((ip_entries, ls_entries))
     }
 
-    async fn handle_remove_route(&mut self, key: RouteKey) -> Result<(), Error> {
+    async fn handle_remove_route(
+        &mut self,
+        key: RouteKey,
+        response: oneshot::Sender<Result<(), Error>>,
+    ) {
         info!(?key, "removing route via request");
         let key = match key {
             RouteKey::LinkState(nlri) => {
@@ -696,12 +766,13 @@ impl BgpServer {
             }
             key => key,
         };
-        if remove_originate(self, &key).await? {
-            return Ok(());
+        if let Some(body) = without_originate(self, &key) {
+            start_change(self, body, ChangeReply::Done(response)).await;
+            return;
         }
         let delta = self.rib.remove_local_route(&key);
         self.apply_delta(delta).await;
-        Ok(())
+        let _ = response.send(Ok(()));
     }
 
     fn peer_summary(&self, addr: IpAddr, entry: &PeerInfo) -> GetPeersResponse {
@@ -802,7 +873,7 @@ impl BgpServer {
         };
         let block = BodyStmt::BmpServer(bmp_block_from_config(&bmp));
         let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, block);
-        let _ = response.send(change_config(self, edit).await);
+        change_config(self, edit, ChangeReply::Done(response)).await;
     }
 
     async fn handle_remove_bmp_server(
@@ -823,7 +894,7 @@ impl BgpServer {
                     if bmp.addr.parse::<SocketAddr>().ok() == Some(addr))
             });
         };
-        let _ = response.send(change_config(self, edit).await);
+        change_config(self, edit, ChangeReply::Done(response)).await;
     }
 
     fn handle_get_bmp_servers(&self, response: oneshot::Sender<Result<Vec<String>, Error>>) {
@@ -885,7 +956,7 @@ impl BgpServer {
         }
         let block = BodyStmt::RpkiCache(rpki_block_from_config(&config));
         let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, block);
-        let _ = response.send(change_config(self, edit).await);
+        change_config(self, edit, ChangeReply::Done(response)).await;
     }
 
     async fn handle_remove_rpki_cache(
@@ -911,7 +982,7 @@ impl BgpServer {
                     if rpki.addr.parse::<SocketAddr>().ok() == Some(addr))
             });
         };
-        let _ = response.send(change_config(self, edit).await);
+        change_config(self, edit, ChangeReply::Done(response)).await;
     }
 
     async fn handle_get_rpki_caches(
@@ -979,7 +1050,7 @@ impl BgpServer {
             }
         };
         let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, block);
-        let _ = response.send(change_config(self, edit).await);
+        change_config(self, edit, ChangeReply::Done(response)).await;
     }
 
     async fn handle_remove_defined_set(
@@ -1015,7 +1086,7 @@ impl BgpServer {
                 *set_name == name
             });
         };
-        let _ = response.send(change_config(self, edit).await);
+        change_config(self, edit, ChangeReply::Done(response)).await;
     }
 
     fn handle_list_defined_sets(
@@ -1149,7 +1220,7 @@ impl BgpServer {
                 push_block(&mut body.items, BodyStmt::Policy(block))
             }
         };
-        let _ = response.send(change_config(self, edit).await);
+        change_config(self, edit, ChangeReply::Done(response)).await;
     }
 
     async fn handle_remove_policy(
@@ -1176,7 +1247,7 @@ impl BgpServer {
                 |stmt| matches!(stmt, BodyStmt::Policy(policy) if policy.name == name),
             );
         };
-        let _ = response.send(change_config(self, edit).await);
+        change_config(self, edit, ChangeReply::Done(response)).await;
     }
 
     fn handle_list_policies(
@@ -1243,17 +1314,16 @@ impl BgpServer {
             PolicyDirection::Import => FamilyDirectiveKey::ImportPolicy,
             PolicyDirection::Export => FamilyDirectiveKey::ExportPolicy,
         };
-        let result = self
-            .change_peer_config(peer_addr, |block| {
-                if let Some(block) = block.family_mut(family.afi, family.safi) {
-                    remove_stmts(&mut block.items, |directive| key.matches(directive));
-                    for directive in directives {
-                        push_stmt(&mut block.items, directive);
-                    }
+        let edit = |block: &mut PeerBlock| {
+            if let Some(block) = block.family_mut(family.afi, family.safi) {
+                remove_stmts(&mut block.items, |directive| key.matches(directive));
+                for directive in directives {
+                    push_stmt(&mut block.items, directive);
                 }
-            })
+            }
+        };
+        self.change_peer_config(peer_addr, edit, ChangeReply::Done(response))
             .await;
-        let _ = response.send(result);
     }
 
     fn adj_rib_in_count(&self, peer_ip: IpAddr) -> u64 {
