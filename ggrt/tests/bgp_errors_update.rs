@@ -764,6 +764,57 @@ async fn test_update_as_path_first_as_mismatch() {
     }
 }
 
+/// RFC 5065 Section 5: AS_CONFED segments from a peer outside any
+/// confederation -> treat-as-withdraw (session stays up)
+#[tokio::test]
+async fn test_update_as_path_confed_segment_non_member() {
+    let (server, mut peer) = setup_server_and_fake_peer().await;
+
+    // Peer is AS 65002; AS_PATH is AS_CONFED_SEQUENCE [65002]
+    let confed_as_path = build_attr_bytes(
+        attr_flags::TRANSITIVE,
+        attr_type_code::AS_PATH,
+        4,
+        &[0x03, 0x01, 0xfd, 0xea],
+    );
+
+    let nlri = &[24, 10, 11, 12];
+    let msg = build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &confed_as_path,
+            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+        ],
+        nlri,
+        None,
+    );
+
+    peer.send_raw(&msg).await;
+
+    poll_peer_stats(
+        &server,
+        &peer.addr,
+        ExpectedStats {
+            update_received: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    assert!(
+        verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await,
+        "peer should stay established (treat-as-withdraw)"
+    );
+
+    let routes = server
+        .client
+        .list_routes(ListRoutesRequest::default())
+        .await
+        .expect("get routes");
+    assert!(routes.is_empty(), "route should be withdrawn");
+}
+
 /// RFC 7606: optional attribute errors -> attribute-discard (session stays up, route installed)
 #[tokio::test]
 async fn test_update_optional_attribute_error() {
