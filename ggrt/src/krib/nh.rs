@@ -20,7 +20,7 @@ use std::sync::Arc;
 use super::kernel::{KernelError, NhGroupId};
 use super::resolve::Gateways;
 use super::tbl_route::{NhGroup, RouteCount};
-use super::IntendedNh;
+use super::{IntendedNh, RouteFamilies};
 
 /// How we write a route's next hops, depending on the kernel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -42,6 +42,10 @@ pub struct ResolvedGroup {
 impl ResolvedGroup {
     pub fn gateway_addrs(&self) -> impl Iterator<Item = IpAddr> + '_ {
         self.gateways.keys().map(|gateway| gateway.addr)
+    }
+
+    pub fn has_ipv4_gateway(&self) -> bool {
+        self.gateway_addrs().any(|addr| addr.is_ipv4())
     }
 
     /// For a route with its own gateways.
@@ -67,7 +71,7 @@ pub enum GroupState {
 }
 
 /// What changed in the routes, for `NhGroupManager`.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum GroupEvent {
     /// The group is new or resolves differently.
     Resolved {
@@ -79,8 +83,8 @@ pub enum GroupEvent {
     },
     /// The group is no longer in use.
     Removed(Arc<NhGroup>),
-    /// A route in the kernel uses this group.
-    Used(NhGroupId),
+    /// Routes of these families in the kernel use this group.
+    Used(NhGroupId, RouteFamilies),
     /// No route in the kernel uses this group anymore.
     Unused(NhGroupId),
 }
