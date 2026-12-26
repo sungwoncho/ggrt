@@ -214,12 +214,12 @@ fn should_filter_by_community(communities: &[u32], local_asn: u32, peer_asn: u32
 /// - Learned routes to eBGP: prepend local_asn to first AS_SEQUENCE (or create new segment)
 /// - Learned routes to iBGP: unchanged
 ///
-/// RFC 7947: Route servers preserve AS_PATH unchanged (no local ASN prepending)
+/// RFC 7947 Section 2.2.2.1: routes passed on from eBGP peers to RS clients
+/// keep their AS_PATH. Our own and iBGP-learned routes follow RFC 4271.
 ///
 /// Preserves AS_SET segments during propagation
 pub fn build_export_as_path(path: &Path, ctx: &PeerExportContext) -> ThinVec<AsPathSegment> {
-    // RFC 7947: Route servers preserve AS_PATH (no prepending)
-    if ctx.rs_client {
+    if ctx.rs_client && path.source().is_ebgp() {
         return path.attrs.as_path.clone();
     }
 
@@ -1129,13 +1129,29 @@ mod tests {
                 expected_as_path: vec![vec![65001, 65002]],
             },
             TestCase {
-                name: "RS client with local route: preserve AS_PATH",
+                name: "RS client with local route: prepend local ASN",
                 path_as_path: vec![],
                 path_source: RouteSource::Local,
                 local_asn: 65000,
                 peer_asn: 65001,
                 rs_client: true,
-                expected_as_path: vec![],
+                expected_as_path: vec![vec![65000]],
+            },
+            TestCase {
+                name: "RS client with iBGP-learned route: prepend local ASN",
+                path_as_path: vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence,
+                    asn_list: vec![65003],
+                }],
+                path_source: RouteSource::Ibgp {
+                    peer_ip: test_ip(2),
+                    bgp_id: test_bgp_id(2),
+                    rr_client: false,
+                },
+                local_asn: 65000,
+                peer_asn: 65001,
+                rs_client: true,
+                expected_as_path: vec![vec![65000, 65003]],
             },
         ];
 

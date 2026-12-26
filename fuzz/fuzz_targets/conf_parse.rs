@@ -20,7 +20,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use ggrt::conf::bgp::BgpConfig;
-use ggrt::conf::language::parse;
+use ggrt::conf::lang::parse;
 use ggrt_fuzz::check;
 
 fuzz_target!(|data: &[u8]| {
