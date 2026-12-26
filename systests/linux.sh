@@ -818,6 +818,27 @@ CONF
         "$via 198\\.51\\.100\\.1 dev $VETH2 .*onlink'"
     echo "  installed via an onlink gateway"
 
+    # The event socket overflows while krib is stopped: it still holds the
+    # add of 10.255.0.0/24, but the delete is lost.
+    kill -STOP "$PEER2_PID"
+    ip netns exec "$NS2" ip route add 10.255.0.0/24 via 10.200.0.3
+    seq 0 149999 | awk '{
+        printf "route add blackhole %d.%d.%d.0/24\n", 100 + $1 / 65536, $1 / 256 % 256, $1 % 256
+    }' | ip netns exec "$NS2" ip -batch -
+    ip netns exec "$NS2" ip route del 10.255.0.0/24
+    ip netns exec "$NS2" ip route del 10.255.0.1/32
+    kill -CONT "$PEER2_PID"
+    if ! ip netns exec "$NS2" awk '$4 != "00000000" && $9 > 0 { lost = 1 } END { exit !lost }' \
+        /proc/net/netlink; then
+        echo "Failed: no route events were lost"
+        exit 1
+    fi
+    poll_until "route not back on the BGP route after lost events" 30 \
+        "$via 10\\.200\\.0\\.5 dev $VETH2 '"
+    poll_while "route moved to a deleted route's gateway" 5 \
+        "${via/-qE/-E} 10\\.200\\.0\\.5 dev $VETH2 ' >/dev/null"
+    echo "  follows the kernel's routes after lost events"
+
     cleanup
 }
 

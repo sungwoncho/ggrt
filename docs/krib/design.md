@@ -55,8 +55,8 @@ How our routes look in the kernel.
 - krib keeps links and addresses, read again on every link or address
   event. They change rarely.
 - A link is up when it is admin up and has carrier.
-- If the event socket drops messages (`ENOBUFS`), krib reads everything
-  again.
+- If the event socket drops messages (`ENOBUFS`), krib opens a new one and
+  reads everything again. The events left in the old one are out of date.
 
 ## Rib
 
