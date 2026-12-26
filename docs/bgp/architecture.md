@@ -311,7 +311,8 @@ A malformed attribute doesn't reset the session:
 
 Our own address comes from the session. For the other family, we use the
 first address of that family on the session's interface, skipping loopback,
-link-local and multicast addresses:
+link-local and multicast addresses. An IPv4 link-local address
+(169.254.0.0/16) is used if the interface has no other IPv4 address:
 
 | | IPv4 session | IPv6 session |
 |---|---|---|

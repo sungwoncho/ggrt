@@ -275,9 +275,11 @@ CONF
 
 # Two daemons over a veth link with IPv4 and IPv6 addresses. Peer1 originates
 # PREFIX and advertises it with next-hop-self; peer2 must see it via NEXT_HOP.
-# A1/A2 are the peer addresses as configured.
+# A1/A2 are the peer addresses as configured. The last argument is peer1's
+# IPv4 address, 10.200.0.1 by default.
 test_local_next_hop() {
     local desc=$1 listen=$2 a1=$3 a2=$4 family=$5 prefix=$6 originate_nh=$7 next_hop=$8
+    local v4=${9:-10.200.0.1}
     echo "=== Local next hop: $desc ==="
     local p1_grpc=unix:$TMPDIR/peer1.sock
     local p2_grpc=unix:$TMPDIR/peer2.sock
@@ -288,7 +290,7 @@ test_local_next_hop() {
     ip link add "$VETH1" type veth peer name "$VETH2"
     ip link set "$VETH1" netns "$NS1"
     ip link set "$VETH2" netns "$NS2"
-    ip netns exec "$NS1" ip addr add 10.200.0.1/24 dev "$VETH1"
+    ip netns exec "$NS1" ip addr add "$v4/24" dev "$VETH1"
     ip netns exec "$NS2" ip addr add 10.200.0.2/24 dev "$VETH2"
     ip netns exec "$NS1" ip -6 addr add 2001:db8:200::1/64 dev "$VETH1" nodad
     ip netns exec "$NS2" ip -6 addr add 2001:db8:200::2/64 dev "$VETH2" nodad
@@ -814,6 +816,8 @@ test_local_next_hop "IPv6 route over IPv4 session" 0.0.0.0:13179 \
     10.200.0.1 10.200.0.2 ipv6 2001:db8:99::/48 2001:db8:ffff::1 2001:db8:200::1
 test_local_next_hop "IPv4 route over IPv6 session" "[::]:13179" \
     2001:db8:200::1 2001:db8:200::2 ipv4 10.99.0.0/24 192.168.1.1 10.200.0.1
+test_local_next_hop "IPv4 route over IPv6 session, link-local IPv4 address" "[::]:13179" \
+    2001:db8:200::1 2001:db8:200::2 ipv4 10.99.0.0/24 192.168.1.1 169.254.200.1 169.254.200.1
 test_local_next_hop "IPv4 peers on a dual-stack listener" "[::]:13179" \
     ::ffff:10.200.0.1 ::ffff:10.200.0.2 ipv4 10.99.0.0/24 192.168.1.1 10.200.0.1
 test_multihop "" no

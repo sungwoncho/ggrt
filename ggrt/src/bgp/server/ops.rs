@@ -1334,20 +1334,25 @@ fn ipv6_next_hop(addrs: &[IpAddr]) -> Option<Ipv6Addr> {
     })
 }
 
-/// The first address in `addrs` usable as an IPv4 next hop.
+/// The first address in `addrs` usable as an IPv4 next hop. A link-local one
+/// (169.254.0.0/16) only if there is no other.
 fn ipv4_next_hop(addrs: &[IpAddr]) -> Option<Ipv4Addr> {
-    addrs.iter().find_map(|addr| match addr {
-        IpAddr::V4(v4)
-            if !(v4.is_unspecified()
-                || v4.is_loopback()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || v4.is_link_local()) =>
-        {
-            Some(*v4)
-        }
-        _ => None,
-    })
+    let usable = || {
+        addrs.iter().filter_map(|addr| match addr {
+            IpAddr::V4(v4)
+                if !(v4.is_unspecified()
+                    || v4.is_loopback()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()) =>
+            {
+                Some(*v4)
+            }
+            _ => None,
+        })
+    };
+    usable()
+        .find(|addr| !addr.is_link_local())
+        .or_else(|| usable().next())
 }
 
 #[cfg(test)]
@@ -1364,6 +1369,10 @@ mod tests {
             (
                 vec!["2001:db8::1", "169.254.0.1", "10.0.0.1", "10.0.0.2"],
                 Some("10.0.0.1"),
+            ),
+            (
+                vec!["2001:db8::1", "127.0.0.1", "169.254.0.1", "169.254.0.2"],
+                Some("169.254.0.1"),
             ),
             (vec!["2001:db8:1::1", "fe80::1"], None),
             (vec!["::1", "127.0.0.1"], None),
