@@ -27,12 +27,13 @@ use super::tbl_group::{GroupWrite, NextHopMode, ResolvedGroup};
 use super::Weight;
 
 /// Ids of our next hops and groups. All programs on the host share the ids, so
-/// ours are far from the low ones others use.
-const FIRST_ID: NonZeroU32 = match NonZeroU32::new(210_000_000) {
+/// ours are far from the low ones others use. FRR's zebra writes back its own
+/// copy of an object we replace, unless bit 28 or 29 of the id is set.
+const FIRST_ID: NonZeroU32 = match NonZeroU32::new(2_100_000_000) {
     Some(id) => id,
     None => NonZeroU32::MIN,
 };
-const LAST_ID: u32 = 219_999_999;
+const LAST_ID: u32 = 2_109_999_999;
 
 /// Most ids to try for a new next hop or group, if others have them.
 const MAX_ID_ATTEMPTS: usize = 1000;
@@ -609,5 +610,9 @@ mod tests {
             ids.start_after(NonZeroU32::new(last).unwrap());
             assert_eq!(ids.next_id().get(), expected, "{}", last);
         }
+
+        // zebra ignores the whole range.
+        assert_eq!(FIRST_ID.get() >> 28, LAST_ID >> 28);
+        assert_ne!(FIRST_ID.get() & (0b11 << 28), 0);
     }
 }

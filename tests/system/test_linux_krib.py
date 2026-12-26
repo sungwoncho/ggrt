@@ -55,8 +55,8 @@ def test_install(topo: Topo, daemon: str, metric: int, krib_lines: list[str]) ->
     r2.ip(f"route add 10.98.0.0/24 via {r1.addr} proto {OUR_PROTO} metric 7")
     r2.ip(f"-6 route add 2001:db8:98::/48 dev {r2.iface} proto {OUR_PROTO}")
     r2.ip(f"route add 10.97.0.0/24 via {r1.addr} proto static")
-    r2.ip(f"nexthop add id 210000500 via {r1.addr} dev {r2.iface} proto {OUR_PROTO}")
-    r2.ip(f"nexthop add id 210000000 via {r1.addr} dev {r2.iface} proto static")
+    r2.ip(f"nexthop add id 2100000500 via {r1.addr} dev {r2.iface} proto {OUR_PROTO}")
+    r2.ip(f"nexthop add id 2100000000 via {r1.addr} dev {r2.iface} proto static")
 
     r2.start(daemon, r2_conf)
     r1.start("ggrtd", r1_conf)
@@ -67,8 +67,8 @@ def test_install(topo: Topo, daemon: str, metric: int, krib_lines: list[str]) ->
     assert dsts(6, OUR_PROTO) == [], "leftover IPv6 route not deleted"
     assert dsts(4, "static") == ["10.97.0.0/24"], "static route deleted"
     nhs = {nh["id"]: nh for nh in r2.ip_json("nexthop show")}
-    assert 210000500 not in nhs, "leftover next hop not deleted"
-    assert nhs[210000000]["protocol"] == "static", "next hop of another program replaced"
+    assert 2100000500 not in nhs, "leftover next hop not deleted"
+    assert nhs[2100000000]["protocol"] == "static", "next hop of another program replaced"
 
     r2.ip(f"route del {PREFIX} proto {OUR_PROTO} metric {metric}")
     poll_until(installed, "route not installed again after someone deleted it")
