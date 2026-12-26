@@ -187,45 +187,43 @@ async fn test_new_connection_closed_after_established() {
     poll_peer_state(&server, BgpState::Established).await;
 }
 
-/// RFC 4271 6.8 allows at most two connections per peer. A third connection
-/// arriving while a collision candidate is already held is dropped, and the
-/// collision still resolves normally.
+/// The peer connects again while a collision is held: the newer connection
+/// replaces the held one, and the collision resolves between it and our dial.
 #[tokio::test]
-async fn test_third_connection_dropped_during_collision() {
-    let mut peer = FakePeer::new("127.0.0.3:0", 65002).await;
+async fn test_newer_connection_replaces_held_collision() {
+    // (server BGP ID, our dial goes silent and the newer connection wins)
+    let cases = [
+        (Ipv4Addr::new(1, 1, 1, 1), true),
+        (Ipv4Addr::new(9, 9, 9, 9), false),
+    ];
+    for (server_bgp_id, newer_wins) in cases {
+        let (dialed, server, mut silent) = setup_collision(server_bgp_id, None).await;
 
-    // Server BGP ID (2.2.2.2) is higher than the peer's (1.1.1.1), so the
-    // dialed connection wins the collision.
-    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(2, 2, 2, 2), 300);
-    config
-        .insert_peer(PeerConfig {
-            addr: Some("127.0.0.3".parse().unwrap()),
-            port: peer.port(),
-            ..Default::default()
-        })
-        .unwrap();
-    let server = start_test_server(config).await;
+        let newer = dialed.connect_again(&server).await;
+        assert_conn_closed(silent.stream.as_mut().unwrap()).await;
 
-    // Connection 1: server dials -> OpenSent.
-    peer.accept().await;
-    poll_peer_state(&server, BgpState::OpenSent).await;
-
-    // Connection 2: inbound, held as the collision candidate.
-    let mut second = peer.connect_to(&server).await;
-
-    // Connection 3: over the two-connection limit - dropped.
-    let mut third = peer.connect_to(&server).await;
-    assert_conn_closed(&mut third).await;
-
-    // Collision resolves: peer's OPEN on the dialed connection, local wins
-    peer.read_open().await;
-    peer.send_open(65002, Ipv4Addr::new(1, 1, 1, 1), 300).await;
-    peer.send_keepalive().await;
-    peer.read_keepalive().await;
-    poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
-
-    // The losing candidate is released at resolution, not held
-    assert_conn_closed(&mut second).await;
+        let (mut winner, mut loser) = if newer_wins {
+            (newer, dialed)
+        } else {
+            (dialed, newer)
+        };
+        winner
+            .send_open(65002, Ipv4Addr::new(3, 3, 3, 3), 300)
+            .await;
+        if newer_wins {
+            let notif = loser.read_notification().await;
+            assert_eq!(
+                notif.error(),
+                &BgpError::Cease(CeaseSubcode::ConnectionCollisionResolution)
+            );
+            winner.read_open().await;
+        } else {
+            assert_conn_closed(loser.stream.as_mut().unwrap()).await;
+        }
+        winner.read_keepalive().await;
+        winner.send_keepalive().await;
+        poll_peers(&server, vec![winner.to_peer(BgpState::Established)]).await;
+    }
 }
 
 /// RFC 4271 6.8: Collision in Connect state - incoming wins scenario
@@ -309,8 +307,11 @@ async fn test_collision_while_dialing() {
     let server = start_test_server(config).await;
     poll_peer_state(&server, BgpState::Connect).await;
 
-    let mut candidate = peer.connect_again(&server).await;
+    // A newer connection from the peer replaces the held one.
+    let mut silent = peer.connect_again(&server).await;
     poll_collision_event(&server, metrics::COLLISION_DETECTED_COUNT).await;
+    let mut candidate = peer.connect_again(&server).await;
+    assert_conn_closed(silent.stream.as_mut().unwrap()).await;
 
     // Free the accept queue; the dial completes on a SYN retransmit
     let (queued, _) = listener.accept().await.unwrap();

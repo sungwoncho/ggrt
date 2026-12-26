@@ -268,7 +268,8 @@ peer task owns both and picks one:
 - An incoming connection is handed to the peer task, never handled by the
   server.
 - While our own dialed connection is still opening, an incoming one is held
-  as a candidate.
+  as a candidate. If the peer connects again, the newer connection replaces
+  the held one.
 - When the peer's first OPEN arrives, the side with the higher BGP ID wins
   (higher ASN on a tie, RFC 6286). The losing connection gets a CEASE.
 - If the dial fails, or the dialed connection dies first, the held one takes
