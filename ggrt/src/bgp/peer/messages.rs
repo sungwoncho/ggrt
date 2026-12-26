@@ -416,9 +416,10 @@ impl Peer {
                   peer_ip = %self.addr,
                   "rejecting session: peer does not support 4-byte ASNs but local ASN exceeds 65535");
 
+            // RFC 5492 Section 3: Unsupported Capability, listing the one we need
             let notif = NotificationMessage::new(
-                BgpError::OpenMessageError(OpenMessageError::UnsupportedOptionalParameter),
-                vec![],
+                BgpError::OpenMessageError(OpenMessageError::UnsupportedCapability),
+                Capability::new_four_octet_asn(local_asn).to_bytes(),
             );
             self.send_notification(notif)?;
 

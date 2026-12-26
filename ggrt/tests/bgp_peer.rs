@@ -2307,14 +2307,18 @@ async fn test_large_asn_requires_4byte_capability() {
     );
     peer.send_raw(&old_speaker_open).await;
 
-    // Server should reject the session and send NOTIFICATION
-    // RFC 6793: Cannot peer with OLD speaker when local ASN > 65535
+    // RFC 6793 Section 4.2.1: cannot peer with an OLD speaker when local ASN
+    // > 65535. RFC 5492 Section 3: Unsupported Capability, listing the
+    // 4-octet ASN capability.
     let notif = peer.read_notification().await;
     assert_eq!(
         notif.error(),
-        &BgpError::OpenMessageError(OpenMessageError::UnsupportedOptionalParameter),
+        &BgpError::OpenMessageError(OpenMessageError::UnsupportedCapability),
         "Server should reject OLD speaker when local ASN > 65535"
     );
+    let mut expected_data = vec![65, 4];
+    expected_data.extend_from_slice(&large_asn.to_be_bytes());
+    assert_eq!(notif.data(), expected_data.as_slice());
 }
 
 /// Configured peer ASN validates remote ASN during OPEN exchange.
