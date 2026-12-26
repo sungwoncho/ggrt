@@ -196,7 +196,7 @@ pub enum KernelError {
     NotFound,
     /// Not allowed to write routes (EPERM).
     Permission,
-    /// Not supported on this OS.
+    /// Not supported by this OS or kernel version.
     Unsupported,
     /// Any other errno.
     Io(i32),
@@ -246,7 +246,7 @@ impl fmt::Display for KernelError {
             KernelError::Exists => write!(f, "route exists"),
             KernelError::NotFound => write!(f, "route not found"),
             KernelError::Permission => write!(f, "permission denied"),
-            KernelError::Unsupported => write!(f, "not supported on this OS"),
+            KernelError::Unsupported => write!(f, "not supported by this kernel"),
             KernelError::Io(errno) => write!(f, "{}", io::Error::from_raw_os_error(*errno)),
         }
     }

@@ -46,6 +46,7 @@ How our routes look in the kernel.
 - On Linux 5.3+ our routes point to next hop objects, which are ours too:
   see [Next hop objects](#next-hop-objects).
 - An IPv4 route with an IPv6 gateway uses `RTA_VIA` (Linux 5.2+).
+  Older kernels would add it without its gateway, so we refuse it there.
 - On carrier loss the kernel keeps routes with their own gateway, flagged
   `linkdown`. `net.ipv4.conf.all.ignore_routes_with_linkdown=1` makes it
   skip them. Next hop objects on the link are deleted, as when it goes down.
