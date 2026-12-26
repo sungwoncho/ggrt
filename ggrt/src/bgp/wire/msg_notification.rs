@@ -125,7 +125,7 @@ pub enum BgpError {
     Unknown,
 }
 
-/// RFC 4486 Cease NOTIFICATION subcodes
+/// Cease NOTIFICATION subcodes: RFC 4486, RFC 8538 (9) and RFC 9384 (10)
 #[repr(u8)]
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum CeaseSubcode {
@@ -137,6 +137,8 @@ pub enum CeaseSubcode {
     OtherConfigurationChange = 6,
     ConnectionCollisionResolution = 7,
     OutOfResources = 8,
+    HardReset = 9,
+    BfdDown = 10,
     Unknown(u8),
 }
 
@@ -151,6 +153,8 @@ impl From<u8> for CeaseSubcode {
             6 => CeaseSubcode::OtherConfigurationChange,
             7 => CeaseSubcode::ConnectionCollisionResolution,
             8 => CeaseSubcode::OutOfResources,
+            9 => CeaseSubcode::HardReset,
+            10 => CeaseSubcode::BfdDown,
             val => CeaseSubcode::Unknown(val),
         }
     }
@@ -285,6 +289,8 @@ impl BgpError {
                 CeaseSubcode::OtherConfigurationChange => 6,
                 CeaseSubcode::ConnectionCollisionResolution => 7,
                 CeaseSubcode::OutOfResources => 8,
+                CeaseSubcode::HardReset => 9,
+                CeaseSubcode::BfdDown => 10,
                 CeaseSubcode::Unknown(val) => *val,
             },
             BgpError::RouteRefreshMessageError(subcode) => match subcode {
@@ -444,6 +450,14 @@ mod tests {
         expected BgpError::Cease(CeaseSubcode::OutOfResources)
     );
     test_bgp_error_new!(
+        bgp_error_new_cease_hard_reset, 6, 9,
+        expected BgpError::Cease(CeaseSubcode::HardReset)
+    );
+    test_bgp_error_new!(
+        bgp_error_new_cease_bfd_down, 6, 10,
+        expected BgpError::Cease(CeaseSubcode::BfdDown)
+    );
+    test_bgp_error_new!(
         bgp_error_new_route_refresh_invalid_length, 7, 1,
         expected BgpError::RouteRefreshMessageError(RouteRefreshMessageError::InvalidMessageLength)
     );
@@ -455,6 +469,16 @@ mod tests {
         bgp_error_new_unknown, 99, 0,
         expected BgpError::Unknown
     );
+
+    #[test]
+    fn test_cease_subcodes() {
+        for value in 0..=u8::MAX {
+            let error = BgpError::new(6, value);
+            let named = !matches!(error, BgpError::Cease(CeaseSubcode::Unknown(_)));
+            assert_eq!(named, (1..=10).contains(&value), "subcode {value}");
+            assert_eq!(error.error_subcode(), value);
+        }
+    }
 
     #[test]
     fn test_notification_message_from_bytes() {
