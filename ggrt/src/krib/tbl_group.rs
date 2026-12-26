@@ -94,6 +94,9 @@ struct InstalledGroup {
     groups: HashSet<Arc<NextHopGroup>>,
     /// How many of our routes in the kernel use it.
     installed_routes: usize,
+    /// Left from the last run. Stale routes may still use it, so we don't replace
+    /// or delete it until the protocols have converged.
+    stale: bool,
 }
 
 /// Every group in use. If the kernel supports groups, each is also installed
@@ -117,6 +120,42 @@ impl GroupTable {
         GroupTable {
             mode,
             ..Self::default()
+        }
+    }
+
+    /// Adds groups left from the last run. Groups that resolve to the same share
+    /// them.
+    pub fn add_stale(&mut self, groups: HashMap<NextHopGroupId, ResolvedGroup>) {
+        for (id, resolved) in groups {
+            self.by_resolved
+                .entry(resolved.clone())
+                .or_default()
+                .push(id);
+            let stale = InstalledGroup {
+                resolved,
+                groups: HashSet::new(),
+                installed_routes: 0,
+                stale: true,
+            };
+            self.installed.insert(id, stale);
+        }
+    }
+
+    /// Treats the stale groups like all others. Those that nothing uses are
+    /// deleted.
+    pub fn release_stale(&mut self) {
+        let stale = self.installed.iter_mut().filter(|(_, shared)| shared.stale);
+        let released: Vec<_> = stale
+            .map(|(id, shared)| {
+                shared.stale = false;
+                (*id, shared.resolved.clone(), shared.groups.is_empty())
+            })
+            .collect();
+        for (id, resolved, unused) in released {
+            if unused {
+                self.remove_from_resolved(&resolved, id);
+                self.delete_if_unused(id);
+            }
         }
     }
 
@@ -185,7 +224,7 @@ impl GroupTable {
     /// another installed one: their routes have to be written.
     ///
     /// If all groups that share one move, we replace it: one write moves all
-    /// routes. If some stay, the others leave it.
+    /// routes. If some stay, or stale routes may use it, the others leave it.
     ///
     /// Inline, there are no groups to write, only the routes of all that changed.
     pub fn take_changed(
@@ -215,6 +254,7 @@ impl GroupTable {
                 continue;
             };
             let current = shared.resolved.clone();
+            let replaceable = !shared.stale;
             let members: Vec<_> = shared
                 .groups
                 .iter()
@@ -224,10 +264,10 @@ impl GroupTable {
                 self.changed.remove(member);
             }
             let mut kept = current.clone();
-            if !members
+            let some_stay = members
                 .iter()
-                .any(|(resolved, _)| resolved.as_ref() == Some(&current))
-            {
+                .any(|(resolved, _)| resolved.as_ref() == Some(&current));
+            if replaceable && !some_stay {
                 if let Some(new) = self.most_routes(&members) {
                     kept = new.clone();
                     self.set_resolved(id, new.clone());
@@ -293,6 +333,7 @@ impl GroupTable {
                             resolved: resolved.clone(),
                             groups: HashSet::new(),
                             installed_routes: 0,
+                            stale: false,
                         });
                         self.by_resolved.entry(resolved).or_default().push(id);
                     }
@@ -323,6 +364,16 @@ impl GroupTable {
         let shared = self.installed.get(&id).into_iter();
         let groups = shared.flat_map(|shared| &shared.groups);
         groups.cloned().collect()
+    }
+
+    /// Whether there are groups that stale routes may use.
+    pub fn has_stale(&self) -> bool {
+        self.installed.values().any(|shared| shared.stale)
+    }
+
+    /// What an installed group resolves to.
+    pub fn resolved(&self, id: NextHopGroupId) -> Option<&ResolvedGroup> {
+        self.installed.get(&id).map(|shared| &shared.resolved)
     }
 
     /// The kernel's id of the group. None if it isn't installed.
@@ -365,7 +416,7 @@ impl GroupTable {
             return;
         };
         shared.groups.remove(group);
-        if shared.groups.is_empty() {
+        if shared.groups.is_empty() && !shared.stale {
             let resolved = shared.resolved.clone();
             self.remove_from_resolved(&resolved, id);
             self.delete_if_unused(id);
@@ -407,10 +458,9 @@ impl GroupTable {
     }
 
     fn delete_if_unused(&mut self, id: NextHopGroupId) {
-        let unused = self
-            .installed
-            .get(&id)
-            .is_some_and(|shared| shared.groups.is_empty() && shared.installed_routes == 0);
+        let unused = self.installed.get(&id).is_some_and(|shared| {
+            !shared.stale && shared.groups.is_empty() && shared.installed_routes == 0
+        });
         if unused {
             self.installed.remove(&id);
             self.to_delete.push(id);
@@ -454,7 +504,8 @@ impl GroupTable {
                 missing.push((id, groups));
                 continue;
             };
-            if *resolved != shared.resolved && !shared.groups.is_empty() {
+            let in_use = shared.stale || !shared.groups.is_empty();
+            if *resolved != shared.resolved && in_use {
                 self.changed.extend(shared.groups.iter().cloned());
                 self.set_resolved(id, resolved.clone());
             }

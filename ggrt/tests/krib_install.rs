@@ -18,14 +18,18 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{ListRoutesRequest, RibType, Route, SessionConfig};
+use ggrt::bgp::wire::msg::{read_bgp_message_bytes, MessageType};
+use ggrt::conf::bgp::PeerConfig as ConfPeerConfig;
 use ggrt::krib::{
-    self, FibNextHop, FibRoute, FibRouteKind, Gateway, InterfaceIndex, InterfaceInfo,
+    self, FibNextHop, FibRoute, FibRouteKind, Gateway, InterfaceIndex, InterfaceInfo, Kernel,
     KernelNextHop, KernelNextHops, KernelRoute, KribChange, MemoryKernel, NextHop, ProtocolRoute,
     RouteInstall, RouteProtocol, Via, Weight,
 };
 use ggrt::net::IpNetwork;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use tokio::io::AsyncReadExt;
+use tokio::time::timeout;
 
 fn lo_index() -> InterfaceIndex {
     InterfaceIndex::new(1).unwrap()
@@ -45,16 +49,23 @@ fn kernel_with_lo() -> MemoryKernel {
 }
 
 async fn setup() -> (TestServer, FakePeer, MemoryKernel) {
-    let kernel = kernel_with_lo();
+    setup_with(kernel_with_lo(), None, false).await
+}
+
+async fn setup_with(
+    kernel: MemoryKernel,
+    capabilities: Option<Vec<Vec<u8>>>,
+    retain_fib: bool,
+) -> (TestServer, FakePeer, MemoryKernel) {
     let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
     add_passive_peer(&mut config, "127.0.0.2");
-    let server = start_test_server_with_krib(config, kernel.clone()).await;
+    let server = start_test_server_with_installs(config, kernel.clone(), retain_fib).await;
     let peer = FakePeer::connect_and_handshake(
         Some("127.0.0.2"),
         &server,
         65002,
         Ipv4Addr::new(2, 2, 2, 2),
-        None,
+        capabilities,
     )
     .await;
     poll_peer_established(&server, "127.0.0.2").await;
@@ -125,12 +136,234 @@ async fn test_bgp_shutdown_removes_routes() {
     poll_kernel(&kernel, HashMap::new()).await;
 }
 
+/// Everything the server sends until it closes the session. Returns whether
+/// there was a NOTIFICATION.
+async fn read_until_closed(peer: &mut FakePeer) -> bool {
+    let mut bytes = Vec::new();
+    let stream = peer.stream.as_mut().unwrap();
+    // An error is also a close. What came before it is in `bytes`.
+    let _ = timeout(Duration::from_secs(10), stream.read_to_end(&mut bytes))
+        .await
+        .expect("session not closed");
+    let mut rest = bytes.as_slice();
+    let mut notified = false;
+    while rest.len() >= 19 {
+        notified |= rest[18] == MessageType::Notification.as_u8();
+        let len = usize::from(u16::from_be_bytes([rest[16], rest[17]]));
+        rest = &rest[len..];
+    }
+    notified
+}
+
+/// A stop with `retain-fib` leaves our routes in the kernel. A peer with
+/// graceful restart gets no NOTIFICATION, so that it keeps using them.
+#[tokio::test]
+async fn test_shutdown_retains_fib() {
+    let cases = [
+        (
+            "graceful restart",
+            Some(vec![build_gr_capability(120, false)]),
+            false,
+        ),
+        ("no graceful restart", None, true),
+    ];
+    for (name, capabilities, expected) in cases {
+        let (server, mut peer, kernel) = setup_with(kernel_with_lo(), capabilities, true).await;
+        fake_announce_prefix(&server, &mut peer, &[24, 10, 0, 0], "10.0.0.0/24").await;
+        let routes = installed(&["10.0.0.0/24"], "127.0.0.2");
+        poll_kernel(&kernel, routes.clone()).await;
+
+        server.bgp.shutdown().await.unwrap();
+        assert_eq!(read_until_closed(&mut peer).await, expected, "{}", name);
+        poll_while(
+            || async { kernel.routes() == routes },
+            Duration::from_millis(500),
+            name,
+        )
+        .await;
+    }
+}
+
+/// RFC 4724 Section 4.1: nothing changes in the kernel until the peer has sent
+/// End-of-RIB.
+#[tokio::test]
+async fn test_routes_are_kept_after_a_crash() {
+    let mut kernel = kernel_with_lo();
+    let mut leftover = installed(&["10.0.0.0/24"], "127.0.0.2");
+    leftover.extend(installed(&["10.0.1.0/24", "10.0.2.0/24"], "127.0.0.9"));
+    let routes: Vec<KernelRoute> = leftover.values().cloned().collect();
+    assert_eq!(kernel.add_routes(20, &routes).await, vec![Ok(()); 3]);
+    let writes = kernel.route_writes();
+
+    let capabilities = vec![build_gr_capability(120, false)];
+    let (server, mut peer, kernel) = setup_with(kernel, Some(capabilities), false).await;
+    fake_announce_prefix(&server, &mut peer, &[24, 10, 0, 0], "10.0.0.0/24").await;
+    fake_announce_prefix(&server, &mut peer, &[24, 10, 0, 1], "10.0.1.0/24").await;
+    poll_while(
+        || async { kernel.routes() == leftover },
+        Duration::from_millis(500),
+        "kernel routes changed before End-of-RIB",
+    )
+    .await;
+
+    // The first route is the same, the second has another gateway, and the peer
+    // doesn't have the third anymore.
+    peer.send_raw(&build_raw_update(&[], &[], &[], None)).await;
+    poll_kernel(
+        &kernel,
+        installed(&["10.0.0.0/24", "10.0.1.0/24"], "127.0.0.2"),
+    )
+    .await;
+    assert_eq!(kernel.route_writes() - writes, 1);
+}
+
+/// After a restart, a route whose next hop is reached through another BGP route
+/// stays in the kernel.
+#[tokio::test]
+async fn test_recursive_route_is_kept_after_a_restart() {
+    let mut kernel = kernel_with_lo();
+    let leftover = installed(&["10.0.0.0/24", "20.0.0.0/24"], "127.0.0.2");
+    let routes: Vec<KernelRoute> = leftover.values().cloned().collect();
+    assert_eq!(kernel.add_routes(20, &routes).await, vec![Ok(()); 2]);
+    let writes = kernel.route_writes();
+
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    config
+        .insert_peer(ConfPeerConfig {
+            addr: Some("127.0.0.2".parse().unwrap()),
+            passive_mode: true,
+            multihop: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    let server = start_test_server_with_krib(config, kernel.clone()).await;
+    let mut peer = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![build_gr_capability(120, false)]),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    apply_import_accept_all(&server, "127.0.0.2").await;
+
+    let to_nh = Ipv4Addr::new(127, 0, 0, 2);
+    let nh = Ipv4Addr::new(10, 0, 0, 5);
+    for (prefix, next_hop) in [([24, 20, 0, 0], nh), ([24, 10, 0, 0], to_nh)] {
+        let attrs = [attr_origin_igp(), peer.as_path(), attr_next_hop(next_hop)];
+        let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
+        peer.send_raw(&build_raw_update(&[], &attrs, &prefix, None))
+            .await;
+    }
+    peer.send_raw(&build_raw_update(&[], &[], &[], None)).await;
+    // Both are selected once we stop waiting.
+    poll_until(
+        || async {
+            let routes = server.client.list_routes(ListRoutesRequest::default());
+            routes.await.is_ok_and(|routes| routes.len() == 2)
+        },
+        "routes not selected",
+    )
+    .await;
+    poll_while(
+        || async { kernel.routes() == leftover },
+        Duration::from_millis(500),
+        "kernel routes changed",
+    )
+    .await;
+    assert_eq!(kernel.route_writes(), writes);
+}
+
+/// Reads the server's OPEN. Returns its Restart State bit, and its Forwarding
+/// State bit for IPv4 unicast.
+async fn read_restart_flags(peer: &mut FakePeer) -> (bool, bool) {
+    let stream = peer.stream.as_mut().unwrap();
+    let open = timeout(Duration::from_secs(5), read_bgp_message_bytes(stream))
+        .await
+        .expect("no OPEN")
+        .unwrap();
+    assert_eq!(open[18], MessageType::Open.as_u8());
+    let flags = [(false, false), (false, true), (true, false), (true, true)];
+    flags
+        .into_iter()
+        .find(|(restarting, forwarding)| {
+            let capability = build_gr_capability_with_fbit(120, *restarting, *forwarding);
+            open.windows(capability.len())
+                .any(|part| part == capability)
+        })
+        .expect("no graceful restart capability")
+}
+
+/// RFC 4724 Section 4: the Forwarding State bit follows what the kernel kept.
+#[tokio::test]
+async fn test_forwarding_state_bit() {
+    // Whether the kernel has a route from before the start.
+    for has_leftover in [false, true] {
+        let mut kernel = kernel_with_lo();
+        if has_leftover {
+            let routes: Vec<KernelRoute> = installed(&["10.0.0.0/24"], "127.0.0.2")
+                .into_values()
+                .collect();
+            assert_eq!(kernel.add_routes(20, &routes).await, vec![Ok(())]);
+        }
+        let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+        add_passive_peer(&mut config, "127.0.0.2");
+        let server = start_test_server_with_installs(config, kernel.clone(), false).await;
+
+        let mut peer = FakePeer::connect(Some("127.0.0.2"), &server).await;
+        assert_eq!(
+            read_restart_flags(&mut peer).await,
+            (has_leftover, has_leftover)
+        );
+        let options = RawOpenOptions {
+            capabilities: Some(vec![build_gr_capability(120, false)]),
+            ..Default::default()
+        };
+        let router_id = u32::from(Ipv4Addr::new(2, 2, 2, 2));
+        peer.send_raw(&build_raw_open(65002, 300, router_id, options))
+            .await;
+        peer.send_keepalive().await;
+        peer.read_keepalive().await;
+        poll_peer_established(&server, "127.0.0.2").await;
+        // The peer has no routes, so the leftover goes once we stop waiting.
+        peer.send_raw(&build_raw_update(&[], &[], &[], None)).await;
+        poll_kernel(&kernel, HashMap::new()).await;
+
+        // A peer that connects for the first time, after the wait.
+        let passive = SessionConfig {
+            passive_mode: Some(true),
+            ..Default::default()
+        };
+        server
+            .client
+            .add_peer("127.0.0.3".to_string(), Some(passive))
+            .await
+            .unwrap();
+        let mut late = FakePeer::connect(Some("127.0.0.3"), &server).await;
+        assert_eq!(
+            read_restart_flags(&mut late).await,
+            (has_leftover, has_leftover)
+        );
+
+        // The first peer comes back.
+        let mut again = peer.connect_again(&server).await;
+        assert_eq!(read_restart_flags(&mut again).await, (false, true));
+    }
+}
+
 #[tokio::test]
 async fn test_routes_deleted_once_every_client_is_gone() {
     let kernel = kernel_with_lo();
-    let krib = krib::start(kernel.clone(), RouteInstall::On { metric: 20 })
-        .await
-        .unwrap();
+    let krib = krib::start(
+        kernel.clone(),
+        RouteInstall::On {
+            metric: 20,
+            retain_fib: false,
+        },
+    )
+    .await
+    .unwrap();
     krib.update(vec![KribChange::Set(ProtocolRoute {
         protocol: RouteProtocol::Bgp,
         prefix: "10.0.0.0/24".parse().unwrap(),

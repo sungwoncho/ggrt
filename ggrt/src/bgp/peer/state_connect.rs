@@ -154,7 +154,7 @@ impl Peer {
                     debug!(peer_ip = %self.addr, "DelayOpen timer expired");
                     if let Err(e) = self.process_event(&FsmEvent::DelayOpenTimerExpires).await {
                         error!(peer_ip = %self.addr, error = %e, "failed to send OPEN");
-                        self.disconnect(true, PeerDownReason::LocalNoNotification(FsmEvent::DelayOpenTimerExpires));
+                        self.disconnect(true, PeerDownReason::LocalNoNotification(Some(FsmEvent::DelayOpenTimerExpires)));
                     }
                 }
             }

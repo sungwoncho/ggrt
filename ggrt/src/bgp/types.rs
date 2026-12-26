@@ -23,7 +23,7 @@ use std::fmt;
 #[derive(Clone, Debug)]
 pub enum PeerDownReason {
     LocalNotification(NotificationMessage), // reason 1: local sent NOTIFICATION (data = BGP NOTIFICATION PDU)
-    LocalNoNotification(FsmEvent), // reason 2: local closed, no NOTIFICATION (data = 2-byte FSM event code)
+    LocalNoNotification(Option<FsmEvent>), // reason 2: local closed, no NOTIFICATION (data = 2-byte FSM event code, 0 if none)
     RemoteNotification(NotificationMessage), // reason 3: remote sent NOTIFICATION (data = BGP NOTIFICATION PDU)
     RemoteNoNotification,                    // reason 4: remote closed, no NOTIFICATION (no data)
     PeerDeConfigured,                        // reason 5: peer de-configured (no data)

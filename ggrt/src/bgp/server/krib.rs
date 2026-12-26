@@ -89,6 +89,12 @@ impl Krib {
         self.client.track_nhs(nhs);
     }
 
+    /// Whether krib still has to tell us the state of a next hop.
+    pub fn has_pending_nhs(&self) -> bool {
+        let mut nhs = self.nhs.values();
+        nhs.any(|nh| matches!(nh, TrackedNextHop::Pending { .. }))
+    }
+
     /// When to stop waiting for the next hop that is pending the longest.
     pub fn pending_nh_deadline(&self) -> Option<Instant> {
         self.deadlines.front().map(|(deadline, _)| *deadline)
@@ -565,7 +571,10 @@ mod tests {
         let pending = TrackedNextHop::Pending {
             deadline: Instant::now(),
         };
-        let on = RouteInstall::On { metric: 20 };
+        let on = RouteInstall::On {
+            metric: 20,
+            retain_fib: false,
+        };
         // (name, installs, the next hop 10.255.0.1, route, decision)
         let cases = [
             (
@@ -640,7 +649,13 @@ mod tests {
         let config = BgpConfig::new(65000, Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:0".parse().unwrap());
         let mut server = BgpServer::from_config(config).unwrap();
-        server.set_krib(krib_client(RouteInstall::On { metric: 20 }).await);
+        server.set_krib(
+            krib_client(RouteInstall::On {
+                metric: 20,
+                retain_fib: false,
+            })
+            .await,
+        );
         server.start_nh_tracking();
 
         let announce = |prefix, next_hop| {

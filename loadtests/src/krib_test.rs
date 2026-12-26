@@ -63,10 +63,6 @@ impl Kernel for CountingKernel {
         vec![Ok(()); prefixes.len()]
     }
 
-    async fn delete_all_routes(&mut self) -> Result<(), KernelError> {
-        Ok(())
-    }
-
     async fn nh_objects(&mut self) -> Result<Vec<NextHopObject>, KernelError> {
         if self.nh_groups {
             Ok(Vec::new())
@@ -191,9 +187,15 @@ async fn run(next_hops: usize, nh_groups: bool) {
         nh_groups,
         subscribers,
     };
-    let krib = krib::start(kernel, RouteInstall::On { metric: 20 })
-        .await
-        .unwrap();
+    let krib = krib::start(
+        kernel,
+        RouteInstall::On {
+            metric: 20,
+            retain_fib: false,
+        },
+    )
+    .await
+    .unwrap();
     let events: KernelEventSender = subscribed.recv().await.unwrap();
 
     let rss_before = rss_mb();

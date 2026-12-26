@@ -60,10 +60,6 @@ impl Kernel for BsdKernel {
         vec![Err(KernelError::Unsupported); prefixes.len()]
     }
 
-    async fn delete_all_routes(&mut self) -> Result<(), KernelError> {
-        Err(KernelError::Unsupported)
-    }
-
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
         Err(KernelError::Unsupported)
     }

@@ -62,7 +62,7 @@ unsafe impl Sync for MallocConf {}
 static MALLOC_CONF: MallocConf =
     MallocConf(c"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000".as_ptr());
 
-/// How long shutdown waits for krib to delete our routes.
+/// How long shutdown waits for krib, which may have to delete our routes.
 const KRIB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Runs krib with `service krib` and BGP with `service bgp` until SIGTERM
@@ -119,6 +119,7 @@ async fn serve(
     let route_install = match &krib_body {
         Some(body) => RouteInstall::On {
             metric: body.metric(),
+            retain_fib: body.retain_fib(),
         },
         None => RouteInstall::Off,
     };
@@ -140,6 +141,8 @@ async fn serve(
             Some(bgp)
         }
         None => {
+            // No protocol has routes to send.
+            krib.converged();
             wait_for_signal(&mut sigterm, &mut sigint).await;
             None
         }

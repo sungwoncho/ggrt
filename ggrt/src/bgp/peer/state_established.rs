@@ -109,7 +109,7 @@ impl Peer {
             error!(peer_ip = %self.addr, error = %e, "failed to send queued messages");
             self.disconnect(
                 true,
-                PeerDownReason::LocalNoNotification(FsmEvent::BgpUpdateReceived),
+                PeerDownReason::LocalNoNotification(Some(FsmEvent::BgpUpdateReceived)),
             );
             return false;
         }
@@ -220,10 +220,10 @@ impl Peer {
 
                 Some(msg) = self.peer_rx.recv() => {
                     match msg {
-                        PeerOp::SendUpdate { session, update } => {
+                        PeerOp::SendUpdate { session_num, update } => {
                             // The server resends its routes for this session.
-                            if session != self.session {
-                                debug!(peer_ip = %peer_ip, session, current = self.session,
+                            if session_num != self.session_num {
+                                debug!(peer_ip = %peer_ip, session_num, current = self.session_num,
                                        "dropping UPDATE built for an earlier session");
                                 continue;
                             }
@@ -293,8 +293,14 @@ impl Peer {
                         }
                         PeerOp::Shutdown(subcode) => {
                             info!(peer_ip = %peer_ip, "shutdown requested");
-                            let notif = NotificationMessage::new(BgpError::Cease(subcode), Vec::new());
-                            let _ = self.send_notification(notif.clone());
+                            let reason = if self.keeps_routes_over_stop(&subcode) {
+                                PeerDownReason::LocalNoNotification(None)
+                            } else {
+                                let notif =
+                                    NotificationMessage::new(BgpError::Cease(subcode), Vec::new());
+                                let _ = self.send_notification(notif.clone());
+                                PeerDownReason::LocalNotification(notif)
+                            };
                             // This path skips disconnect(), so report here.
                             self.metric(
                                 metrics::SESSION_DOWN_COUNT,
@@ -302,7 +308,7 @@ impl Peer {
                                 Unit::Count,
                                 &[("Peer", &peer_ip)],
                                 &[&["Peer"]],
-                                &[("Reason", &PeerDownReason::LocalNotification(notif))],
+                                &[("Reason", &reason)],
                             );
                             return true;
                         }
@@ -318,8 +324,8 @@ impl Peer {
                             self.try_process_event(&FsmEvent::ManualStop).await;
                             return false;
                         }
-                        PeerOp::LocalRibSent { session, afi_safi } => {
-                            if session != self.session {
+                        PeerOp::LocalRibSent { session_num, afi_safi } => {
+                            if session_num != self.session_num {
                                 continue;
                             }
                             debug!(peer_ip = %peer_ip, %afi_safi, "loc-rib sent");
@@ -363,7 +369,7 @@ impl Peer {
                     if self.fsm.timers.keepalive_timer_expired() {
                         if let Err(e) = self.process_event(&FsmEvent::KeepaliveTimerExpires).await {
                             error!(peer_ip = %peer_ip, error = %e, "failed to send keepalive");
-                            self.disconnect(true, PeerDownReason::LocalNoNotification(FsmEvent::KeepaliveTimerExpires));
+                            self.disconnect(true, PeerDownReason::LocalNoNotification(Some(FsmEvent::KeepaliveTimerExpires)));
                             return false;
                         }
                     }
@@ -978,15 +984,15 @@ mod tests {
 
         for (name, mrai_interval, last_update_sent, sessions, sent, queued) in tests {
             let mut peer = create_test_peer_with_state(BgpState::Established).await;
-            peer.session = 2;
+            peer.session_num = 2;
             peer.mrai_interval = mrai_interval;
             peer.last_update_sent = last_update_sent;
             let (peer_tx, peer_rx) = mpsc::unbounded_channel();
             peer.peer_rx = peer_rx;
-            for session in sessions {
+            for session_num in sessions {
                 peer_tx
                     .send(PeerOp::SendUpdate {
-                        session,
+                        session_num,
                         update: vec![0; 19],
                     })
                     .unwrap();
@@ -1100,7 +1106,7 @@ mod tests {
             queued.extend(&update);
             peer_tx
                 .send(PeerOp::SendUpdate {
-                    session: peer.session,
+                    session_num: peer.session_num,
                     update,
                 })
                 .unwrap();
@@ -1185,12 +1191,12 @@ mod tests {
         // No End-of-RIB before the server resends its routes for this session.
         let afi_safi = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
         let mut peer = create_test_peer_with_state(BgpState::Established).await;
-        peer.session = 2;
+        peer.session_num = 2;
         let (peer_tx, peer_rx) = mpsc::unbounded_channel();
         peer.peer_rx = peer_rx;
         peer_tx
             .send(PeerOp::LocalRibSent {
-                session: 1,
+                session_num: 1,
                 afi_safi,
             })
             .unwrap();

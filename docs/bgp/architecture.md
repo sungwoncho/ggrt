@@ -195,6 +195,47 @@ that peer's routes, through its index, so its cost depends on the size of
 the peer's table, not the whole table. A peer can send route refresh markers as
 often as it likes, so this matters.
 
+### Restarting
+
+When we stop or crash, our routes stay in the kernel
+([krib](../krib/design.md#startup-and-shutdown)), and our peers can keep sending
+us traffic while we restart (RFC 4724).
+
+**When we stop**, we close the sessions with graceful restart without a
+NOTIFICATION. After a NOTIFICATION the peer would drop our routes at once. This
+way it keeps them for up to our `restart-time`. With `retain-fib false`, or
+without `service krib`, every peer gets a Cease.
+
+**When we start again** and find our routes in the kernel, we are the Restarting
+Speaker, and defer route selection until our peers have sent their routes
+(RFC 4724 Section 4.1):
+
+1. In our OPEN for the first session with each peer, we set the Restart State
+   (R) bit, and the Forwarding State (F) bit for IPv4 and IPv6 unicast if the
+   kernel still has at least one of our routes of that family, even if others
+   are gone. The peer then keeps the routes it has from us. We collect the
+   peers' routes.
+2. While we wait, we install and advertise nothing, and don't send End-of-RIB.
+   The kernel forwards with the old routes.
+3. Once every peer has sent End-of-RIB, we install the best routes, advertise
+   them and send End-of-RIB. The peer drops the routes we didn't send again.
+
+- Each address family waits on its own.
+- We don't wait for peers that are shut down, don't have graceful restart, or
+  set the R bit (RFC 4724 Section 4.1). A route that only such a peer sends can
+  be deleted from the kernel, and is installed again when the peer sends it.
+- We also wait until krib has told us which next hops can be reached.
+- `selection-deferral-time` limits the wait, for example if a peer is down.
+- If none of our routes are in the kernel when we start, for example after a
+  reboot, we skip all of this: we set neither bit, and install and advertise
+  routes as they come in.
+
+**When only a session drops**, we set F but not R: we didn't restart, and our
+routes are still in the kernel (RFC 4724 Section 4.2). Some implementations set F
+only after a restart. We chose to set it here too, so that the peer keeps using
+our routes when it reconnects. With F at 0 it would drop them until we send them
+again.
+
 ## Peer sessions
 
 ### States

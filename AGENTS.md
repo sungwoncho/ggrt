@@ -81,6 +81,7 @@ and `contributing`. Each `_index.md` is only an index: one line and links.
   [design](docs/krib/design.md) (kernel installs, interfaces, the rib, next
   hop groups and resolution) and [future work](docs/krib/future-work.md).
 - [docs/contributing/](docs/contributing/_index.md) -
+  [rules](docs/contributing/rules.md) for code and docs,
   [dev setup](docs/contributing/setup.md), building and testing, macOS via a
   Lima VM, and
   [testing](docs/contributing/testing.md): how to write tests, test helpers,
@@ -92,14 +93,8 @@ does today, and one for future work if it needs it.
 Read the relevant one before changing that area. Update it when you change
 behavior it describes. Before working on a feature with a spec, read it;
 when you build something from its future work, move it up into what the
-feature does today. In `docs/`, write what a human would write: short,
-plain, and without every detail. Readers care about behavior, not code:
-don't name source files, functions or types, and don't describe how the
-code works or what a file contains. Pointing at examples and test helpers
-is fine.
-Specs may also name types. Don't split a feature into
-many small pages. Use tables and bullets, no walls of text.
-Draw diagrams in Mermaid, not ASCII, with at most about 10 boxes.
+feature does today. How to write docs is in the
+[rules](docs/contributing/rules.md#docs).
 
 ## Commands
 
@@ -142,24 +137,12 @@ Linux VM, see [docs/contributing/setup.md](docs/contributing/setup.md). On a mac
 host, clippy fails on dead code in the Linux/BSD-only paths in `src/net`, and
 the socket tests need Linux.
 
-## Coding rules
+## Rules
 
-- Never use `expect` or `unwrap` in production code. The daemon must not
-  crash. (Tests are fine.)
-- Put imports at the top of the file, not inline, and don't use fully
-  qualified paths instead of imports. Imports used only by tests go at the
-  top of the test module.
-- No single-letter variable names like `s = server()`.
-- Keep comments short and to the point. No divider comments
-  (`// -------`), no long explanations. Don't quote RFC paragraphs. Cite them,
-  e.g. `RFC 4271 Section 9.1.2`.
-- Say what a thing is, don't overexplain or justify it. Leave out where it
-  comes from, which fn sets it, when to call it, and what the code already
-  shows. Write `/// Resolved import policies.`
-- Don't refer to ggrt in the third person in comments (`ggrt sends ...`).
-  Write `we send ...`.
-- Use plain ASCII in comments and docs: write `Section`, not `§`, and `->`,
-  not unicode arrows.
+Read [docs/contributing/rules.md](docs/contributing/rules.md) before you write
+or review code or docs, and check your diff against it before you commit. When a
+maintainer corrects something that applies beyond the change at hand, propose a
+rule for that page.
 
 ## Conventions
 

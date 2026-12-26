@@ -65,30 +65,35 @@ pub struct AddPathCapability {
     pub entries: Vec<(AfiSafi, AddPathMode)>,
 }
 
+/// A family in the Graceful Restart capability (RFC 4724 Section 3).
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct GracefulRestartFamily {
+    pub afi_safi: AfiSafi,
+    /// Forwarding State (F) bit.
+    pub forwarding_preserved: bool,
+}
+
 /// Graceful Restart capability information
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct GracefulRestartCapability {
     pub(crate) restart_time: u16,
     pub(crate) restart_state: bool,
-    pub(crate) afi_safi_list: Vec<(AfiSafi, bool)>,
+    pub(crate) families: Vec<GracefulRestartFamily>,
 }
 
 impl GracefulRestartCapability {
     /// Extract just the AFI/SAFIs (without F-bit flags)
     pub fn afi_safis(&self) -> Vec<AfiSafi> {
-        self.afi_safi_list
-            .iter()
-            .map(|(afi_safi, _f_bit)| *afi_safi)
-            .collect()
+        self.families.iter().map(|family| family.afi_safi).collect()
     }
 
     /// Check if forwarding state was preserved for a specific AFI/SAFI (RFC 4724 F-bit)
     /// Returns None if AFI/SAFI is not in the capability
     pub fn forwarding_preserved(&self, afi_safi: AfiSafi) -> Option<bool> {
-        self.afi_safi_list
+        self.families
             .iter()
-            .find(|(as_, _)| *as_ == afi_safi)
-            .map(|(_, f_bit)| *f_bit)
+            .find(|family| family.afi_safi == afi_safi)
+            .map(|family| family.forwarding_preserved)
     }
 }
 
@@ -350,12 +355,10 @@ impl Capability {
     /// Create a Graceful Restart capability (RFC 4724)
     /// restart_time: seconds (12 bits, max 4095)
     /// restart_state: R bit - if true, indicates router is restarting
-    /// afi_safi_list: list of (AfiSafi, forwarding_state) tuples
-    ///   forwarding_state: F bit - if true, forwarding state preserved
     pub(crate) fn new_graceful_restart(
         restart_time: u16,
         restart_state: bool,
-        afi_safi_list: Vec<(AfiSafi, bool)>,
+        families: &[GracefulRestartFamily],
     ) -> Self {
         debug_assert!(
             restart_time <= Self::GR_RESTART_TIME_MASK,
@@ -378,12 +381,12 @@ impl Capability {
         val.push(second_byte);
 
         // AFI/SAFI tuples: AFI(2) + SAFI(1) + Flags(1)
-        for (afi_safi, forwarding_state) in afi_safi_list {
-            let afi_bytes = (afi_safi.afi as u16).to_be_bytes();
+        for family in families {
+            let afi_bytes = (family.afi_safi.afi as u16).to_be_bytes();
             val.push(afi_bytes[0]);
             val.push(afi_bytes[1]);
-            val.push(afi_safi.safi as u8);
-            let flags = if forwarding_state {
+            val.push(family.afi_safi.safi as u8);
+            let flags = if family.forwarding_preserved {
                 Self::GR_FORWARDING_FLAG_MASK
             } else {
                 0x00
@@ -494,7 +497,7 @@ impl Capability {
             (((first_byte & Self::GR_RESTART_TIME_LOW_MASK) as u16) << 8) | (second_byte as u16);
 
         // Parse AFI/SAFI tuples
-        let mut afi_safi_list = Vec::new();
+        let mut families = Vec::new();
         let mut offset = Self::GR_RESTART_HEADER_LEN;
         while offset + Self::GR_AFI_SAFI_TUPLE_LEN <= self.val.len() {
             let afi_bytes = [self.val[offset], self.val[offset + 1]];
@@ -504,8 +507,10 @@ impl Capability {
 
             // Try to parse AFI/SAFI, skip if unknown
             if let (Ok(afi), Ok(safi)) = (Afi::try_from(afi_val), Safi::try_from(safi_val)) {
-                let forwarding_state = (flags & Self::GR_FORWARDING_FLAG_MASK) != 0;
-                afi_safi_list.push((AfiSafi::new(afi, safi), forwarding_state));
+                families.push(GracefulRestartFamily {
+                    afi_safi: AfiSafi::new(afi, safi),
+                    forwarding_preserved: (flags & Self::GR_FORWARDING_FLAG_MASK) != 0,
+                });
             }
 
             offset += Self::GR_AFI_SAFI_TUPLE_LEN;
@@ -514,7 +519,7 @@ impl Capability {
         Some(GracefulRestartCapability {
             restart_time,
             restart_state,
-            afi_safi_list,
+            families,
         })
     }
 
@@ -696,34 +701,34 @@ mod tests {
 
     #[test]
     fn test_graceful_restart_roundtrip() {
+        let family = |afi_safi, forwarding_preserved| GracefulRestartFamily {
+            afi_safi,
+            forwarding_preserved,
+        };
         let cases = vec![
             (
                 120,
                 false,
-                vec![(AfiSafi::new(Afi::Ipv4, Safi::Unicast), false)],
+                vec![family(AfiSafi::new(Afi::Ipv4, Safi::Unicast), false)],
             ),
             (
                 180,
                 true,
-                vec![(AfiSafi::new(Afi::Ipv4, Safi::Unicast), true)],
+                vec![family(AfiSafi::new(Afi::Ipv4, Safi::Unicast), true)],
             ),
             (
                 4095,
                 true,
                 vec![
-                    (AfiSafi::new(Afi::Ipv4, Safi::Unicast), true),
-                    (AfiSafi::new(Afi::Ipv6, Safi::Unicast), false),
+                    family(AfiSafi::new(Afi::Ipv4, Safi::Unicast), true),
+                    family(AfiSafi::new(Afi::Ipv6, Safi::Unicast), false),
                 ],
             ),
             (0, false, vec![]),
         ];
 
-        for (restart_time, restart_state, afi_safi_list) in cases {
-            let cap = Capability::new_graceful_restart(
-                restart_time,
-                restart_state,
-                afi_safi_list.clone(),
-            );
+        for (restart_time, restart_state, families) in cases {
+            let cap = Capability::new_graceful_restart(restart_time, restart_state, &families);
 
             let parsed = cap
                 .as_graceful_restart()
@@ -731,7 +736,7 @@ mod tests {
 
             assert_eq!(parsed.restart_time, restart_time);
             assert_eq!(parsed.restart_state, restart_state);
-            assert_eq!(parsed.afi_safi_list, afi_safi_list);
+            assert_eq!(parsed.families, families);
         }
     }
 

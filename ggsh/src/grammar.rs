@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use ggrt::conf::language_bgp::{
-    BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, PolicyRuleKey, RpkiCacheKey, TopKey,
-    ValueKind,
+    BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, PolicyRuleKey, RpkiCacheKey,
+    ServerGracefulRestartKey, TopKey, ValueKind,
 };
 
 use crate::parser::{BgpggCommand, Command, ServiceKind};
@@ -148,6 +148,21 @@ impl SchemaKey for BgpLsKey {
     }
 }
 
+impl SchemaKey for ServerGracefulRestartKey {
+    fn all() -> &'static [Self] {
+        ServerGracefulRestartKey::all()
+    }
+    fn as_str(&self) -> &'static str {
+        ServerGracefulRestartKey::as_str(self)
+    }
+    fn help(&self) -> &'static str {
+        ServerGracefulRestartKey::help(self)
+    }
+    fn value_kind(&self) -> ValueKind {
+        ServerGracefulRestartKey::value_kind(self)
+    }
+}
+
 /// Generates `<key> <value>` leaves for every variant of `K`, with `make_cmd`
 /// turning the key into the command attached at the value node.
 fn setting_leaves<K: SchemaKey>(make_cmd: impl Fn(K) -> Command) -> Vec<Node> {
@@ -218,6 +233,7 @@ pub fn tree_config_bgp() -> Vec<Node> {
     nodes.push(bmp_server_subtree());
     nodes.push(rpki_cache_subtree());
     nodes.push(bgp_ls_subtree());
+    nodes.push(graceful_restart_subtree());
     nodes.push(telemetry_subtree());
     nodes
 }
@@ -434,6 +450,15 @@ fn bgp_ls_subtree() -> Node {
         .children(setting_leaves::<BgpLsKey>(Command::SetBgpLs))
 }
 
+/// `graceful-restart <key> <value>` subtree.
+fn graceful_restart_subtree() -> Node {
+    Node::keyword("graceful-restart", "Graceful restart settings").children(setting_leaves::<
+        ServerGracefulRestartKey,
+    >(
+        Command::SetGracefulRestart,
+    ))
+}
+
 /// `telemetry ...` subtree. json and cloudwatch-emf are mutually exclusive;
 /// enforced in the apply handlers.
 fn telemetry_subtree() -> Node {
@@ -562,6 +587,18 @@ fn unset_subtree() -> Vec<Node> {
             .children(bgp_ls_children),
     );
 
+    let graceful_restart_children = ServerGracefulRestartKey::all().iter().map(|&key| {
+        Node::keyword(key.as_str(), key.help()).cmd(Command::UnsetGracefulRestartSetting(key))
+    });
+    nodes.push(
+        Node::keyword(
+            "graceful-restart",
+            "Remove the graceful-restart block or a setting",
+        )
+        .cmd(Command::UnsetGracefulRestart)
+        .children(graceful_restart_children.collect()),
+    );
+
     nodes.push(
         Node::keyword("telemetry", "Remove the telemetry block or a sub-block")
             .cmd(Command::UnsetTelemetry)
@@ -618,6 +655,7 @@ mod tests {
             "bmp-server",
             "rpki-cache",
             "bgp-ls",
+            "graceful-restart",
             "telemetry",
         ] {
             assert!(names.contains(&fixed), "tree_config_bgp missing {}", fixed);

@@ -295,18 +295,55 @@ deleted.
 
 ### Startup and shutdown
 
-- Startup deletes any routes and next hop objects of ours left from a crash,
-  at any metric. If we don't have permission to delete them, the daemon exits.
-- Shutdown deletes every route and next hop object we installed.
+When we stop or crash, our routes and next hop objects stay in the kernel, and
+traffic keeps flowing (RFC 4724 Section 4.1). With `retain-fib false`, a stop
+deletes them. When krib finds them at the next start, it keeps them until BGP
+has its routes again. BGP first waits for the routes of its peers
+([Restarting](../bgp/architecture.md#restarting)):
 
-So after a restart we can't forward traffic until BGP has learned its routes
-again. We tell our peers that with the graceful restart capability (RFC 4724
-Section 3), which has a "forwarding state" (F) bit: "I kept my routes in the
-kernel while I restarted". We always send it as 0.
+1. krib marks the routes it finds as stale, and keeps using the next hop
+   objects with their ids.
+2. BGP sends its best routes. If the kernel has the same route for a prefix,
+   there is nothing to write. If not, krib replaces it.
+3. BGP tells krib that it has converged. krib deletes the routes that are still
+   stale, and next hop objects that nothing uses.
 
-When we reconnect, a peer that sees F=0 drops the routes it still had from
-us, and waits for us to send them again. With F=1 it would keep sending us
-traffic for routes we no longer have.
+For example, the kernel has `10.0.0.0/24` and `10.0.1.0/24` via `192.0.2.1` from
+before the restart. The peer now sends only `10.0.0.0/24`. That route is never
+touched, and `10.0.1.0/24` is deleted once the peer has sent End-of-RIB.
+
+- BGP has converged when it has sent its best routes for every address family.
+  It waits for its peers for at most `selection-deferral-time`.
+- Without `service bgp`, krib deletes the stale routes at startup.
+- Our routes at another metric, from before a config change, are deleted at
+  startup. If we don't have permission to delete them, the daemon exits.
+
+**We use stale routes to reach next hops.** Say an edge router sends us two
+routes over iBGP:
+
+| Route | Next hop | After the restart |
+|---|---|---|
+| `203.0.113.0/30`, the link between the edge router and the provider | the edge router | stale, not sent again yet |
+| `198.51.100.0/24`, a network behind the provider | `203.0.113.2`, the provider's router on that link | sent again |
+
+To reach `203.0.113.2`, we need the route to `203.0.113.0/30`. It is stale, but
+we use it, so `198.51.100.0/24` stays in the kernel.
+
+Once BGP sends `203.0.113.0/30` again, we use the new route instead, because it
+is about to replace the stale one in the kernel. If BGP withdraws it before then,
+we go back to the stale one until we delete it.
+
+**A stale route keeps its gateway.** Say `10.0.0.0/24` and `10.0.1.0/24` from the
+example above have the same next hop, and OSPF reaches it through gateway
+`192.0.2.1`. Then OSPF finds a better gateway, `192.0.2.2`:
+
+| Route | Gateway before | Gateway after |
+|---|---|---|
+| `10.0.0.0/24`, sent again | `192.0.2.1` | `192.0.2.2` |
+| `10.0.1.0/24`, stale | `192.0.2.1` | `192.0.2.1`, until BGP sends it again or we delete it |
+
+BGP tells its peers that the routes were kept, so that they go on sending us
+traffic: see [Restarting](../bgp/architecture.md#restarting).
 
 ## Next hop groups
 
@@ -624,7 +661,8 @@ that need it:
 | A route that covers a next hop is added, changed or removed, ours or another's | that next hop |
 | We write `10.5.0.0/16 via 192.168.1.1`, and the kernel refuses it | the ones inside `10.5.0.0/16`: they can't go through it after all |
 | BGP then sends another next hop for it. We write `10.5.0.0/16 via 192.168.1.7`, and the kernel accepts it | the ones inside `10.5.0.0/16`: they can go through it now |
-| An interface goes up or down | next hops covered by the kernel's routes through it, and link-local ones on it |
+| An interface goes up or down | next hops covered by the kernel's routes or our stale ones through it, and link-local ones on it |
+| A stale route is deleted | the ones inside it |
 
 If a next hop resolves differently, the routes that use it have changed too:
 see [When a route changes](#when-a-route-changes).
@@ -710,7 +748,6 @@ The `Kernel` trait hides the OS. Above it krib deals only in
 pub trait Kernel: Send + 'static {
     async fn add_routes(&mut self, metric: u32, routes: &[KernelRoute]) -> Vec<Result<(), KernelError>>;
     async fn delete_routes(&mut self, metric: u32, prefixes: &[IpNetwork]) -> Vec<Result<(), KernelError>>;
-    async fn delete_all_routes(&mut self) -> Result<(), KernelError>; // ours, any metric
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError>;
     // next hops and groups; Unsupported by default
     async fn nh_objects(&mut self) -> Result<Vec<NextHopObject>, KernelError>;

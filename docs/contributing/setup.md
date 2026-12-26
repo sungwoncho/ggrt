@@ -3,9 +3,9 @@ title: Development Setup
 weight: 1
 ---
 
-How to set up a dev environment, build and test ggrt. The repository layout,
-coding rules, commit messages and PR conventions are in
-[AGENTS.md](../../AGENTS.md). They apply to humans too.
+How to set up a dev environment, build and test ggrt. The rules for
+code and docs are in [Rules](rules.md). The repository layout, commit messages
+and PR conventions are in [AGENTS.md](../../AGENTS.md). They apply to humans too.
 
 ## Where to run things
 

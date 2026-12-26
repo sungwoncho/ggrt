@@ -203,7 +203,7 @@ impl MemoryKernel {
     }
 
     /// Fails every add of `prefix` with `error`, or stops failing with `None`.
-    /// `Permission` also fails the startup delete.
+    /// `Permission` also fails deletes.
     pub fn set_error(&self, prefix: IpNetwork, error: Option<KernelError>) {
         let mut state = self.lock();
         match error {
@@ -323,29 +323,19 @@ impl Kernel for MemoryKernel {
         let mut state = self.lock();
         prefixes
             .iter()
-            .map(|prefix| match state.routes.get(prefix) {
-                Some((_, installed)) if *installed == metric => {
-                    state.routes.remove(prefix);
-                    Ok(())
+            .map(|prefix| {
+                if state.errors.get(prefix) == Some(&KernelError::Permission) {
+                    return Err(KernelError::Permission);
                 }
-                _ => Err(KernelError::NotFound),
+                match state.routes.get(prefix) {
+                    Some((_, installed)) if *installed == metric => {
+                        state.routes.remove(prefix);
+                        Ok(())
+                    }
+                    _ => Err(KernelError::NotFound),
+                }
             })
             .collect()
-    }
-
-    async fn delete_all_routes(&mut self) -> Result<(), KernelError> {
-        let mut state = self.lock();
-        let prefixes: Vec<IpNetwork> = state.routes.keys().copied().collect();
-        for prefix in prefixes {
-            match state.errors.get(&prefix) {
-                Some(KernelError::Permission) => return Err(KernelError::Permission),
-                Some(_) => {}
-                None => {
-                    state.routes.remove(&prefix);
-                }
-            }
-        }
-        Ok(())
     }
 
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {

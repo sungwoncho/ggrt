@@ -159,8 +159,8 @@ impl<'a> Resolver<'a> {
         // Never the default route: it would hide a next hop that is gone.
         let nh_prefixes = self.routes.covering(nh_addr);
         for (prefix, dest) in nh_prefixes.filter(|(prefix, _)| prefix.prefix_len() > 0) {
-            for route in dest.routes() {
-                if !can_resolve(dest, route, &nh) {
+            for route in dest.routes_to_resolve() {
+                if !can_resolve(dest, &route, &nh) {
                     continue;
                 }
                 let lookup = RouteLookup {
@@ -168,7 +168,7 @@ impl<'a> Resolver<'a> {
                     prefix,
                     metric: route.metric(),
                 };
-                let resolved = match route {
+                let resolved = match route.as_ref() {
                     Route::Protocol { group, .. } => self.through_group(lookup, group)?,
                     Route::Kernel {
                         kind: FibRouteKind::Unicast,

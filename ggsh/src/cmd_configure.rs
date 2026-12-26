@@ -25,7 +25,8 @@ use ggrt::conf::language_bgp::{
     BodyStmt, CloudwatchEmfBlock, CloudwatchEmfStmt, FamilyDirective, FamilyDirectiveKey,
     JsonBlock, OriginateRoute, PeerBlock, PeerKey, PeerStmt, PolicyBlock, PolicyRule,
     PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusStmt, RpkiCacheBlock,
-    RpkiCacheKey, RpkiCacheStmt, Setting, TelemetryBlock, TelemetryStmt, TopKey,
+    RpkiCacheKey, RpkiCacheStmt, ServerGracefulRestartBlock, ServerGracefulRestartKey,
+    ServerGracefulRestartStmt, Setting, TelemetryBlock, TelemetryStmt, TopKey,
 };
 use tonic::Code;
 
@@ -201,6 +202,7 @@ pub fn apply_edit(shell: &mut Shell, cmd: Command, args: &[String]) -> Result<()
         Command::SetBmpServer(key) => apply_set_bmp_server(shell, key, &args[0], &args[1])?,
         Command::SetRpkiCache(key) => apply_set_rpki_cache(shell, key, &args[0], &args[1])?,
         Command::SetBgpLs(key) => apply_set_bgp_ls(shell, key, &args[0])?,
+        Command::SetGracefulRestart(key) => apply_set_graceful_restart(shell, key, &args[0])?,
         Command::SetTelemetryJson => apply_set_telemetry_json(shell)?,
         Command::SetTelemetryCloudwatchEmf => apply_set_telemetry_cloudwatch_emf(shell, &args[0])?,
         Command::SetTelemetryPrometheus => apply_set_telemetry_prometheus(shell)?,
@@ -229,6 +231,10 @@ pub fn apply_edit(shell: &mut Shell, cmd: Command, args: &[String]) -> Result<()
         }
         Command::UnsetBgpLs => apply_unset_bgp_ls(shell)?,
         Command::UnsetBgpLsSetting(key) => apply_unset_bgp_ls_setting(shell, key)?,
+        Command::UnsetGracefulRestart => apply_unset_graceful_restart(shell)?,
+        Command::UnsetGracefulRestartSetting(key) => {
+            apply_unset_graceful_restart_setting(shell, key)?
+        }
         Command::UnsetTelemetry => apply_unset_telemetry(shell)?,
         Command::UnsetTelemetryJson => apply_unset_telemetry_json(shell)?,
         Command::UnsetTelemetryCloudwatchEmf => apply_unset_telemetry_cloudwatch_emf(shell)?,
@@ -392,6 +398,30 @@ pub fn apply_set_bgp_ls(shell: &mut Shell, key: BgpLsKey, value: &str) -> Result
         .bgp_ls_blocks_mut()
         .next()
         .ok_or_else(|| "bgp-ls not found".to_string())?;
+    set_stmt(&mut block.items, stmt, |old| old.key() == key);
+    Ok(())
+}
+
+pub fn apply_set_graceful_restart(
+    shell: &mut Shell,
+    key: ServerGracefulRestartKey,
+    value: &str,
+) -> Result<(), String> {
+    let body = bgp_body_mut(shell)?;
+    let stmt = match key {
+        ServerGracefulRestartKey::SelectionDeferralTime => {
+            ServerGracefulRestartStmt::SelectionDeferralTime(parse_value(key.as_str(), value)?)
+        }
+    };
+    if body.graceful_restart().is_none() {
+        push_block(
+            &mut body.items,
+            BodyStmt::GracefulRestart(ServerGracefulRestartBlock::default()),
+        );
+    }
+    let block = body
+        .graceful_restart_mut()
+        .ok_or_else(|| "graceful-restart not found".to_string())?;
     set_stmt(&mut block.items, stmt, |old| old.key() == key);
     Ok(())
 }
@@ -661,6 +691,30 @@ pub fn apply_unset_bgp_ls_setting(shell: &mut Shell, key: BgpLsKey) -> Result<()
         .ok_or_else(|| "bgp-ls not set".to_string())?;
     if !remove_stmts(&mut block.items, |stmt| stmt.key() == key) {
         return Err(format!("bgp-ls {} not set", key.as_str()));
+    }
+    Ok(())
+}
+
+pub fn apply_unset_graceful_restart(shell: &mut Shell) -> Result<(), String> {
+    let body = bgp_body_mut(shell)?;
+    if !remove_stmts(&mut body.items, |stmt| {
+        matches!(stmt, BodyStmt::GracefulRestart(_))
+    }) {
+        return Err("graceful-restart not set".into());
+    }
+    Ok(())
+}
+
+pub fn apply_unset_graceful_restart_setting(
+    shell: &mut Shell,
+    key: ServerGracefulRestartKey,
+) -> Result<(), String> {
+    let body = bgp_body_mut(shell)?;
+    let block = body
+        .graceful_restart_mut()
+        .ok_or_else(|| "graceful-restart not set".to_string())?;
+    if !remove_stmts(&mut block.items, |stmt| stmt.key() == key) {
+        return Err(format!("graceful-restart {} not set", key.as_str()));
     }
     Ok(())
 }
@@ -943,6 +997,11 @@ fn flatten(root: &Root) -> Vec<String> {
             BodyStmt::BgpLs(bgp_ls) => {
                 for stmt in stmts(&bgp_ls.items) {
                     lines.push(format!("bgp-ls {}", stmt));
+                }
+            }
+            BodyStmt::GracefulRestart(block) => {
+                for stmt in stmts(&block.items) {
+                    lines.push(format!("graceful-restart {}", stmt));
                 }
             }
             BodyStmt::Llgr(llgr) => {
@@ -1505,6 +1564,28 @@ mod tests {
         let body = bgp_body_mut(&mut shell).unwrap();
         assert_eq!(body.rpki_caches().next().unwrap().preference(), Some(1));
         assert!(body.rpki_caches().next().unwrap().transport().is_none());
+    }
+
+    #[test]
+    fn test_apply_graceful_restart() {
+        let mut shell = setup_bgp();
+        let key = ServerGracefulRestartKey::SelectionDeferralTime;
+        let deferral_time = |shell: &mut Shell| {
+            let block = bgp_body_mut(shell).unwrap().graceful_restart().cloned();
+            block.map(|block| block.selection_deferral_time())
+        };
+        assert!(apply_set_graceful_restart(&mut shell, key, "70000").is_err());
+        assert_eq!(deferral_time(&mut shell), None);
+        for (value, expected) in [("300", 300), ("60", 60)] {
+            apply_set_graceful_restart(&mut shell, key, value).unwrap();
+            assert_eq!(deferral_time(&mut shell), Some(Some(expected)));
+        }
+        apply_unset_graceful_restart_setting(&mut shell, key).unwrap();
+        assert_eq!(deferral_time(&mut shell), Some(None));
+        assert!(apply_unset_graceful_restart_setting(&mut shell, key).is_err());
+        apply_unset_graceful_restart(&mut shell).unwrap();
+        assert_eq!(deferral_time(&mut shell), None);
+        assert!(apply_unset_graceful_restart(&mut shell).is_err());
     }
 
     #[test]

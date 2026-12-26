@@ -557,12 +557,47 @@ CONF
     ip netns exec "$NS1" "$BGPD" --config "$TMPDIR/peer1.conf" --grpc-socket "$TMPDIR/peer1.sock" &
     PEER1_PID=$!
     poll_until "route not installed again" 30 "$installed"
+
+    # After a crash our routes stay, until NS1 has sent its routes again. It
+    # doesn't send 10.96.0.0/24.
+    kill -9 "$PEER2_PID"
+    wait "$PEER2_PID" 2>/dev/null || true
+    PEER2_PID=
+    ip netns exec "$NS2" ip route add 10.96.0.0/24 via 10.200.0.1 proto 210 metric "$metric"
+    ip netns exec "$NS2" ip monitor route > "$TMPDIR/monitor" &
+    local monitor_pid=$!
+    ip netns exec "$NS2" "$daemon" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
+    PEER2_PID=$!
+    poll_until "stale route not deleted" 60 \
+        "! ip netns exec $NS2 ip route show proto 210 | grep -q 10.96.0.0/24"
+    kill "$monitor_pid"
+    wait "$monitor_pid" 2>/dev/null || true
+    if ! eval "$installed" || grep -q "10.99.0.0/24" "$TMPDIR/monitor"; then
+        echo "Failed: route deleted or written again after a crash"
+        exit 1
+    fi
+    echo "  kept after a crash"
+
     kill "$PEER2_PID"
     wait "$PEER2_PID" 2>/dev/null || true
     PEER2_PID=
-    poll_until "route not removed after shutdown" 15 "$ours_empty"
-    poll_until "next hops not removed after shutdown" 15 "$nhs_empty"
-    echo "  removed after shutdown"
+    if ! eval "$installed"; then
+        echo "Failed: route deleted on shutdown"
+        exit 1
+    fi
+    echo "  kept after shutdown"
+
+    sed -i 's/^service krib {/&\n  retain-fib false\n/' "$TMPDIR/peer2.conf"
+    ip netns exec "$NS2" "$daemon" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
+    PEER2_PID=$!
+    poll_until "daemon not started again" 15 \
+        "ip netns exec $NS2 curl -s http://127.0.0.1:9273/metrics | grep -qx 'bgpgg_krib_routes_installed 1'"
+    kill "$PEER2_PID"
+    wait "$PEER2_PID" 2>/dev/null || true
+    PEER2_PID=
+    poll_until "route not removed with retain-fib false" 15 "$ours_empty"
+    poll_until "next hops not removed with retain-fib false" 15 "$nhs_empty"
+    echo "  removed after shutdown with retain-fib false"
 
     cleanup
 }

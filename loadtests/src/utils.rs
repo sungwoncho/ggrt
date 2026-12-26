@@ -235,6 +235,7 @@ impl BgpdProcess {
             cluster_id: None,
             llgr: None,
             enhanced_rr_stale_ttl: Some(360),
+            selection_deferral_secs: 120,
             bgp_ls: Default::default(),
             originate: Vec::new(),
             originate_ls: Vec::new(),

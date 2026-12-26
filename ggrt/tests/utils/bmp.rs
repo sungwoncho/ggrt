@@ -26,6 +26,7 @@ use ggrt::bgp::bmp::msg_termination::{TerminationMessage, TerminationReason};
 use ggrt::bgp::bmp::utils::{
     InformationTlv, InitiationType, PeerHeader, TerminationType, PEER_HEADER_SIZE,
 };
+use ggrt::bgp::peer::FsmEvent;
 use ggrt::bgp::types::PeerDownReason;
 use ggrt::bgp::wire::msg::{AfiSafiMask, MessageFormat, BGP_HEADER_SIZE_BYTES};
 use ggrt::bgp::wire::msg_open::OpenMessage;
@@ -281,8 +282,9 @@ impl FakeBmpServer {
                 let event_code = u16::from_be_bytes(body[offset..offset + 2].try_into().unwrap());
                 // Use HoldTimerExpires as placeholder since we can't reconstruct all variants
                 let fsm_event = match event_code {
-                    10 => ggrt::bgp::peer::FsmEvent::HoldTimerExpires,
-                    _ => ggrt::bgp::peer::FsmEvent::ManualStop, // Placeholder
+                    0 => None,
+                    10 => Some(FsmEvent::HoldTimerExpires),
+                    _ => Some(FsmEvent::ManualStop), // Placeholder
                 };
                 PeerDownReason::LocalNoNotification(fsm_event)
             }
@@ -679,8 +681,9 @@ impl FakeBmpServer {
             2 => {
                 let event_code = u16::from_be_bytes(body[offset..offset + 2].try_into().unwrap());
                 let fsm_event = match event_code {
-                    10 => ggrt::bgp::peer::FsmEvent::HoldTimerExpires,
-                    _ => ggrt::bgp::peer::FsmEvent::ManualStop,
+                    0 => None,
+                    10 => Some(FsmEvent::HoldTimerExpires),
+                    _ => Some(FsmEvent::ManualStop),
                 };
                 PeerDownReason::LocalNoNotification(fsm_event)
             }
@@ -784,7 +787,7 @@ fn peer_down_reasons_match(actual: &PeerDownReason, expected: &PeerDownReason) -
             a.error() == e.error() && a.data() == e.data()
         }
         (PeerDownReason::LocalNoNotification(a), PeerDownReason::LocalNoNotification(e)) => {
-            a.to_event_code() == e.to_event_code()
+            a.as_ref().map(FsmEvent::to_event_code) == e.as_ref().map(FsmEvent::to_event_code)
         }
         (PeerDownReason::RemoteNotification(a), PeerDownReason::RemoteNotification(e)) => {
             a.error() == e.error() && a.data() == e.data()

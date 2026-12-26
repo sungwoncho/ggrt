@@ -15,7 +15,8 @@ itself is in [roggnet/website-ggrt](https://github.com/roggnet/website-ggrt).
   [configuration](krib/configuration.md),
   [future work](krib/future-work.md).
 - [Contributing](contributing/_index.md):
-  [development setup](contributing/setup.md), [testing](contributing/testing.md).
+  [development setup](contributing/setup.md), [testing](contributing/testing.md),
+  [rules](contributing/rules.md).
 
 Each directory is a sidebar section, and its `_index.md` is only an
 index: one line and links to the pages. Each page starts with front matter: `title` and `weight`

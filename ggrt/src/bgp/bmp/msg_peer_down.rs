@@ -14,6 +14,7 @@
 
 use super::msg::{Message, MessageType};
 use super::utils::{PeerDistinguisher, PeerHeader};
+use crate::bgp::peer::FsmEvent;
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::msg::Message as BgpMessage;
 use std::net::IpAddr;
@@ -38,7 +39,9 @@ impl PeerDownReason {
                 bytes.extend_from_slice(&notif.serialize());
             }
             PeerDownReason::LocalNoNotification(fsm_event) => {
-                bytes.extend_from_slice(&fsm_event.to_event_code().to_be_bytes());
+                // RFC 7854 Section 4.9: 0 if no event applies
+                let event_code = fsm_event.as_ref().map_or(0, FsmEvent::to_event_code);
+                bytes.extend_from_slice(&event_code.to_be_bytes());
             }
             PeerDownReason::RemoteNoNotification | PeerDownReason::PeerDeConfigured => {
                 // No data for reasons 4 and 5
@@ -106,28 +109,33 @@ mod tests {
 
     #[test]
     fn test_peer_down_message_no_notification() {
-        use crate::bgp::bmp::utils::PeerDistinguisher;
-        use crate::bgp::peer::FsmEvent;
+        // (FSM event, reason and event code on the wire)
+        let cases = [
+            (Some(FsmEvent::HoldTimerExpires), [2, 0, 10]),
+            (None, [2, 0, 0]),
+        ];
+        for (event, expected) in cases {
+            let name = format!("{:?}", event);
+            let msg = PeerDownMessage::new(
+                PeerDistinguisher::Global,
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                65001,
+                0x01010101,
+                false,
+                true,
+                Some(SystemTime::now()),
+                PeerDownReason::LocalNoNotification(event),
+            );
 
-        let msg = PeerDownMessage::new(
-            PeerDistinguisher::Global,
-            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            65001,
-            0x01010101,
-            false,
-            true,
-            Some(SystemTime::now()),
-            PeerDownReason::LocalNoNotification(FsmEvent::HoldTimerExpires),
-        );
-
-        let serialized = msg.serialize();
-        assert_eq!(serialized[0], 3); // Version
-        assert_eq!(serialized[5], MessageType::PeerDownNotification.as_u8());
+            let serialized = msg.serialize();
+            assert_eq!(serialized[0], 3, "{}", name); // Version
+            assert_eq!(serialized[5], MessageType::PeerDownNotification.as_u8());
+            assert!(serialized.ends_with(&expected), "{}", name);
+        }
     }
 
     #[test]
     fn test_peer_down_message_with_notification() {
-        use crate::bgp::bmp::utils::PeerDistinguisher;
         use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 
         let notif =

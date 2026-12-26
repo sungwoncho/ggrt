@@ -197,7 +197,7 @@ impl Peer {
                     if self.fsm.timers.keepalive_timer_expired() {
                         if let Err(e) = self.process_event(&FsmEvent::KeepaliveTimerExpires).await {
                             error!(peer_ip = %peer_ip, error = %e, "failed to send keepalive");
-                            self.disconnect(true, PeerDownReason::LocalNoNotification(FsmEvent::KeepaliveTimerExpires));
+                            self.disconnect(true, PeerDownReason::LocalNoNotification(Some(FsmEvent::KeepaliveTimerExpires)));
                             return false;
                         }
                     }
@@ -249,7 +249,7 @@ impl Peer {
             error!(peer_ip = %self.addr, error = %e, "failed to send OPEN");
             self.disconnect(
                 true,
-                PeerDownReason::LocalNoNotification(FsmEvent::TcpConnectionConfirmed),
+                PeerDownReason::LocalNoNotification(Some(FsmEvent::TcpConnectionConfirmed)),
             );
         }
     }
@@ -402,6 +402,7 @@ pub(super) mod tests {
         BgpState, Fsm, LocalConfig, PeerCapabilities, PeerConn, PeerStatistics, SessionType,
         ROUTE_FLUSH_WATERMARK, ROUTE_UPDATE_PERMITS,
     };
+    use crate::bgp::wire::msg::AfiSafiMask;
     use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, UpdateMessageError};
     use crate::conf::bgp::PeerConfig;
     use crate::krib::KribClient;
@@ -459,12 +460,13 @@ pub(super) mod tests {
             peer_rx,
             server_tx,
             local_config,
+            preserved_afi_safis: AfiSafiMask::NONE,
             krib: KribClient::disconnected(),
             consecutive_down_count: 0,
             capabilities_suppressed: false,
             manually_stopped: false,
             established_at: None,
-            session: 0,
+            session_num: 0,
             mrai_interval: Duration::from_secs(0),
             last_update_sent: None,
             send_queue: Vec::new(),

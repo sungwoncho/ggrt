@@ -22,7 +22,8 @@ use rustyline::validate::Validator;
 use rustyline::Helper;
 
 use ggrt::conf::language_bgp::{
-    BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, RpkiCacheKey, TopKey,
+    BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, RpkiCacheKey, ServerGracefulRestartKey,
+    TopKey,
 };
 
 use crate::grammar::Node;
@@ -75,6 +76,8 @@ pub enum Command {
     SetTelemetryCloudwatchEmf,         // args: [namespace]
     SetTelemetryPrometheus,            // args: []
     SetTelemetryPrometheusListen,      // args: [addr]
+    /// args: [value]
+    SetGracefulRestart(ServerGracefulRestartKey),
 
     UnsetTop(TopKey),                             // args: []
     UnsetTopOriginate,                            // args: [prefix]
@@ -96,6 +99,9 @@ pub enum Command {
     UnsetTelemetryCloudwatchEmf,                  // args: []
     UnsetTelemetryPrometheus,                     // args: []
     UnsetTelemetryPrometheusListen,               // args: []
+    UnsetGracefulRestart,                         // args: []
+    /// args: []
+    UnsetGracefulRestartSetting(ServerGracefulRestartKey),
 }
 
 pub struct HelpEntry {

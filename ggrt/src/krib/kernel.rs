@@ -273,10 +273,6 @@ pub trait Kernel: Send + 'static {
         prefixes: &[IpNetwork],
     ) -> impl Future<Output = Vec<Result<(), KernelError>>> + Send;
 
-    /// Deletes every route in the main table that we installed, by our
-    /// protocol ID, whatever its metric.
-    fn delete_all_routes(&mut self) -> impl Future<Output = Result<(), KernelError>> + Send;
-
     /// Every route in the main table, ours and others'.
     fn routes(&mut self) -> impl Future<Output = Result<Vec<FibRoute>, KernelError>> + Send;
 

@@ -52,7 +52,7 @@ pub enum ServerOp {
         peer_ip: IpAddr,
         state: BgpState,
         /// The peer task's session number.
-        session: u64,
+        session_num: u64,
     },
     PeerHandshakeComplete {
         peer_ip: IpAddr,
@@ -125,6 +125,11 @@ pub enum ServerOp {
         peer_ip: IpAddr,
         afi_safi: AfiSafi,
     },
+    /// The peer sent End-of-RIB (RFC 4724 Section 2).
+    EndOfRib {
+        peer_ip: IpAddr,
+        afi_safi: AfiSafi,
+    },
     /// Server signals peer that loc-rib has been sent
     LocalRibSent {
         peer_ip: IpAddr,
@@ -153,9 +158,9 @@ impl BgpServer {
             ServerOp::PeerStateChanged {
                 peer_ip,
                 state,
-                session,
+                session_num,
             } => {
-                self.handle_peer_state_changed(peer_ip, state, session)
+                self.handle_peer_state_changed(peer_ip, state, session_num)
                     .await;
             }
             ServerOp::PeerHandshakeComplete { peer_ip, asn } => {
@@ -226,6 +231,9 @@ impl BgpServer {
                 info!(%peer_ip, %afi_safi, "Graceful Restart completed for AFI/SAFI");
                 self.clear_stale_afi_safi(peer_ip, afi_safi).await;
             }
+            ServerOp::EndOfRib { peer_ip, afi_safi } => {
+                self.restart_mgr.add_eor(peer_ip, afi_safi);
+            }
             ServerOp::LlgrTimerExpired { peer_ip, afi_safi } => {
                 info!(%peer_ip, %afi_safi, "LLGR stale timer expired");
                 self.clear_stale_afi_safi(peer_ip, afi_safi).await;
@@ -238,7 +246,7 @@ impl BgpServer {
                 if let Some(peer) = self.peers.get(&peer_ip) {
                     if let Some(peer_tx) = peer.established_peer_tx() {
                         let _ = peer_tx.send(PeerOp::LocalRibSent {
-                            session: peer.conn.session,
+                            session_num: peer.conn.session_num,
                             afi_safi,
                         });
                     }
@@ -257,13 +265,18 @@ impl BgpServer {
         }
     }
 
-    async fn handle_peer_state_changed(&mut self, peer_ip: IpAddr, state: BgpState, session: u64) {
+    async fn handle_peer_state_changed(
+        &mut self,
+        peer_ip: IpAddr,
+        state: BgpState,
+        session_num: u64,
+    ) {
         let Some(peer) = self.peers.get_mut(&peer_ip) else {
             return;
         };
 
         peer.conn.state = state;
-        peer.conn.session = session;
+        peer.conn.session_num = session_num;
         peer.conn.state_changed_at = Some(Instant::now());
         peer.conn.established_at = (state == BgpState::Established).then(SystemTime::now);
         if state == BgpState::Established {
@@ -512,7 +525,7 @@ impl BgpServer {
             return;
         };
         let peer_tx = peer.peer_tx.clone();
-        let session = conn.session;
+        let session_num = conn.session_num;
 
         // BMP PeerUp: emit once per session.
         let peer_up = if peer.bmp_session.is_none() {
@@ -561,7 +574,9 @@ impl BgpServer {
         self.sweep_stale(peer_ip, &capabilities).await;
 
         // Send full loc-rib to the newly established peer
-        let negotiated_afi_safis = capabilities.afi_safis();
+        let mut negotiated_afi_safis = capabilities.afi_safis();
+        // The deferred ones are sent once their routes are selected.
+        negotiated_afi_safis.retain(|afi_safi| !self.restart_mgr.is_deferred(afi_safi));
         for afi_safi in &negotiated_afi_safis {
             let start = Instant::now();
             self.resend_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
@@ -578,7 +593,7 @@ impl BgpServer {
         // Signal that loc-rib has been sent for all negotiated AFI/SAFIs
         for afi_safi in &negotiated_afi_safis {
             let _ = peer_tx.send(PeerOp::LocalRibSent {
-                session,
+                session_num,
                 afi_safi: *afi_safi,
             });
         }
@@ -767,11 +782,15 @@ impl BgpServer {
         safi: Safi,
         received_at: Instant,
     ) {
+        let afi_safi = AfiSafi::new(afi, safi);
+        // Every route is sent once it is selected.
+        if self.restart_mgr.is_deferred(&afi_safi) {
+            return;
+        }
         let Some(peer_info) = self.peers.get_mut(&peer_ip) else {
             return;
         };
         // A resend that started after the request was received answers it
-        let afi_safi = AfiSafi::new(afi, safi);
         if peer_info
             .last_resend
             .get(&afi_safi)

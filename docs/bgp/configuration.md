@@ -24,8 +24,14 @@ service bgp {
   sys-name "ggrt router"            # Optional: BMP system name
   sys-descr "BGP daemon"             # Optional: BMP system description
   enhanced-rr-stale-ttl 360          # Optional: RFC 7313 stale TTL (seconds)
+
+  graceful-restart {                 # Optional: when we restart
+    selection-deferral-time 120      # Longest wait for peers' routes (seconds)
+  }
 }
 ```
+
+`selection-deferral-time` is the Selection_Deferral_Timer of RFC 4724. It matters only with `service krib`, when we start and our routes from before are still in the kernel. See [Restarting](architecture.md#restarting).
 
 `listen-addr` is only where we accept connections. A `listen-addr` of `[::]` accepts both IPv4 and IPv6 peers. To set the source IP of the connections we open, use `local-addr` on the peer.
 
@@ -113,7 +119,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `max-prefix` | `<N> [action terminate\|discard]` | Prefix limit for families without their own. |
 | `add-path-send` | `all\|disabled` | ADD-PATH send mode for families without their own. |
 
-`graceful-restart { ... }` sets Graceful Restart (RFC 4724): `enabled` (default `true`) and `restart-time` in seconds (default 120, at most 4095).
+`graceful-restart { ... }` in a peer sets Graceful Restart (RFC 4724): `enabled` (default `true`) and `restart-time` in seconds (default 120, at most 4095).
 
 `llgr { ... }` sets Long-Lived Graceful Restart (RFC 9494): `enabled` (default `true`), `stale-time` in seconds, and one `family <afi> <safi>` line per family. LLGR needs Graceful Restart. An `llgr` block in `service bgp` applies to every peer without its own.
 

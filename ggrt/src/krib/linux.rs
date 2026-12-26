@@ -245,22 +245,6 @@ impl Kernel for LinuxKernel {
         self.request_all(&requests.collect::<Vec<_>>()).await
     }
 
-    async fn delete_all_routes(&mut self) -> Result<(), KernelError> {
-        let ours = self
-            .dump_routes()
-            .await?
-            .into_iter()
-            .filter(|route| route.ours);
-        for FibRoute { prefix, metric, .. } in ours {
-            match self.request(&encode_delete(metric, &prefix)).await {
-                Ok(()) | Err(KernelError::NotFound) => {}
-                Err(KernelError::Permission) => return Err(KernelError::Permission),
-                Err(err) => warn!(%prefix, %err, "failed to delete leftover route"),
-            }
-        }
-        Ok(())
-    }
-
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
         self.dump_routes().await
     }

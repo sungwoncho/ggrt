@@ -70,6 +70,7 @@ pub enum BodyStmt {
     BgpLs(BgpLsBlock),
     Telemetry(TelemetryBlock),
     OriginateLs(OriginateLsBlock),
+    GracefulRestart(ServerGracefulRestartBlock),
     Llgr(LlgrBlock),
 }
 
@@ -231,6 +232,21 @@ impl BgpServiceBody {
     /// The `bgp-ls` block.
     pub fn bgp_ls(&self) -> Option<&BgpLsBlock> {
         self.bgp_ls_blocks().next()
+    }
+
+    /// The `graceful-restart` block.
+    pub fn graceful_restart(&self) -> Option<&ServerGracefulRestartBlock> {
+        stmts(&self.items).find_map(|stmt| match stmt {
+            BodyStmt::GracefulRestart(value) => Some(value),
+            _ => None,
+        })
+    }
+
+    pub fn graceful_restart_mut(&mut self) -> Option<&mut ServerGracefulRestartBlock> {
+        stmts_mut(&mut self.items).find_map(|stmt| match stmt {
+            BodyStmt::GracefulRestart(value) => Some(value),
+            _ => None,
+        })
     }
 
     /// The `llgr` block.
@@ -1256,13 +1272,13 @@ pub enum AddPathSendMode {
     Disabled,
 }
 
-/// `graceful-restart { ... }` block (RFC 4724).
+/// `graceful-restart { ... }` block of a peer (RFC 4724).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GracefulRestartBlock {
     pub items: Vec<Item<GracefulRestartStmt>>,
 }
 
-/// A statement of a `graceful-restart` block.
+/// A statement of a peer's `graceful-restart` block.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GracefulRestartStmt {
     Enabled(bool),
@@ -1283,6 +1299,40 @@ impl GracefulRestartBlock {
             GracefulRestartStmt::RestartTime(value) => Some(*value),
             _ => None,
         })
+    }
+}
+
+/// `graceful-restart { ... }` block of `service bgp` (RFC 4724).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ServerGracefulRestartBlock {
+    pub items: Vec<Item<ServerGracefulRestartStmt>>,
+}
+
+/// A statement of the `graceful-restart` block of `service bgp`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerGracefulRestartStmt {
+    /// Seconds.
+    SelectionDeferralTime(u16),
+}
+
+impl ServerGracefulRestartStmt {
+    /// The key this statement sets.
+    pub fn key(&self) -> ServerGracefulRestartKey {
+        match self {
+            ServerGracefulRestartStmt::SelectionDeferralTime(_) => {
+                ServerGracefulRestartKey::SelectionDeferralTime
+            }
+        }
+    }
+}
+
+impl ServerGracefulRestartBlock {
+    pub fn selection_deferral_time(&self) -> Option<u16> {
+        stmts(&self.items)
+            .map(|stmt| match stmt {
+                ServerGracefulRestartStmt::SelectionDeferralTime(value) => *value,
+            })
+            .next()
     }
 }
 
@@ -2081,6 +2131,22 @@ impl fmt::Display for GracefulRestartStmt {
     }
 }
 
+impl fmt::Display for ServerGracefulRestartBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_block(f, "graceful-restart", &self.items)
+    }
+}
+
+impl fmt::Display for ServerGracefulRestartStmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ServerGracefulRestartStmt::SelectionDeferralTime(value) => {
+                write!(f, "selection-deferral-time {}", value)
+            }
+        }
+    }
+}
+
 impl fmt::Display for LlgrBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_block(f, "llgr", &self.items)
@@ -2650,6 +2716,7 @@ impl fmt::Display for BodyStmt {
             BodyStmt::BmpServer(stmt) => write!(f, "{}", stmt),
             BodyStmt::RpkiCache(stmt) => write!(f, "{}", stmt),
             BodyStmt::BgpLs(stmt) => write!(f, "{}", stmt),
+            BodyStmt::GracefulRestart(stmt) => write!(f, "{}", stmt),
             BodyStmt::Llgr(stmt) => write!(f, "{}", stmt),
             BodyStmt::Telemetry(stmt) => write!(f, "{}", stmt),
             BodyStmt::OriginateLs(stmt) => write!(f, "{}", stmt),
@@ -2806,6 +2873,11 @@ pub(crate) fn parse_bgp_body(
                 check_once_block(&mut seen, key, line)?;
                 open_block(tokens, pos)?;
                 BodyStmt::BgpLs(parse_bgp_ls_block(tokens, pos)?)
+            }
+            "graceful-restart" => {
+                check_once_block(&mut seen, key, line)?;
+                open_block(tokens, pos)?;
+                BodyStmt::GracefulRestart(parse_server_graceful_restart_block(tokens, pos)?)
             }
             "llgr" => {
                 check_once_block(&mut seen, key, line)?;
@@ -3036,6 +3108,26 @@ fn parse_graceful_restart_block(
         }
     })?;
     Ok(GracefulRestartBlock { items })
+}
+
+fn parse_server_graceful_restart_block(
+    tokens: &[Token],
+    pos: &mut usize,
+) -> Result<ServerGracefulRestartBlock, ParseError> {
+    let mut seen = Vec::new();
+    let items = parse_items(tokens, pos, "graceful-restart", |key, line, tokens, pos| {
+        check_once(&mut seen, key, line)?;
+        match key {
+            "selection-deferral-time" => Ok(ServerGracefulRestartStmt::SelectionDeferralTime(
+                parse_scalar(key, line, tokens, pos)?,
+            )),
+            other => Err(parse_err(
+                line,
+                format!("unknown graceful-restart directive '{}'", other),
+            )),
+        }
+    })?;
+    Ok(ServerGracefulRestartBlock { items })
 }
 
 fn parse_llgr_block(tokens: &[Token], pos: &mut usize) -> Result<LlgrBlock, ParseError> {
@@ -4724,6 +4816,38 @@ impl RpkiCacheKey {
     }
 }
 
+/// Directive keyword inside `graceful-restart { ... }` of `service bgp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ServerGracefulRestartKey {
+    SelectionDeferralTime,
+}
+
+impl ServerGracefulRestartKey {
+    pub fn all() -> &'static [ServerGracefulRestartKey] {
+        &[ServerGracefulRestartKey::SelectionDeferralTime]
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ServerGracefulRestartKey::SelectionDeferralTime => "selection-deferral-time",
+        }
+    }
+
+    pub fn value_kind(&self) -> ValueKind {
+        match self {
+            ServerGracefulRestartKey::SelectionDeferralTime => ValueKind::U16,
+        }
+    }
+
+    pub fn help(&self) -> &'static str {
+        match self {
+            ServerGracefulRestartKey::SelectionDeferralTime => {
+                "Longest wait for peers' routes after a restart (seconds)"
+            }
+        }
+    }
+}
+
 /// Directive keyword inside `bgp-ls { ... }`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BgpLsKey {
@@ -5756,6 +5880,26 @@ service bgp {
             (
                 "service bgp { peer x { graceful-restart { }\n graceful-restart { } } }",
                 "duplicate 'graceful-restart' block",
+            ),
+            (
+                "service bgp { graceful-restart { }\n graceful-restart { } }",
+                "duplicate 'graceful-restart' block",
+            ),
+            (
+                "service bgp { graceful-restart { restart-time 120 } }",
+                "unknown graceful-restart directive 'restart-time'",
+            ),
+            (
+                "service bgp { graceful-restart { selection-deferral-time 70000 } }",
+                "invalid selection-deferral-time '70000'",
+            ),
+            (
+                "service bgp { peer x { graceful-restart { selection-deferral-time 120 } } }",
+                "unknown graceful-restart directive 'selection-deferral-time'",
+            ),
+            (
+                "service bgp { selection-deferral-time 120 }",
+                "unknown setting 'selection-deferral-time'",
             ),
             (
                 "service bgp { peer x { graceful-restart { weird 1 } } }",

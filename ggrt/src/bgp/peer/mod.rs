@@ -427,7 +427,7 @@ const MAX_IDLE_HOLD_TIME: Duration = Duration::from_secs(120);
 pub enum PeerOp {
     /// An UPDATE built for the given session.
     SendUpdate {
-        session: u64,
+        session_num: u64,
         update: Vec<u8>,
     },
     SendRouteRefresh {
@@ -463,7 +463,7 @@ pub enum PeerOp {
     SetConfig(Box<PeerConfig>),
     /// Server notifies that loc-rib has been sent for an AFI/SAFI
     LocalRibSent {
-        session: u64,
+        session_num: u64,
         afi_safi: crate::bgp::wire::multiprotocol::AfiSafi,
     },
 }
@@ -665,6 +665,8 @@ pub struct Peer {
     server_tx: mpsc::UnboundedSender<ServerOp>,
     /// Local router configuration
     local_config: LocalConfig,
+    /// Address families whose routes the kernel preserved over our restart.
+    preserved_afi_safis: AfiSafiMask,
     krib: KribClient,
     /// Consecutive disconnect count for DampPeerOscillations backoff (RFC 4271 8.1.1)
     consecutive_down_count: u32,
@@ -676,7 +678,7 @@ pub struct Peer {
     /// Timestamp when Established state was entered (for stability-based damping reset)
     established_at: Option<Instant>,
     /// Number of the current or last Established session, counted from 1.
-    session: u64,
+    session_num: u64,
     /// RFC 4271 9.2.1.1: Last time we sent an UPDATE
     last_update_sent: Option<Instant>,
     /// UPDATEs and ROUTE-REFRESHes, sent in order by the MRAI timer so none
@@ -710,17 +712,17 @@ impl Peer {
     /// Peer starts without TCP connection - use ManualStart to initiate connection.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        addr: IpAddr,
-        port: u16,
+        addr: SocketAddr,
         peer_rx: mpsc::UnboundedReceiver<PeerOp>,
         server_tx: mpsc::UnboundedSender<ServerOp>,
         local_config: LocalConfig,
+        preserved_afi_safis: AfiSafiMask,
         config: PeerConfig,
         krib: KribClient,
     ) -> Self {
         Peer {
-            addr,
-            port,
+            addr: addr.ip(),
+            port: addr.port(),
             fsm: Fsm::new(config.delay_open_time(), config.passive_mode),
             conn: None,
             conn_pending: None,
@@ -737,6 +739,7 @@ impl Peer {
             peer_rx,
             server_tx,
             local_config,
+            preserved_afi_safis,
             krib,
             consecutive_down_count: 0,
             capabilities_suppressed: false,
@@ -745,7 +748,7 @@ impl Peer {
             manually_stopped: config.admin_down,
             config,
             established_at: None,
-            session: 0,
+            session_num: 0,
             sent_open: None,
             received_open: None,
             capabilities: PeerCapabilities::default(),
@@ -857,7 +860,7 @@ impl Peer {
         }
 
         if let Some(gr_cap) = &self.capabilities.graceful_restart {
-            if gr_cap.afi_safi_list.is_empty() {
+            if gr_cap.families.is_empty() {
                 return false;
             }
             if gr_cap.restart_time > 0 {
@@ -869,6 +872,16 @@ impl Peer {
             }
         }
         false
+    }
+
+    /// Whether the peer should keep using our routes after we stop, until we are
+    /// back or its restart timer expires. It does that only if the session ends
+    /// without a NOTIFICATION (RFC 4724 Section 4).
+    fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
+        *subcode == CeaseSubcode::AdministrativeShutdown
+            && self.krib.retains_fib()
+            && self.config.graceful_restart.enabled
+            && self.capabilities.graceful_restart.is_some()
     }
 
     /// Operator stop: no automatic restart, and no GR restart timer, since
@@ -1043,7 +1056,7 @@ impl Peer {
         let _ = self.server_tx.send(ServerOp::PeerStateChanged {
             peer_ip: self.addr,
             state: self.fsm.state(),
-            session: self.session,
+            session_num: self.session_num,
         });
     }
 
@@ -1066,6 +1079,12 @@ impl Peer {
                     &[],
                 );
             }
+            // Its routes first.
+            self.flush_pending_routes();
+            let _ = self.server_tx.send(ServerOp::EndOfRib {
+                peer_ip: self.addr,
+                afi_safi,
+            });
         }
 
         let negotiated = self.capabilities.afi_safis();
@@ -1243,7 +1262,7 @@ impl Peer {
         self.received_open = Some(open);
         if let Err(e) = self.process_event(&event).await {
             error!(peer_ip = %self.addr, error = %e, "failed to send response to OPEN");
-            self.disconnect(true, PeerDownReason::LocalNoNotification(event));
+            self.disconnect(true, PeerDownReason::LocalNoNotification(Some(event)));
         }
     }
 }
@@ -1299,12 +1318,13 @@ pub mod test_helpers {
             peer_rx,
             server_tx,
             local_config,
+            preserved_afi_safis: AfiSafiMask::NONE,
             krib: KribClient::disconnected(),
             consecutive_down_count: 0,
             capabilities_suppressed: false,
             manually_stopped: false,
             established_at: None,
-            session: 0,
+            session_num: 0,
             mrai_interval: Duration::from_secs(0),
             last_update_sent: None,
             send_queue: Vec::new(),
@@ -1325,6 +1345,7 @@ pub mod test_helpers {
 mod tests {
     use super::test_helpers::*;
     use super::*;
+    use crate::bgp::wire::msg_open_types::GracefulRestartFamily;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
@@ -1425,7 +1446,10 @@ mod tests {
         let graceful_restart = Some(GracefulRestartCapability {
             restart_state: false,
             restart_time: 120,
-            afi_safi_list: vec![(ipv4, false)],
+            families: vec![GracefulRestartFamily {
+                afi_safi: ipv4,
+                forwarding_preserved: false,
+            }],
         });
         let caps = |multiprotocol: Vec<AfiSafi>, add_path| PeerCapabilities {
             multiprotocol: multiprotocol.into_iter().collect(),

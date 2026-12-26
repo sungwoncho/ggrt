@@ -14,6 +14,7 @@
 
 //! The route table: per prefix, the protocols' routes and the kernel's.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -85,6 +86,8 @@ impl From<FibRoute> for Route {
 pub enum FibState {
     #[default]
     NotInstalled,
+    /// The kernel still has this route from the last run.
+    Stale(Box<FibRoute>),
     /// With the next hop group it points to, if any.
     Installed(Option<NextHopGroupId>),
     /// The kernel refused it.
@@ -93,13 +96,21 @@ pub enum FibState {
 
 impl FibState {
     pub fn is_installed(&self) -> bool {
-        matches!(self, FibState::Installed(_))
+        matches!(self, FibState::Installed(_) | FibState::Stale(_))
+    }
+
+    pub fn stale(&self) -> Option<&FibRoute> {
+        match self {
+            FibState::Stale(stale) => Some(stale),
+            FibState::NotInstalled | FibState::Installed(_) | FibState::Failed(_) => None,
+        }
     }
 
     /// The next hop group our route in the kernel points to.
     pub fn nh_group(&self) -> Option<NextHopGroupId> {
         match self {
             FibState::Installed(id) => *id,
+            FibState::Stale(stale) => stale.nh_group,
             FibState::NotInstalled | FibState::Failed(_) => None,
         }
     }
@@ -116,6 +127,25 @@ pub struct Destination {
 impl Destination {
     pub fn routes(&self) -> &[Route] {
         &self.routes
+    }
+
+    /// The routes that next hops may resolve through, lowest metric first. Has
+    /// the stale one while no protocol has a route.
+    pub fn routes_to_resolve(&self) -> impl Iterator<Item = Cow<'_, Route>> {
+        let stale = self.fib_state.stale();
+        let stale = stale.filter(|_| self.selected().is_none());
+        let position = stale.map_or(0, |stale| {
+            self.routes
+                .partition_point(|route| route.metric() < stale.metric)
+        });
+        let (before, after) = self.routes.split_at(position);
+        let stale = stale.map(|stale| Cow::Owned(Route::from(stale.clone())));
+        let before = before.iter().map(Cow::Borrowed);
+        before.chain(stale).chain(after.iter().map(Cow::Borrowed))
+    }
+
+    pub fn is_stale(&self) -> bool {
+        self.fib_state.stale().is_some()
     }
 
     /// Adds a route. A protocol's replaces the one it had. The kernel can have
@@ -202,14 +232,16 @@ impl Destination {
         matches!(self.fib_state, FibState::Failed(_))
     }
 
-    /// Interfaces the kernel's routes go through.
+    /// Interfaces the kernel's routes and our stale one go through.
     pub fn ifaces(&self) -> HashSet<InterfaceIndex> {
+        let stale = self.fib_state.stale();
         self.routes
             .iter()
             .flat_map(|route| match route {
                 Route::Kernel { nhs, .. } => nhs.as_slice(),
                 Route::Protocol { .. } => &[],
             })
+            .chain(stale.into_iter().flat_map(|stale| &stale.nhs))
             .map(|next_hop| next_hop.via.ifindex())
             .collect()
     }

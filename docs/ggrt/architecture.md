@@ -162,8 +162,8 @@ flowchart TD
   table as ours, kept up to date from kernel events on Linux. krib resolves
   next hops through them. They never take part in choosing ours: the kernel
   picks between theirs and ours by metric.
-- **Stop and start.** We delete our routes when we stop, and any left
-  from a crash when we start.
+- **Stop and start.** Our routes stay in the kernel when we stop. When we
+  start again, we delete those that no peer sends anymore.
 - **Link down.** The kernel deletes routes through a link that goes down,
   without telling anyone. When a link goes down or comes back up, we
   read the kernel's routes again and install the missing ones of ours. If

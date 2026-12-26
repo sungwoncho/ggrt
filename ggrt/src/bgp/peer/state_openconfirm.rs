@@ -65,7 +65,7 @@ impl Peer {
             (BgpState::Established, FsmEvent::BgpKeepaliveReceived) => {
                 self.fsm.timers.reset_hold_timer();
                 self.established_at = Some(Instant::now());
-                self.session = self.session.wrapping_add(1);
+                self.session_num = self.session_num.wrapping_add(1);
                 self.eor_received.clear();
                 self.eor_sent.clear();
                 self.cancel_gr_restart_timer();
@@ -575,7 +575,7 @@ mod tests {
         });
         let (server_tx, mut server_rx) = mpsc::unbounded_channel();
         peer.server_tx = server_tx;
-        peer.session = 1;
+        peer.session_num = 1;
 
         peer.process_event(&FsmEvent::BgpKeepaliveReceived)
             .await
@@ -583,11 +583,14 @@ mod tests {
 
         assert_eq!(peer.state(), BgpState::Established);
         assert!(peer.established_at.is_some());
-        assert_eq!(peer.session, 2);
+        assert_eq!(peer.session_num, 2);
         let mut reported = None;
         while let Ok(op) = server_rx.try_recv() {
-            if let ServerOp::PeerStateChanged { state, session, .. } = op {
-                reported = Some((state, session));
+            if let ServerOp::PeerStateChanged {
+                state, session_num, ..
+            } = op
+            {
+                reported = Some((state, session_num));
             }
         }
         assert_eq!(reported, Some((BgpState::Established, 2)));

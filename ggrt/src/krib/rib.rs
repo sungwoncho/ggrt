@@ -23,14 +23,14 @@ use std::sync::Arc;
 
 use tracing::{debug, info};
 
-use super::kernel::{FibRoute, KernelError, NextHopGroupId};
+use super::kernel::{FibNextHop, FibRoute, KernelError, NextHopGroupId, Via};
 use super::resolve::{split_weights, Gateways, Resolver};
 use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, ResolvedGroup};
 use super::tbl_nh::NextHopTable;
 use super::tbl_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
 use super::{
     InterfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopUpdate,
-    ProtocolRoute, RouteProtocol, Weight,
+    ProtocolRoute, RouteFamilies, RouteProtocol, Weight,
 };
 use crate::net::IpNetwork;
 
@@ -66,7 +66,8 @@ pub struct Rib {
     routes: RouteTable,
     next_hops: NextHopTable,
     groups: GroupTable,
-    /// By interface index, prefixes of the kernel's routes through it.
+    /// By interface index, prefixes of the kernel's routes and our stale ones
+    /// through it.
     iface_routes: HashMap<InterfaceIndex, HashSet<IpNetwork>>,
     up_ifaces: HashSet<InterfaceIndex>,
     /// Prefixes whose routes changed, ours or others': next hops inside them
@@ -83,6 +84,78 @@ impl Rib {
             groups: GroupTable::new(mode),
             ..Self::default()
         }
+    }
+
+    /// Keeps our routes and next hop groups left from the last run until
+    /// `delete_stale`. If a protocol sends the same route again, there is
+    /// nothing to write.
+    pub fn add_stale(
+        &mut self,
+        routes: Vec<FibRoute>,
+        groups: HashMap<NextHopGroupId, ResolvedGroup>,
+    ) {
+        self.groups.add_stale(groups);
+        for route in routes {
+            let prefix = route.prefix;
+            self.routes.get_or_insert(prefix);
+            let stale = self.stale_state(route);
+            self.set_fib_state(&prefix, stale);
+        }
+    }
+
+    /// The state of a prefix with this route left from the last run.
+    fn stale_state(&self, mut route: FibRoute) -> FibState {
+        if let Some(id) = route.nh_group {
+            // The kernel's route has only the group's id, not its gateways.
+            route.nhs = self.group_nhs(id);
+        }
+        FibState::Stale(Box::new(route))
+    }
+
+    /// The next hops of a group in the kernel. Empty if we don't know it.
+    fn group_nhs(&self, id: NextHopGroupId) -> Vec<FibNextHop> {
+        let Some(resolved) = self.groups.resolved(id) else {
+            return Vec::new();
+        };
+        let gateways = resolved.gateways.iter();
+        gateways
+            .map(|(gateway, weight)| FibNextHop {
+                via: Via::Gateway(*gateway),
+                weight: *weight,
+            })
+            .collect()
+    }
+
+    /// Families of the stale routes.
+    pub fn stale_families(&self) -> RouteFamilies {
+        let mut families = RouteFamilies::default();
+        for prefix in self.prefixes(Destination::is_stale) {
+            match prefix {
+                IpNetwork::V4(_) => families.ipv4 = true,
+                IpNetwork::V6(_) => families.ipv6 = true,
+            }
+        }
+        families
+    }
+
+    /// Deletes the stale routes that no protocol sent again. Everything else
+    /// has to be written before. Returns how many there are.
+    pub fn delete_stale(&mut self) -> usize {
+        let stale = self.prefixes(Destination::is_stale);
+        let mut unused = 0;
+        for prefix in stale {
+            let route = self.kernel_route(&prefix);
+            let same = route.is_some_and(|route| self.matches_stale(&route));
+            // From now on, it is like any other of ours.
+            let nh_group = self.fib_state(&prefix).nh_group();
+            self.set_fib_state(&prefix, FibState::Installed(nh_group));
+            if !same {
+                self.changed_prefixes.insert(prefix);
+                unused += 1;
+            }
+        }
+        self.groups.release_stale();
+        unused
     }
 
     pub fn nh_mode(&self) -> NextHopMode {
@@ -203,6 +276,7 @@ impl Rib {
     pub fn resolve_next_hops(&mut self) {
         // The routes don't change in here, so its answers stay right.
         let mut resolver = Resolver::new(&self.routes, &self.up_ifaces);
+        let mut changed_groups = Vec::new();
         let mut nhs = self.next_hops.take_to_resolve();
         for prefix in mem::take(&mut self.to_resolve) {
             nhs.extend(self.next_hops.inside(&prefix));
@@ -223,10 +297,11 @@ impl Rib {
                 continue;
             };
             if before.gateways() != resolved.gateways() {
-                for group in self.next_hops.groups(&nh) {
-                    self.groups.set_changed(group);
-                }
+                changed_groups.extend(self.next_hops.groups(&nh).cloned());
             }
+        }
+        for group in &changed_groups {
+            self.groups.set_changed(group);
         }
     }
 
@@ -339,6 +414,14 @@ impl Rib {
         if !self.fib_state(&prefix).is_installed() {
             return false;
         }
+        if self.fib_state(&prefix).stale().is_some() {
+            let state = match in_kernel {
+                Some(in_kernel) => self.stale_state(in_kernel.clone()),
+                None => FibState::NotInstalled,
+            };
+            self.set_fib_state(&prefix, state);
+            return false;
+        }
         match in_kernel {
             Some(in_kernel) => {
                 let same = self
@@ -387,8 +470,8 @@ impl Rib {
         }
     }
 
-    /// Changes the kernel's routes for a prefix with `update`, which returns
-    /// whether it changed any.
+    /// Changes the kernel's routes or our stale one for a prefix with `update`,
+    /// which returns whether next hops may resolve differently.
     fn update_kernel_routes(
         &mut self,
         prefix: IpNetwork,
@@ -467,19 +550,34 @@ impl Rib {
             .collect()
     }
 
-    /// None if there is nothing to write: no route, and none in the kernel.
+    /// None if there is nothing to write: no route and none in the kernel, or
+    /// a stale one that is the same or has to stay for now.
     fn route_write(&mut self, prefix: IpNetwork) -> Option<RouteWrite> {
         if let Some(route) = self.kernel_route(&prefix) {
+            if self.matches_stale(&route) {
+                let installed = FibState::Installed(route.nhs.nh_group());
+                self.set_fib_state(&prefix, installed);
+                return None;
+            }
             return Some(RouteWrite::Add(route));
         }
-        if let Some(err) = self.group_error(&prefix) {
-            return Some(RouteWrite::Refused(prefix, err.clone()));
+        if let Some(err) = self.group_error(&prefix).cloned() {
+            return Some(RouteWrite::Refused(prefix, err));
+        }
+        if self.fib_state(&prefix).stale().is_some() {
+            return None;
         }
         if self.fib_state(&prefix).is_installed() {
             return Some(RouteWrite::Delete(prefix));
         }
         self.set_fib_state(&prefix, FibState::NotInstalled);
         None
+    }
+
+    /// Whether the kernel has the same route from the last run.
+    fn matches_stale(&self, route: &KernelRoute) -> bool {
+        let stale = self.fib_state(&route.prefix).stale();
+        stale.is_some_and(|stale| route.matches(stale))
     }
 
     /// The kernel wrote a group, or refused it.
@@ -524,12 +622,19 @@ impl Rib {
     /// Compares our groups with a fresh read of them. Those that are missing,
     /// different or refused have to be written.
     pub fn check_nh_groups(&mut self, in_kernel: &HashMap<NextHopGroupId, ResolvedGroup>) {
-        for (id, groups) in self.groups.check_installed(in_kernel) {
+        let has_stale = self.groups.has_stale();
+        let lost_groups = self.groups.check_installed(in_kernel);
+        let mut stale = Vec::new();
+        if has_stale && !lost_groups.is_empty() {
+            stale = self.prefixes(Destination::is_stale);
+        }
+        for (id, groups) in lost_groups {
             debug!(id = id.get(), "our next hop group is gone from the kernel");
             // The kernel deleted its routes too.
             let lost: Vec<IpNetwork> = groups
                 .iter()
                 .flat_map(|group| self.groups.routes(group))
+                .chain(&stale)
                 .filter(|prefix| {
                     let dest = self.routes.get(prefix);
                     dest.is_some_and(|dest| dest.fib_state.nh_group() == Some(id))
@@ -564,13 +669,11 @@ impl Rib {
     }
 
     pub fn set_fib_state(&mut self, prefix: &IpNetwork, state: FibState) {
-        let Some(dest) = self.routes.get_mut(prefix) else {
+        if self.routes.get(prefix).is_none() {
             return;
-        };
-        let was_refused = dest.is_refused();
-        let installed = state.is_installed();
+        }
+        let old_group = self.fib_state(prefix).nh_group();
         let nh_group = state.nh_group();
-        let old_group = mem::replace(&mut dest.fib_state, state).nh_group();
         if old_group != nh_group {
             if let Some(id) = nh_group {
                 self.groups.inc_routes(id);
@@ -579,16 +682,17 @@ impl Rib {
                 self.groups.dec_routes(id);
             }
         }
-        // Next hops don't resolve through a refused route.
-        if dest.is_refused() != was_refused {
-            self.to_resolve.insert(*prefix);
-        }
-        self.routes.remove_if_empty(prefix);
-        if installed {
+        let metric = self.metric;
+        self.update_kernel_routes(*prefix, |dest| {
+            // Next hops resolve through a stale route, but not a refused one.
+            let was_refused = dest.is_refused();
+            let changed = dest.fib_state.stale() != state.stale();
+            let installed = state.is_installed();
+            dest.fib_state = state;
             // Ours took the place of any other route at our metric.
-            let metric = self.metric;
-            self.update_kernel_routes(*prefix, |dest| dest.remove_kernel(metric));
-        }
+            let replaced = installed && dest.remove_kernel(metric);
+            changed || replaced || dest.is_refused() != was_refused
+        });
     }
 
     /// What to write to the kernel for `prefix`. None if there is no route,
@@ -1283,12 +1387,66 @@ mod tests {
             rib.set_fib_state(&net(prefix), FibState::Installed(None));
             rib.resolve_next_hops();
             let routes = rib.routes.get(&net(prefix)).unwrap().routes();
-            let at_our_metric = |route: &&Route| match route {
-                Route::Protocol { metric, .. } | Route::Kernel { metric, .. } => *metric == 20,
-            };
+            let at_our_metric = |route: &&Route| route.metric() == 20;
             assert_eq!(routes.iter().filter(at_our_metric).count(), 1, "{}", name);
             assert_consistent(&rib, name);
         }
+    }
+
+    /// Next hops resolve through a stale route as the kernel has it, while no
+    /// protocol has one for its prefix.
+    #[test]
+    fn test_resolve_through_stale() {
+        let stale = |gateway| FibRoute {
+            ours: true,
+            ..kernel_route("10.255.0.0/24", 20, Some(gateway), 2)
+        };
+        let nh = recursive("10.255.0.5");
+        let gateway_of = |rib: &mut Rib| {
+            rib.resolve_next_hops();
+            let resolved = rib.next_hops.resolved(&nh).unwrap();
+            let gateways = resolved.gateways().into_iter().flatten();
+            let mut addrs = gateways.map(|(gateway, _)| gateway.addr.to_string());
+            addrs.next()
+        };
+        let first = Some("192.0.2.1".to_string());
+        let second = Some("192.0.2.2".to_string());
+
+        let mut rib = Rib::new(20, NextHopMode::Inline);
+        rib.set_up_ifaces(HashSet::from([iface_index(2)]));
+        rib.track_nhs(&[nh]);
+        rib.add_stale(vec![stale("192.0.2.1")], HashMap::new());
+        assert_eq!(gateway_of(&mut rib), first);
+        assert_consistent(&rib, "kept");
+
+        // A fresh read, without and with a change.
+        rib.replace_kernel_routes(vec![stale("192.0.2.1")]);
+        assert_eq!(gateway_of(&mut rib), first);
+        rib.replace_kernel_routes(vec![stale("192.0.2.2")]);
+        assert_eq!(gateway_of(&mut rib), second);
+        assert_consistent(&rib, "changed");
+
+        rib.set_up_ifaces(HashSet::new());
+        assert_eq!(gateway_of(&mut rib), None);
+        rib.set_up_ifaces(HashSet::from([iface_index(2)]));
+        assert_eq!(gateway_of(&mut rib), second);
+
+        // A protocol's route takes its place, until it is removed.
+        let prefix = net("10.255.0.0/24");
+        let protocol = RouteProtocol::Bgp;
+        let nhs = BTreeMap::from([(nh, Weight::ONE)]);
+        rib.apply(vec![KribChange::Set(ProtocolRoute {
+            protocol,
+            prefix,
+            nhs,
+        })]);
+        assert_eq!(gateway_of(&mut rib), None);
+        assert_consistent(&rib, "sent again");
+        rib.apply(vec![KribChange::Remove(protocol, prefix)]);
+        assert_eq!(gateway_of(&mut rib), second);
+        assert_eq!(rib.delete_stale(), 1);
+        assert_eq!(gateway_of(&mut rib), None);
+        assert_consistent(&rib, "deleted");
     }
 
     /// The gateways of our route for `prefix`, and their interfaces.

@@ -6,10 +6,9 @@ weight: 3
 Nothing here is built yet. In order:
 
 1. [FreeBSD route writes](#freebsd-route-writes)
-2. [Fast external fallover](#fast-external-fallover)
-3. [Restarts](#restarts), then BGP graceful restart as restarting speaker
-4. [Others' next hop objects](#others-next-hop-objects)
-5. `ggsh show krib` and `show interfaces`
+2. [Restarts](#restarts)
+3. [Others' next hop objects](#others-next-hop-objects)
+4. `ggsh show krib` and `show interfaces`
 
 Later, when needed: a second protocol with admin distance, BGP
 multipath, VRFs, redistribution and the [other items](#later).
@@ -25,18 +24,6 @@ multipath, VRFs, redistribution and the [other items](#later).
 - Tests: `systests/linux.sh` run in `make test-freebsd`. Needs root in
   the FreeBSD CI VM.
 
-## Fast external fallover
-
-When a link goes down or loses carrier, BGP stops using routes whose next
-hop is on it, but the session stays up until the hold timer expires, up to
-180 seconds. Until then, routes from that peer with a next hop on another
-link stay in use, and the peer still shows as established.
-
-- krib already tells BGP when an interface changes.
-- When a single-hop eBGP session's interface goes down, BGP drops the
-  session at once.
-- On by default, with a per-peer switch to turn it off.
-
 ## Others' next hop objects
 
 With `nexthop_compat_mode=0` the kernel lists a route through a next hop
@@ -50,14 +37,9 @@ IPv4 routes without telling us, and we keep resolving through them.
 ## Restarts
 
 - A panic in a protocol's task restarts that task. krib keeps its routes
-  as stale until it converges.
-- If the process dies, our routes stay in the kernel. At startup we mark
-  them stale instead of deleting them.
-- Each protocol tells krib when it has converged. Then, or after a
-  timeout, krib deletes what is still stale.
-- With that we set the F bit for BGP graceful restart, and become a
-  restarting speaker: selection waits for End-of-RIB (RFC 4724
-  Section 4.1).
+  as stale until it converges, as it does
+  [after a restart](design.md#startup-and-shutdown).
+- With a second protocol, krib waits until each of them has converged.
 
 ## Later
 

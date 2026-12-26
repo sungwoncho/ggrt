@@ -47,6 +47,7 @@ impl BgpServer {
         let loc = self.rib.loc();
         let changes: Vec<KribChange> = keys
             .iter()
+            .filter(|key| !self.restart_mgr.is_deferred(&key.afi_safi()))
             .filter_map(|key| {
                 let best = loc.get_best_path(key);
                 let iface = best
@@ -75,7 +76,10 @@ impl BgpServer {
     /// RFC 4456 Route Reflector filtering is handled by compute_export_path based on:
     /// - path.source.is_rr_client(): whether source peer was an RR client
     /// - rr_client: whether peer is an RR client
-    pub(crate) async fn propagate_routes(&mut self, delta: RouteDelta) {
+    pub(crate) async fn propagate_routes(&mut self, mut delta: RouteDelta) {
+        for keys in [&mut delta.changed, &mut delta.best_changed] {
+            keys.retain(|key| !self.restart_mgr.is_deferred(&key.afi_safi()));
+        }
         if !delta.has_changes() {
             return;
         }
@@ -113,7 +117,7 @@ impl BgpServer {
             let ctx = PeerExportContext {
                 peer_addr: *peer_addr,
                 peer_tx: &peer_tx,
-                session: conn.session,
+                session_num: conn.session_num,
                 local_asn,
                 peer_asn,
                 local_ipv4,
@@ -147,10 +151,13 @@ impl BgpServer {
             warn!(?afi, ?safi, "unsupported AFI/SAFI");
             return;
         }
+        if self.restart_mgr.is_deferred(&AfiSafi::new(afi, safi)) {
+            return;
+        }
         let (
             peer_asn,
             peer_tx,
-            session,
+            session_num,
             capabilities,
             send_format,
             local_ipv4,
@@ -176,7 +183,7 @@ impl BgpServer {
             (
                 peer_asn,
                 peer_tx,
-                conn.session,
+                conn.session_num,
                 capabilities,
                 send_format,
                 local_ipv4,
@@ -193,7 +200,7 @@ impl BgpServer {
         let ctx = PeerExportContext {
             peer_addr: peer_ip,
             peer_tx: &peer_tx,
-            session,
+            session_num,
             local_asn: self.config.asn,
             peer_asn,
             local_ipv4,

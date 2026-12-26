@@ -9,6 +9,7 @@ BGP still works, for route servers and reflectors, and installs nothing.
 ```
 service krib {
   metric 20
+  retain-fib true
 }
 ```
 
@@ -16,6 +17,9 @@ service krib {
   another if a different routing daemon on the host uses 20. It can't be
   0, the metric of routes added by hand. A change
   takes effect when the daemon restarts.
+- `retain-fib`: whether our routes stay in the kernel when we stop. Default
+  `true`, so that traffic keeps flowing while we restart, for example for an
+  upgrade. With `false` we delete them.
 
 Our routes use kernel protocol 210 and the main table. `ip route show
 proto 210` lists them. On Linux 5.3 and later they point to next hop
@@ -28,10 +32,28 @@ only for now. IPv4 routes with an IPv6 next hop (RFC 8950) need Linux
 5.2 or later. On FreeBSD the daemon exits at startup if there is a
 `service krib` block. On Linux without the permission, it logs an error
 for the routes it can't install and keeps running, unless it finds
-routes left from a crash that it can't delete: then it exits.
+routes of ours at another metric that it can't delete: then it exits.
 
-We delete our routes when we stop, and any left from a crash when we
-start. When a link goes down, the kernel deletes our routes through it;
+Our routes stay in the kernel when we stop or crash, so traffic keeps
+flowing. BGP peers with graceful restart keep sending us traffic too, for up
+to our `restart-time` (120 seconds by default). When we start again, we keep
+the routes until our peers have sent theirs, or until
+`selection-deferral-time` in
+[`service bgp`](../bgp/configuration.md#server-settings) has passed. Then we
+delete those that no peer sent again. We don't wait for peers without
+graceful restart.
+
+If you stop the daemon for good, or remove `service krib`, nobody updates or
+deletes the routes anymore. Set `retain-fib false` before the last start, or
+delete them by hand:
+
+```
+ip route flush proto 210
+ip -6 route flush proto 210
+ip nexthop flush proto 210
+```
+
+When a link goes down, the kernel deletes our routes through it;
 we install them again when it comes back up. If someone else deletes or
 changes one of our routes, we install it again.
 

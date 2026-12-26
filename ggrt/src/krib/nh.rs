@@ -52,21 +52,24 @@ impl NextHopManager {
         }
     }
 
-    /// Deletes our next hops and groups left from a crash. Returns how to write
-    /// routes to this kernel.
-    pub async fn delete_leftover(
+    /// Loads the groups left in the kernel from the last run. Returns how to
+    /// write routes to this kernel, and the groups.
+    pub async fn init(
         &mut self,
         kernel: &mut impl Kernel,
-    ) -> Result<NextHopMode, KernelError> {
-        let leftover = match kernel.nh_objects().await {
-            Ok(leftover) => leftover,
+    ) -> (NextHopMode, HashMap<NextHopGroupId, ResolvedGroup>) {
+        match self.load_groups(kernel).await {
+            Ok(groups) => {
+                if let Some(id) = self.installed.highest_id() {
+                    self.ids.start_after(id);
+                }
+                (NextHopMode::Group, groups)
+            }
             Err(err) => {
                 info!(%err, "no next hop groups in this kernel, writing plain routes");
-                return Ok(NextHopMode::Inline);
+                (NextHopMode::Inline, HashMap::new())
             }
-        };
-        self.delete_objects(kernel, leftover).await?;
-        Ok(NextHopMode::Group)
+        }
     }
 
     /// Deletes every next hop and group of ours.
@@ -107,8 +110,9 @@ impl NextHopManager {
         Ok(())
     }
 
-    /// Reads our next hops and groups again. Returns the groups the kernel has.
-    pub async fn read_groups(
+    /// Loads our groups and their next hops from the kernel, in place of those
+    /// loaded before. Deletes next hops that no group uses. Returns the groups.
+    pub async fn load_groups(
         &mut self,
         kernel: &mut impl Kernel,
     ) -> Result<HashMap<NextHopGroupId, ResolvedGroup>, KernelError> {
@@ -244,6 +248,14 @@ impl NextHopIds {
         self.next = next.unwrap_or(FIRST_ID);
         id
     }
+
+    /// Continues after this id if it is in our range.
+    fn start_after(&mut self, id: NonZeroU32) {
+        if (FIRST_ID.get()..=LAST_ID).contains(&id.get()) {
+            self.next = id;
+            self.next_id();
+        }
+    }
 }
 
 /// The next hops and groups we have in the kernel.
@@ -269,6 +281,13 @@ impl InstalledNextHops {
             installed.set_group(*id, resolved.gateways.keys().copied().collect());
         }
         installed
+    }
+
+    /// The highest id of our next hops and groups.
+    fn highest_id(&self) -> Option<NonZeroU32> {
+        let nh_id: Option<NonZeroU32> = self.nh_by_gateway.values().map(|nh| nh.id.into()).max();
+        let group_id = self.gateways_by_group.keys().map(|id| (*id).into()).max();
+        nh_id.max(group_id)
     }
 
     /// The id of the gateway's next hop. None if we haven't created one.
@@ -462,8 +481,8 @@ mod tests {
 
         // As when a link goes down: `one` is left empty, so it goes too.
         kernel.remove_gateway(first.parse().unwrap());
-        let read = nh_mgr.read_groups(&mut kernel).await.unwrap();
-        assert_eq!(read, HashMap::from([(both, resolved(&[third]))]));
+        let loaded = nh_mgr.load_groups(&mut kernel).await.unwrap();
+        assert_eq!(loaded, HashMap::from([(both, resolved(&[third]))]));
         let result = nh_mgr
             .write_group(&mut kernel, &replace(both, &[first, third]))
             .await;
@@ -476,21 +495,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_delete_leftover() {
+    async fn test_init() {
+        let mut kernel = MemoryKernel::new();
+        let loaded = NextHopManager::new().init(&mut kernel).await;
+        assert_eq!(loaded, (NextHopMode::Inline, HashMap::new()));
+
+        let (first, second, third) = ("192.0.2.1", "192.0.2.2", "192.0.2.3");
         let mut kernel = MemoryKernel::with_nh_groups();
-        NextHopManager::new()
-            .write_group(&mut kernel, &create(&["192.0.2.1", "192.0.2.2"]))
+        let both = NextHopManager::new()
+            .write_group(&mut kernel, &create(&[first, second]))
             .await
             .unwrap();
-        let cases = [
-            ("groups", kernel, NextHopMode::Group),
-            ("no groups", MemoryKernel::new(), NextHopMode::Inline),
-        ];
-        for (name, mut kernel, expected) in cases {
-            let mode = NextHopManager::new().delete_leftover(&mut kernel).await;
-            assert_eq!(mode, Ok(expected), "{}", name);
-            assert_kernel(&kernel, &[], name);
-        }
+        // We crashed before we wrote its group.
+        let unused = NextHopId::from(FIRST_ID.checked_add(5).unwrap());
+        let nh = gateway(third, 2, false);
+        kernel.create_nh(unused, &nh).await.unwrap();
+
+        let mut nh_mgr = NextHopManager::new();
+        let loaded = nh_mgr.init(&mut kernel).await;
+        let groups = HashMap::from([(both, resolved(&[first, second]))]);
+        assert_eq!(loaded, (NextHopMode::Group, groups));
+        assert_kernel(&kernel, &[(both, &[first, second])], "loaded");
+
+        let one = nh_mgr
+            .write_group(&mut kernel, &create(&[first]))
+            .await
+            .unwrap();
+        assert_eq!(one.get(), both.get() + 1);
+        let groups: [(_, &[&str]); 2] = [(both, &[first, second]), (one, &[first])];
+        assert_kernel(&kernel, &groups, "the next hop is shared");
     }
 
     #[test]
@@ -543,6 +576,18 @@ mod tests {
     }
 
     #[test]
+    fn test_highest_id() {
+        let first = gateway("192.0.2.1", 2, false);
+        let mut installed = InstalledNextHops::default();
+        assert_eq!(installed.highest_id(), None);
+        installed.add_nh(first, nh_id(1));
+        installed.set_group(group_id(10), vec![first]);
+        assert_eq!(installed.highest_id(), NonZeroU32::new(10));
+        installed.add_nh(gateway("192.0.2.2", 2, false), nh_id(11));
+        assert_eq!(installed.highest_id(), NonZeroU32::new(11));
+    }
+
+    #[test]
     fn test_ids_stay_in_range() {
         let mut ids = NextHopIds::new();
         assert_eq!(ids.next_id(), FIRST_ID);
@@ -550,5 +595,19 @@ mod tests {
         ids.next = NonZeroU32::new(LAST_ID).unwrap();
         assert_eq!(ids.next_id().get(), LAST_ID);
         assert_eq!(ids.next_id(), FIRST_ID);
+
+        // (last id in use, next id)
+        let first = FIRST_ID.get();
+        let cases = [
+            (7, first),
+            (first + 9, first + 10),
+            (LAST_ID, first),
+            (LAST_ID + 1, first),
+        ];
+        for (last, expected) in cases {
+            let mut ids = NextHopIds::new();
+            ids.start_after(NonZeroU32::new(last).unwrap());
+            assert_eq!(ids.next_id().get(), expected, "{}", last);
+        }
     }
 }

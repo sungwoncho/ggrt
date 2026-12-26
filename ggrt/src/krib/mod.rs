@@ -236,9 +236,12 @@ impl KernelRoute {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteInstall {
     Off,
-    /// With this kernel metric.
     On {
+        /// Kernel metric of our routes.
         metric: u32,
+        /// Whether our routes stay in the kernel when krib stops. The next
+        /// start keeps them.
+        retain_fib: bool,
     },
 }
 
@@ -247,7 +250,15 @@ impl RouteInstall {
     fn metric(self) -> u32 {
         match self {
             RouteInstall::Off => 0,
-            RouteInstall::On { metric } => metric,
+            RouteInstall::On { metric, .. } => metric,
+        }
+    }
+
+    /// Whether our routes stay in the kernel when krib stops.
+    fn retain_fib(self) -> bool {
+        match self {
+            RouteInstall::Off => false,
+            RouteInstall::On { retain_fib, .. } => retain_fib,
         }
     }
 }
@@ -259,6 +270,10 @@ pub enum KribOp {
     BestRouteChange(Vec<KribChange>),
     /// Removes all routes of a protocol.
     RemoveProtocol(RouteProtocol),
+    /// Families of our routes left in the kernel from the last run.
+    StaleFamilies(oneshot::Sender<RouteFamilies>),
+    /// The protocols sent all their routes after a start.
+    Converged,
     /// The interface with this name, if any.
     InterfaceByName(InterfaceName, oneshot::Sender<Option<InterfaceInfo>>),
     /// The interface that has this address of ours, if any.
@@ -274,7 +289,7 @@ pub enum KribOp {
     KernelEvent(KernelEvent),
     /// Counts for metrics. None without installs.
     Stats(oneshot::Sender<Option<KribStats>>),
-    /// Deletes every installed route and stops krib.
+    /// Stops krib. Deletes every installed route, unless it retains the FIB.
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -292,6 +307,13 @@ pub struct KribStats {
 pub type SystemKernel = LinuxKernel;
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 pub type SystemKernel = BsdKernel;
+
+/// Address families of routes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RouteFamilies {
+    pub ipv4: bool,
+    pub ipv6: bool,
+}
 
 /// Handle to krib. Cheap to clone.
 #[derive(Clone, Debug)]
@@ -318,6 +340,25 @@ impl KribClient {
     /// Removes all routes of a protocol. Does nothing if krib has stopped.
     pub fn remove_protocol(&self, protocol: RouteProtocol) {
         let _ = self.tx.send(KribOp::RemoveProtocol(protocol));
+    }
+
+    /// Tells krib that the protocols have sent all their routes after a start.
+    /// It then deletes the routes left from before that none of them sent.
+    pub fn converged(&self) {
+        let _ = self.tx.send(KribOp::Converged);
+    }
+
+    /// Families of our routes left in the kernel from the last run. krib keeps
+    /// the routes until `converged`. None if krib has stopped.
+    pub async fn stale_families(&self) -> Option<RouteFamilies> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx.send(KribOp::StaleFamilies(reply_tx)).ok()?;
+        reply_rx.await.ok()
+    }
+
+    /// Whether our routes stay in the kernel when krib stops.
+    pub fn retains_fib(&self) -> bool {
+        self.route_install.retain_fib()
     }
 
     pub fn is_connected(&self) -> bool {
@@ -386,7 +427,7 @@ impl KribClient {
         reply_rx.await.ok()?
     }
 
-    /// Deletes every installed route and stops krib.
+    /// Stops krib. Deletes every installed route, unless it retains the FIB.
     pub async fn shutdown(&self) {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self.tx.send(KribOp::Shutdown(reply_tx)).is_ok() {

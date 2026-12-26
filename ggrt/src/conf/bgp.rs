@@ -23,9 +23,10 @@ use crate::conf::language_bgp::{
     MatchClause, MatchOptionKind, MatchSetRef, MaxPrefixActionKind, MedSet, NeighborSetBlock,
     OriginateLsBlock, OriginateLsRoute, OriginateRoute, PeerBlock, PeerStmt, PolicyBlock,
     PolicyRule, PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusStmt, RpkiCacheBlock,
-    RpkiCacheStmt, RpkiValidationKind, SetClause, Setting, StatementBlock, StatementStmt,
-    TelemetryBlock, TelemetryStmt, TunnelBlock, TunnelEncapSet, TunnelEndpointConfig,
-    TunnelLabelHandling, TunnelProtocol, TunnelSetBlock, TunnelStmt, TunnelTypeConfig,
+    RpkiCacheStmt, RpkiValidationKind, ServerGracefulRestartBlock, ServerGracefulRestartStmt,
+    SetClause, Setting, StatementBlock, StatementStmt, TelemetryBlock, TelemetryStmt, TunnelBlock,
+    TunnelEncapSet, TunnelEndpointConfig, TunnelLabelHandling, TunnelProtocol, TunnelSetBlock,
+    TunnelStmt, TunnelTypeConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -567,6 +568,10 @@ fn default_enforce_first_as() -> bool {
 
 fn default_enhanced_rr_stale_ttl() -> Option<u64> {
     Some(360)
+}
+
+fn default_selection_deferral_time() -> u16 {
+    120
 }
 
 fn default_port() -> u16 {
@@ -1365,6 +1370,9 @@ pub struct BgpConfig {
     /// RFC 7313: Max seconds to retain stale routes after BoRR. None = no limit.
     #[serde(default = "default_enhanced_rr_stale_ttl")]
     pub enhanced_rr_stale_ttl: Option<u64>,
+    /// Selection_Deferral_Timer (RFC 4724 Section 4.1), in seconds.
+    #[serde(default = "default_selection_deferral_time")]
+    pub selection_deferral_secs: u16,
     /// BGP-LS operational configuration (RFC 9552).
     #[serde(default)]
     pub bgp_ls: BgpLsConfig,
@@ -1608,6 +1616,12 @@ impl BgpConfig {
         if let Some(telemetry_block) = bgp.telemetry() {
             config.telemetry = Some(telemetry_config_from_block(telemetry_block));
         }
+        if let Some(secs) = bgp
+            .graceful_restart()
+            .and_then(ServerGracefulRestartBlock::selection_deferral_time)
+        {
+            config.selection_deferral_secs = secs;
+        }
         config.llgr = bgp.llgr().map(llgr_config);
 
         if !has_asn {
@@ -1711,6 +1725,7 @@ impl Default for BgpConfig {
             cluster_id: None,
             llgr: None,
             enhanced_rr_stale_ttl: default_enhanced_rr_stale_ttl(),
+            selection_deferral_secs: default_selection_deferral_time(),
             bgp_ls: BgpLsConfig::default(),
             originate: Vec::new(),
             originate_ls: Vec::new(),
@@ -1847,6 +1862,12 @@ impl BgpConfig {
         );
         if let Some(telemetry) = &self.telemetry {
             blocks.push(BodyStmt::Telemetry(telemetry_block_from_config(telemetry)));
+        }
+        if self.selection_deferral_secs != default_selection_deferral_time() {
+            let secs = self.selection_deferral_secs;
+            blocks.push(BodyStmt::GracefulRestart(ServerGracefulRestartBlock {
+                items: lines([ServerGracefulRestartStmt::SelectionDeferralTime(secs)]),
+            }));
         }
         if let Some(llgr) = &self.llgr {
             blocks.push(BodyStmt::Llgr(llgr_block(llgr)));
@@ -3154,6 +3175,7 @@ service bgp {
         config.sys_name = Some("test-router".to_string());
         config.sys_descr = Some("test-build".to_string());
         config.enhanced_rr_stale_ttl = Some(120);
+        config.selection_deferral_secs = 300;
         config.bgp_ls.instance_id = 99;
         config
             .insert_peer(PeerConfig {
@@ -3182,6 +3204,10 @@ service bgp {
         assert_eq!(reparsed.sys_name, config.sys_name);
         assert_eq!(reparsed.sys_descr, config.sys_descr);
         assert_eq!(reparsed.enhanced_rr_stale_ttl, config.enhanced_rr_stale_ttl);
+        assert_eq!(
+            reparsed.selection_deferral_secs,
+            config.selection_deferral_secs
+        );
         assert_eq!(reparsed.bgp_ls.instance_id, config.bgp_ls.instance_id);
 
         assert_eq!(reparsed.peers.len(), 1);

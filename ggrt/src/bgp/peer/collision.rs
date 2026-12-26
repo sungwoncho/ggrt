@@ -136,7 +136,7 @@ impl Peer {
                     .capabilities
                     .graceful_restart
                     .as_ref()
-                    .is_some_and(|gr| !gr.afi_safi_list.is_empty());
+                    .is_some_and(|gr| !gr.families.is_empty());
                 if gr_negotiated {
                     self.hold_gr_restart(tcp_tx, tcp_rx);
                 } else {
@@ -389,7 +389,7 @@ impl Peer {
                 error!(peer_ip = %self.addr, error = %e, "failed to send OPEN on new connection");
                 self.disconnect(
                     true,
-                    PeerDownReason::LocalNoNotification(FsmEvent::TcpConnectionFails),
+                    PeerDownReason::LocalNoNotification(Some(FsmEvent::TcpConnectionFails)),
                 );
                 return;
             }

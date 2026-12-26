@@ -17,12 +17,13 @@ use super::{BgpOpenParams, PeerCapabilities, PendingRoute, QueuedMessage};
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::server::ops::ServerOp;
-use crate::bgp::wire::msg::{BgpMessage, Message};
+use crate::bgp::wire::msg::{AfiSafiMask, BgpMessage, Message};
 use crate::bgp::wire::msg_keepalive::KeepaliveMessage;
 use crate::bgp::wire::msg_notification::{BgpError, NotificationMessage, OpenMessageError};
 use crate::bgp::wire::msg_open::OpenMessage;
-use crate::bgp::wire::msg_open_types::LlgrEntry;
-use crate::bgp::wire::msg_open_types::{AddPathMode, BgpCapabiltyCode, Capability, OptionalParam};
+use crate::bgp::wire::msg_open_types::{
+    AddPathMode, BgpCapabiltyCode, Capability, GracefulRestartFamily, LlgrEntry, OptionalParam,
+};
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::msg_update_types::MAX_2BYTE_ASN;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
@@ -38,17 +39,26 @@ use crate::conf::bgp::{AddPathSend, PeerConfig};
 use super::{Peer, RouteChanges, SessionType};
 
 /// Convert LLGR config to capability entries for OPEN message building.
-fn llgr_to_entries(config: &LlgrConfig) -> Vec<LlgrEntry> {
+fn llgr_to_entries(config: &LlgrConfig, restart_flags: RestartFlags) -> Vec<LlgrEntry> {
     let stale_time = config.stale_time.unwrap_or(0);
     let afi_safis = config.afi_safis.as_deref().unwrap_or(&[]);
     afi_safis
         .iter()
         .map(|afi_safi| LlgrEntry {
             afi_safi: *afi_safi,
-            forwarding_preserved: false,
+            forwarding_preserved: restart_flags.preserved_afi_safis.contains(afi_safi),
             stale_time,
         })
         .collect()
+}
+
+/// Restart flags of our OPEN (RFC 4724 Section 3).
+#[derive(Clone, Copy, Debug)]
+struct RestartFlags {
+    /// Restart State (R) bit.
+    restarting: bool,
+    /// Address families with the Forwarding State (F) bit.
+    preserved_afi_safis: AfiSafiMask,
 }
 
 /// IPv4 AFI/SAFIs whose routes we can send and receive with an IPv6 next
@@ -62,6 +72,7 @@ fn build_optional_params(
     asn: u32,
     config: &PeerConfig,
     llgr: &Option<LlgrConfig>,
+    restart_flags: RestartFlags,
 ) -> Vec<OptionalParam> {
     let afi_safis = config.advertised_afi_safis();
     let mut caps = Vec::new();
@@ -79,16 +90,17 @@ fn build_optional_params(
 
     // Graceful Restart (RFC 4724) if enabled
     if config.graceful_restart.enabled {
-        // Receiving Speaker mode: R bit = false (we don't preserve forwarding state)
-        // F bit = false for all AFI/SAFIs (no forwarding state preservation)
-        let afi_safi_list: Vec<_> = afi_safis
+        let families: Vec<_> = afi_safis
             .iter()
-            .map(|afi_safi| (*afi_safi, false))
+            .map(|afi_safi| GracefulRestartFamily {
+                afi_safi: *afi_safi,
+                forwarding_preserved: restart_flags.preserved_afi_safis.contains(afi_safi),
+            })
             .collect();
         caps.push(Capability::new_graceful_restart(
             config.graceful_restart.restart_time,
-            false,
-            afi_safi_list,
+            restart_flags.restarting,
+            &families,
         ));
     }
 
@@ -96,7 +108,10 @@ fn build_optional_params(
     caps.push(Capability::new_four_octet_asn(asn));
 
     // RFC 9494: LLGR from resolved config
-    let llgr_entries = llgr.as_ref().map(llgr_to_entries).unwrap_or_default();
+    let llgr_entries = llgr
+        .as_ref()
+        .map(|config| llgr_to_entries(config, restart_flags))
+        .unwrap_or_default();
     if !llgr_entries.is_empty() {
         caps.push(Capability::new_llgr(&llgr_entries));
     }
@@ -206,8 +221,9 @@ fn create_open_message(
     router_id: Ipv4Addr,
     config: &PeerConfig,
     llgr: &Option<LlgrConfig>,
+    restart_flags: RestartFlags,
 ) -> OpenMessage {
-    let optional_params = build_optional_params(asn, config, llgr);
+    let optional_params = build_optional_params(asn, config, llgr, restart_flags);
 
     // Calculate total optional params length
     let optional_params_len = optional_params
@@ -226,6 +242,34 @@ fn create_open_message(
 }
 
 impl Peer {
+    /// Whether the peer had a session with us since we started.
+    fn had_session(&self) -> bool {
+        self.session_num > 0
+    }
+
+    /// On the first session since we started, the peer may hold routes from
+    /// before, so the kernel must have kept them over the restart. Later, it
+    /// holds routes from this run, which are in the kernel if krib installs.
+    fn restart_flags(&self) -> RestartFlags {
+        if self.had_session() {
+            let preserved_afi_safis = if self.krib.installs_routes() {
+                AfiSafiMask::NONE
+                    .with(&AfiSafi::new(Afi::Ipv4, Safi::Unicast))
+                    .with(&AfiSafi::new(Afi::Ipv6, Safi::Unicast))
+            } else {
+                AfiSafiMask::NONE
+            };
+            return RestartFlags {
+                restarting: false,
+                preserved_afi_safis,
+            };
+        }
+        RestartFlags {
+            restarting: !self.preserved_afi_safis.is_empty(),
+            preserved_afi_safis: self.preserved_afi_safis,
+        }
+    }
+
     pub(super) fn build_open_message(&self) -> OpenMessage {
         if self.capabilities_suppressed {
             // RFC 5492: peer rejected capabilities, send bare OPEN.
@@ -241,6 +285,7 @@ impl Peer {
                 self.local_config.bgp_id,
                 &self.config,
                 &self.local_config.llgr,
+                self.restart_flags(),
             )
         }
     }
@@ -737,6 +782,16 @@ mod tests {
     use std::net::Ipv4Addr;
     use thin_vec::{thin_vec, ThinVec};
 
+    /// Our OPEN when we haven't restarted.
+    fn open_message(asn: u32, config: &PeerConfig, llgr: &Option<LlgrConfig>) -> OpenMessage {
+        let router_id = Ipv4Addr::new(1, 1, 1, 1);
+        let restart_flags = RestartFlags {
+            restarting: false,
+            preserved_afi_safis: AfiSafiMask::NONE,
+        };
+        create_open_message(asn, 180, router_id, config, llgr, restart_flags)
+    }
+
     fn test_path() -> Path {
         Path::new(PathAttrs {
             origin: Origin::IGP,
@@ -771,7 +826,7 @@ mod tests {
             ],
             ..PeerConfig::default()
         };
-        let open_msg = create_open_message(65001, 180, Ipv4Addr::new(1, 1, 1, 1), &config, &None);
+        let open_msg = open_message(65001, &config, &None);
         let capabilities = extract_capabilities(&open_msg);
 
         // Check multiprotocol capabilities
@@ -797,6 +852,56 @@ mod tests {
     }
 
     #[test]
+    fn test_restart_flags() {
+        let families = [
+            AfiSafi::new(Afi::Ipv4, Safi::Unicast),
+            AfiSafi::new(Afi::Ipv6, Safi::Unicast),
+            AfiSafi::new(Afi::LinkState, Safi::LinkState),
+        ];
+        let config = PeerConfig {
+            afi_safis: families
+                .iter()
+                .map(|family| AfiSafiConfig::new(family.afi, family.safi))
+                .collect(),
+            ..PeerConfig::default()
+        };
+        let llgr = Some(LlgrConfig {
+            stale_time: Some(3600),
+            afi_safis: Some(families.to_vec()),
+            enabled: true,
+        });
+        let none = AfiSafiMask::NONE;
+        let ipv4 = none.with(&families[0]);
+        // (Restart State, preserved AFI/SAFIs, Forwarding State of each family)
+        let cases = [
+            (false, none, [false, false, false]),
+            (true, none, [false, false, false]),
+            (true, ipv4, [true, false, false]),
+            (false, ipv4.with(&families[1]), [true, true, false]),
+        ];
+        for (restarting, preserved_afi_safis, expected) in cases {
+            let restart_flags = RestartFlags {
+                restarting,
+                preserved_afi_safis,
+            };
+            let router_id = Ipv4Addr::new(1, 1, 1, 1);
+            let open_msg =
+                create_open_message(65001, 180, router_id, &config, &llgr, restart_flags);
+            let capabilities = extract_capabilities(&open_msg);
+            let capability = capabilities.graceful_restart.unwrap();
+            assert_eq!(capability.restart_state, restarting, "{:?}", restart_flags);
+            let flags = families.map(|family| capability.forwarding_preserved(family));
+            assert_eq!(flags, expected.map(Some), "{:?}", restart_flags);
+            let entries = capabilities.llgr.unwrap().entries;
+            let flags: Vec<bool> = entries
+                .iter()
+                .map(|entry| entry.forwarding_preserved)
+                .collect();
+            assert_eq!(flags, expected, "{:?}", restart_flags);
+        }
+    }
+
+    #[test]
     fn test_extract_capabilities_add_path() {
         let ipv4_uni = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
         let ipv6_uni = AfiSafi::new(Afi::Ipv6, Safi::Unicast);
@@ -819,8 +924,7 @@ mod tests {
                 ],
                 ..PeerConfig::default()
             };
-            let open_msg =
-                create_open_message(65001, 180, Ipv4Addr::new(1, 1, 1, 1), &config, &None);
+            let open_msg = open_message(65001, &config, &None);
             let caps = extract_capabilities(&open_msg);
             let add_path = caps
                 .add_path
@@ -975,7 +1079,7 @@ mod tests {
         // GR is enabled by default
         assert!(config.graceful_restart.enabled);
 
-        let open_msg = create_open_message(65001, 180, Ipv4Addr::new(1, 1, 1, 1), &config, &llgr);
+        let open_msg = open_message(65001, &config, &llgr);
 
         // Find LLGR capability (code 71) in OPEN
         let has_llgr = open_msg
@@ -1004,8 +1108,7 @@ mod tests {
             ],
             ..PeerConfig::default()
         };
-        let open_msg =
-            create_open_message(4242423930, 180, Ipv4Addr::new(1, 1, 1, 1), &config, &None);
+        let open_msg = open_message(4242423930, &config, &None);
 
         // Serialize and reparse.
         let bytes = open_msg.to_bytes();
@@ -1104,7 +1207,7 @@ mod tests {
         // Empty afi_safis: implicit IPv4 Unicast default only.
         let config = PeerConfig::default();
         assert!(config.afi_safis.is_empty());
-        let open_msg = create_open_message(65001, 180, Ipv4Addr::new(1, 1, 1, 1), &config, &None);
+        let open_msg = open_message(65001, &config, &None);
         let caps = extract_capabilities(&open_msg);
         assert_eq!(caps.multiprotocol.len(), 1);
         assert!(caps.multiprotocol.contains(&ipv4_unicast));
@@ -1118,7 +1221,7 @@ mod tests {
             ],
             ..PeerConfig::default()
         };
-        let open_msg = create_open_message(65001, 180, Ipv4Addr::new(1, 1, 1, 1), &config, &None);
+        let open_msg = open_message(65001, &config, &None);
         let caps = extract_capabilities(&open_msg);
         assert_eq!(caps.multiprotocol.len(), 3);
         assert!(caps.multiprotocol.contains(&ipv4_unicast));
@@ -1149,8 +1252,7 @@ mod tests {
                 afi_safis,
                 ..PeerConfig::default()
             };
-            let open_msg =
-                create_open_message(65001, 180, Ipv4Addr::new(1, 1, 1, 1), &config, &None);
+            let open_msg = open_message(65001, &config, &None);
             let advertised = open_msg
                 .optional_params
                 .iter()
