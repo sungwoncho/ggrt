@@ -26,9 +26,10 @@ use crate::conf::bgp::{BgpConfig, PrometheusConfig};
 use crate::krib::KribStats;
 use crate::telemetry::prometheus::{serve, ConnectionLimits, MetricFamily, MetricType, Sample};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{error, info};
 
 impl BgpServer {
@@ -72,7 +73,12 @@ impl BgpServer {
             header_timeout: Duration::from_secs(config.idle_timeout),
             max_age: Duration::from_secs(config.max_connection_age),
         };
-        let task = tokio::spawn(run_listener(addr, limits, self.op_tx.clone()));
+        let task = tokio::spawn(run_listener(
+            addr,
+            limits,
+            self.prometheus_socket.clone(),
+            self.op_tx.clone(),
+        ));
         self.prometheus_listener = Some((config, task));
         info!(%addr, "prometheus endpoint configured");
     }
@@ -85,12 +91,17 @@ fn prometheus_config(config: &BgpConfig) -> Option<PrometheusConfig> {
         .and_then(|telemetry| telemetry.prometheus.clone())
 }
 
-/// Listener task body: bind and serve scrapes until aborted.
+/// Listener task body: bind once a stopped listener has released `socket`,
+/// then serve scrapes until aborted. An aborted listener closes its socket
+/// only when the runtime next polls it.
 async fn run_listener(
     addr: SocketAddr,
     limits: ConnectionLimits,
+    socket: Arc<Mutex<()>>,
     op_tx: mpsc::UnboundedSender<ServerOp>,
 ) {
+    // Declared before the listener, so dropped after it.
+    let _socket = socket.lock_owned().await;
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,
         Err(e) => {

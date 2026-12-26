@@ -17,9 +17,10 @@ mod handle;
 mod krib;
 pub(crate) mod metrics;
 mod restart;
+pub use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
-pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
+pub use handle::{Error, Server, ServerInfo};
 pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
@@ -48,8 +49,8 @@ use crate::conf::bgp::{
     TransportType,
 };
 use crate::conf::fs::read_service_block;
-use crate::conf::language::parse;
-use crate::conf::language_bgp::BgpServiceBody;
+use crate::conf::lang::parse;
+use crate::conf::lang_bgp::BgpServiceBody;
 use crate::krib::{
     start as start_krib, InterfaceIndex, KernelError, KribClient, RouteInstall, RouteProtocol,
     SystemKernel,
@@ -82,7 +83,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tokio::task::{self, JoinHandle};
 
 /// Parse a CIDR prefix and forwarding next-hop address into runtime types.
@@ -593,6 +594,8 @@ pub struct BgpServer {
     pub telemetry: Telemetry,
     /// Prometheus scrape listener: its config and task.
     pub(crate) prometheus_listener: Option<(PrometheusConfig, JoinHandle<()>)>,
+    /// Held by the Prometheus listener task while it has a socket.
+    pub(crate) prometheus_socket: Arc<Mutex<()>>,
     /// The krib client, and what krib sent us.
     krib: Krib,
     restart_mgr: RestartManager,
@@ -671,6 +674,7 @@ impl BgpServer {
             config_path: None,
             telemetry,
             prometheus_listener: None,
+            prometheus_socket: Arc::new(Mutex::new(())),
             krib: Krib::disconnected(),
             restart_mgr: RestartManager::new(),
         })
@@ -889,7 +893,8 @@ impl BgpServer {
     /// RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
-        if !self.krib.retains_fib() {
+        let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
+        if retains_fib != Ok(Some(true)) {
             self.krib.remove_protocol(RouteProtocol::Bgp);
         }
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
