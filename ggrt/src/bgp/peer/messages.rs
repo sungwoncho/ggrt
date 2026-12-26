@@ -379,10 +379,14 @@ impl Peer {
         // Negotiate multiprotocol capabilities (intersection of local and peer)
         let negotiated = PeerCapabilities::negotiate(&local_capabilities, peer_capabilities);
 
-        // RFC 5492 Section 5: reject if peer advertised multiprotocol but
-        // none overlap with ours. Skip the check when peer sent no multiprotocol
-        // caps — base BGP-4 (RFC 4271) carries IPv4 Unicast without capabilities.
-        if negotiated.multiprotocol.is_empty() && !peer_capabilities.multiprotocol.is_empty() {
+        // RFC 5492 Section 5: reject if no family is usable. A peer without
+        // multiprotocol caps carries only IPv4 Unicast (RFC 4271).
+        let peer_afi_safis = peer_capabilities.afi_safis();
+        let no_common_afi_safi = local_capabilities
+            .afi_safis()
+            .iter()
+            .all(|afi_safi| !peer_afi_safis.contains(afi_safi));
+        if no_common_afi_safi {
             warn!(peer_ip = %self.addr, "no common AFI/SAFI with peer");
             let data: Vec<u8> = local_capabilities
                 .afi_safis()

@@ -2794,6 +2794,74 @@ async fn test_no_common_afi_safi_sends_unsupported_capability() {
     );
 }
 
+/// RFC 5492 Section 5: a peer without multiprotocol capabilities (base
+/// BGP-4, RFC 4271) carries only IPv4 Unicast. If that isn't one of our families
+/// for it, no family is usable and we send Unsupported Capability.
+#[tokio::test]
+async fn test_no_mp_peer_without_local_ipv4_unicast() {
+    // (local families, peer capabilities, expect Unsupported Capability)
+    let cases = [
+        (vec![afi_safi_ipv6_unicast()], vec![], true),
+        (
+            vec![afi_safi_ipv6_unicast()],
+            vec![build_capability_4byte_asn(65002)],
+            true,
+        ),
+        (
+            vec![afi_safi_ipv4_unicast()],
+            vec![build_capability_4byte_asn(65002)],
+            false,
+        ),
+        (
+            vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+            vec![],
+            false,
+        ),
+    ];
+
+    for (afi_safis, capabilities, expect_rejected) in cases {
+        let server = start_test_server(test_config(65001, 1)).await;
+        server
+            .client
+            .add_peer(
+                "127.0.0.2".to_string(),
+                Some(SessionConfig {
+                    passive_mode: Some(true),
+                    afi_safis: afi_safis.clone(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        let mut peer = FakePeer::connect(Some("127.0.0.2"), &server).await;
+        let _server_open = peer.read_open().await;
+        let open = build_raw_open(
+            65002,
+            300,
+            u32::from(Ipv4Addr::new(2, 2, 2, 2)),
+            RawOpenOptions {
+                capabilities: Some(capabilities.clone()),
+                ..Default::default()
+            },
+        );
+        peer.send_raw(&open).await;
+
+        if expect_rejected {
+            let notif = peer.read_notification().await;
+            assert_eq!(
+                notif.error(),
+                &BgpError::OpenMessageError(OpenMessageError::UnsupportedCapability),
+                "families {afi_safis:?}, capabilities {capabilities:?}"
+            );
+            // Data lists our multiprotocol capabilities: IPv6 Unicast
+            assert_eq!(notif.data(), &[1, 4, 0, 2, 0, 1]);
+        } else {
+            peer.read_keepalive().await;
+        }
+    }
+}
+
 /// RFC 5492 Section 5: after a peer rejects our capabilities, we send a bare
 /// OPEN and must not use any capability, even one the peer advertises. With
 /// no 4-octet ASN capability on our side, AS_PATH goes out with 2-octet ASNs
