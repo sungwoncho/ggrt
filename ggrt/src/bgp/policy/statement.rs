@@ -634,8 +634,9 @@ impl Condition {
                 .map(|ip| ip == *neighbor)
                 .unwrap_or(false),
             Condition::NeighborSet(set, match_opt) => {
+                // A local route has no source peer, so it is in no set.
                 let Some(peer_ip) = path.source().peer_ip() else {
-                    return false;
+                    return matches!(match_opt, MatchOptionConfig::Invert);
                 };
                 match match_opt {
                     MatchOptionConfig::Any => set.neighbors.contains(&peer_ip),
@@ -1174,7 +1175,7 @@ mod tests {
     };
     use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP, MPLS_IN_UDP};
     use crate::conf::bgp::{PolicyDefinitionConfig, TunnelConfig, TunnelSetConfig};
-    use crate::conf::language_bgp::{TunnelEndpointConfig, TunnelTypeConfig};
+    use crate::conf::lang_bgp::{TunnelEndpointConfig, TunnelTypeConfig};
     use crate::net::Ipv4Net;
     use std::net::{IpAddr, Ipv4Addr};
     use thin_vec::thin_vec;
@@ -1476,6 +1477,29 @@ mod tests {
 
         assert!(policy.accept(&ls_key, &mut path));
         assert!(!policy.accept(&ipv4_key, &mut path));
+    }
+
+    #[test]
+    fn test_neighbor_set_local_route() {
+        let peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let set = Arc::new(NeighborSet {
+            name: "s".to_string(),
+            neighbors: vec![peer_ip],
+        });
+        let path = create_path(RouteSource::Local);
+        let key = RouteKey::Prefix(IpNetwork::V4(Ipv4Net {
+            addr: Ipv4Addr::new(10, 1, 0, 0),
+            prefix_length: 24,
+        }));
+        let cases = [
+            (MatchOptionConfig::Any, false),
+            (MatchOptionConfig::All, false),
+            (MatchOptionConfig::Invert, true),
+        ];
+        for (opt, expected) in cases {
+            let cond = Condition::NeighborSet(set.clone(), opt);
+            assert_eq!(cond.matches(&key, &path), expected, "{:?}", opt);
+        }
     }
 
     #[test]
