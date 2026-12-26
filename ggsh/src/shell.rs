@@ -15,39 +15,49 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use ggrt::bgp::grpc::BgpClient;
-use ggrt::conf::language::Root;
+use ggrt::bgp::grpc::{channel, BgpClient};
+use ggrt::conf::fs::ConfigSnapshot;
+use ggrt::conf::lang::Root;
+use ggrt::krib::grpc::proto::krib_service_client::KribServiceClient;
 use rustyline::error::ReadlineError;
 use rustyline::Editor;
+use tonic::transport::Channel;
 
 use crate::cmd_bgp;
 use crate::cmd_configure;
+use crate::cmd_krib;
 use crate::cmd_rpki;
 use crate::cmd_show;
 use crate::grammar;
-use crate::parser::{self, BgpggCommand, Command, ParseResult, ServiceKind, TabCompleter};
+use crate::parser::{
+    self, BgpggCommand, Command, KribCommand, ParseResult, ServiceKind, TabCompleter,
+};
 use crate::util::{parse_afi, parse_safi};
 
 const HISTORY_FILENAME: &str = "ggsh_history";
 
 /// Stack frame for the shell's current context. `[Root]` = operational
 /// (`ggsh>`). `[Root, Configure]` = `ggsh(config)>`.
-/// `[Root, Configure, BgpService]` = `ggsh(config-bgp)>`. Popping `Root`
+/// `[Root, Configure, BgpService]` = `ggsh(config-bgp)>`, and `KribService`
+/// is `ggsh(config-krib)>`. Popping `Root`
 /// exits the shell; popping `Configure` ends the configure session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellLevel {
     Root,
     Configure,
     BgpService,
+    KribService,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Service {
     Bgpgg,
+    Krib,
 }
 
 pub enum Client {
     Bgpgg(BgpClient),
+    Krib(KribServiceClient<Channel>),
 }
 
 pub struct Shell {
@@ -56,6 +66,7 @@ pub struct Shell {
     tree_op: Vec<crate::grammar::Node>,
     tree_cfg_root: Vec<crate::grammar::Node>,
     tree_cfg_bgp: Vec<crate::grammar::Node>,
+    tree_cfg_krib: Vec<crate::grammar::Node>,
     clients: HashMap<Service, Client>,
     /// Always non-empty during the shell's lifetime: starts as `[Root]`.
     /// `enter_configure` / `enter_service_bgp` push; `exit_level` pops.
@@ -63,11 +74,20 @@ pub struct Shell {
     pub candidate: Option<Candidate>,
 }
 
+/// The daemon's config, one block per service.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunningConfig {
+    /// None if the daemon doesn't run BGP.
+    pub bgp: Option<ConfigSnapshot>,
+    /// Its text is empty without `service krib`.
+    pub krib: ConfigSnapshot,
+}
+
 /// The config being edited in configure mode.
 pub struct Candidate {
     pub config: Root,
-    /// Hash of the running config this was copied from.
-    pub running_config_hash: String,
+    /// The running config this was copied from.
+    pub running: RunningConfig,
     /// The set/unset commands typed on it.
     pub edits: Vec<(Command, Vec<String>)>,
 }
@@ -80,6 +100,7 @@ impl Shell {
             tree_op: grammar::tree(),
             tree_cfg_root: grammar::tree_config(),
             tree_cfg_bgp: grammar::tree_config_bgp(),
+            tree_cfg_krib: grammar::tree_config_krib(),
             clients: HashMap::new(),
             levels: vec![ShellLevel::Root],
             candidate: None,
@@ -91,6 +112,7 @@ impl Shell {
             Some(ShellLevel::Root) | None => &self.tree_op,
             Some(ShellLevel::Configure) => &self.tree_cfg_root,
             Some(ShellLevel::BgpService) => &self.tree_cfg_bgp,
+            Some(ShellLevel::KribService) => &self.tree_cfg_krib,
         }
     }
 
@@ -100,7 +122,7 @@ impl Shell {
         let required_top = match level {
             ShellLevel::Root => return Err("cannot enter root".into()),
             ShellLevel::Configure => ShellLevel::Root,
-            ShellLevel::BgpService => ShellLevel::Configure,
+            ShellLevel::BgpService | ShellLevel::KribService => ShellLevel::Configure,
         };
         if self.levels.last() != Some(&required_top) {
             return Err(format!("cannot enter {:?} from here", level));
@@ -113,7 +135,7 @@ impl Shell {
     /// (popped `Root` or stack was already empty). Otherwise `None`.
     pub fn exit_level(&mut self) -> Option<i32> {
         match self.levels.pop() {
-            Some(ShellLevel::BgpService) => None,
+            Some(ShellLevel::BgpService | ShellLevel::KribService) => None,
             Some(ShellLevel::Configure) => {
                 self.exit_configure_mode();
                 None
@@ -144,6 +166,9 @@ impl Shell {
             .ok_or_else(|| format!("no gRPC address configured for {:?}", service))?;
         let connected = match service {
             Service::Bgpgg => BgpClient::connect(addr).await.map(Client::Bgpgg),
+            Service::Krib => channel(addr.clone())
+                .await
+                .map(|channel| Client::Krib(KribServiceClient::new(channel))),
         };
         match connected {
             Ok(client) => {
@@ -165,6 +190,14 @@ impl Shell {
         }
     }
 
+    pub(crate) async fn krib(&mut self) -> Result<&mut KribServiceClient<Channel>, String> {
+        self.connect(Service::Krib).await?;
+        match self.clients.get_mut(&Service::Krib) {
+            Some(Client::Krib(client)) => Ok(client),
+            _ => Err("not connected to krib".into()),
+        }
+    }
+
     /// Dispatch a parsed command. Returns `Ok(None)` to continue,
     /// `Ok(Some(code))` to exit with the given code, `Err` on failure.
     async fn execute(&mut self, cmd: Command, args: &[String]) -> Result<Option<i32>, String> {
@@ -173,8 +206,12 @@ impl Shell {
             Command::Configure => cmd_configure::enter_configure(self).await?,
             Command::Version => cmd_show::show_version().await.map_err(|e| e.to_string())?,
             Command::Bgpgg(c) => self.execute_bgpgg(c, args).await?,
+            Command::Krib(c) => self.execute_krib(c, args).await?,
 
             Command::EnterService(ServiceKind::Bgp) => self.enter_level(ShellLevel::BgpService)?,
+            Command::EnterService(ServiceKind::Krib) => {
+                self.enter_level(ShellLevel::KribService)?
+            }
             Command::Commit => cmd_configure::commit_configure(self).await?,
             Command::ShowDiff => cmd_configure::show_diff(self).await?,
             Command::ShowRunningConfig => cmd_configure::show_running_config(self).await?,
@@ -237,6 +274,18 @@ impl Shell {
         }
     }
 
+    async fn execute_krib(&mut self, cmd: KribCommand, args: &[String]) -> Result<(), String> {
+        let client = self.krib().await?;
+        let shown = match cmd {
+            KribCommand::Routes => cmd_krib::show_routes(client, args.first().cloned(), None).await,
+            KribCommand::RoutesInState(state) => {
+                cmd_krib::show_routes(client, None, Some(state)).await
+            }
+            KribCommand::NextHops => cmd_krib::show_next_hops(client).await,
+        };
+        shown.map_err(|err| err.to_string())
+    }
+
     async fn run_interactive(mut self) -> Result<(), Box<dyn std::error::Error>> {
         let mut editor = Editor::new()?;
         editor.set_helper(Some(TabCompleter {
@@ -254,6 +303,7 @@ impl Shell {
                 Some(ShellLevel::Root) | None => "ggsh> ",
                 Some(ShellLevel::Configure) => "ggsh(config)> ",
                 Some(ShellLevel::BgpService) => "ggsh(config-bgp)> ",
+                Some(ShellLevel::KribService) => "ggsh(config-krib)> ",
             };
             // Refresh completer to match the active mode's grammar.
             editor.set_helper(Some(TabCompleter {

@@ -8,7 +8,7 @@ Nothing here is built yet. In order:
 1. [FreeBSD route writes](#freebsd-route-writes)
 2. [Restarts](#restarts)
 3. [Others' next hop objects](#others-next-hop-objects)
-4. `ggsh show krib` and `show interfaces`
+4. `ggsh show interfaces`
 
 Later, when needed: a second protocol with admin distance, BGP
 multipath, VRFs, redistribution and the [other items](#later).
@@ -58,6 +58,9 @@ IPv4 routes without telling us, and we keep resolving through them.
   `encap mpls 100` too. Today we skip that route, so BGP doesn't use iBGP
   routes over an LDP or segment routing core, unless another route covers
   the next hop.
+- **IGP cost from FRR**: ask zebra for the cost of a next hop, because FRR
+  writes every route to the kernel with metric 20. Until then BGP can't
+  prefer the closest exit when FRR runs the IGP.
 - **krib in its own process**, behind the same `KribClient`, if crashes
   ever call for it: snapshots then events, and a resync on restart.
 - **Route protocol name**: `ip route` shows `proto ggrt` instead of
@@ -66,5 +69,5 @@ IPv4 routes without telling us, and we keep resolving through them.
 - **Permission check at startup**: with `service krib` and no
   `CAP_NET_ADMIN`, the daemon exits instead of logging an error for every
   failed write.
-- **Small items**: a pending prefixes metric, a metric change without a
-  restart, timed retries of failed routes.
+- **Small items**: a pending prefixes metric, a `metric` change while the
+  daemon runs, timed retries of failed routes.

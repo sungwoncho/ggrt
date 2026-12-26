@@ -887,6 +887,12 @@ Say a peer sends `10.0.0.0/24` with next hop `10.255.0.1`:
 If only the metric changes and the best path stays the same, we send peers
 nothing.
 
+The metric is the one in the kernel's route, which is only the IGP's cost if
+the IGP writes it there. FRR always writes 20, and BIRD 32 by default. Next
+hops reached through their routes then tie, and the next rule decides. See
+[Configuration](configuration.md) for how to avoid loops with routers that
+know the real cost.
+
 BGP learns states only from these events. If several for a next hop are waiting
 to be read, the last one is right.
 
@@ -995,6 +1001,9 @@ We log a warning when we don't use a route for this reason.
 ### Config
 
 - `service krib { }` turns installs and next hop tracking on.
-- `metric <n>`: default 20, not 0. Takes effect at restart.
+- `metric <n>`: default 20, not 0. Can't change while the daemon runs.
+- `retain-fib <bool>`: default true. Can change while the daemon runs. When BGP
+  stops, it asks krib for the value in use.
+- krib has its own `GetConfig` and `ApplyConfig` calls for its block.
 
 What comes next: [krib future work](future-work.md).
