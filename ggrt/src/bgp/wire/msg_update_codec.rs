@@ -500,28 +500,23 @@ pub fn merge_as_paths(as_path: &AsPath, as4_path: &AsPath) -> AsPath {
     let mut result_segments = Vec::new();
     let mut prepended = 0;
 
-    // RFC 6793: Copy prepend_count ASNs from AS_PATH
-    // Include confederation segments only if they are leading or adjacent to prepended segments
+    // Copy prepend_count ASNs from AS_PATH, with the confederation segments
+    // that lead it or are adjacent to a copied segment
     for segment in &as_path.segments {
         if is_confed_segment(segment.segment_type) {
-            // Only include confederation segments if we're still prepending
-            if prepended < prepend_count {
-                result_segments.push(segment.clone());
-            } else {
-                // Done prepending - stop processing AS_PATH
-                break;
-            }
-        } else if prepended < prepend_count {
-            let take_count = (prepend_count - prepended).min(segment.asn_list.len());
-            if take_count > 0 {
-                result_segments.push(AsPathSegment {
-                    segment_type: segment.segment_type,
-                    asn_list: segment.asn_list[..take_count].to_vec(),
-                });
-                prepended += take_count;
-            }
-        } else {
-            // Done prepending - stop processing AS_PATH
+            result_segments.push(segment.clone());
+            continue;
+        }
+
+        let take_count = (prepend_count - prepended).min(segment.asn_list.len());
+        if take_count > 0 {
+            result_segments.push(AsPathSegment {
+                segment_type: segment.segment_type,
+                asn_list: segment.asn_list[..take_count].to_vec(),
+            });
+            prepended += take_count;
+        }
+        if take_count < segment.asn_list.len() {
             break;
         }
     }
@@ -3117,7 +3112,7 @@ mod tests {
 
     #[test]
     fn test_merge_as_paths() {
-        use AsPathSegmentType::{AsConfedSequence, AsSequence};
+        use AsPathSegmentType::{AsConfedSequence, AsConfedSet, AsSequence};
 
         struct TestCase {
             name: &'static str,
@@ -3156,6 +3151,35 @@ mod tests {
                     (AsConfedSequence, vec![50, 60]),
                     (AsSequence, vec![100, 200]),
                     (AsSequence, vec![300]),
+                ],
+            },
+            TestCase {
+                name: "leading confederation segments, same length paths",
+                as_path: vec![
+                    (AsConfedSet, vec![70]),
+                    (AsConfedSequence, vec![50, 60]),
+                    (AsSequence, vec![100, 23456]),
+                ],
+                as4_path: vec![(AsSequence, vec![100, 200])],
+                expected: vec![
+                    (AsConfedSet, vec![70]),
+                    (AsConfedSequence, vec![50, 60]),
+                    (AsSequence, vec![100, 200]),
+                ],
+            },
+            TestCase {
+                name: "confederation segment adjacent to the last prepended segment",
+                as_path: vec![
+                    (AsSequence, vec![100]),
+                    (AsConfedSequence, vec![50]),
+                    (AsSequence, vec![23456]),
+                    (AsConfedSequence, vec![60]),
+                ],
+                as4_path: vec![(AsSequence, vec![200])],
+                expected: vec![
+                    (AsSequence, vec![100]),
+                    (AsConfedSequence, vec![50]),
+                    (AsSequence, vec![200]),
                 ],
             },
             TestCase {
