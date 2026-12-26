@@ -204,6 +204,8 @@ Caches are organized into preference tiers. ggbgpd uses the lowest tier that has
 
 If a cache doesn't answer a query, or an SSH login, within `retry-interval` seconds, ggbgpd drops the connection and reconnects.
 
+With `ssh-known-hosts-file`, ggbgpd asks the cache for a host key of a type the file lists for that host and port, as OpenSSH's client does, so the file may list any of the cache's host keys. Without it, the host key is accepted unchecked.
+
 ## BMP Server
 
 Stream BGP events to an external BMP collector (RFC 7854):

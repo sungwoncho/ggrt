@@ -26,6 +26,7 @@ use ggrt::conf::bgp::{
     BgpConfig, GracefulRestartConfig, PeerConfig as ConfPeerConfig, RpkiCacheConfig, TransportType,
 };
 use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
+use russh::keys::{Algorithm, EcdsaCurve};
 use std::future::pending;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -1117,6 +1118,52 @@ async fn test_rpki_ssh_stalled_handshake_reconnects() {
     tokio::time::timeout(Duration::from_secs(10), cache.accept())
         .await
         .expect("router did not reconnect after a stalled SSH handshake");
+    cache.read_reset_query().await;
+    cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
+
+    announce_and_verify_rpki(&server2, &server1, "10.0.0.0/24", RpkiValidation::RpkiValid).await;
+}
+
+/// RFC 8210 Section 9.1, RFC 4253 Section 7.1: a cache with several host
+/// keys must be asked for the type known_hosts lists, or the recorded key is
+/// never presented.
+#[tokio::test]
+async fn test_rpki_ssh_host_key_type_from_known_hosts() {
+    let mut cache = FakeSshCache::listen_with_host_keys(&[
+        Algorithm::Ed25519,
+        Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256,
+        },
+        Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP384,
+        },
+    ])
+    .await;
+    let port = cache.addr().rsplit(':').next().unwrap().to_string();
+    let p384 = cache.host_keys()[2].to_openssh().unwrap();
+    let known_hosts = format!(
+        "/tmp/bgpgg_test_known_hosts_key_type_{}",
+        std::process::id()
+    );
+    std::fs::write(&known_hosts, format!("[127.0.0.1]:{port} {p384}\n")).unwrap();
+
+    let (server1, server2) = setup_rpki_peer(
+        vec![RpkiCacheConfig {
+            addr: cache.addr().to_string(),
+            transport: TransportType::Ssh,
+            ssh_username: Some("test".to_string()),
+            ssh_private_key_file: Some(cache.client_key_path().to_string()),
+            ssh_known_hosts_file: Some(known_hosts.clone()),
+            retry_interval: Some(1),
+            ..Default::default()
+        }],
+        65002,
+    )
+    .await;
+
+    let accepted = tokio::time::timeout(Duration::from_secs(10), cache.accept()).await;
+    let _ = std::fs::remove_file(&known_hosts);
+    accepted.expect("router did not accept the cache's P-384 host key listed in known_hosts");
     cache.read_reset_query().await;
     cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
 
