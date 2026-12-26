@@ -15,15 +15,14 @@
 //! Route propagation logic for BGP UPDATE messages
 
 use crate::bgp::log::{error, info, warn};
+use crate::bgp::peer::out_queue::QueuedRoutes;
 use crate::bgp::peer::PeerCapabilities;
 use crate::bgp::peer::PeerOp;
 use crate::bgp::peer::SessionType;
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::table::rib_loc::LocRib;
 use crate::bgp::table::RouteDelta;
-use crate::bgp::table::{
-    split_withdrawals, AdjRibOut, Path, PathAttrs, RouteKey, RoutePath, RouteSource, Withdrawal,
-};
+use crate::bgp::table::{AdjRibOut, Path, PathAttrs, RouteKey, RoutePath, RouteSource, Withdrawal};
 use crate::bgp::wire::bgpls_nlri::LsNlri;
 use crate::bgp::wire::community;
 use crate::bgp::wire::ext_community::{
@@ -373,36 +372,20 @@ fn build_export_unknown_attrs(path: &Path, ctx: &PeerExportContext) -> ThinVec<P
         .collect()
 }
 
-/// Send withdrawal messages to a peer: IP, LS, and LS-VPN in separate UPDATEs,
-/// each split to fit MAX_MESSAGE_SIZE.
+/// Queue withdrawals for a peer.
 fn send_withdrawals(ctx: &PeerExportContext, withdrawn: Vec<Withdrawal>, format: MessageFormat) {
     let count = withdrawn.len();
-    let (ip_withdrawn, ls_withdrawn, ls_vpn_withdrawn) = split_withdrawals(&withdrawn);
-    let ls = AfiSafi::new(Afi::LinkState, Safi::LinkState);
-    let ls_vpn = AfiSafi::new(Afi::LinkState, Safi::LinkStateVpn);
-
-    let updates = UpdateMessage::new_withdraws(ip_withdrawn, format)
-        .into_iter()
-        .chain(UpdateMessage::new_ls_withdraws(ls_withdrawn, ls, format))
-        .chain(UpdateMessage::new_ls_withdraws(
-            ls_vpn_withdrawn,
-            ls_vpn,
-            format,
-        ));
-    let mut sent = 0;
-    for update in updates {
-        if let Err(e) = ctx.peer_tx.send(PeerOp::SendUpdate {
-            session: ctx.session,
-            update: update.serialize(),
-        }) {
-            error!(peer_addr = %ctx.peer_addr, error = %e, "failed to send withdrawals to peer");
-            return;
-        }
-        sent += 1;
+    if count == 0 {
+        return;
     }
-    if sent > 0 {
-        info!(count, updates = sent, peer_addr = %ctx.peer_addr, "propagated withdrawals to peer");
+    if let Err(e) = ctx.peer_tx.send(PeerOp::SendUpdate {
+        session: ctx.session,
+        update: QueuedRoutes::withdraw(withdrawn, format),
+    }) {
+        error!(peer_addr = %ctx.peer_addr, error = %e, "failed to send withdrawals to peer");
+        return;
     }
+    info!(count, peer_addr = %ctx.peer_addr, "propagated withdrawals to peer");
 }
 
 /// Batching key: AFI/SAFI + path attributes + the path ID sent on the wire.
@@ -720,10 +703,10 @@ fn evaluate_export_policy(
     false
 }
 
-/// UPDATEs encoded from a peer's announcements.
+/// A peer's announcements that encode into UPDATEs.
 struct EncodedUpdates {
-    /// Serialized UPDATEs, ready to send.
-    updates: Vec<Vec<u8>>,
+    /// Batches that fit, to queue for the peer.
+    batches: Vec<AnnouncementBatch>,
     /// Routes not encoded, as (route key, path ID or None without ADD-PATH).
     skipped: HashSet<(RouteKey, Option<PathId>)>,
 }
@@ -756,7 +739,7 @@ fn encode_announcements(
     format: MessageFormat,
 ) -> EncodedUpdates {
     let mut encoded = EncodedUpdates {
-        updates: Vec::new(),
+        batches: Vec::new(),
         skipped: HashSet::new(),
     };
     for batch in batch_announcements(routes, &format.add_path) {
@@ -767,14 +750,10 @@ fn encode_announcements(
             encoded.skip(batch, &format.add_path);
             continue;
         }
-        let updates: Vec<Vec<u8>> = batch
+        if batch
             .to_updates(format)
             .iter()
-            .map(UpdateMessage::serialize)
-            .collect();
-        if updates
-            .iter()
-            .any(|update| update.len() > MAX_MESSAGE_SIZE as usize)
+            .any(|update| update.serialize().len() > MAX_MESSAGE_SIZE as usize)
         {
             error!(peer_addr = %ctx.peer_addr, count = batch.keys.len(),
                    max_size = MAX_MESSAGE_SIZE,
@@ -782,25 +761,31 @@ fn encode_announcements(
             encoded.skip(batch, &format.add_path);
             continue;
         }
-        encoded.updates.extend(updates);
+        encoded.batches.push(batch);
     }
     encoded
 }
 
-fn send_announcements(ctx: &PeerExportContext, updates: Vec<Vec<u8>>, count: usize) {
-    let sent = updates.len();
-    for update in updates {
+/// Queue announcements for a peer, one entry per batch.
+fn send_announcements(
+    ctx: &PeerExportContext,
+    batches: Vec<AnnouncementBatch>,
+    count: usize,
+    format: MessageFormat,
+) {
+    if batches.is_empty() {
+        return;
+    }
+    for batch in batches {
         if let Err(e) = ctx.peer_tx.send(PeerOp::SendUpdate {
             session: ctx.session,
-            update,
+            update: QueuedRoutes::announce(batch, format),
         }) {
             error!(peer_addr = %ctx.peer_addr, error = %e, "failed to send UPDATE to peer");
             return;
         }
     }
-    if sent > 0 {
-        info!(count, updates = sent, peer_addr = %ctx.peer_addr, "propagated routes to peer");
-    }
+    info!(count, peer_addr = %ctx.peer_addr, "propagated routes to peer");
 }
 
 /// Select paths for export to a peer, applying export policy.
@@ -932,7 +917,7 @@ pub fn propagate_routes_to_peer(
 
         send_withdrawals(ctx, withdrawals, ctx.send_format);
         let count = announcements.len() - encoded.skipped.len();
-        send_announcements(ctx, encoded.updates, count);
+        send_announcements(ctx, encoded.batches, count, ctx.send_format);
     }
 }
 
@@ -2245,7 +2230,7 @@ mod tests {
         let filtered = compute_routes_for_peer(&routes, &ctx);
         let encoded = encode_announcements(&ctx, &filtered, ctx.send_format);
 
-        assert!(encoded.updates.is_empty());
+        assert!(encoded.batches.is_empty());
         assert_eq!(
             encoded.skipped,
             HashSet::from([(RouteKey::Prefix(prefix), None)])
@@ -2280,7 +2265,7 @@ mod tests {
                 ..ctx.send_format
             };
             let encoded = encode_announcements(&ctx, &routes, format);
-            assert_eq!(!encoded.updates.is_empty(), expected, "{name}");
+            assert_eq!(!encoded.batches.is_empty(), expected, "{name}");
             assert_eq!(encoded.skipped.is_empty(), expected, "{name}");
         }
     }

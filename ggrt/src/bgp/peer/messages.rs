@@ -697,9 +697,8 @@ impl Peer {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no TCP connection"))?;
         for msg in mem::take(&mut self.send_queue) {
             match msg {
-                QueuedMessage::Update(bytes) => {
-                    conn.write(bytes)?;
-                    self.statistics.update_sent += 1;
+                QueuedMessage::Update(routes) => {
+                    conn.write_routes(routes, self.updates_written.clone())?;
                     self.last_update_sent = Some(Instant::now());
                     // RFC 4271 Section 4.4: sending an UPDATE restarts the KeepaliveTimer
                     self.fsm.timers.reset_keepalive_timer();

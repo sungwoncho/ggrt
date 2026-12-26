@@ -38,6 +38,13 @@ Each TCP connection has its own read and write tasks. A NOTIFICATION drops
 the messages still waiting and goes out next. We keep trying to send it for
 10 seconds, even after the session is closed.
 
+Routes wait for the write task as routes, and are encoded into UPDATEs when
+the socket takes them. A newer change to a waiting route replaces it, so a
+peer that reads slowly gets the latest state of each route, and what waits
+for it is bounded by the table, not by how often routes change. A change
+queued before an End-of-RIB or ROUTE-REFRESH stays before it. The UPDATE
+count in a peer's statistics counts UPDATEs written.
+
 ## Routes
 
 ### Terms
