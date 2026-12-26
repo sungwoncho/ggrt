@@ -20,9 +20,10 @@ pub use utils::*;
 use std::net::Ipv4Addr;
 
 use ggrt::bgp::grpc::proto::{
-    remove_route_request, AfiSafiConfig, BgpState, ListRoutesRequest, LsAttribute, LsLinkAttribute,
-    LsLinkDescriptor, LsNlri, LsNlriType, LsNodeAttribute, LsNodeDescriptor, LsPrefixAttribute,
-    LsPrefixDescriptor, LsProtocolId, LsTlv, RemoveRouteRequest, Route, SessionConfig,
+    add_route_request, remove_route_request, AddLsRouteRequest, AddRouteRequest, AfiSafiConfig,
+    BgpState, ListRoutesRequest, LsAttribute, LsLinkAttribute, LsLinkDescriptor, LsNlri,
+    LsNlriType, LsNodeAttribute, LsNodeDescriptor, LsPrefixAttribute, LsPrefixDescriptor,
+    LsProtocolId, LsTlv, RemoveRouteRequest, Route, SessionConfig,
 };
 
 fn ls_peer_config() -> PeerConfig {
@@ -547,4 +548,285 @@ async fn test_ls_attribute_non_transitive_accepted() {
         )
         .await;
     }
+}
+
+fn ls_link_nlri(link_descriptors: LsLinkDescriptor) -> LsNlri {
+    LsNlri {
+        link_descriptors: Some(link_descriptors),
+        ..make_ls_link_nlri(65001, &[1; 4], 65001, &[2; 4], "10.0.0.1", "10.0.0.2")
+    }
+}
+
+fn ls_prefix_nlri(prefix_descriptors: LsPrefixDescriptor) -> LsNlri {
+    LsNlri {
+        prefix_descriptors: Some(prefix_descriptors),
+        ..make_ls_prefix_v4_nlri(65001, &[1; 4], &[])
+    }
+}
+
+fn node_attr(node: LsNodeAttribute) -> LsAttribute {
+    LsAttribute {
+        node: Some(node),
+        ..Default::default()
+    }
+}
+
+fn link_attr(link: LsLinkAttribute) -> LsAttribute {
+    LsAttribute {
+        link: Some(link),
+        ..Default::default()
+    }
+}
+
+fn prefix_attr(prefix: LsPrefixAttribute) -> LsAttribute {
+    LsAttribute {
+        prefix: Some(prefix),
+        ..Default::default()
+    }
+}
+
+fn add_ls_request(nlri: LsNlri, attribute: Option<LsAttribute>) -> AddRouteRequest {
+    AddRouteRequest {
+        route: Some(add_route_request::Route::Ls(Box::new(AddLsRouteRequest {
+            nlri: Some(nlri),
+            attribute,
+            next_hop: None,
+        }))),
+    }
+}
+
+fn assert_field_rejected(result: Result<String, tonic::Status>, call: &str, field: &str) {
+    let status = result.expect_err(&format!("{call} with invalid {field} accepted"));
+    assert_eq!(
+        status.code(),
+        tonic::Code::InvalidArgument,
+        "{call} {field}"
+    );
+    let message = status.message();
+    assert!(message.contains(field), "{call} {field}: {message}");
+}
+
+/// AddRoute and RemoveRoute refuse BGP-LS fields that can't be sent as given
+/// and leave the table as it was.
+#[tokio::test]
+async fn test_ls_invalid_fields_rejected() {
+    let server = start_test_server(test_config(65001, 1)).await;
+
+    // The link and prefix that the invalid keys below would be cut down to.
+    let bare_link = ls_link_nlri(LsLinkDescriptor::default());
+    let bare_prefix = ls_prefix_nlri(LsPrefixDescriptor::default());
+    for nlri in [&bare_link, &bare_prefix] {
+        server
+            .client
+            .add_route(add_ls_request(nlri.clone(), None))
+            .await
+            .unwrap();
+    }
+    let routes_before = get_ls_routes(&server).await;
+    assert_eq!(routes_before.len(), 2);
+
+    let text = |value: &str| Some(value.to_string());
+    let wide_tlv = || {
+        vec![LsTlv {
+            r#type: 66635,
+            value: vec![1],
+        }]
+    };
+
+    let bad_nlris = [
+        (
+            "ipv4_interface_addr",
+            ls_link_nlri(LsLinkDescriptor {
+                ipv4_interface_addr: text("10.0.0.256"),
+                ..Default::default()
+            }),
+        ),
+        (
+            "ipv4_neighbor_addr",
+            ls_link_nlri(LsLinkDescriptor {
+                ipv4_neighbor_addr: text("fe80::1"),
+                ..Default::default()
+            }),
+        ),
+        (
+            "ipv6_interface_addr",
+            ls_link_nlri(LsLinkDescriptor {
+                ipv6_interface_addr: text("10.0.0.1"),
+                ..Default::default()
+            }),
+        ),
+        (
+            "ipv6_neighbor_addr",
+            ls_link_nlri(LsLinkDescriptor {
+                ipv6_neighbor_addr: text("fe80::1%eth0"),
+                ..Default::default()
+            }),
+        ),
+        (
+            "link_remote_id",
+            ls_link_nlri(LsLinkDescriptor {
+                link_local_id: Some(5),
+                ..Default::default()
+            }),
+        ),
+        (
+            "link_local_id",
+            ls_link_nlri(LsLinkDescriptor {
+                link_remote_id: Some(5),
+                ..Default::default()
+            }),
+        ),
+        (
+            "multi_topology_id",
+            ls_link_nlri(LsLinkDescriptor {
+                multi_topology_id: vec![2, 65538],
+                ..Default::default()
+            }),
+        ),
+        (
+            "TLV type",
+            ls_link_nlri(LsLinkDescriptor {
+                unknown: wide_tlv(),
+                ..Default::default()
+            }),
+        ),
+        (
+            "multi_topology_id",
+            ls_prefix_nlri(LsPrefixDescriptor {
+                multi_topology_id: vec![65538],
+                ..Default::default()
+            }),
+        ),
+        (
+            "ospf_route_type",
+            ls_prefix_nlri(LsPrefixDescriptor {
+                ospf_route_type: Some(257),
+                ..Default::default()
+            }),
+        ),
+        (
+            "TLV type",
+            ls_prefix_nlri(LsPrefixDescriptor {
+                unknown: wide_tlv(),
+                ..Default::default()
+            }),
+        ),
+    ];
+
+    let bad_attributes = [
+        (
+            "flag_bits",
+            node_attr(LsNodeAttribute {
+                flag_bits: Some(256),
+                ..Default::default()
+            }),
+        ),
+        (
+            "ipv4_router_id",
+            node_attr(LsNodeAttribute {
+                ipv4_router_id: text("10.7.0"),
+                ..Default::default()
+            }),
+        ),
+        (
+            "ipv6_router_id",
+            node_attr(LsNodeAttribute {
+                ipv6_router_id: text("x"),
+                ..Default::default()
+            }),
+        ),
+        (
+            "ipv4_router_id_local",
+            link_attr(LsLinkAttribute {
+                ipv4_router_id_local: text("x"),
+                ..Default::default()
+            }),
+        ),
+        (
+            "ipv6_router_id_local",
+            link_attr(LsLinkAttribute {
+                ipv6_router_id_local: text("x"),
+                ..Default::default()
+            }),
+        ),
+        (
+            "ipv4_router_id_remote",
+            link_attr(LsLinkAttribute {
+                ipv4_router_id_remote: text("x"),
+                ..Default::default()
+            }),
+        ),
+        (
+            "ipv6_router_id_remote",
+            link_attr(LsLinkAttribute {
+                ipv6_router_id_remote: text("x"),
+                ..Default::default()
+            }),
+        ),
+        (
+            "unreserved_bandwidth",
+            link_attr(LsLinkAttribute {
+                unreserved_bandwidth: vec![1.0; 7],
+                ..Default::default()
+            }),
+        ),
+        (
+            "link_protection",
+            link_attr(LsLinkAttribute {
+                link_protection: Some(65537),
+                ..Default::default()
+            }),
+        ),
+        (
+            "mpls_protocol_mask",
+            link_attr(LsLinkAttribute {
+                mpls_protocol_mask: Some(448),
+                ..Default::default()
+            }),
+        ),
+        (
+            "igp_flags",
+            prefix_attr(LsPrefixAttribute {
+                igp_flags: Some(384),
+                ..Default::default()
+            }),
+        ),
+        (
+            "ospf_forwarding_addr",
+            prefix_attr(LsPrefixAttribute {
+                ospf_forwarding_addr: text("x"),
+                ..Default::default()
+            }),
+        ),
+        (
+            "TLV type",
+            LsAttribute {
+                tlvs: wide_tlv(),
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (field, nlri) in bad_nlris {
+        let added = server
+            .client
+            .add_route(add_ls_request(nlri.clone(), None))
+            .await;
+        assert_field_rejected(added, "AddRoute", field);
+        let removed = server
+            .client
+            .remove_route(RemoveRouteRequest {
+                key: Some(remove_route_request::Key::LsNlri(Box::new(nlri))),
+            })
+            .await;
+        assert_field_rejected(removed, "RemoveRoute", field);
+    }
+    for (field, attribute) in bad_attributes {
+        let added = server
+            .client
+            .add_route(add_ls_request(bare_link.clone(), Some(attribute)))
+            .await;
+        assert_field_rejected(added, "AddRoute", field);
+    }
+    assert_eq!(get_ls_routes(&server).await, routes_before);
 }
