@@ -928,8 +928,8 @@ pub(super) enum PathAttrResult {
     /// withdrawn.
     InvalidNextHop(PathAttribute),
     /// MP_REACH_NLRI or MP_UNREACH_NLRI for an AFI/SAFI that wasn't
-    /// negotiated, discarded. Holds the type code.
-    Unnegotiated(u8),
+    /// negotiated, discarded.
+    Unnegotiated,
     /// Attribute whose type is in the skip list, discarded unparsed.
     Skipped,
 }
@@ -1070,10 +1070,7 @@ pub(super) fn read_path_attribute(
             if let Some(afi_safi) = unnegotiated_mp_afi_safi(&attr_type, attr_data, format) {
                 warn!(type_code = attr_type_code, afi = ?afi_safi.afi, safi = ?afi_safi.safi,
                       "discarding MP attribute for AFI/SAFI not negotiated per RFC 4760 Section 6");
-                return Ok((
-                    PathAttrResult::Unnegotiated(attr_type_code),
-                    total_offset as u16,
-                ));
+                return Ok((PathAttrResult::Unnegotiated, total_offset as u16));
             }
 
             match parse_attr_value(&attr_type, attr_data, format) {
@@ -1133,6 +1130,15 @@ pub(super) fn read_path_attribute(
     Ok((PathAttrResult::Parsed(attribute), total_offset as u16))
 }
 
+/// Type code and total length (header included) of the attribute at the
+/// start of `bytes`, if its header and value fit.
+fn attr_type_and_len(bytes: &[u8]) -> Option<(u8, usize)> {
+    let mut reader = ByteReader::new(bytes);
+    let (flags, type_code, len) = read_attr_header(&mut reader).ok()?;
+    reader.bytes(len.into()).ok()?;
+    Some((type_code, flags.header_len() + usize::from(len)))
+}
+
 /// Record an attribute's type code. Returns false for a duplicate, which is
 /// discarded (RFC 7606 Section 3(g)), and Err for a duplicate MP attribute.
 fn first_of_type(seen_type_codes: &mut HashSet<u8>, type_code: u8) -> Result<bool, ParserError> {
@@ -1169,6 +1175,17 @@ pub(super) fn read_path_attributes(
     let mut treat_as_withdraw = false;
 
     while !reader.is_empty() {
+        // RFC 7606 Section 3(g): drop a repeated attribute before parsing it,
+        // so a malformed later copy can't affect the UPDATE
+        if let Some((type_code, len)) = attr_type_and_len(reader.rest()) {
+            if !first_of_type(&mut seen_type_codes, type_code)? {
+                if reader.bytes(len).is_err() {
+                    break;
+                }
+                continue;
+            }
+        }
+
         let (result, consumed) = read_path_attribute(reader.rest(), format, skip_attrs)?;
         // read_path_attribute consumes at least one byte and never more than it got
         if consumed == 0 || reader.bytes(consumed.into()).is_err() {
@@ -1176,24 +1193,17 @@ pub(super) fn read_path_attributes(
         }
 
         match result {
-            PathAttrResult::Parsed(attribute) => {
-                if first_of_type(&mut seen_type_codes, attribute.type_code())? {
-                    path_attributes.push(attribute);
-                }
-            }
+            PathAttrResult::Parsed(attribute) => path_attributes.push(attribute),
             PathAttrResult::Malformed(PathAttrError::TreatAsWithdraw) => {
                 treat_as_withdraw = true;
             }
             PathAttrResult::InvalidNextHop(attribute) => {
-                if first_of_type(&mut seen_type_codes, attribute.type_code())? {
-                    path_attributes.push(attribute);
-                }
+                path_attributes.push(attribute);
                 treat_as_withdraw = true;
             }
-            PathAttrResult::Malformed(PathAttrError::Discard) | PathAttrResult::Skipped => {}
-            PathAttrResult::Unnegotiated(type_code) => {
-                first_of_type(&mut seen_type_codes, type_code)?;
-            }
+            PathAttrResult::Malformed(PathAttrError::Discard)
+            | PathAttrResult::Skipped
+            | PathAttrResult::Unnegotiated => {}
         }
     }
 
