@@ -151,6 +151,8 @@ impl Peer {
 
                             // Close connection and transition to Idle (FSM handles this)
                             self.try_process_event(&FsmEvent::NotifMsgVerErr(notif)).await;
+                            // An operator reset is not peer oscillation (RFC 4271 Section 8.1.1).
+                            self.consecutive_down_count = 0;
 
                             // Do NOT return true - keep task alive for reconnection
                             return false;
@@ -316,6 +318,8 @@ impl Peer {
         );
         let _ = self.send_notification(notif.clone());
         self.disconnect(true, PeerDownReason::LocalNotification(notif));
+        // An operator stop is not peer oscillation (RFC 4271 Section 8.1.1).
+        self.consecutive_down_count = 0;
         self.fsm.timers.stop_connect_retry();
         self.fsm.reset_connect_retry_counter();
         self.stop_session_timers();

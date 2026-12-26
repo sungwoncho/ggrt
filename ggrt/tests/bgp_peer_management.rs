@@ -17,9 +17,11 @@
 mod utils;
 pub use utils::*;
 
-use ggrt::bgp::grpc::proto::{AdminState, BgpState, Origin, SessionConfig};
+use ggrt::bgp::grpc::proto::{AdminState, BgpState, Origin, ResetType, SessionConfig};
 use ggrt::bgp::wire::msg_notification::{BgpError, CeaseSubcode};
 use std::net::Ipv4Addr;
+use tokio::io::AsyncWriteExt;
+use tokio::time::timeout;
 
 #[tokio::test]
 async fn test_remove_peer() {
@@ -442,5 +444,81 @@ async fn test_manual_stop_in_idle() {
             &format!("peer left Idle after ManualStop, passive={}", passive_mode),
         )
         .await;
+    }
+}
+
+/// Operator stops and hard resets are not peer oscillation (RFC 4271 Section
+/// 8.1.1), so they must not grow the damped idle hold.
+#[tokio::test]
+async fn test_operator_reset_not_damped() {
+    for hard_reset in [false, true] {
+        let server = start_test_server(bgp_config(
+            65001,
+            "127.0.0.1:0",
+            Ipv4Addr::new(1, 1, 1, 1),
+            300,
+        ))
+        .await;
+        let mut fake_peer = FakePeer::new("127.0.0.2:0", 65002).await;
+        server
+            .client
+            .add_peer(
+                "127.0.0.2".to_string(),
+                Some(SessionConfig {
+                    port: Some(fake_peer.port() as u32),
+                    idle_hold_time_secs: Some(1),
+                    damp_peer_oscillations: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        for _ in 0..3 {
+            fake_peer.accept().await;
+            fake_peer
+                .accept_handshake_open(65002, Ipv4Addr::new(2, 2, 2, 2), 300)
+                .await;
+            fake_peer.handshake_keepalive().await;
+            poll_peer_state(&server, BgpState::Established).await;
+            if hard_reset {
+                server
+                    .client
+                    .reset_peer("127.0.0.2".to_string(), ResetType::Hard, None, None)
+                    .await
+                    .unwrap();
+            } else {
+                server
+                    .client
+                    .disable_peer("127.0.0.2".to_string())
+                    .await
+                    .unwrap();
+                poll_peer_state(&server, BgpState::Idle).await;
+                server
+                    .client
+                    .enable_peer("127.0.0.2".to_string())
+                    .await
+                    .unwrap();
+            }
+        }
+
+        fake_peer.accept().await;
+        fake_peer
+            .accept_handshake_open(65002, Ipv4Addr::new(2, 2, 2, 2), 300)
+            .await;
+        fake_peer.handshake_keepalive().await;
+        poll_peer_state(&server, BgpState::Established).await;
+
+        // One peer-side flap: idle hold 1s * 2^1, not 1s * 2^4.
+        fake_peer.stream.as_mut().unwrap().shutdown().await.ok();
+        fake_peer.stream = None;
+        timeout(Duration::from_secs(8), fake_peer.accept())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "no redial within 8s after peer reset, hard_reset={}",
+                    hard_reset
+                )
+            });
     }
 }

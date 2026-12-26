@@ -287,13 +287,15 @@ impl Peer {
 
                             // Close connection and transition to Idle (FSM handles this)
                             self.try_process_event(&FsmEvent::NotifMsgVerErr(notif)).await;
+                            // An operator reset is not peer oscillation (RFC 4271 Section 8.1.1).
+                            self.consecutive_down_count = 0;
 
                             // Do NOT return true - keep task alive for reconnection
                             return false;
                         }
                         PeerOp::Shutdown(subcode) => {
                             info!(peer_ip = %peer_ip, "shutdown requested");
-                            let reason = if self.keeps_routes_over_stop(&subcode) {
+                            let reason = if self.keeps_routes_over_stop(&subcode).await {
                                 PeerDownReason::LocalNoNotification(None)
                             } else {
                                 let notif =
