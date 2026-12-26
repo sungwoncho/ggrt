@@ -53,7 +53,7 @@ use ggrt::bgp::wire::msg_update_types::AS_TRANS;
 use ggrt::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use ggrt::bgp::Server;
 use ggrt::conf::bgp::BgpConfig;
-use ggrt::conf::fs::{bind_socket, prev_path_for};
+use ggrt::conf::fs::{bind_socket, prev_path_for, ConfigChange};
 use ggrt::conf::testutil::TempDir;
 use ggrt::krib::{self, MemoryKernel, RouteInstall};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -162,7 +162,11 @@ impl TestServer {
     /// Replace the whole config with `text` through ApplyConfig.
     #[allow(clippy::result_large_err)]
     pub async fn apply_config(&self, text: String) -> Result<(), tonic::Status> {
-        self.client.apply_config(text, None).await.map(|_| ())
+        let change = ConfigChange {
+            text,
+            ..Default::default()
+        };
+        self.client.apply_config(change).await.map(|_| ())
     }
 }
 
@@ -2845,6 +2849,15 @@ pub fn attr_as_path_empty() -> Vec<u8> {
 pub fn attr_next_hop(ip: Ipv4Addr) -> Vec<u8> {
     let octets = ip.octets();
     build_attr_bytes(attr_flags::TRANSITIVE, attr_type_code::NEXT_HOP, 4, &octets)
+}
+
+pub fn attr_med(value: u32) -> Vec<u8> {
+    build_attr_bytes(
+        attr_flags::OPTIONAL,
+        attr_type_code::MULTI_EXIT_DISC,
+        4,
+        &value.to_be_bytes(),
+    )
 }
 
 pub fn attr_local_pref(value: u32) -> Vec<u8> {

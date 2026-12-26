@@ -223,9 +223,11 @@ impl Path {
         }
     }
 
-    /// Same source peer and same remote path ID (ADD-PATH identity).
+    /// Same peer address and same remote path ID (ADD-PATH identity). The
+    /// peer's BGP ID can differ between its sessions.
     pub fn matches_remote(&self, other: &Path) -> bool {
-        self.attrs.source == other.attrs.source && self.remote_path_id == other.remote_path_id
+        self.attrs.source.peer_ip() == other.attrs.source.peer_ip()
+            && self.remote_path_id == other.remote_path_id
     }
 }
 
@@ -1096,6 +1098,19 @@ mod tests {
 
         // Different source -> no match
         path2.update_attrs(|attrs| attrs.source = ebgp_source(test_ip(2), test_bgp_id(2)));
+        assert!(!path1.matches_remote(&path2));
+
+        // Same peer with another BGP ID -> matches
+        path2.update_attrs(|attrs| {
+            attrs.source = RouteSource::Ebgp {
+                peer_ip: test_ip(1),
+                bgp_id: test_bgp_id(2),
+            }
+        });
+        assert!(path1.matches_remote(&path2));
+
+        // Local route -> no match
+        path2.update_attrs(|attrs| attrs.source = RouteSource::Local);
         assert!(!path1.matches_remote(&path2));
 
         // Same source, different remote_path_id -> no match
