@@ -404,11 +404,13 @@ impl Rib {
         dest.map_or_else(Vec::new, |dest| dest.kernel_routes_at(metric))
     }
 
-    /// An event says our route is gone. It can be about one we have replaced
-    /// since, so ours stays installed: if it is withdrawn, it is still deleted.
+    /// An event says ours is gone, or another route at our metric changed.
+    /// Ours stays installed, as the event can be about one we have replaced
+    /// since: if it is withdrawn, it is still deleted. A refused one may be
+    /// accepted now.
     fn write_again(&mut self, prefix: IpNetwork) {
-        if self.fib_state(&prefix) == &FibState::Installed {
-            info!(%prefix, "our route is gone from the kernel, writing it again");
+        if self.fib_state(&prefix) != &FibState::NotInstalled {
+            info!(%prefix, "a route at our metric changed in the kernel, writing ours again");
             self.to_write.insert(prefix);
         }
     }

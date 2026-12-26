@@ -284,6 +284,7 @@ something is different:
 | We write `10.5.0.0/16 via 192.168.1.1`, and the kernel refuses | | `Failed` |
 | BGP sends another next hop, or the gateway changes to `192.168.1.7` | write `10.5.0.0/16 via 192.168.1.7`: the kernel refused the old gateway, not this one | `Installed` if the kernel accepts it, else still `Failed` |
 | An interface changes, or we lost kernel events | write every failed route again, as the change may have fixed it | `Failed` until the kernel accepts it |
+| Someone adds or deletes a route for the prefix at our metric | write ours again, as theirs may have been in the way | `Failed` until the kernel accepts it |
 | BGP withdraws the route, or its next hop no longer resolves | nothing to write | `NotInstalled` |
 
 **When it refuses to replace a route**, we also delete the old one. Say we

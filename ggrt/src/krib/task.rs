@@ -1153,6 +1153,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_refused_route_is_installed_once_the_other_is_deleted() {
+        let prefix = net("10.0.0.0/24");
+        let kernel = connected_kernel();
+        let (mut task, _client) = new_task_with_client(&kernel).await;
+        let change = KribOp::BestRouteChange(vec![set("10.0.0.0/24", "192.0.2.1")]);
+        task.handle_op(change).await;
+        task.write_routes().await;
+
+        // `ip route prepend`: the kernel then refuses to replace ours.
+        kernel.set_error(prefix, Some(KernelError::Exists));
+        kernel.add_other_route(other_route("10.0.0.0/24", 20, "192.0.2.9"), true);
+        handle_queued_ops(&mut task).await;
+        task.write_routes().await;
+        let refused = FibState::Failed(KernelError::Exists);
+        assert_eq!(task.rib.fib_state(&prefix), &refused);
+        assert!(kernel.routes().is_empty());
+
+        kernel.set_error(prefix, None);
+        kernel.delete_other_route(prefix, 20, true);
+        handle_queued_ops(&mut task).await;
+        task.write_routes().await;
+        assert_eq!(
+            kernel.routes(),
+            HashMap::from([(prefix, installed("10.0.0.0/24", "192.0.2.1"))])
+        );
+    }
+
+    #[tokio::test]
     async fn test_ecmp_route() {
         let prefix = net("2001:db8:100::/48");
         let kernel = MemoryKernel::new();
