@@ -96,6 +96,40 @@ pub fn apply_gtsm(fd: RawFd, addr: IpAddr, min_ttl: u8) -> io::Result<()> {
     Ok(())
 }
 
+/// Keeps the SYN of each connection a listener accepts (TCP_SAVE_SYN).
+pub fn save_syn(fd: RawFd) -> io::Result<()> {
+    setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_SAVE_SYN, 1 as libc::c_int)
+}
+
+/// TTL (IPv4) or hop limit (IPv6) of the SYN that opened an accepted
+/// connection, if its listener saved it. The kernel hands it out once.
+pub fn syn_ttl(fd: RawFd) -> io::Result<Option<u8>> {
+    let mut buf = [0u8; 512];
+    let mut len = buf.len() as libc::socklen_t;
+    let ret = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_SAVED_SYN,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(buf.get(..len as usize).and_then(ip_header_ttl))
+}
+
+/// TTL or hop limit of a raw IPv4 or IPv6 header.
+fn ip_header_ttl(header: &[u8]) -> Option<u8> {
+    match header.first()? >> 4 {
+        4 => header.get(8).copied(),
+        6 => header.get(7).copied(),
+        _ => None,
+    }
+}
+
 /// Set TCP MD5 signature key on a socket for the given peer address (RFC 2385).
 /// An IPv6 socket takes keys for IPv4 peers in v4-mapped form.
 pub fn apply_tcp_md5(fd: RawFd, peer_addr: IpAddr, key: &[u8]) -> io::Result<()> {
@@ -116,8 +150,9 @@ pub fn apply_tcp_md5(fd: RawFd, peer_addr: IpAddr, key: &[u8]) -> io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::utils::getsockopt_int;
-    use std::net::Ipv4Addr;
+    use crate::net::create_tcp_listener;
+    use crate::net::utils::{getsockopt_int, set_outgoing_ttl};
+    use std::net::{Ipv4Addr, SocketAddr};
     use std::os::unix::io::AsRawFd;
     use std::ptr::addr_of;
     use tokio::net::TcpSocket;
@@ -199,5 +234,44 @@ mod tests {
             getsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_MINHOPCOUNT),
             254,
         );
+    }
+
+    #[tokio::test]
+    async fn test_syn_ttl() {
+        // (listen addr, client socket is v6, connect to)
+        let cases = [
+            ("127.0.0.1:0", false, "127.0.0.1"),
+            ("[::1]:0", true, "::1"),
+            ("[::]:0", false, "127.0.0.1"),
+        ];
+        for (listen, v6, connect_ip) in cases {
+            let listener = create_tcp_listener(listen.parse().unwrap()).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let socket = if v6 {
+                TcpSocket::new_v6().unwrap()
+            } else {
+                TcpSocket::new_v4().unwrap()
+            };
+            set_outgoing_ttl(socket.as_raw_fd(), 7).unwrap();
+            let target = SocketAddr::new(connect_ip.parse().unwrap(), port);
+            let _client = socket.connect(target).await.unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            assert_eq!(syn_ttl(stream.as_raw_fd()).unwrap(), Some(7), "{listen}");
+            assert_eq!(syn_ttl(stream.as_raw_fd()).unwrap(), None, "{listen}");
+        }
+    }
+
+    #[test]
+    fn test_ip_header_ttl() {
+        let cases: &[(&[u8], Option<u8>)] = &[
+            (&[0x45, 0, 0, 0, 0, 0, 0, 0, 64], Some(64)),
+            (&[0x60, 0, 0, 0, 0, 0, 6, 1], Some(1)),
+            (&[0x45, 0, 0], None),
+            (&[0x10, 0, 0, 0, 0, 0, 0, 0, 64], None),
+            (&[], None),
+        ];
+        for (header, expected) in cases {
+            assert_eq!(ip_header_ttl(header), *expected, "{header:?}");
+        }
     }
 }
