@@ -148,6 +148,7 @@ impl AdjRibOut {
                             remote_path_id: None,
                             attrs: sent.attrs.clone(),
                             stale: false,
+                            llgr: false,
                             rpki_state: RpkiValidation::NotFound,
                         })
                     })

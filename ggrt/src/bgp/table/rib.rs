@@ -1181,6 +1181,7 @@ mod tests {
             (
                 path.remote_path_id,
                 path.attrs.communities.contains(&community::LLGR_STALE),
+                path.llgr,
             )
         };
         let dest = rib.routes.get(&key(1)).unwrap();
@@ -1189,8 +1190,8 @@ mod tests {
         assert_eq!(
             received,
             vec![
-                (Some(PathId::from(1)), false),
-                (Some(PathId::from(2)), true)
+                (Some(PathId::from(1)), false, false),
+                (Some(PathId::from(2)), true, true)
             ]
         );
         let mut accepted: Vec<_> = dest
@@ -1202,8 +1203,8 @@ mod tests {
         assert_eq!(
             accepted,
             vec![
-                (Some(PathId::from(1)), false),
-                (Some(PathId::from(2)), true)
+                (Some(PathId::from(1)), false, false),
+                (Some(PathId::from(2)), true, true)
             ]
         );
     }

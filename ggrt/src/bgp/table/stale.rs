@@ -20,8 +20,9 @@ fn has_no_llgr(path: &Path) -> bool {
     path.attrs.communities.contains(&community::NO_LLGR)
 }
 
-/// Add LLGR_STALE if missing.
+/// Mark the path as in the LLGR phase. Add LLGR_STALE if missing.
 fn mark_llgr_stale(path: &mut Path) {
+    path.llgr = true;
     if !path.attrs.communities.contains(&community::LLGR_STALE) {
         path.update_attrs(|attrs| attrs.communities.push(community::LLGR_STALE));
     }

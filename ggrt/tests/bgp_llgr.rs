@@ -813,8 +813,12 @@ async fn test_consecutive_restart() {
     }
 }
 
-/// Connect with the LLGR F-bit set, so stale routes are kept, then drop before EoR.
-async fn flap_llgr_peer(server: &TestServer, gr_restart_time: u16, llgr_stale_time: u32) {
+/// Reconnect with the GR and LLGR F-bits set, so stale routes are kept.
+async fn reconnect_llgr_peer(
+    server: &TestServer,
+    gr_restart_time: u16,
+    llgr_stale_time: u32,
+) -> FakePeer {
     let mut fake = FakePeer::connect(Some("127.0.0.2"), server).await;
     fake.read_open().await;
     let open = build_raw_open(
@@ -834,6 +838,7 @@ async fn flap_llgr_peer(server: &TestServer, gr_restart_time: u16, llgr_stale_ti
     fake.asn = 65002;
     fake.send_keepalive().await;
     fake.read_keepalive().await;
+    fake
 }
 
 /// RFC 9494 Section 4.2: a running LLST timer is not updated until the peer
@@ -852,7 +857,7 @@ async fn test_llgr_timer_kept_across_second_gr_expiry() {
     // Session 2 comes up and drops before EoR. It advertises GR 0s and LLST
     // 3600s, so its GR timer expires at once and would start a 3600s timer.
     poll_peer_not_established(&server, "127.0.0.2").await;
-    flap_llgr_peer(&server, 0, 3600).await;
+    drop(reconnect_llgr_peer(&server, 0, 3600).await);
 
     // Session 1's 3s timer is kept, so the route is swept within seconds.
     poll_routes_swept(&server, "LLST timer was restarted", Duration::from_secs(10)).await;
@@ -1049,6 +1054,110 @@ async fn test_llgr_survives_vrp_update() {
     assert_eq!(routes.len(), 1);
     assert!(route_has_prefix(&routes[0], "10.0.0.0/24"));
     assert!(routes[0].paths[0].communities.contains(&LLGR_STALE));
+}
+
+/// RFC 9494 Section 4.2: routes sent again before a second drop don't enter
+/// the LLGR phase until the new Restart Time ends, also when import policy
+/// runs again. Routes not sent again stay in it.
+#[tokio::test]
+async fn test_import_policy_change_before_restart_time_ends() {
+    const REIMPORTED: u32 = (65001 << 16) | 1;
+
+    let (server, mut fake) = setup_llgr(1, 600).await;
+    let announce = |fake: &FakePeer, communities: &[u32], nlri: &[u8]| {
+        build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &fake.as_path(),
+                &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+                &attr_communities(communities),
+            ],
+            nlri,
+            None,
+        )
+    };
+    // (prefix, tagged LLGR_STALE, tagged REIMPORTED), sorted.
+    let routes = || async {
+        let mut routes: Vec<(String, bool, bool)> = server
+            .client
+            .list_routes(ListRoutesRequest::default())
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|route| {
+                let communities = &route.paths[0].communities;
+                (
+                    route_prefix(route).to_string(),
+                    communities.contains(&LLGR_STALE),
+                    communities.contains(&REIMPORTED),
+                )
+            })
+            .collect();
+        routes.sort();
+        routes
+    };
+    let want = |rows: &[(&str, bool, bool)]| -> Vec<(String, bool, bool)> {
+        rows.iter()
+            .map(|(prefix, stale, reimported)| (prefix.to_string(), *stale, *reimported))
+            .collect()
+    };
+
+    // The first restart ends in the LLGR phase.
+    let update = announce(&fake, &[1], &[24, 10, 0, 0, 24, 10, 0, 1]);
+    fake.send_raw(&update).await;
+    let sent = want(&[("10.0.0.0/24", false, false), ("10.0.1.0/24", false, false)]);
+    poll_until(|| async { routes().await == sent }, "routes not received").await;
+    drop(fake);
+    let stale = want(&[("10.0.0.0/24", true, false), ("10.0.1.0/24", true, false)]);
+    poll_until(|| async { routes().await == stale }, "no LLGR phase").await;
+
+    // The peer sends one of them and a NO_LLGR route, then drops before EoR.
+    poll_peer_not_established(&server, "127.0.0.2").await;
+    let mut fake = reconnect_llgr_peer(&server, 120, 600).await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    let update = announce(&fake, &[1], &[24, 10, 0, 0]);
+    fake.send_raw(&update).await;
+    let update = announce(&fake, &[NO_LLGR], &[24, 10, 0, 2]);
+    fake.send_raw(&update).await;
+    let resent = want(&[
+        ("10.0.0.0/24", false, false),
+        ("10.0.1.0/24", true, false),
+        ("10.0.2.0/24", false, false),
+    ]);
+    poll_until(|| async { routes().await == resent }, "routes not re-sent").await;
+    drop(fake);
+    poll_peer_not_established(&server, "127.0.0.2").await;
+
+    server
+        .client
+        .add_policy(
+            "tag-reimported".to_string(),
+            vec![StatementConfig {
+                conditions: None,
+                actions: Some(ActionsConfig {
+                    add_communities: vec![REIMPORTED.to_string()],
+                    accept: Some(true),
+                    ..Default::default()
+                }),
+            }],
+        )
+        .await
+        .unwrap();
+    apply_policy_to_common_families(&server, "127.0.0.2", "import", "tag-reimported").await;
+    poll_until(
+        || async { routes().await.iter().any(|(_, _, reimported)| *reimported) },
+        "import policy not applied",
+    )
+    .await;
+    assert_eq!(
+        routes().await,
+        want(&[
+            ("10.0.0.0/24", false, true),
+            ("10.0.1.0/24", true, true),
+            ("10.0.2.0/24", false, true),
+        ])
+    );
 }
 
 /// RFC 4271 Section 3 and RFC 9494 Section 4.2: an import policy committed

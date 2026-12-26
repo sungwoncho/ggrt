@@ -1054,8 +1054,8 @@ impl BgpServer {
     }
 
     /// Re-run import policy and the next hop check on one peer's adj-rib-in,
-    /// on the routes at `keys` or on all of them. Stale paths of families in
-    /// the LLGR phase get the LLGR treatment again (RFC 9494 Section 4.2).
+    /// on the routes at `keys` or on all of them. Paths in the LLGR phase get
+    /// the LLGR treatment again (RFC 9494 Section 4.2).
     pub(super) fn reapply_import_policy(
         &mut self,
         peer_ip: IpAddr,
@@ -1073,7 +1073,6 @@ impl BgpServer {
             return RouteDelta::new();
         };
         let import_policies = &peer.import_policies;
-        let llgr_families: HashSet<AfiSafi> = peer.llgr_timers.keys().into_iter().collect();
         // adj-rib-in holds paths as received: repeat the UPDATE-time checks.
         self.rib.reimport(
             peer_ip,
@@ -1086,8 +1085,7 @@ impl BgpServer {
                 if !apply_import(vrp_table, local_asn, import_policies, route_key, path) {
                     return ImportDecision::Reject;
                 }
-                let in_llgr = path.stale && llgr_families.contains(&route_key.afi_safi());
-                if in_llgr && !filter_and_mark_llgr_stale(path) {
+                if path.llgr && !filter_and_mark_llgr_stale(path) {
                     return ImportDecision::Reject;
                 }
                 krib.import_decision(iface, route_key, path)
