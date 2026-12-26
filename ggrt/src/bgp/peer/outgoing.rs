@@ -747,9 +747,10 @@ fn next_hop_encodable(batch: &AnnouncementBatch, format: MessageFormat) -> bool 
 }
 
 /// Batch announcements by shared path attributes and encode them into UPDATEs
-/// of at most MAX_MESSAGE_SIZE. Routes go in `skipped` instead if their
-/// attributes are too large for that (RFC 4271 Section 9.2) or their next hop
-/// can't be encoded for the peer.
+/// of at most MAX_MESSAGE_SIZE. BGP-LS routes too large for that are sent
+/// without the BGP-LS Attribute (RFC 9552 Section 5.3). Other routes go in
+/// `skipped` instead if their attributes are too large (RFC 4271 Section 9.2)
+/// or their next hop can't be encoded for the peer.
 fn encode_announcements(
     ctx: &PeerExportContext,
     routes: &[RoutePath],
@@ -759,7 +760,7 @@ fn encode_announcements(
         updates: Vec::new(),
         skipped: HashSet::new(),
     };
-    for batch in batch_announcements(routes, &format.add_path) {
+    for mut batch in batch_announcements(routes, &format.add_path) {
         if !next_hop_encodable(&batch, format) {
             error!(peer_addr = %ctx.peer_addr, count = batch.keys.len(),
                    next_hop = %batch.path.next_hop(),
@@ -767,24 +768,42 @@ fn encode_announcements(
             encoded.skip(batch, &format.add_path);
             continue;
         }
-        let updates: Vec<Vec<u8>> = batch
-            .to_updates(format)
-            .iter()
-            .map(UpdateMessage::serialize)
-            .collect();
-        if updates
-            .iter()
-            .any(|update| update.len() > MAX_MESSAGE_SIZE as usize)
-        {
+        let mut updates = encode_batch(&batch, format);
+        if updates.is_none() && batch.path.attrs.ls_attr.is_some() {
+            // RFC 9552 Section 5.3: discard the BGP-LS Attribute, not the route
+            let mut path = Path::clone(&batch.path);
+            path.update_attrs(|attrs| attrs.ls_attr = None);
+            batch.path = Arc::new(path);
+            updates = encode_batch(&batch, format);
+            if updates.is_some() {
+                warn!(peer_addr = %ctx.peer_addr, count = batch.keys.len(),
+                      max_size = MAX_MESSAGE_SIZE,
+                      "UPDATE exceeds maximum size, advertising without BGP-LS Attribute");
+            }
+        }
+        let Some(updates) = updates else {
             error!(peer_addr = %ctx.peer_addr, count = batch.keys.len(),
                    max_size = MAX_MESSAGE_SIZE,
                    "path attributes exceed maximum UPDATE size, not advertising");
             encoded.skip(batch, &format.add_path);
             continue;
-        }
+        };
         encoded.updates.extend(updates);
     }
     encoded
+}
+
+/// Serialized UPDATEs for the batch, or None if one exceeds MAX_MESSAGE_SIZE.
+fn encode_batch(batch: &AnnouncementBatch, format: MessageFormat) -> Option<Vec<Vec<u8>>> {
+    let updates: Vec<Vec<u8>> = batch
+        .to_updates(format)
+        .iter()
+        .map(UpdateMessage::serialize)
+        .collect();
+    updates
+        .iter()
+        .all(|update| update.len() <= MAX_MESSAGE_SIZE as usize)
+        .then_some(updates)
 }
 
 fn send_announcements(ctx: &PeerExportContext, updates: Vec<Vec<u8>>, count: usize) {
