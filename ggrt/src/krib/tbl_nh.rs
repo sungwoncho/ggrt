@@ -24,7 +24,7 @@ use tracing::debug;
 use super::resolve::ResolvedNextHop;
 use super::rib::unlink;
 use super::tbl_route::NextHopGroup;
-use super::{InterfaceIndex, NextHop, NextHopUpdate};
+use super::{InterfaceIndex, NextHop, NextHopInfo, NextHopUpdate};
 use crate::net::prefix::PrefixTrie;
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 
@@ -205,6 +205,15 @@ impl NextHopTable {
                 Some(NextHopUpdate { nh, state })
             })
             .collect()
+    }
+
+    pub fn infos(&self) -> Vec<NextHopInfo> {
+        let nhs = self.nhs.iter();
+        nhs.map(|(nh, entry)| NextHopInfo {
+            nh: *nh,
+            resolved: entry.resolved.clone(),
+        })
+        .collect()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &NextHop> {

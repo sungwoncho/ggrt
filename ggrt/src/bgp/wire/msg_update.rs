@@ -25,8 +25,8 @@ use super::ext_community::is_encapsulation;
 use super::msg::{Message, MessageFormat, MessageType, MAX_MESSAGE_SIZE, MIN_UPDATE_SIZE};
 use super::msg_notification::{BgpError, UpdateMessageError};
 use super::msg_update_codec::{
-    format_bytes_hex, read_path_attributes, validate_well_known_mandatory_attributes,
-    write_nlri_list, write_path_attributes,
+    check_classic_next_hop, format_bytes_hex, read_path_attributes,
+    validate_well_known_mandatory_attributes, write_nlri_list, write_path_attributes,
 };
 use super::msg_update_types::{
     make_nlri_list, MpReachNlri, MpUnreachNlri, Nlri, AS_TRANS, MAX_2BYTE_ASN,
@@ -911,6 +911,7 @@ impl UpdateMessage {
             0 => vec![],
             _ => parse_nlri_list(nlri, ipv4_add_path)?,
         };
+        treat_as_withdraw |= !check_classic_next_hop(&mut path_attributes, !nlri_list.is_empty());
 
         // RFC 4271 Section 5 + RFC 4760 Section 3: ORIGIN and AS_PATH must
         // be present when advertising routes via either NLRI field or MP_REACH_NLRI.

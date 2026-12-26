@@ -297,7 +297,9 @@ A malformed attribute doesn't reset the session:
   host, like `::` or a multicast address (RFC 4760 Section 3, RFC 4271
   Section 6.3). `::` followed by a link-local address is accepted. A next
   hop of the wrong length still resets the session, as we can't find the
-  NLRI after it (RFC 7606 Section 7.11).
+  NLRI after it (RFC 7606 Section 7.11). A NEXT_HOP that can't be a host
+  only matters with routes in the classic NLRI field: in an UPDATE whose
+  routes are all in MP_REACH_NLRI it is ignored (RFC 4760 Section 3).
 - Most bad optional attributes: the attribute is dropped and the route
   kept.
 - LOCAL_PREF from an eBGP peer is ignored.
