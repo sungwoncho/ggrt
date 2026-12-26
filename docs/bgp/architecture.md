@@ -336,7 +336,10 @@ The daemon connects to BMP collectors (default port 11019) and streams:
 A collector added while the daemon runs first gets Peer Up for every
 established peer, then each peer's current routes. Messages are batched
 (up to 100 messages or 100 ms). A lost collector is retried with backoff,
-up to 30 seconds.
+up to 30 seconds; messages for it are dropped until it is back. A collector
+that takes more than 10 seconds to connect, or reads nothing for 30
+seconds, counts as lost. Removing a collector closes its connection at
+once and drops what was queued for it.
 
 ```
 service bgp {
