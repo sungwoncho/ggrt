@@ -36,6 +36,9 @@ pub(super) const WATCH_RETRY: Duration = Duration::from_secs(1);
 pub enum KernelEvent {
     /// Interfaces or their addresses changed. Read them again.
     InterfacesChanged,
+    /// An interface was deleted or left our network namespace. Another one
+    /// may have its index by now. `InterfacesChanged` follows.
+    InterfaceDeleted(InterfaceIndex),
     /// Another process added or replaced a route in the main table. Our
     /// writes are filtered out.
     RouteAdded(FibRoute),

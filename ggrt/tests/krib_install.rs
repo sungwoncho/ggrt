@@ -425,7 +425,7 @@ async fn test_link_local_nh_follows_session_iface() {
     // Only a link-local next hop: the session's local address 127.0.0.1 is on lo.
     let link_local: Ipv6Addr = "fe80::2".parse().unwrap();
     let mp_reach = attr_mp_reach_ipv6(link_local, &[32, 0x20, 0x01, 0x0d, 0xb9]);
-    peer.send_raw(&build_raw_update(
+    let update = build_raw_update(
         &[],
         &[
             &attr_origin_igp(),
@@ -434,8 +434,8 @@ async fn test_link_local_nh_follows_session_iface() {
         ],
         &[],
         None,
-    ))
-    .await;
+    );
+    peer.send_raw(&update).await;
 
     let installed_on = |idx| {
         let prefix: IpNetwork = "2001:db9::/32".parse().unwrap();
@@ -468,6 +468,27 @@ async fn test_link_local_nh_follows_session_iface() {
             vec![iface(1, "lo", &[]), iface(3, "eth1", &[addr])],
             Some(3),
         ),
+        ("eth1 deleted again", vec![iface(1, "lo", &[])], None),
+        (
+            "unrelated link with eth1's index",
+            vec![iface(1, "lo", &[]), iface(3, "eth9", &["192.0.2.1"])],
+            None,
+        ),
+        (
+            "eth1 back with another index",
+            vec![iface(3, "eth9", &["192.0.2.1"]), iface(4, "eth1", &[addr])],
+            Some(4),
+        ),
+        (
+            "address removed, eth1 is still there",
+            vec![iface(3, "eth9", &["192.0.2.1"]), iface(4, "eth1", &[])],
+            Some(4),
+        ),
+        (
+            "address back on another link",
+            vec![iface(1, "lo", &[]), iface(3, "eth1", &[addr])],
+            Some(3),
+        ),
     ];
     for (name, ifaces, idx) in steps {
         kernel.set_ifaces(ifaces);
@@ -493,8 +514,35 @@ async fn test_link_local_nh_follows_session_iface() {
         "stale route moved without a session",
     )
     .await;
-    let _peer = connect().await;
+    let mut peer = connect().await;
     poll_kernel(&kernel, installed_on(4)).await;
+
+    // The link goes away while the session is down. The route was sent again,
+    // so it is kept for a second restart.
+    peer.send_raw(&update).await;
+    drop(peer);
+    poll_peer_not_established(&server, "127.0.0.2").await;
+    kernel.set_ifaces(vec![iface(1, "lo", &[])]);
+    poll_kernel(&kernel, HashMap::new()).await;
+    kernel.set_ifaces(vec![iface(4, "eth9", &["192.0.2.1"])]);
+    poll_while(
+        || async { kernel.routes().is_empty() },
+        Duration::from_secs(1),
+        "stale route installed on an unrelated link",
+    )
+    .await;
+    kernel.set_ifaces(vec![iface(5, "eth2", &[addr])]);
+    poll_kernel(&kernel, installed_on(5)).await;
+
+    // Another link takes its index before krib reads the interfaces.
+    kernel.replace_iface(iface(5, "eth9", &["192.0.2.1"]));
+    poll_kernel(&kernel, HashMap::new()).await;
+    poll_while(
+        || async { kernel.routes().is_empty() },
+        Duration::from_secs(1),
+        "stale route back on an unrelated link",
+    )
+    .await;
 }
 
 /// Another program's route out of interface 1, through `gateway` if any.

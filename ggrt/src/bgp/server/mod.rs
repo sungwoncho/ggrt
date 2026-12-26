@@ -396,7 +396,7 @@ pub struct PeerInfo {
     /// left in adj-rib-in.
     pub last_session: Option<LastSession>,
     /// The interface of the last session. Kept when it drops, for its stale
-    /// routes.
+    /// routes. None once the interface is deleted.
     pub last_iface: Option<InterfaceIndex>,
 }
 

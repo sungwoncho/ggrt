@@ -257,6 +257,10 @@ impl<B: Kernel> KribTask<B> {
                 self.read_nh_groups().await;
                 true
             }
+            KernelEvent::InterfaceDeleted(index) => {
+                self.drop_iface(index);
+                true
+            }
             KernelEvent::RouteAdded(route) => self.rib.kernel_route_added(route),
             KernelEvent::RouteReplaced(route) => self.rib.kernel_route_replaced(route),
             KernelEvent::RouteDeleted(route) => self.rib.kernel_route_deleted(&route),
@@ -286,6 +290,18 @@ impl<B: Kernel> KribTask<B> {
         self.rib.set_up_ifaces(up_ifaces(&self.ifaces));
         self.send_event(KribEvent::InterfacesChanged(self.ifaces.clone()));
         Ok(true)
+    }
+
+    /// Drops a deleted interface, so that clients see it go even if another
+    /// one has its index when we read them again.
+    fn drop_iface(&mut self, index: InterfaceIndex) {
+        let before = self.ifaces.len();
+        self.ifaces.retain(|iface| iface.index != index);
+        if self.ifaces.len() == before {
+            return;
+        }
+        self.rib.set_up_ifaces(up_ifaces(&self.ifaces));
+        self.send_event(KribEvent::InterfacesChanged(self.ifaces.clone()));
     }
 
     /// Reads all the kernel's routes.

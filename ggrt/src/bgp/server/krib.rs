@@ -28,6 +28,7 @@ use crate::krib::{
 use crate::net::IpNetwork;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::pending;
+use std::mem;
 use std::net::IpAddr;
 use std::ops::Deref;
 use std::time::Duration;
@@ -321,18 +322,16 @@ impl BgpServer {
     /// its next hops went down with.
     pub(super) async fn handle_krib_event(&mut self, event: KribEvent) {
         let mut updates = Vec::new();
-        let mut new_ifaces = None;
+        let mut iface_reads = Vec::new();
         let mut next = Some(event);
         while let Some(event) = next {
             match event {
                 KribEvent::NextHopUpdates(changed) => updates.extend(changed),
-                KribEvent::InterfacesChanged(ifaces) => new_ifaces = Some(ifaces),
+                KribEvent::InterfacesChanged(ifaces) => iface_reads.push(ifaces),
             }
             next = self.krib.events_rx.try_recv().ok();
         }
-        if let Some(ifaces) = new_ifaces {
-            self.handle_iface_changes(&ifaces).await;
-        }
+        self.handle_iface_changes(&iface_reads).await;
         if !updates.is_empty() {
             self.handle_nh_changes(updates).await;
         }
@@ -422,41 +421,65 @@ impl BgpServer {
     }
 
     /// Finds the interface of each session again: its address may have moved,
-    /// or the interface was created again with a new index.
-    async fn handle_iface_changes(&mut self, ifaces: &[InterfaceInfo]) {
-        let sessions: Vec<(IpAddr, IpAddr)> = self
-            .peers
-            .iter()
-            .filter_map(|(peer_ip, peer)| {
-                Some((*peer_ip, peer.conn.conn_info.as_ref()?.local_addr))
-            })
-            .collect();
-        for (peer_ip, local_addr) in sessions {
+    /// or the interface was created again with a new index. `reads` are all
+    /// interfaces, once per change, oldest first.
+    ///
+    /// If there is none, keeps the last one while it exists. Once deleted, its
+    /// index can go to an unrelated link, where the peer's link-local address
+    /// is another router.
+    async fn handle_iface_changes(&mut self, reads: &[Vec<InterfaceInfo>]) {
+        let Some(ifaces) = reads.last() else {
+            return;
+        };
+        let peers: Vec<IpAddr> = self.peers.keys().copied().collect();
+        for peer_ip in peers {
+            let Some(peer) = self.peers.get(&peer_ip) else {
+                continue;
+            };
+            let deleted = peer.last_iface.is_none_or(|index| {
+                reads
+                    .iter()
+                    .any(|ifaces| ifaces.iter().all(|iface| iface.index != index))
+            });
+            let local_addr = match &peer.conn.conn_info {
+                Some(conn_info) => Some(conn_info.local_addr),
+                // Stale routes stay on the last interface while it exists.
+                None if !deleted => None,
+                None => peer.last_session.and_then(|session| session.local_addr),
+            };
+            let Some(local_addr) = local_addr else {
+                continue;
+            };
             let peer_cfg = self.config.find_peer(peer_ip);
             let name = peer_cfg.and_then(|peer_cfg| peer_cfg.interface());
             let iface = ifaces.iter().find(|iface| match name {
                 Some(name) => iface.name == name,
                 None => iface.addrs.contains(&local_addr),
             });
-            // While there is none, keep the last one.
-            if let Some(iface) = iface {
-                self.set_session_iface(peer_ip, iface.index).await;
+            if iface.is_some() || deleted {
+                self.set_session_iface(peer_ip, iface.map(|iface| iface.index))
+                    .await;
             }
         }
     }
 
-    /// Saves the interface that the peer's session runs on. If it changed,
-    /// moves the peer's routes with a link-local next hop to the new one.
+    /// Saves the interface that the peer's session runs on, None if it was
+    /// deleted. If it changed, moves the peer's routes with a link-local next
+    /// hop to the new one.
     ///
     /// Say the session moves from eth0 to eth1. A route with next hop fe80::2
     /// was installed through fe80::2 on eth0. We install it again through
     /// fe80::2 on eth1.
-    pub(super) async fn set_session_iface(&mut self, peer_ip: IpAddr, iface: InterfaceIndex) {
+    pub(super) async fn set_session_iface(
+        &mut self,
+        peer_ip: IpAddr,
+        iface: Option<InterfaceIndex>,
+    ) {
         let Some(peer) = self.peers.get_mut(&peer_ip) else {
             return;
         };
-        let before = peer.last_iface.replace(iface);
-        if before == Some(iface) || !self.krib.installs_routes() {
+        let before = mem::replace(&mut peer.last_iface, iface);
+        if before == iface || !self.krib.installs_routes() {
             return;
         }
         let mut nhs = HashSet::new();
@@ -465,7 +488,7 @@ impl BgpServer {
             if source.peer_ip() != Some(peer_ip) {
                 continue;
             }
-            let nh = forwarding_nh(*source, *next_hop, Some(iface));
+            let nh = forwarding_nh(*source, *next_hop, iface);
             if nh != forwarding_nh(*source, *next_hop, before) {
                 nhs.extend(nh);
                 keys.extend(nh_keys.iter().cloned());
@@ -475,7 +498,10 @@ impl BgpServer {
             return;
         }
         let keys: Vec<RouteKey> = keys.into_iter().collect();
-        info!(%peer_ip, ?iface, "session moved to another interface");
+        match iface {
+            Some(iface) => info!(%peer_ip, ?iface, "session moved to another interface"),
+            None => info!(%peer_ip, "interface of the session is gone"),
+        }
         self.track_nhs(nhs);
         let delta = self.reapply_import_policy(peer_ip, Some(&keys));
         self.apply_delta(delta).await;

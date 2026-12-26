@@ -20,12 +20,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use libc::{
-    AF_INET, AF_INET6, NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL,
-    NLM_F_REPLACE, NLM_F_REQUEST, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY,
-    RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE,
-    RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_GETROUTE, RTM_NEWADDR,
-    RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE,
-    RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
+    AF_INET, AF_INET6, AF_UNSPEC, NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
+    NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF,
+    RTA_PRIORITY, RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR,
+    RTMGRP_IPV6_ROUTE, RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED,
+    RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST,
+    RTN_UNREACHABLE, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
 use tokio::time::sleep;
 use tracing::warn;
@@ -370,16 +370,22 @@ async fn watch(mut socket: NetlinkSocket, own: Arc<AtomicU32>, events_tx: Kernel
     }
 }
 
-/// The events in a datagram: one `InterfacesChanged` for any link or
-/// address messages, one `NextHopGroupsChanged` for any about our next
-/// hops, and a route event for each route message.
+/// The events in a datagram: an `InterfaceDeleted` for each deleted link, one
+/// `InterfacesChanged` for any link or address messages, one
+/// `NextHopGroupsChanged` for any about our next hops, and a route event for
+/// each route message.
 fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
     let mut events = Vec::new();
+    let mut deleted_ifaces = Vec::new();
     let mut ifaces_changed = false;
     let mut nh_groups_changed = false;
     for message in parse_nlmsgs(buf) {
         match message.msg_type {
-            RTM_NEWLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR => ifaces_changed = true,
+            RTM_DELLINK => {
+                deleted_ifaces.extend(decode_deleted_link(message.payload));
+                ifaces_changed = true;
+            }
+            RTM_NEWLINK | RTM_NEWADDR | RTM_DELADDR => ifaces_changed = true,
             RTM_NEWNEXTHOP | RTM_DELNEXTHOP => nh_groups_changed |= is_ours(message.payload),
             RTM_NEWROUTE => {
                 let event = if message.flags & NLM_F_REPLACE as u16 != 0 {
@@ -401,7 +407,21 @@ fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
     if ifaces_changed {
         events.insert(0, KernelEvent::InterfacesChanged);
     }
+    let deleted = deleted_ifaces
+        .into_iter()
+        .map(KernelEvent::InterfaceDeleted);
+    events.splice(0..0, deleted);
     events
+}
+
+/// The interface an `RTM_DELLINK` payload (`struct ifinfomsg`) deletes. None
+/// if it only left a bridge: the family is then `AF_BRIDGE`.
+fn decode_deleted_link(payload: &[u8]) -> Option<InterfaceIndex> {
+    if i32::from(*payload.first()?) != AF_UNSPEC {
+        return None;
+    }
+    let index = payload.get(4..8)?.try_into().ok()?;
+    InterfaceIndex::new(u32::from_ne_bytes(index))
 }
 
 /// An add or replace of our route with kernel metric `metric`. It names its
@@ -636,7 +656,7 @@ mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::fib_route;
-    use libc::RTPROT_STATIC;
+    use libc::{AF_BRIDGE, RTPROT_STATIC};
     use std::slice;
     use FibRouteKind::{Blackhole, Prohibit, Unicast, Unreachable};
 
@@ -964,6 +984,13 @@ mod tests {
             write_header(&mut msg, msg_type, 0);
             msg
         };
+        // `struct ifinfomsg`: family, padding, type, index, flags, change.
+        let link = |family: i32, index: u32| {
+            let mut payload = vec![family as u8, 0, 0, 0];
+            payload.extend_from_slice(&index.to_ne_bytes());
+            payload.extend_from_slice(&[0; 8]);
+            payload
+        };
         let route = other_route("10.0.0.0/8", RTN_UNICAST, 0, &[]);
         let decoded = decode_route(&route).unwrap();
         let mut replaced = message(RTM_NEWROUTE, &route);
@@ -1004,6 +1031,19 @@ mod tests {
                     &[0, 0, RTPROT_STATIC, 0, 0, 0, 0, 0],
                 )],
                 vec![],
+            ),
+            (
+                "link deleted",
+                vec![message(RTM_DELLINK, &link(AF_UNSPEC, 3))],
+                vec![
+                    KernelEvent::InterfaceDeleted(iface_index(3)),
+                    KernelEvent::InterfacesChanged,
+                ],
+            ),
+            (
+                "link left a bridge",
+                vec![message(RTM_DELLINK, &link(AF_BRIDGE, 3))],
+                vec![KernelEvent::InterfacesChanged],
             ),
             (
                 "interfaces first",
