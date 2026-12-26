@@ -178,6 +178,10 @@ installed `10.0.0.0/24 via 192.0.2.1 proto 210 metric 20`:
 | `ip route del 10.0.0.0/24 metric 20` | adds ours again |
 | `ip route replace 10.0.0.0/24 via 192.0.2.9 metric 20` | replaces it with ours: metric 20 is ours |
 
+Such an event can come late, about a route of ours that we have replaced
+since. So it never means the kernel has none: if BGP withdraws the prefix
+before we write it again, we still delete it.
+
 A route someone adds at another metric is a separate route next to ours.
 We leave it alone, and the kernel uses the one with the lower metric.
 

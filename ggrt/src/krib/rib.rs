@@ -368,11 +368,13 @@ impl Rib {
                 _ => known_routes = false,
             }
             if at_our_metric {
-                self.write_again_if_lost(prefix, None);
+                self.write_again(prefix);
             }
         } else if at_our_metric {
             self.update_kernel_routes(prefix, |dest| dest.remove_kernel(route.metric));
-            self.write_again_if_lost(prefix, Some(&route));
+            if self.check_installed(prefix, Some(&route)) {
+                info!(%prefix, "our route changed in the kernel, writing it again");
+            }
         }
         known_routes
     }
@@ -392,7 +394,7 @@ impl Rib {
             }
         }
         if route.metric == self.metric {
-            self.write_again_if_lost(route.prefix, None);
+            self.write_again(route.prefix);
         }
         known_routes
     }
@@ -402,9 +404,12 @@ impl Rib {
         dest.map_or_else(Vec::new, |dest| dest.kernel_routes_at(metric))
     }
 
-    fn write_again_if_lost(&mut self, prefix: IpNetwork, in_kernel: Option<&FibRoute>) {
-        if self.check_installed(prefix, in_kernel) {
-            info!(%prefix, "our route is gone from the kernel or changed, writing it again");
+    /// An event says our route is gone. It can be about one we have replaced
+    /// since, so ours stays installed: if it is withdrawn, it is still deleted.
+    fn write_again(&mut self, prefix: IpNetwork) {
+        if self.fib_state(&prefix) == &FibState::Installed {
+            info!(%prefix, "our route is gone from the kernel, writing it again");
+            self.to_write.insert(prefix);
         }
     }
 
@@ -1411,7 +1416,7 @@ mod tests {
                     rib.kernel_route_added(other(20));
                 }),
                 true,
-                FibState::NotInstalled,
+                FibState::Installed,
             ),
             (
                 "another metric",
@@ -1438,7 +1443,7 @@ mod tests {
                     rib.kernel_route_deleted(&our_route(rib, prefix));
                 }),
                 true,
-                FibState::NotInstalled,
+                FibState::Installed,
             ),
             (
                 "a fresh read has ours",

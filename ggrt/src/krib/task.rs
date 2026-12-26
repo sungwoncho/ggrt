@@ -1085,6 +1085,73 @@ mod tests {
         }
     }
 
+    /// The kernel's event for a route we have replaced since doesn't make us
+    /// forget the new one.
+    #[tokio::test]
+    async fn test_late_event_for_replaced_route() {
+        let prefix = "2001:db8:100::/48";
+        let old_gateway = "2001:db8:1::1";
+        let old = FibRoute {
+            ours: true,
+            ..other_route(prefix, 20, old_gateway)
+        };
+        let events = [
+            ("ours deleted", KernelEvent::RouteDeleted(old)),
+            (
+                "ours replaced by another program",
+                KernelEvent::RouteReplaced(other_route(prefix, 20, "2001:db8:1::9")),
+            ),
+        ];
+        let withdraw = || KribOp::BestRouteChange(vec![remove(prefix)]);
+        // (name, ops after the event, whether the kernel keeps our route)
+        type Ops = Box<dyn Fn() -> Vec<KribOp>>;
+        let cases: Vec<(&str, Ops, bool)> = vec![
+            ("route kept", Box::new(Vec::new), true),
+            ("withdrawn", Box::new(move || vec![withdraw()]), false),
+            (
+                "shutdown",
+                Box::new(|| vec![KribOp::Shutdown(oneshot::channel().0)]),
+                false,
+            ),
+        ];
+        for (event_name, event) in events {
+            for (name, ops, kept) in &cases {
+                let kernel = connected_kernel();
+                kernel.add_other_route(connected_route("2001:db8:1::/64", 2), false);
+                let mut task = new_task(&kernel).await;
+                for gateway in [old_gateway, "2001:db8:1::2"] {
+                    task.handle_op(KribOp::BestRouteChange(vec![set(prefix, gateway)]))
+                        .await;
+                    task.write_routes().await;
+                }
+
+                task.handle_op(KribOp::KernelEvent(event.clone())).await;
+                let mut stopped = false;
+                for op in ops() {
+                    stopped = task.handle_op(op).await;
+                }
+                if !stopped {
+                    task.write_routes().await;
+                }
+                let expected = kept.then(|| installed(prefix, "2001:db8:1::2"));
+                assert_eq!(
+                    kernel.routes().remove(&net(prefix)),
+                    expected,
+                    "{}, {}",
+                    event_name,
+                    name
+                );
+                assert_eq!(
+                    task.rib.installed_count(),
+                    usize::from(*kept),
+                    "{}, {}",
+                    event_name,
+                    name
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_ecmp_route() {
         let prefix = net("2001:db8:100::/48");
