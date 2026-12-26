@@ -413,23 +413,59 @@ async fn test_route_monitoring_on_updates() {
 }
 
 #[tokio::test]
-async fn test_bmp_termination_on_remove() {
-    let mut bmp_server = FakeBmpServer::new().await;
-    let mut server = start_test_server(test_config(65001, 1)).await;
+async fn test_bmp_termination_reason() {
+    #[derive(Debug)]
+    enum Stop {
+        Remove,
+        ChangeStatisticsTimeout,
+        Shutdown,
+    }
 
-    setup_bmp_monitoring(&mut server, &mut bmp_server).await;
+    for (stop, expected, reconnects) in [
+        (
+            Stop::Remove,
+            TerminationReason::PermanentlyAdminClose,
+            false,
+        ),
+        (
+            Stop::ChangeStatisticsTimeout,
+            TerminationReason::AdminClose,
+            true,
+        ),
+        (Stop::Shutdown, TerminationReason::AdminClose, false),
+    ] {
+        println!("{stop:?}");
+        let mut bmp_server = FakeBmpServer::new().await;
+        let mut server = start_test_server(test_config(65001, 1)).await;
+        setup_bmp_monitoring(&mut server, &mut bmp_server).await;
 
-    // Remove the BMP server destination
-    server
-        .client
-        .remove_bmp_server(bmp_server.addr())
-        .await
-        .unwrap();
+        match stop {
+            Stop::Remove => {
+                server
+                    .client
+                    .remove_bmp_server(bmp_server.addr())
+                    .await
+                    .unwrap();
+            }
+            Stop::ChangeStatisticsTimeout => {
+                let mut config = server.read_conf();
+                config.bmp_servers[0].statistics_timeout = Some(60);
+                server
+                    .apply_config(config.to_conf_str().unwrap())
+                    .await
+                    .unwrap();
+            }
+            Stop::Shutdown => server.bgp.shutdown().await.unwrap(),
+        }
 
-    // Should receive Termination message with reason code PermanentlyAdminClose
-    bmp_server
-        .assert_termination(TerminationReason::PermanentlyAdminClose)
-        .await;
+        bmp_server.assert_termination(expected).await;
+        if reconnects {
+            bmp_server.accept().await;
+            bmp_server
+                .assert_bmp_initiation(&server.config.sys_name(), &server.config.sys_descr())
+                .await;
+        }
+    }
 }
 
 #[tokio::test]

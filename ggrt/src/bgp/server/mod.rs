@@ -17,9 +17,10 @@ mod handle;
 mod krib;
 pub(crate) mod metrics;
 mod restart;
+pub use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
-pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
+pub use handle::{Error, Server, ServerInfo};
 pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
@@ -48,8 +49,8 @@ use crate::conf::bgp::{
     TransportType,
 };
 use crate::conf::fs::read_service_block;
-use crate::conf::language::parse;
-use crate::conf::language_bgp::BgpServiceBody;
+use crate::conf::lang::parse;
+use crate::conf::lang_bgp::BgpServiceBody;
 use crate::krib::{
     start as start_krib, InterfaceIndex, KernelError, KribClient, RouteInstall, RouteProtocol,
     SystemKernel,
@@ -225,6 +226,8 @@ pub enum BmpOp {
         peer_bgp_id: u32,
         update: UpdateMessage,
     },
+    /// The collector is no longer configured.
+    CollectorRemoved,
 }
 
 /// BMP task tracking info (one per BMP destination)
@@ -889,7 +892,8 @@ impl BgpServer {
     /// RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
-        if !self.krib.retains_fib() {
+        let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
+        if retains_fib != Ok(Some(true)) {
             self.krib.remove_protocol(RouteProtocol::Bgp);
         }
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
@@ -1130,10 +1134,10 @@ impl BgpServer {
         }
     }
 
-    /// Drop the BMP task for `addr` if running. Idempotent.
+    /// Stop the BMP task of a collector removed from the config. Idempotent.
     pub(crate) fn stop_single_bmp_task(&mut self, addr: SocketAddr) {
         if let Some(task_info) = self.bmp_tasks.remove(&addr) {
-            drop(task_info.task_tx);
+            let _ = task_info.task_tx.send(Arc::new(BmpOp::CollectorRemoved));
             info!(%addr, "BMP task stopped");
         }
     }

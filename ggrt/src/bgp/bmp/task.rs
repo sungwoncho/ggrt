@@ -76,7 +76,7 @@ impl BmpTask {
         self.send(&initiation).await;
 
         // Main event loop
-        self.event_loop().await;
+        let reason = self.event_loop().await;
 
         // Flush any pending batched messages before sending Termination
         if !self.batch.is_empty() {
@@ -84,16 +84,14 @@ impl BmpTask {
         }
 
         // Send Termination message before exiting
-        let termination = BmpMessage::Termination(TerminationMessage::new(
-            TerminationReason::PermanentlyAdminClose,
-            &[],
-        ));
+        let termination = BmpMessage::Termination(TerminationMessage::new(reason, &[]));
         self.send(&termination).await;
 
         info!(addr = %self.addr, "BMP task exiting");
     }
 
-    async fn event_loop(&mut self) {
+    /// Runs until the task is stopped. Returns the reason to give the collector.
+    async fn event_loop(&mut self) -> TerminationReason {
         let mut stats_interval = self.statistics_timeout.and_then(|timeout_secs| {
             if timeout_secs > 0 {
                 Some(tokio::time::interval(Duration::from_secs(timeout_secs)))
@@ -107,6 +105,9 @@ impl BmpTask {
                 op = self.rx.recv() => {
                     match op {
                         Some(op) => {
+                            if matches!(*op, BmpOp::CollectorRemoved) {
+                                return TerminationReason::PermanentlyAdminClose;
+                            }
                             if let Some(msg) = self.convert_to_bmp(&op) {
                                 self.batch.push(msg);
 
@@ -116,7 +117,8 @@ impl BmpTask {
                                 }
                             }
                         }
-                        None => break, // Channel closed, exit
+                        // Restart or shutdown: we may connect again
+                        None => return TerminationReason::AdminClose,
                     }
                 }
                 _ = async {
@@ -233,6 +235,7 @@ impl BmpTask {
                 Some(SystemTime::now()),
                 update.clone(),
             ))),
+            BmpOp::CollectorRemoved => None,
         }
     }
 

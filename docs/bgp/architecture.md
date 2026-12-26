@@ -338,6 +338,11 @@ established peer, then each peer's current routes. Messages are batched
 (up to 100 messages or 100 ms). A lost collector is retried with backoff,
 up to 30 seconds.
 
+Before closing a connection, the daemon sends a Termination message. Its
+reason is "permanently closed" (4) only when the collector is removed from
+the config. On a shutdown or a `statistics-timeout` change it is
+"administratively closed" (0): the daemon may connect again.
+
 ```
 service bgp {
   bmp-server 127.0.0.1:11019 {
