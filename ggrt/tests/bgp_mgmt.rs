@@ -1429,7 +1429,7 @@ async fn test_rpki_add_list_remove() {
     assert_eq!(resp.caches[0].addr, "10.0.0.2:323");
     assert_eq!(resp.caches[0].preference, 5);
     assert_eq!(resp.caches[0].transport, "tcp");
-    assert!(resp.caches[0].session_active);
+    assert!(!resp.caches[0].session_active);
 
     // Remove the cache
     let msg = server

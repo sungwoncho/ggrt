@@ -318,6 +318,7 @@ impl CacheSession {
         W: AsyncWriteExt + Unpin,
     {
         let addr = self.config.addr;
+        let _ = self.manager_tx.send(CacheEvent::Connected(addr));
 
         // Send initial query
         let query = self.build_query();

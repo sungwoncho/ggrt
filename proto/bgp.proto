@@ -673,6 +673,7 @@ message RpkiCacheInfo {
     string addr = 1;
     uint32 preference = 2;
     string transport = 3;
+    // Whether the connection to the cache is up.
     bool session_active = 4;
     uint64 vrp_count = 5;
 }
