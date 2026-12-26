@@ -2794,6 +2794,78 @@ async fn test_no_common_afi_safi_sends_unsupported_capability() {
     );
 }
 
+/// RFC 5492 Section 3: after we end a session with Unsupported Capability
+/// because no AFI/SAFI is in common, we don't dial the peer again on our own.
+/// A connection from the peer is still accepted.
+#[tokio::test]
+async fn test_no_common_afi_safi_no_auto_restart() {
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+    let mut peer = FakePeer::new("127.0.0.2:0", 65002).await;
+    let port = peer.port();
+    server
+        .client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                port: Some(port as u32),
+                idle_hold_time_secs: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Only BGP-LS (AFI=16388 SAFI=71): no overlap with IPv4/IPv6 Unicast.
+    let no_common_open = || {
+        build_raw_open(
+            65002,
+            300,
+            u32::from(Ipv4Addr::new(2, 2, 2, 2)),
+            RawOpenOptions {
+                capabilities: Some(vec![
+                    vec![1, 4, 0x40, 0x04, 0x00, 0x47],
+                    build_capability_4byte_asn(65002),
+                ]),
+                ..Default::default()
+            },
+        )
+    };
+
+    peer.accept().await;
+    peer.read_open().await;
+    peer.send_raw(&no_common_open()).await;
+    let notif = peer.read_notification().await;
+    assert_eq!(
+        notif.error(),
+        &BgpError::OpenMessageError(OpenMessageError::UnsupportedCapability)
+    );
+    drop(peer.stream.take());
+
+    poll_peer_state(&server, BgpState::Idle).await;
+    poll_while(
+        || async {
+            server
+                .client
+                .get_peers()
+                .await
+                .is_ok_and(|peers| peers.len() == 1 && peers[0].state == BgpState::Idle as i32)
+        },
+        Duration::from_secs(3),
+        "peer left Idle: dialed again after Unsupported Capability",
+    )
+    .await;
+
+    // The peer can still connect to us.
+    peer.stream = Some(peer.connect_to(&server).await);
+    peer.read_open().await;
+}
+
 /// RFC 5492 Section 5: after a peer rejects our capabilities, we send a bare
 /// OPEN and must not use any capability, even one the peer advertises. With
 /// no 4-octet ASN capability on our side, AS_PATH goes out with 2-octet ASNs
