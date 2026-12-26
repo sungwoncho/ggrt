@@ -298,6 +298,10 @@ A malformed attribute doesn't reset the session:
   Section 6.3). `::` followed by a link-local address is accepted. A next
   hop of the wrong length still resets the session, as we can't find the
   NLRI after it (RFC 7606 Section 7.11).
+- An AS_SET or AS_CONFED_SET in the AS_PATH, or an AS_SET in a 2-byte
+  peer's AS4_PATH: the routes are treated as withdrawn (RFC 9774 Section
+  3). Routes we originate with an AS_SET in their configured AS_PATH are
+  still sent, as the operator asked for them.
 - Most bad optional attributes: the attribute is dropped and the route
   kept.
 - LOCAL_PREF from an eBGP peer is ignored.

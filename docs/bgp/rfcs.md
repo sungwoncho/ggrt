@@ -30,3 +30,4 @@ weight: 5
 - **RFC 9012** - The BGP Tunnel Encapsulation Attribute ([details](tunnel-encapsulation.md))
 - **RFC 9494** - Long-Lived Graceful Restart for BGP
 - **RFC 9552** - Distribution of Link-State and Traffic Engineering Information Using BGP
+- **RFC 9774** - Deprecation of AS_SET and AS_CONFED_SET in BGP
