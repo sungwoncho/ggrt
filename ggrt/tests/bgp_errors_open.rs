@@ -113,6 +113,35 @@ async fn test_open_bgp_identifier_validation() {
     }
 }
 
+/// RFC 4271 Section 4.2: Opt Parm Len is the length of the Optional
+/// Parameters field. An OPEN with 256 bytes after an Opt Parm Len of 0 must be
+/// refused, not taken as matching because the count wraps at 8 bits.
+#[tokio::test]
+async fn test_open_opt_parm_len_mismatch() {
+    for extra in [2usize, 256] {
+        let server = setup_server_with_passive_peer().await;
+        let mut peer = FakePeer::connect(None, &server).await;
+        peer.read_open().await;
+
+        let length = (29 + extra) as u16;
+        let mut msg = BGP_MARKER.to_vec();
+        msg.extend_from_slice(&length.to_be_bytes());
+        msg.push(1); // OPEN
+        msg.extend_from_slice(&[0x04, 0xfd, 0xea, 0x01, 0x2c, 2, 2, 2, 2, 0]);
+        msg.extend(std::iter::repeat_n(0u8, extra));
+
+        peer.send_raw(&msg).await;
+
+        let notif = peer.read_notification().await;
+        assert_eq!(
+            notif.error(),
+            &BgpError::OpenMessageError(OpenMessageError::Unknown(0)),
+            "{} extra bytes",
+            extra
+        );
+    }
+}
+
 /// RFC 4271 Section 6.2: an unrecognized Optional Parameter must be answered
 /// with Unsupported Optional Parameters.
 #[tokio::test]
