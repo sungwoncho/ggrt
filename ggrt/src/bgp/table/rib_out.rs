@@ -114,6 +114,18 @@ impl AdjRibOut {
         }
     }
 
+    /// The path IDs and attributes sent at `key`.
+    pub fn sent(
+        &self,
+        key: &RouteKey,
+    ) -> impl Iterator<Item = (Option<PathId>, &Interned<PathAttrs>)> {
+        self.paths
+            .get(key)
+            .map_or(&[][..], SentPaths::as_slice)
+            .iter()
+            .map(|sent| (sent.path_id, &sent.attrs))
+    }
+
     /// Path IDs sent at `key` that are not in `active`.
     pub fn withdrawn_path_ids(&self, key: &RouteKey, active: &[RoutePath]) -> Vec<PathId> {
         let Some(paths) = self.paths.get(key) else {

@@ -137,13 +137,26 @@ impl BgpServer {
             };
 
             let (loc_rib, adj_rib_out) = self.rib.export_tables(*peer_addr);
-            propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out);
+            propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out, false);
         }
     }
 
+    /// Send the peer all its routes of a family, even those it already has.
     pub(super) fn resend_routes_to_peer(&mut self, peer_ip: IpAddr, afi: Afi, safi: Safi) {
+        self.export_routes_to_peer(peer_ip, afi, safi, true);
+    }
+
+    /// Export the whole Loc-RIB of a family to the peer. Unless `resend` is
+    /// set, routes it already has are not sent again.
+    pub(super) fn export_routes_to_peer(
+        &mut self,
+        peer_ip: IpAddr,
+        afi: Afi,
+        safi: Safi,
+        resend: bool,
+    ) {
         let Some(peer_info) = self.peers.get(&peer_ip) else {
-            warn!(%peer_ip, "resend routes for unknown peer");
+            warn!(%peer_ip, "export routes to unknown peer");
             return;
         };
 
@@ -194,7 +207,7 @@ impl BgpServer {
         };
 
         let Some(peer_cfg) = self.config.find_peer(peer_ip) else {
-            warn!(%peer_ip, "resend routes: peer config missing");
+            warn!(%peer_ip, "export routes: peer config missing");
             return;
         };
         let ctx = PeerExportContext {
@@ -230,9 +243,9 @@ impl BgpServer {
             changed: all_keys,
         };
         let (loc_rib, adj_rib_out) = self.rib.export_tables(peer_ip);
-        propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out);
+        propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out, resend);
 
-        info!(%peer_ip, ?afi, "resent routes to peer");
+        info!(%peer_ip, ?afi, resend, "exported routes to peer");
     }
 
     pub(super) fn send_bmp_route_monitoring(
