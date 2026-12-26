@@ -19,8 +19,9 @@ pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
     defined_set_config, defined_set_info, ActionsConfig, AsPathSetData, CommunitySetData,
-    ConditionsConfig, DefinedSetConfig, DefinedSetInfo, MatchSetRef, NeighborSetData, PolicyInfo,
-    PrefixMatch, PrefixSetData, StatementConfig, StatementInfo,
+    ConditionsConfig, DefinedSetConfig, DefinedSetInfo, ExtendedCommunitySetData,
+    LargeCommunitySetData, MatchSetRef, NeighborSetData, PolicyInfo, PrefixMatch, PrefixSetData,
+    StatementConfig, StatementInfo,
 };
 use ggrt::conf::bgp::{Afi, MatchSetRefConfig, PeerConfig as ConfPeerConfig, Safi};
 use std::fs;
@@ -232,6 +233,62 @@ async fn test_add_defined_sets() {
             "community-set",
             community_set_config("no-export", vec!["65000:100", "65000:200"]),
             expected_community_set_info("no-export", vec!["65000:100", "65000:200"]),
+        ),
+        (
+            "prefix-set exact length",
+            prefix_set_config(
+                "exact",
+                vec![
+                    ("10.0.0.0/8", Some("24..24")),
+                    ("192.168.0.0/16", Some("16..16")),
+                ],
+            ),
+            expected_prefix_set_info(
+                "exact",
+                vec![("10.0.0.0/8", Some("24..24")), ("192.168.0.0/16", None)],
+            ),
+        ),
+        (
+            "ext-community-set",
+            DefinedSetConfig {
+                set_type: "ext-community-set".to_string(),
+                name: "rts".to_string(),
+                config: Some(defined_set_config::Config::ExtCommunitySet(
+                    ExtendedCommunitySetData {
+                        ext_communities: vec!["rt:65000:100".to_string()],
+                    },
+                )),
+            },
+            DefinedSetInfo {
+                set_type: "ext-community-set".to_string(),
+                name: "rts".to_string(),
+                set_data: Some(defined_set_info::SetData::ExtCommunitySet(
+                    ExtendedCommunitySetData {
+                        ext_communities: vec!["rt:65000:100".to_string()],
+                    },
+                )),
+            },
+        ),
+        (
+            "large-community-set",
+            DefinedSetConfig {
+                set_type: "large-community-set".to_string(),
+                name: "lcs".to_string(),
+                config: Some(defined_set_config::Config::LargeCommunitySet(
+                    LargeCommunitySetData {
+                        large_communities: vec!["65000:1:2".to_string()],
+                    },
+                )),
+            },
+            DefinedSetInfo {
+                set_type: "large-community-set".to_string(),
+                name: "lcs".to_string(),
+                set_data: Some(defined_set_info::SetData::LargeCommunitySet(
+                    LargeCommunitySetData {
+                        large_communities: vec!["65000:1:2".to_string()],
+                    },
+                )),
+            },
         ),
     ];
 
