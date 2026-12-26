@@ -28,9 +28,7 @@ use super::msg_update_codec::{
     format_bytes_hex, read_path_attributes, validate_well_known_mandatory_attributes,
     write_nlri_list, write_path_attributes,
 };
-use super::msg_update_types::{
-    make_nlri_list, MpReachNlri, MpUnreachNlri, Nlri, AS_TRANS, MAX_2BYTE_ASN,
-};
+use super::msg_update_types::{MpReachNlri, MpUnreachNlri, Nlri, AS_TRANS, MAX_2BYTE_ASN};
 use super::multiprotocol::{Afi, AfiSafi, Safi};
 use super::tunnel_encap::TunnelEncap;
 use super::utils::{parse_nlri_list, ParserError};
@@ -105,16 +103,30 @@ impl UpdateMessage {
     /// IPv6 -> MP_REACH_NLRI. IPv4 with an IPv6 next hop -> MP_REACH_NLRI
     /// (RFC 8950 Section 4).
     pub fn new(path: &Path, nlri_list: Vec<IpNetwork>, format: MessageFormat) -> Self {
-        let (ipv4_routes, ipv6_routes): (Vec<_>, Vec<_>) = nlri_list
-            .into_iter()
-            .partition(|p| matches!(p, IpNetwork::V4(_)));
-
-        let mut path_attributes = Self::build_common_path_attrs(path);
-
         let ipv4_path_id =
             path.path_id_for(&format.add_path, &AfiSafi::new(Afi::Ipv4, Safi::Unicast));
         let ipv6_path_id =
             path.path_id_for(&format.add_path, &AfiSafi::new(Afi::Ipv6, Safi::Unicast));
+        let nlri = nlri_list
+            .into_iter()
+            .map(|prefix| Nlri {
+                prefix,
+                path_id: match prefix {
+                    IpNetwork::V4(_) => ipv4_path_id,
+                    IpNetwork::V6(_) => ipv6_path_id,
+                },
+            })
+            .collect();
+        Self::new_nlri(path, nlri, format)
+    }
+
+    /// Like `new`, with each NLRI carrying its own path ID (RFC 7911 Section 3).
+    pub fn new_nlri(path: &Path, nlri_list: Vec<Nlri>, format: MessageFormat) -> Self {
+        let (ipv4_routes, ipv6_routes): (Vec<_>, Vec<_>) = nlri_list
+            .into_iter()
+            .partition(|nlri| matches!(nlri.prefix, IpNetwork::V4(_)));
+
+        let mut path_attributes = Self::build_common_path_attrs(path);
 
         // IPv4 routes with an IPv4 next hop use the NEXT_HOP attribute and the
         // UPDATE's NLRI field (RFC 4271 Section 4.3). Other routes go in
@@ -126,7 +138,7 @@ impl UpdateMessage {
                     flags: PathAttrFlag(PathAttrFlag::TRANSITIVE),
                     value: PathAttrValue::NextHop(*path.next_hop()),
                 });
-                ipv4_nlri = make_nlri_list(&ipv4_routes, ipv4_path_id);
+                ipv4_nlri = ipv4_routes;
             } else {
                 path_attributes.push(PathAttribute {
                     flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
@@ -134,7 +146,7 @@ impl UpdateMessage {
                         afi: Afi::Ipv4,
                         safi: Safi::Unicast,
                         next_hop: *path.next_hop(),
-                        nlri: make_nlri_list(&ipv4_routes, ipv4_path_id),
+                        nlri: ipv4_routes,
                         ls_nlri: vec![],
                     }),
                 });
@@ -148,7 +160,7 @@ impl UpdateMessage {
                     afi: Afi::Ipv6,
                     safi: Safi::Unicast,
                     next_hop: *path.next_hop(),
-                    nlri: make_nlri_list(&ipv6_routes, ipv6_path_id),
+                    nlri: ipv6_routes,
                     ls_nlri: vec![],
                 }),
             });
@@ -168,23 +180,14 @@ impl UpdateMessage {
     /// Announcement UPDATEs of at most MAX_MESSAGE_SIZE octets, with the path
     /// attributes repeated in each (RFC 4271 Section 4). IPv4 and IPv6 go in
     /// separate UPDATEs.
-    pub fn new_announces(
-        path: &Path,
-        prefixes: Vec<IpNetwork>,
-        format: MessageFormat,
-    ) -> Vec<Self> {
-        let (ipv4, ipv6): (Vec<_>, Vec<_>) = prefixes
+    pub fn new_announces(path: &Path, nlri: Vec<Nlri>, format: MessageFormat) -> Vec<Self> {
+        let (ipv4, ipv6): (Vec<_>, Vec<_>) = nlri
             .into_iter()
-            .partition(|p| matches!(p, IpNetwork::V4(_)));
-        let build = |chunk: Vec<IpNetwork>| Self::new(path, chunk, format);
-        let mut updates = Vec::new();
-        for (routes, afi) in [(ipv4, Afi::Ipv4), (ipv6, Afi::Ipv6)] {
-            let path_id = path.path_id_for(&format.add_path, &AfiSafi::new(afi, Safi::Unicast));
-            let size = |prefix: &IpNetwork| {
-                write_nlri_list(&make_nlri_list(slice::from_ref(prefix), path_id)).len()
-            };
-            updates.extend(split_announcements(routes, size, build));
-        }
+            .partition(|nlri| matches!(nlri.prefix, IpNetwork::V4(_)));
+        let build = |chunk: Vec<Nlri>| Self::new_nlri(path, chunk, format);
+        let size = |nlri: &Nlri| write_nlri_list(slice::from_ref(nlri)).len();
+        let mut updates = split_announcements(ipv4, size, build);
+        updates.extend(split_announcements(ipv6, size, build));
         updates
     }
 
@@ -1690,7 +1693,6 @@ mod tests {
         ];
         for (v4_count, v6_count, next_hop, format, expected) in cases {
             let mut path = test_path();
-            path.local_path_id = Some(PathId::from(7));
             path.update_attrs(|attrs| attrs.next_hop = next_hop);
             path.update_attrs(|attrs| {
                 attrs.as_path = thin_vec![AsPathSegment {
@@ -1699,11 +1701,19 @@ mod tests {
                 }]
             });
             path.update_attrs(|attrs| attrs.communities = (0..20).collect());
-            let prefixes: Vec<IpNetwork> = (0..v4_count)
-                .map(ipv4)
-                .chain((0..v6_count).map(ipv6))
+            // ADD-PATH: a distinct path ID per NLRI, all in shared UPDATEs
+            let path_id = |i: u32| (!format.add_path.is_empty()).then_some(PathId::from(i));
+            let nlri: Vec<Nlri> = (0..v4_count)
+                .map(|i| Nlri {
+                    prefix: ipv4(i),
+                    path_id: path_id(i),
+                })
+                .chain((0..v6_count).map(|i| Nlri {
+                    prefix: ipv6(i),
+                    path_id: path_id(i),
+                }))
                 .collect();
-            let updates = UpdateMessage::new_announces(&path, prefixes.clone(), format);
+            let updates = UpdateMessage::new_announces(&path, nlri.clone(), format);
             assert_eq!(updates.len(), expected, "{v4_count}/{v6_count}");
 
             let mut sent = Vec::new();
@@ -1712,9 +1722,9 @@ mod tests {
                 assert!(bytes.len() <= MAX_MESSAGE_SIZE as usize, "{}", bytes.len());
                 let decoded = UpdateMessage::from_bytes(update.to_bytes(), format, &[]).unwrap();
                 assert_eq!(decoded.communities(), Some(path.communities().to_vec()));
-                sent.extend(decoded.nlri_prefixes());
+                sent.extend(decoded.nlri_list());
             }
-            assert_eq!(sent, prefixes, "{v4_count}/{v6_count}");
+            assert_eq!(sent, nlri, "{v4_count}/{v6_count}");
         }
     }
 

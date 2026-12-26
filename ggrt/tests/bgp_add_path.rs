@@ -16,10 +16,12 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
-    remove_route_request, route, AddPathSendMode, AfiSafiConfig, BgpState, ListRoutesRequest,
-    Origin, RemoveRouteRequest, ResetType, RibType, Route, SessionConfig,
+    add_route_request, remove_route_request, route, AddIpRouteRequest, AddPathSendMode,
+    AddRouteRequest, AfiSafiConfig, BgpState, ListRoutesRequest, Origin, RemoveRouteRequest,
+    ResetType, RibType, Route, SessionConfig,
 };
 use ggrt::bgp::wire::msg::Message;
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
 /// ADD-PATH config: send all paths + receive path IDs
@@ -1000,4 +1002,80 @@ async fn test_addpath_ibgp() {
         }],
     )])
     .await;
+}
+
+/// RFC 7911 Section 3: paths with the same attributes share UPDATEs to an
+/// ADD-PATH send peer, each NLRI with its own path ID.
+#[tokio::test]
+async fn test_addpath_send_batches_announcements() {
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+    let prefixes: Vec<String> = (0..1000)
+        .map(|i| format!("10.{}.{}.0/24", i / 256, i % 256))
+        .collect();
+    let routes = prefixes
+        .iter()
+        .map(|prefix| AddRouteRequest {
+            route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
+                prefix: prefix.clone(),
+                next_hop: "192.168.1.1".to_string(),
+                ..Default::default()
+            }))),
+        })
+        .collect();
+    server.client.add_route_stream(routes).await.unwrap();
+    poll_until(
+        || async {
+            server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|routes| routes.len() == prefixes.len())
+        },
+        "routes not in loc-rib",
+    )
+    .await;
+
+    let mut fake = FakePeer::new("127.0.0.2:0", 65001).await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                port: Some(fake.port() as u32),
+                add_path_send: Some(AddPathSendMode::AddPathSendAll.into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    fake.accept_and_handshake(
+        65001,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            build_multiprotocol_capability_ipv4_unicast(),
+            build_addpath_capability_ipv4_unicast(),
+        ]),
+    )
+    .await;
+
+    // The table dump: 8 octets per NLRI with its path ID, two UPDATEs
+    let mut path_ids = HashSet::new();
+    let mut dumped = HashSet::new();
+    let mut updates = 0;
+    while dumped.len() < prefixes.len() {
+        for nlri in fake.read_update().await.nlri_list() {
+            path_ids.insert(nlri.path_id.unwrap());
+            dumped.insert(nlri.prefix.to_string());
+        }
+        updates += 1;
+    }
+    assert_eq!(updates, 2);
+    assert_eq!(path_ids.len(), prefixes.len());
+    assert_eq!(dumped, prefixes.into_iter().collect());
 }
