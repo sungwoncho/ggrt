@@ -318,6 +318,10 @@ link-local and multicast addresses:
 | IPv4 routes | session address | first IPv4 address on the interface |
 | IPv6 routes | first IPv6 address on the interface | session address |
 
+- On a link-local session (peer address with `%<interface>`), the IPv6
+  address is the first global one on that interface (RFC 2545 Section 3),
+  or the link-local if it has none. eBGP peers also get our link-local as
+  the second address of the next hop.
 - On an IPv6 session with extended next hop (RFC 8950), IPv4 routes get
   the IPv6 address.
 - If we have no address in a route's family, eBGP keeps the route's next

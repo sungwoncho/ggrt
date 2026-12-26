@@ -17,9 +17,10 @@ mod handle;
 mod krib;
 pub(crate) mod metrics;
 mod restart;
+pub use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
-pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
+pub use handle::{Error, Server, ServerInfo};
 pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
@@ -48,8 +49,8 @@ use crate::conf::bgp::{
     TransportType,
 };
 use crate::conf::fs::read_service_block;
-use crate::conf::language::parse;
-use crate::conf::language_bgp::BgpServiceBody;
+use crate::conf::lang::parse;
+use crate::conf::lang_bgp::BgpServiceBody;
 use crate::krib::{
     start as start_krib, InterfaceIndex, KernelError, KribClient, RouteInstall, RouteProtocol,
     SystemKernel,
@@ -889,7 +890,8 @@ impl BgpServer {
     /// RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
-        if !self.krib.retains_fib() {
+        let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
+        if retains_fib != Ok(Some(true)) {
             self.krib.remove_protocol(RouteProtocol::Bgp);
         }
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
@@ -1668,6 +1670,51 @@ mod tests {
                 "{}",
                 peer
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_session_next_hops_global_ipv6_on_link_local_session() {
+        let iface = |index, name: &str, addrs: &[&str]| InterfaceInfo {
+            index,
+            name: name.to_string(),
+            addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
+            up: true,
+        };
+        let kernel = MemoryKernel::new();
+        kernel.set_interfaces(vec![
+            iface(
+                2,
+                "eth0",
+                &["fe80::1", "::ffff:10.0.0.1", "2001:db8::1", "2001:db8::2"],
+            ),
+            iface(3, "eth1", &["fe80::1", "10.0.1.1"]),
+            iface(4, "eth2", &["2001:db8:2::1", "2001:db8:2::9"]),
+        ]);
+        let krib = krib::start(kernel, RunMode::InterfacesOnly).await.unwrap();
+
+        // (peer, local address, expected IPv6 next hop)
+        let cases = [
+            // RFC 2545 Section 3: the interface's first global address.
+            ("fe80::2%eth0", "fe80::1", "2001:db8::1"),
+            // No global address on the interface: keep the link-local.
+            ("fe80::2%eth1", "fe80::1", "fe80::1"),
+            // A global session address is used as is.
+            ("2001:db8:2::2", "2001:db8:2::9", "2001:db8:2::9"),
+        ];
+        for (peer, local, expected) in cases {
+            let (mut server, _dir) = make_server();
+            server.set_krib(krib.clone());
+            let addr: PeerAddr = peer.parse().unwrap();
+            let peer_ip = addr.ip();
+            server
+                .config
+                .insert_peer(PeerConfig::new(addr, 65001))
+                .unwrap();
+            let local_addr = local.parse().unwrap();
+            let interface = server.find_session_interface(peer_ip, local_addr).await;
+            let next_hops = server.session_next_hops(peer_ip, local_addr, interface.as_ref());
+            assert_eq!(next_hops.ipv6, Some(expected.parse().unwrap()), "{}", peer);
         }
     }
 

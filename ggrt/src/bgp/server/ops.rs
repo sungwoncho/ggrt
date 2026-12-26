@@ -418,6 +418,12 @@ impl BgpServer {
             .unwrap_or_default();
         let (ipv4, ipv6) = match local_addr {
             IpAddr::V4(local) => (Some(local), ipv6_next_hop(addrs)),
+            // RFC 2545 Section 3: on a link-local session the global field
+            // carries the interface's global address, else the link-local.
+            IpAddr::V6(local) if on_named_interface && local.is_unicast_link_local() => (
+                ipv4_next_hop(addrs),
+                Some(ipv6_next_hop(addrs).unwrap_or(local)),
+            ),
             IpAddr::V6(local) => (ipv4_next_hop(addrs), Some(local)),
         };
         LocalNextHops {
