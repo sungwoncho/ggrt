@@ -40,7 +40,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use crate::conf::bgp::{Afi, PeerAddr, Safi, TransportType};
-use crate::conf::language::{
+use crate::conf::lang::{
     expect_open_brace, expect_word, finish_statement, lines, parse_err, parse_items, peek_kind,
     push_block, remove_stmts, set_stmt, skip_newlines, stmts, stmts_mut, take_word, write_block,
     Item, ParseError, Token, TokenKind,
@@ -49,12 +49,12 @@ use crate::conf::language::{
 /// Body of `service bgp { ... }`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BgpServiceBody {
-    pub items: Vec<Item<BodyStmt>>,
+    pub items: Vec<Item<BgpStmt>>,
 }
 
 /// A statement of `service bgp { ... }`.
 #[derive(Debug, Clone, PartialEq)]
-pub enum BodyStmt {
+pub enum BgpStmt {
     Setting(Setting),
     Peer(PeerBlock),
     Policy(PolicyBlock),
@@ -77,154 +77,154 @@ pub enum BodyStmt {
 impl BgpServiceBody {
     pub fn settings(&self) -> impl Iterator<Item = &Setting> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BodyStmt::Setting(value) => Some(value),
+            BgpStmt::Setting(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn peers(&self) -> impl Iterator<Item = &PeerBlock> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BodyStmt::Peer(value) => Some(value),
+            BgpStmt::Peer(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn peers_mut(&mut self) -> impl Iterator<Item = &mut PeerBlock> {
         stmts_mut(&mut self.items).filter_map(|stmt| match stmt {
-            BodyStmt::Peer(value) => Some(value),
+            BgpStmt::Peer(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn policies(&self) -> impl Iterator<Item = &PolicyBlock> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BodyStmt::Policy(value) => Some(value),
+            BgpStmt::Policy(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn policies_mut(&mut self) -> impl Iterator<Item = &mut PolicyBlock> {
         stmts_mut(&mut self.items).filter_map(|stmt| match stmt {
-            BodyStmt::Policy(value) => Some(value),
+            BgpStmt::Policy(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn prefix_lists(&self) -> impl Iterator<Item = &PrefixListBlock> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BodyStmt::PrefixList(value) => Some(value),
+            BgpStmt::PrefixList(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn prefix_lists_mut(&mut self) -> impl Iterator<Item = &mut PrefixListBlock> {
         stmts_mut(&mut self.items).filter_map(|stmt| match stmt {
-            BodyStmt::PrefixList(value) => Some(value),
+            BgpStmt::PrefixList(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn neighbor_sets(&self) -> impl Iterator<Item = &NeighborSetBlock> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BodyStmt::NeighborSet(value) => Some(value),
+            BgpStmt::NeighborSet(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn as_path_sets(&self) -> impl Iterator<Item = &AsPathSetBlock> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BodyStmt::AsPathSet(value) => Some(value),
+            BgpStmt::AsPathSet(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn community_sets(&self) -> impl Iterator<Item = &CommunitySetBlock> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BodyStmt::CommunitySet(value) => Some(value),
+            BgpStmt::CommunitySet(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn ext_community_sets(&self) -> impl Iterator<Item = &ExtCommunitySetBlock> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BodyStmt::ExtCommunitySet(value) => Some(value),
+            BgpStmt::ExtCommunitySet(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn large_community_sets(&self) -> impl Iterator<Item = &LargeCommunitySetBlock> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BodyStmt::LargeCommunitySet(value) => Some(value),
+            BgpStmt::LargeCommunitySet(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn tunnel_sets(&self) -> impl Iterator<Item = &TunnelSetBlock> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BodyStmt::TunnelSet(value) => Some(value),
+            BgpStmt::TunnelSet(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn bmp_servers(&self) -> impl Iterator<Item = &BmpServerBlock> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BodyStmt::BmpServer(value) => Some(value),
+            BgpStmt::BmpServer(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn bmp_servers_mut(&mut self) -> impl Iterator<Item = &mut BmpServerBlock> {
         stmts_mut(&mut self.items).filter_map(|stmt| match stmt {
-            BodyStmt::BmpServer(value) => Some(value),
+            BgpStmt::BmpServer(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn rpki_caches(&self) -> impl Iterator<Item = &RpkiCacheBlock> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BodyStmt::RpkiCache(value) => Some(value),
+            BgpStmt::RpkiCache(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn rpki_caches_mut(&mut self) -> impl Iterator<Item = &mut RpkiCacheBlock> {
         stmts_mut(&mut self.items).filter_map(|stmt| match stmt {
-            BodyStmt::RpkiCache(value) => Some(value),
+            BgpStmt::RpkiCache(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn bgp_ls_blocks(&self) -> impl Iterator<Item = &BgpLsBlock> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BodyStmt::BgpLs(value) => Some(value),
+            BgpStmt::BgpLs(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn bgp_ls_blocks_mut(&mut self) -> impl Iterator<Item = &mut BgpLsBlock> {
         stmts_mut(&mut self.items).filter_map(|stmt| match stmt {
-            BodyStmt::BgpLs(value) => Some(value),
+            BgpStmt::BgpLs(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn telemetry_blocks(&self) -> impl Iterator<Item = &TelemetryBlock> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BodyStmt::Telemetry(value) => Some(value),
+            BgpStmt::Telemetry(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn telemetry_blocks_mut(&mut self) -> impl Iterator<Item = &mut TelemetryBlock> {
         stmts_mut(&mut self.items).filter_map(|stmt| match stmt {
-            BodyStmt::Telemetry(value) => Some(value),
+            BgpStmt::Telemetry(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn originate_ls(&self) -> impl Iterator<Item = &OriginateLsBlock> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BodyStmt::OriginateLs(value) => Some(value),
+            BgpStmt::OriginateLs(value) => Some(value),
             _ => None,
         })
     }
@@ -237,14 +237,14 @@ impl BgpServiceBody {
     /// The `graceful-restart` block.
     pub fn graceful_restart(&self) -> Option<&ServerGracefulRestartBlock> {
         stmts(&self.items).find_map(|stmt| match stmt {
-            BodyStmt::GracefulRestart(value) => Some(value),
+            BgpStmt::GracefulRestart(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn graceful_restart_mut(&mut self) -> Option<&mut ServerGracefulRestartBlock> {
         stmts_mut(&mut self.items).find_map(|stmt| match stmt {
-            BodyStmt::GracefulRestart(value) => Some(value),
+            BgpStmt::GracefulRestart(value) => Some(value),
             _ => None,
         })
     }
@@ -252,7 +252,7 @@ impl BgpServiceBody {
     /// The `llgr` block.
     pub fn llgr(&self) -> Option<&LlgrBlock> {
         stmts(&self.items).find_map(|stmt| match stmt {
-            BodyStmt::Llgr(value) => Some(value),
+            BgpStmt::Llgr(value) => Some(value),
             _ => None,
         })
     }
@@ -2700,26 +2700,26 @@ impl fmt::Display for BgpServiceBody {
     }
 }
 
-impl fmt::Display for BodyStmt {
+impl fmt::Display for BgpStmt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BodyStmt::Setting(stmt) => write!(f, "{}", stmt),
-            BodyStmt::Peer(stmt) => write!(f, "{}", stmt),
-            BodyStmt::Policy(stmt) => write!(f, "{}", stmt),
-            BodyStmt::PrefixList(stmt) => write!(f, "{}", stmt),
-            BodyStmt::NeighborSet(stmt) => write!(f, "{}", stmt),
-            BodyStmt::AsPathSet(stmt) => write!(f, "{}", stmt),
-            BodyStmt::CommunitySet(stmt) => write!(f, "{}", stmt),
-            BodyStmt::ExtCommunitySet(stmt) => write!(f, "{}", stmt),
-            BodyStmt::LargeCommunitySet(stmt) => write!(f, "{}", stmt),
-            BodyStmt::TunnelSet(stmt) => write!(f, "{}", stmt),
-            BodyStmt::BmpServer(stmt) => write!(f, "{}", stmt),
-            BodyStmt::RpkiCache(stmt) => write!(f, "{}", stmt),
-            BodyStmt::BgpLs(stmt) => write!(f, "{}", stmt),
-            BodyStmt::GracefulRestart(stmt) => write!(f, "{}", stmt),
-            BodyStmt::Llgr(stmt) => write!(f, "{}", stmt),
-            BodyStmt::Telemetry(stmt) => write!(f, "{}", stmt),
-            BodyStmt::OriginateLs(stmt) => write!(f, "{}", stmt),
+            BgpStmt::Setting(stmt) => write!(f, "{}", stmt),
+            BgpStmt::Peer(stmt) => write!(f, "{}", stmt),
+            BgpStmt::Policy(stmt) => write!(f, "{}", stmt),
+            BgpStmt::PrefixList(stmt) => write!(f, "{}", stmt),
+            BgpStmt::NeighborSet(stmt) => write!(f, "{}", stmt),
+            BgpStmt::AsPathSet(stmt) => write!(f, "{}", stmt),
+            BgpStmt::CommunitySet(stmt) => write!(f, "{}", stmt),
+            BgpStmt::ExtCommunitySet(stmt) => write!(f, "{}", stmt),
+            BgpStmt::LargeCommunitySet(stmt) => write!(f, "{}", stmt),
+            BgpStmt::TunnelSet(stmt) => write!(f, "{}", stmt),
+            BgpStmt::BmpServer(stmt) => write!(f, "{}", stmt),
+            BgpStmt::RpkiCache(stmt) => write!(f, "{}", stmt),
+            BgpStmt::BgpLs(stmt) => write!(f, "{}", stmt),
+            BgpStmt::GracefulRestart(stmt) => write!(f, "{}", stmt),
+            BgpStmt::Llgr(stmt) => write!(f, "{}", stmt),
+            BgpStmt::Telemetry(stmt) => write!(f, "{}", stmt),
+            BgpStmt::OriginateLs(stmt) => write!(f, "{}", stmt),
         }
     }
 }
@@ -2799,22 +2799,22 @@ pub(crate) fn parse_bgp_body(
             "peer" => {
                 let name = expect_arg(key, "a name", line, tokens, pos)?;
                 open_block(tokens, pos)?;
-                BodyStmt::Peer(parse_peer_block(name, tokens, pos)?)
+                BgpStmt::Peer(parse_peer_block(name, tokens, pos)?)
             }
             "policy" => {
                 let name = expect_arg(key, "a name", line, tokens, pos)?;
                 open_block(tokens, pos)?;
-                BodyStmt::Policy(parse_policy_block(name, tokens, pos)?)
+                BgpStmt::Policy(parse_policy_block(name, tokens, pos)?)
             }
             "prefix-list" => {
                 let name = expect_arg(key, "a name", line, tokens, pos)?;
                 open_block(tokens, pos)?;
-                BodyStmt::PrefixList(parse_prefix_list_block(name, tokens, pos)?)
+                BgpStmt::PrefixList(parse_prefix_list_block(name, tokens, pos)?)
             }
             "neighbor-set" => {
                 let name = expect_arg(key, "a name", line, tokens, pos)?;
                 open_block(tokens, pos)?;
-                BodyStmt::NeighborSet(NeighborSetBlock {
+                BgpStmt::NeighborSet(NeighborSetBlock {
                     name,
                     items: parse_word_list_block(key, tokens, pos)?,
                 })
@@ -2822,7 +2822,7 @@ pub(crate) fn parse_bgp_body(
             "as-path-set" => {
                 let name = expect_arg(key, "a name", line, tokens, pos)?;
                 open_block(tokens, pos)?;
-                BodyStmt::AsPathSet(AsPathSetBlock {
+                BgpStmt::AsPathSet(AsPathSetBlock {
                     name,
                     items: parse_word_list_block(key, tokens, pos)?,
                 })
@@ -2830,7 +2830,7 @@ pub(crate) fn parse_bgp_body(
             "community-set" => {
                 let name = expect_arg(key, "a name", line, tokens, pos)?;
                 open_block(tokens, pos)?;
-                BodyStmt::CommunitySet(CommunitySetBlock {
+                BgpStmt::CommunitySet(CommunitySetBlock {
                     name,
                     items: parse_word_list_block(key, tokens, pos)?,
                 })
@@ -2838,7 +2838,7 @@ pub(crate) fn parse_bgp_body(
             "ext-community-set" => {
                 let name = expect_arg(key, "a name", line, tokens, pos)?;
                 open_block(tokens, pos)?;
-                BodyStmt::ExtCommunitySet(ExtCommunitySetBlock {
+                BgpStmt::ExtCommunitySet(ExtCommunitySetBlock {
                     name,
                     items: parse_word_list_block(key, tokens, pos)?,
                 })
@@ -2846,7 +2846,7 @@ pub(crate) fn parse_bgp_body(
             "large-community-set" => {
                 let name = expect_arg(key, "a name", line, tokens, pos)?;
                 open_block(tokens, pos)?;
-                BodyStmt::LargeCommunitySet(LargeCommunitySetBlock {
+                BgpStmt::LargeCommunitySet(LargeCommunitySetBlock {
                     name,
                     items: parse_word_list_block(key, tokens, pos)?,
                 })
@@ -2854,7 +2854,7 @@ pub(crate) fn parse_bgp_body(
             "tunnel-set" => {
                 let name = expect_arg(key, "a name", line, tokens, pos)?;
                 open_block(tokens, pos)?;
-                BodyStmt::TunnelSet(TunnelSetBlock {
+                BgpStmt::TunnelSet(TunnelSetBlock {
                     name,
                     items: parse_tunnel_set_block(tokens, pos)?,
                 })
@@ -2862,44 +2862,44 @@ pub(crate) fn parse_bgp_body(
             "bmp-server" => {
                 let addr = expect_arg(key, "an address", line, tokens, pos)?;
                 open_block(tokens, pos)?;
-                BodyStmt::BmpServer(parse_bmp_server_block(addr, tokens, pos)?)
+                BgpStmt::BmpServer(parse_bmp_server_block(addr, tokens, pos)?)
             }
             "rpki-cache" => {
                 let addr = expect_arg(key, "an address", line, tokens, pos)?;
                 open_block(tokens, pos)?;
-                BodyStmt::RpkiCache(parse_rpki_cache_block(addr, tokens, pos)?)
+                BgpStmt::RpkiCache(parse_rpki_cache_block(addr, tokens, pos)?)
             }
             "bgp-ls" => {
                 check_once_block(&mut seen, key, line)?;
                 open_block(tokens, pos)?;
-                BodyStmt::BgpLs(parse_bgp_ls_block(tokens, pos)?)
+                BgpStmt::BgpLs(parse_bgp_ls_block(tokens, pos)?)
             }
             "graceful-restart" => {
                 check_once_block(&mut seen, key, line)?;
                 open_block(tokens, pos)?;
-                BodyStmt::GracefulRestart(parse_server_graceful_restart_block(tokens, pos)?)
+                BgpStmt::GracefulRestart(parse_server_graceful_restart_block(tokens, pos)?)
             }
             "llgr" => {
                 check_once_block(&mut seen, key, line)?;
                 open_block(tokens, pos)?;
-                BodyStmt::Llgr(parse_llgr_block(tokens, pos)?)
+                BgpStmt::Llgr(parse_llgr_block(tokens, pos)?)
             }
             "telemetry" => {
                 check_once_block(&mut seen, key, line)?;
                 open_block(tokens, pos)?;
-                BodyStmt::Telemetry(parse_telemetry_block(line, tokens, pos)?)
+                BgpStmt::Telemetry(parse_telemetry_block(line, tokens, pos)?)
             }
             "originate" => {
                 let route = parse_originate_setting(tokens, pos, line)?;
                 finish_statement(tokens, pos)?;
-                BodyStmt::Setting(Setting::Originate(Box::new(route)))
+                BgpStmt::Setting(Setting::Originate(Box::new(route)))
             }
             "originate-ls" => {
                 let kind = expect_arg(key, "a type", line, tokens, pos)?;
                 open_block(tokens, pos)?;
-                BodyStmt::OriginateLs(parse_originate_ls_block(&kind, line, tokens, pos)?)
+                BgpStmt::OriginateLs(parse_originate_ls_block(&kind, line, tokens, pos)?)
             }
-            _ => BodyStmt::Setting(parse_setting(key, line, tokens, pos)?),
+            _ => BgpStmt::Setting(parse_setting(key, line, tokens, pos)?),
         };
         Ok(stmt)
     })?;
@@ -4322,6 +4322,7 @@ pub enum ValueKind {
     Bool,
     U8,
     U16,
+    U32,
     U64,
     Transport,
     PolicyName,
@@ -4348,6 +4349,7 @@ impl ValueKind {
             ValueKind::Bool => matches!(token, "true" | "false"),
             ValueKind::U8 => token.parse::<u8>().is_ok(),
             ValueKind::U16 => token.parse::<u16>().is_ok(),
+            ValueKind::U32 => token.parse::<u32>().is_ok(),
             ValueKind::U64 => token.parse::<u64>().is_ok(),
             ValueKind::Transport => matches!(token, "tcp" | "ssh"),
         }
@@ -4357,7 +4359,7 @@ impl ValueKind {
 /// Top-level settings inside `service bgp { ... }` (excluding `originate`,
 /// which is multi-valued and handled separately).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TopKey {
+pub enum BgpKey {
     Asn,
     RouterId,
     ListenAddr,
@@ -4370,81 +4372,81 @@ pub enum TopKey {
     EnhancedRrStaleTtl,
 }
 
-impl TopKey {
+impl BgpKey {
     /// Whether `setting` sets this key.
     pub fn matches(self, setting: &Setting) -> bool {
         matches!(
             (self, setting),
-            (TopKey::Asn, Setting::Asn(_))
-                | (TopKey::RouterId, Setting::RouterId(_))
-                | (TopKey::ListenAddr, Setting::ListenAddr(_))
-                | (TopKey::LogLevel, Setting::LogLevel(_))
-                | (TopKey::HoldTime, Setting::HoldTime(_))
-                | (TopKey::ConnectRetry, Setting::ConnectRetry(_))
-                | (TopKey::ClusterId, Setting::ClusterId(_))
-                | (TopKey::SysName, Setting::SysName(_))
-                | (TopKey::SysDescr, Setting::SysDescr(_))
-                | (TopKey::EnhancedRrStaleTtl, Setting::EnhancedRrStaleTtl(_))
+            (BgpKey::Asn, Setting::Asn(_))
+                | (BgpKey::RouterId, Setting::RouterId(_))
+                | (BgpKey::ListenAddr, Setting::ListenAddr(_))
+                | (BgpKey::LogLevel, Setting::LogLevel(_))
+                | (BgpKey::HoldTime, Setting::HoldTime(_))
+                | (BgpKey::ConnectRetry, Setting::ConnectRetry(_))
+                | (BgpKey::ClusterId, Setting::ClusterId(_))
+                | (BgpKey::SysName, Setting::SysName(_))
+                | (BgpKey::SysDescr, Setting::SysDescr(_))
+                | (BgpKey::EnhancedRrStaleTtl, Setting::EnhancedRrStaleTtl(_))
         )
     }
 
-    pub fn all() -> &'static [TopKey] {
+    pub fn all() -> &'static [BgpKey] {
         &[
-            TopKey::Asn,
-            TopKey::RouterId,
-            TopKey::ListenAddr,
-            TopKey::LogLevel,
-            TopKey::HoldTime,
-            TopKey::ConnectRetry,
-            TopKey::ClusterId,
-            TopKey::SysName,
-            TopKey::SysDescr,
-            TopKey::EnhancedRrStaleTtl,
+            BgpKey::Asn,
+            BgpKey::RouterId,
+            BgpKey::ListenAddr,
+            BgpKey::LogLevel,
+            BgpKey::HoldTime,
+            BgpKey::ConnectRetry,
+            BgpKey::ClusterId,
+            BgpKey::SysName,
+            BgpKey::SysDescr,
+            BgpKey::EnhancedRrStaleTtl,
         ]
     }
 
     pub fn as_str(&self) -> &'static str {
         match self {
-            TopKey::Asn => "asn",
-            TopKey::RouterId => "router-id",
-            TopKey::ListenAddr => "listen-addr",
-            TopKey::LogLevel => "log-level",
-            TopKey::HoldTime => "hold-time",
-            TopKey::ConnectRetry => "connect-retry",
-            TopKey::ClusterId => "cluster-id",
-            TopKey::SysName => "sys-name",
-            TopKey::SysDescr => "sys-descr",
-            TopKey::EnhancedRrStaleTtl => "enhanced-rr-stale-ttl",
+            BgpKey::Asn => "asn",
+            BgpKey::RouterId => "router-id",
+            BgpKey::ListenAddr => "listen-addr",
+            BgpKey::LogLevel => "log-level",
+            BgpKey::HoldTime => "hold-time",
+            BgpKey::ConnectRetry => "connect-retry",
+            BgpKey::ClusterId => "cluster-id",
+            BgpKey::SysName => "sys-name",
+            BgpKey::SysDescr => "sys-descr",
+            BgpKey::EnhancedRrStaleTtl => "enhanced-rr-stale-ttl",
         }
     }
 
     pub fn value_kind(&self) -> ValueKind {
         match self {
-            TopKey::Asn => ValueKind::Asn,
-            TopKey::RouterId => ValueKind::Ipv4,
-            TopKey::ListenAddr => ValueKind::AddrPort,
-            TopKey::LogLevel => ValueKind::LogLevel,
-            TopKey::HoldTime => ValueKind::U64,
-            TopKey::ConnectRetry => ValueKind::U64,
-            TopKey::ClusterId => ValueKind::Ipv4,
-            TopKey::SysName => ValueKind::String,
-            TopKey::SysDescr => ValueKind::String,
-            TopKey::EnhancedRrStaleTtl => ValueKind::U64,
+            BgpKey::Asn => ValueKind::Asn,
+            BgpKey::RouterId => ValueKind::Ipv4,
+            BgpKey::ListenAddr => ValueKind::AddrPort,
+            BgpKey::LogLevel => ValueKind::LogLevel,
+            BgpKey::HoldTime => ValueKind::U64,
+            BgpKey::ConnectRetry => ValueKind::U64,
+            BgpKey::ClusterId => ValueKind::Ipv4,
+            BgpKey::SysName => ValueKind::String,
+            BgpKey::SysDescr => ValueKind::String,
+            BgpKey::EnhancedRrStaleTtl => ValueKind::U64,
         }
     }
 
     pub fn help(&self) -> &'static str {
         match self {
-            TopKey::Asn => "Local autonomous system number",
-            TopKey::RouterId => "BGP router ID (IPv4)",
-            TopKey::ListenAddr => "BGP listen address (host:port)",
-            TopKey::LogLevel => "Daemon log level (e.g. debug, info)",
-            TopKey::HoldTime => "Hold time in seconds",
-            TopKey::ConnectRetry => "Connect retry interval in seconds",
-            TopKey::ClusterId => "Route reflector cluster ID (IPv4)",
-            TopKey::SysName => "System name advertised in BMP / ops tooling",
-            TopKey::SysDescr => "System description string",
-            TopKey::EnhancedRrStaleTtl => "Enhanced route refresh stale TTL (seconds)",
+            BgpKey::Asn => "Local autonomous system number",
+            BgpKey::RouterId => "BGP router ID (IPv4)",
+            BgpKey::ListenAddr => "BGP listen address (host:port)",
+            BgpKey::LogLevel => "Daemon log level (e.g. debug, info)",
+            BgpKey::HoldTime => "Hold time in seconds",
+            BgpKey::ConnectRetry => "Connect retry interval in seconds",
+            BgpKey::ClusterId => "Route reflector cluster ID (IPv4)",
+            BgpKey::SysName => "System name advertised in BMP / ops tooling",
+            BgpKey::SysDescr => "System description string",
+            BgpKey::EnhancedRrStaleTtl => "Enhanced route refresh stale TTL (seconds)",
         }
     }
 }
@@ -4988,7 +4990,7 @@ service bgp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conf::language::parse;
+    use crate::conf::lang::parse;
 
     #[test]
     fn test_parse_bgp_basic() {
@@ -6290,6 +6292,7 @@ service bgp {
             ValueKind::Safi => "unicast",
             ValueKind::U8 => "100",
             ValueKind::U16 => "1179",
+            ValueKind::U32 => "4096",
             ValueKind::U64 => "90",
             ValueKind::Bool => "true",
             ValueKind::Transport => "tcp",
@@ -6301,12 +6304,12 @@ service bgp {
 
     #[test]
     fn test_top_key_parity() {
-        for &key in TopKey::all() {
+        for &key in BgpKey::all() {
             let value = sample_for(key.value_kind());
             let parsed = Setting::parse(key.as_str(), Some(value));
             assert!(
                 parsed.is_ok(),
-                "TopKey::{:?} ({}) failed to parse value {:?}: {:?}",
+                "BgpKey::{:?} ({}) failed to parse value {:?}: {:?}",
                 key,
                 key.as_str(),
                 value,
@@ -6333,7 +6336,7 @@ service bgp {
 
     #[test]
     fn test_top_key_round_trip_through_grammar() {
-        for &key in TopKey::all() {
+        for &key in BgpKey::all() {
             let value = sample_for(key.value_kind());
             let input = format!(
                 "service bgp {{\n  asn 1\n  router-id 0.0.0.0\n  {} {}\n}}",
@@ -6341,12 +6344,12 @@ service bgp {
                 value
             );
             let root = parse(&input)
-                .unwrap_or_else(|err| panic!("TopKey::{:?} grammar parse failed: {:?}", key, err));
+                .unwrap_or_else(|err| panic!("BgpKey::{:?} grammar parse failed: {:?}", key, err));
             let body = root.bgp().unwrap();
             assert!(
                 body.settings()
                     .any(|s| s.to_string().starts_with(key.as_str())),
-                "TopKey::{:?} ({}) not present after round-trip",
+                "BgpKey::{:?} ({}) not present after round-trip",
                 key,
                 key.as_str()
             );
