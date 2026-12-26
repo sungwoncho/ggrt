@@ -138,23 +138,58 @@ pub struct NeighborSet {
     pub neighbors: Vec<IpAddr>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AsPathSet {
     pub name: String,
-    pub patterns: Vec<Regex>,
+    pub patterns: Vec<AsPathPattern>,
 }
 
-// Manual PartialEq for AsPathSet since Regex doesn't implement PartialEq
-impl PartialEq for AsPathSet {
-    fn eq(&self, other: &Self) -> bool {
-        if self.name != other.name || self.patterns.len() != other.patterns.len() {
-            return false;
+/// A regex over the AS_PATH written as ASNs joined by '_'. As in router
+/// syntax, '_' in a pattern also matches the start and end of the path.
+#[derive(Debug, Clone)]
+pub struct AsPathPattern {
+    source: String,
+    regex: Regex,
+}
+
+impl AsPathPattern {
+    pub fn new(source: &str) -> Result<Self, regex::Error> {
+        let mut expanded = String::new();
+        let mut escaped = false;
+        let mut class_depth = 0usize;
+        for ch in source.chars() {
+            if ch == '_' && !escaped && class_depth == 0 {
+                expanded.push_str("(?:^|_|$)");
+                continue;
+            }
+            if !escaped && ch == '[' {
+                class_depth += 1;
+            } else if !escaped && ch == ']' {
+                class_depth = class_depth.saturating_sub(1);
+            }
+            escaped = !escaped && ch == '\\';
+            expanded.push(ch);
         }
-        // Compare regex pattern strings
-        self.patterns
-            .iter()
-            .zip(other.patterns.iter())
-            .all(|(a, b)| a.as_str() == b.as_str())
+        Ok(AsPathPattern {
+            source: source.to_string(),
+            regex: Regex::new(&expanded)?,
+        })
+    }
+
+    pub fn is_match(&self, as_path: &str) -> bool {
+        self.regex.is_match(as_path)
+    }
+
+    /// The pattern as configured.
+    pub fn as_str(&self) -> &str {
+        &self.source
+    }
+}
+
+// Regex doesn't implement PartialEq
+impl PartialEq for AsPathPattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
     }
 }
 
@@ -221,13 +256,13 @@ impl DefinedSets {
         for as_path_set in &config.as_path_sets {
             let mut patterns = Vec::new();
             for pattern_str in &as_path_set.patterns {
-                let regex = Regex::new(pattern_str).map_err(|e| {
+                let pattern = AsPathPattern::new(pattern_str).map_err(|e| {
                     format!(
                         "as-path-set '{}': invalid regex '{}': {}",
                         as_path_set.name, pattern_str, e
                     )
                 })?;
-                patterns.push(regex);
+                patterns.push(pattern);
             }
             sets.as_path_sets.insert(
                 as_path_set.name.clone(),
@@ -425,6 +460,33 @@ mod tests {
     use super::*;
     use crate::net::Ipv4Net;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn test_as_path_pattern() {
+        let cases = [
+            ("_65002$", "65002", true),
+            ("_65002$", "65001_65002", true),
+            ("_65002$", "165002", false),
+            ("^65002_", "65002", true),
+            ("_65002_", "65002", true),
+            ("_65002_", "65001_65002_65003", true),
+            ("_65002_", "650021", false),
+            ("(^|_)65002$", "65002", true),
+            ("^65001_65002$", "65001_65002", true),
+            ("^65001[_]65002$", "65001_65002", true),
+            ("^65001\\_65002$", "65001_65002", true),
+        ];
+
+        for (pattern, as_path, expected) in cases {
+            let compiled = AsPathPattern::new(pattern).unwrap();
+            assert_eq!(
+                compiled.is_match(as_path),
+                expected,
+                "{pattern} on {as_path}"
+            );
+            assert_eq!(compiled.as_str(), pattern);
+        }
+    }
 
     #[test]
     fn test_parse_community() {
