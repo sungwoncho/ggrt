@@ -53,6 +53,15 @@ struct MemoryNextHops {
     groups: HashMap<NextHopGroupId, Vec<(NextHopId, Weight)>>,
 }
 
+impl MemoryNextHops {
+    /// Whether a member has an IPv4 gateway. Like Linux, we refuse that for
+    /// IPv6 routes.
+    fn has_ipv4(&self, members: &[(NextHopId, Weight)]) -> bool {
+        let mut gateways = members.iter().filter_map(|(nh_id, _)| self.nhs.get(nh_id));
+        gateways.any(|gateway| gateway.addr.is_ipv4())
+    }
+}
+
 /// Kernel routes kept in memory. Clones share the same state.
 #[derive(Clone, Default)]
 pub struct MemoryKernel {
@@ -254,7 +263,10 @@ impl MemoryState {
         let known = members
             .iter()
             .all(|(nh_id, _)| objects.nhs.contains_key(nh_id));
-        if members.is_empty() || !known {
+        let used_by_ipv6 = self.routes.iter().any(|(prefix, (route, _))| {
+            matches!(prefix, IpNetwork::V6(_)) && route.nhs.nh_group() == Some(id)
+        });
+        if members.is_empty() || !known || (used_by_ipv6 && objects.has_ipv4(members)) {
             return Err(KernelError::Io(libc::EINVAL));
         }
         objects.groups.insert(id, members.to_vec());
@@ -303,7 +315,12 @@ impl Kernel for MemoryKernel {
                 }
                 let objects = state.nh_objects.as_ref();
                 if let KernelNextHops::Group(id) = route.nhs {
-                    if !objects.is_some_and(|objects| objects.groups.contains_key(&id)) {
+                    let ipv6 = matches!(route.prefix, IpNetwork::V6(_));
+                    let usable = objects.is_some_and(|objects| {
+                        let members = objects.groups.get(&id);
+                        members.is_some_and(|members| !(ipv6 && objects.has_ipv4(members)))
+                    });
+                    if !usable {
                         return Err(KernelError::Io(libc::EINVAL));
                     }
                 }

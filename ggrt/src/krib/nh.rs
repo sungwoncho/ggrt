@@ -23,7 +23,8 @@ use std::num::NonZeroU32;
 use tracing::{info, warn};
 
 use super::kernel::{Gateway, Kernel, KernelError, NextHopGroupId, NextHopId, NextHopObject};
-use super::tbl_group::{GroupWrite, NextHopMode, ResolvedGroup};
+use super::resolve::Gateways;
+use super::tbl_group::{GroupWrite, NextHopMode};
 use super::Weight;
 
 /// Ids of our next hops and groups. All programs on the host share the ids, so
@@ -107,11 +108,12 @@ impl NextHopManager {
         Ok(())
     }
 
-    /// Reads our next hops and groups again. Returns the groups the kernel has.
+    /// Reads our next hops and groups again. Returns the gateways of each group
+    /// the kernel has.
     pub async fn read_groups(
         &mut self,
         kernel: &mut impl Kernel,
-    ) -> Result<HashMap<NextHopGroupId, ResolvedGroup>, KernelError> {
+    ) -> Result<HashMap<NextHopGroupId, Gateways>, KernelError> {
         let (gateways, groups) = split_nhs(kernel.nh_objects().await?);
         self.installed = InstalledNextHops::new(&gateways, &groups);
         // Another program may have deleted a group but left its next hops.
@@ -259,14 +261,14 @@ impl InstalledNextHops {
     /// What the kernel has, from a fresh read of it.
     fn new(
         gateways: &HashMap<NextHopId, Gateway>,
-        groups: &HashMap<NextHopGroupId, ResolvedGroup>,
+        groups: &HashMap<NextHopGroupId, Gateways>,
     ) -> Self {
         let mut installed = Self::default();
         for (id, gateway) in gateways {
             installed.add_nh(*gateway, *id);
         }
-        for (id, resolved) in groups {
-            installed.set_group(*id, resolved.gateways.keys().copied().collect());
+        for (id, gateways) in groups {
+            installed.set_group(*id, gateways.keys().copied().collect());
         }
         installed
     }
@@ -334,7 +336,7 @@ fn split_nhs(
     nhs: Vec<NextHopObject>,
 ) -> (
     HashMap<NextHopId, Gateway>,
-    HashMap<NextHopGroupId, ResolvedGroup>,
+    HashMap<NextHopGroupId, Gateways>,
 ) {
     let mut gateways = HashMap::new();
     let mut members_by_group = Vec::new();
@@ -353,7 +355,7 @@ fn split_nhs(
                 .into_iter()
                 .filter_map(|(member, weight)| Some((*gateways.get(&member)?, weight)))
                 .collect();
-            (id, ResolvedGroup { gateways })
+            (id, gateways)
         })
         .collect();
     (gateways, groups)
@@ -365,6 +367,8 @@ mod tests {
 
     use super::*;
     use crate::krib::iface::iface_index;
+    use crate::krib::tbl_group::ResolvedGroup;
+    use crate::krib::tbl_route::RouteFamily;
     use crate::krib::{KernelNextHop, MemoryKernel};
 
     fn gateway(addr: &str, ifindex: u32, onlink: bool) -> Gateway {
@@ -387,6 +391,7 @@ mod tests {
     fn resolved(addrs: &[&str]) -> ResolvedGroup {
         let gateways = addrs.iter().map(|addr| gateway(addr, 2, false));
         ResolvedGroup {
+            family: RouteFamily::Ipv4,
             gateways: gateways.map(|gateway| (gateway, Weight::ONE)).collect(),
         }
     }
@@ -463,7 +468,7 @@ mod tests {
         // As when a link goes down: `one` is left empty, so it goes too.
         kernel.remove_gateway(first.parse().unwrap());
         let read = nh_mgr.read_groups(&mut kernel).await.unwrap();
-        assert_eq!(read, HashMap::from([(both, resolved(&[third]))]));
+        assert_eq!(read, HashMap::from([(both, resolved(&[third]).gateways)]));
         let result = nh_mgr
             .write_group(&mut kernel, &replace(both, &[first, third]))
             .await;
@@ -527,10 +532,8 @@ mod tests {
             NextHopObject::NextHop(nh_id(1), first),
             NextHopObject::NextHop(nh_id(2), second),
         ]);
-        let resolved = ResolvedGroup {
-            gateways: BTreeMap::from([(first, Weight::MAX)]),
-        };
-        assert_eq!(groups, HashMap::from([(group_id(10), resolved)]));
+        let expected = BTreeMap::from([(first, Weight::MAX)]);
+        assert_eq!(groups, HashMap::from([(group_id(10), expected)]));
 
         let mut installed = InstalledNextHops::new(&gateways, &groups);
         assert_eq!(installed.nh_id(&first), Some(nh_id(1)));
