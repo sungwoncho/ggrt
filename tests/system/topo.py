@@ -9,6 +9,7 @@ import socket
 import subprocess
 import time
 from collections.abc import Callable, Iterable, Sequence
+from itertools import count
 from pathlib import Path
 from typing import IO, Any
 
@@ -249,6 +250,7 @@ class Topo:
     def __init__(self, tmp_path: Path) -> None:
         self.tmp_path = tmp_path
         self.routers: list[Router] = []
+        self.ifindexes = count(100)
 
     def router(self, name: str) -> Router:
         netns = netns_name(name)
@@ -271,8 +273,12 @@ class Topo:
             (left, f"to-{right.name}", left_addrs),
             (right, f"to-{left.name}", right_addrs),
         ]
+        # If both ends have the same index, the kernel reports link up as much as
+        # a second late.
+        ifindex = str(next(self.ifindexes))
         subprocess.run(
-            ["ip", "link", "add", ends[0][1], "netns", netns_name(left.name), "type", "veth",
+            ["ip", "link", "add", ends[0][1], "index", ifindex,
+             "netns", netns_name(left.name), "type", "veth",
              "peer", "name", ends[1][1], "netns", netns_name(right.name)],
             check=True,
         )
