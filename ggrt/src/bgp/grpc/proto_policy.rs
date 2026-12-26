@@ -365,3 +365,43 @@ pub(super) fn policy_info_to_proto(info: PolicyInfoResponse) -> PolicyInfo {
         statements,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bgp::grpc::proto::StatementConfig as ProtoStatementConfig;
+
+    #[test]
+    fn test_statement_community_actions() {
+        let remove = ("remove", "65001:666");
+        let add = ("add", "65000:100");
+        // (add_communities, remove_communities, expected actions in order)
+        let cases = [
+            (vec![add.1], vec![], vec![add]),
+            (vec![], vec![remove.1], vec![remove]),
+            (vec![add.1], vec![remove.1], vec![remove, add]),
+        ];
+        for (add_communities, remove_communities, expected) in cases {
+            let statement = proto_to_statement_config(ProtoStatementConfig {
+                actions: Some(ProtoActionsConfig {
+                    add_communities: add_communities.into_iter().map(String::from).collect(),
+                    remove_communities: remove_communities.into_iter().map(String::from).collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+            let actions: Vec<_> = statement
+                .actions
+                .community
+                .iter()
+                .map(|action| (action.operation.as_str(), action.communities.join(" ")))
+                .collect();
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(operation, community)| (operation, community.to_string()))
+                .collect();
+            assert_eq!(actions, expected);
+        }
+    }
+}
