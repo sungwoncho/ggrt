@@ -23,9 +23,12 @@ use ggrt::bgp::bmp::msg::MessageType as BmpMessageType;
 use ggrt::bgp::bmp::msg_termination::TerminationReason;
 use ggrt::bgp::bmp::utils::PEER_HEADER_SIZE;
 use ggrt::bgp::grpc::proto::{
-    remove_route_request, BgpState, ListRoutesRequest, RemoveRouteRequest, SessionConfig,
+    remove_route_request, AdminState, BgpState, ListRoutesRequest, MaxPrefixAction,
+    MaxPrefixSetting, Peer, RemoveRouteRequest, SessionConfig,
 };
+use ggrt::bgp::types::PeerDownReason;
 use ggrt::bgp::wire::msg::{AfiSafiMask, MessageFormat, BGP_HEADER_SIZE_BYTES, MAX_MESSAGE_SIZE};
+use ggrt::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use ggrt::bgp::wire::msg_update::UpdateMessage;
 use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code};
 use ggrt::conf::bgp::BmpConfig;
@@ -253,6 +256,110 @@ async fn test_peer_up_down() {
             }),
         ])
         .await;
+}
+
+/// A max-prefix teardown sends one Peer Down. Removing the peer afterwards
+/// must not send a second one for the same session.
+#[tokio::test]
+async fn test_max_prefix_terminate_single_peer_down() {
+    let mut bmp_server = FakeBmpServer::new().await;
+    let mut server1 = start_test_server(test_config(65001, 1)).await;
+    let server2 = start_test_server(test_config(65002, 2)).await;
+
+    setup_bmp_monitoring(&mut server1, &mut bmp_server).await;
+
+    server2
+        .add_peer_with_config(
+            &server1,
+            SessionConfig {
+                passive_mode: Some(true),
+                ..Default::default()
+            },
+        )
+        .await;
+    server1
+        .add_peer_with_config(
+            &server2,
+            SessionConfig {
+                max_prefix: Some(MaxPrefixSetting {
+                    limit: 1,
+                    action: MaxPrefixAction::Terminate as i32,
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+    apply_permit_all_routes(&server1, &server2).await;
+    poll_peers(&server1, vec![server2.to_peer(BgpState::Established)]).await;
+
+    for prefix in ["10.0.0.0/24", "10.0.1.0/24"] {
+        announce_route(
+            &server2,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+    poll_until(
+        || async {
+            verify_peers(
+                &server1,
+                vec![Peer {
+                    admin_state: AdminState::PrefixLimitExceeded.into(),
+                    ..server2.to_peer(BgpState::Idle)
+                }],
+            )
+            .await
+        },
+        "Timeout waiting for max-prefix teardown",
+    )
+    .await;
+
+    server1.remove_peer(&server2).await;
+    poll_peers(&server1, vec![]).await;
+    server1
+        .client
+        .remove_bmp_server(bmp_server.addr())
+        .await
+        .unwrap();
+
+    let peer_id = u32::from(server2.client.router_id);
+    bmp_server
+        .assert_messages_skip_routes(&[
+            ExpectedBmpMessage::PeerUp(ExpectedPeerUp {
+                local_addr: server1.addr,
+                peer_addr: server2.addr,
+                peer_as: server2.asn,
+                peer_bgp_id: peer_id,
+                peer_port: None,
+            }),
+            ExpectedBmpMessage::PeerDown(ExpectedPeerDown {
+                peer_addr: server2.addr,
+                peer_as: server2.asn,
+                peer_bgp_id: peer_id,
+                reason: PeerDownReason::LocalNotification(NotificationMessage::new(
+                    BgpError::Cease(CeaseSubcode::MaxPrefixesReached),
+                    vec![],
+                )),
+            }),
+        ])
+        .await;
+    // Termination comes next: no second Peer Down from RemovePeer
+    loop {
+        let (msg_type, _) = bmp_server.read_message().await;
+        if msg_type == BmpMessageType::RouteMonitoring.as_u8() {
+            continue;
+        }
+        assert_eq!(
+            msg_type,
+            BmpMessageType::Termination.as_u8(),
+            "expected Termination after the max-prefix Peer Down"
+        );
+        break;
+    }
 }
 
 #[tokio::test]

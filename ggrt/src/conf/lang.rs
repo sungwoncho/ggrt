@@ -34,8 +34,8 @@
 use std::fmt;
 use std::ops::Range;
 
-use crate::conf::language_bgp::{self, BgpServiceBody};
-use crate::conf::language_krib::{self, KribServiceBody};
+use crate::conf::lang_bgp::{self, BgpServiceBody};
+use crate::conf::lang_krib::{self, KribServiceBody};
 
 /// Root of the parsed config file.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -79,6 +79,14 @@ impl Root {
     /// The `service krib` block.
     pub fn krib(&self) -> Option<&KribServiceBody> {
         stmts(&self.items).find_map(|service| match service {
+            Service::Krib(body) => Some(body),
+            _ => None,
+        })
+    }
+
+    /// The `service krib` block, to change in place.
+    pub fn krib_mut(&mut self) -> Option<&mut KribServiceBody> {
+        stmts_mut(&mut self.items).find_map(|service| match service {
             Service::Krib(body) => Some(body),
             _ => None,
         })
@@ -676,11 +684,11 @@ fn parse_root(tokens: &[Token], pos: &mut usize) -> Result<Root, ParseError> {
         expect_open_brace(tokens, pos)?;
         match name.as_str() {
             "bgp" => {
-                let body = language_bgp::parse_bgp_body(tokens, pos)?;
+                let body = lang_bgp::parse_bgp_body(tokens, pos)?;
                 root.items.push(Item::Stmt(Service::Bgp(body)));
             }
             "krib" => {
-                let body = language_krib::parse_krib_body(tokens, pos)?;
+                let body = lang_krib::parse_krib_body(tokens, pos)?;
                 root.items.push(Item::Stmt(Service::Krib(body)));
             }
             other => {
@@ -694,7 +702,7 @@ fn parse_root(tokens: &[Token], pos: &mut usize) -> Result<Root, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conf::language_bgp::{BgpLsBlock, BgpLsStmt, BodyStmt, Setting};
+    use crate::conf::lang_bgp::{BgpLsBlock, BgpLsStmt, BgpStmt, Setting};
 
     #[test]
     fn test_parse_empty() {
@@ -754,7 +762,7 @@ mod tests {
             let mut body = parse(&input).unwrap().bgp().unwrap().clone();
             remove_stmts(
                 &mut body.items,
-                |stmt| matches!(stmt, BodyStmt::Peer(peer) if peer.name == "p1"),
+                |stmt| matches!(stmt, BgpStmt::Peer(peer) if peer.name == "p1"),
             );
             assert_eq!(body.to_string(), want, "input: {input}");
         }
@@ -769,8 +777,8 @@ mod tests {
             // Set in place: the comments stay.
             (
                 |body| {
-                    set_stmt(&mut body.items, BodyStmt::Setting(Setting::Asn(2)), |stmt| {
-                        matches!(stmt, BodyStmt::Setting(Setting::Asn(_)))
+                    set_stmt(&mut body.items, BgpStmt::Setting(Setting::Asn(2)), |stmt| {
+                        matches!(stmt, BgpStmt::Setting(Setting::Asn(_)))
                     })
                 },
                 "service bgp {\n  # our AS\n  asn 2 # public\n  router-id 1.1.1.1\n}",
@@ -779,14 +787,14 @@ mod tests {
             (
                 |body| {
                     remove_stmts(&mut body.items, |stmt| {
-                        matches!(stmt, BodyStmt::Setting(Setting::Asn(_)))
+                        matches!(stmt, BgpStmt::Setting(Setting::Asn(_)))
                     });
                 },
                 "service bgp {\n  router-id 1.1.1.1\n}",
             ),
             // A new line goes last.
             (
-                |body| push_stmt(&mut body.items, BodyStmt::Setting(Setting::HoldTime(30))),
+                |body| push_stmt(&mut body.items, BgpStmt::Setting(Setting::HoldTime(30))),
                 "service bgp {\n  # our AS\n  asn 1 # public\n  router-id 1.1.1.1\n  hold-time 30\n}",
             ),
             // A new block goes last, after a blank line.
@@ -795,7 +803,7 @@ mod tests {
                     let bgp_ls = BgpLsBlock {
                         items: lines([BgpLsStmt::InstanceId(5)]),
                     };
-                    push_block(&mut body.items, BodyStmt::BgpLs(bgp_ls))
+                    push_block(&mut body.items, BgpStmt::BgpLs(bgp_ls))
                 },
                 "service bgp {\n  # our AS\n  asn 1 # public\n  router-id 1.1.1.1\n\n  bgp-ls {\n    instance-id 5\n  }\n}",
             ),
