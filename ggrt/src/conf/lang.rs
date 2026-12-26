@@ -702,7 +702,7 @@ fn parse_root(tokens: &[Token], pos: &mut usize) -> Result<Root, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conf::lang_bgp::{BgpLsBlock, BgpLsStmt, BodyStmt, Setting};
+    use crate::conf::lang_bgp::{BgpLsBlock, BgpLsStmt, BgpStmt, Setting};
 
     #[test]
     fn test_parse_empty() {
@@ -762,7 +762,7 @@ mod tests {
             let mut body = parse(&input).unwrap().bgp().unwrap().clone();
             remove_stmts(
                 &mut body.items,
-                |stmt| matches!(stmt, BodyStmt::Peer(peer) if peer.name == "p1"),
+                |stmt| matches!(stmt, BgpStmt::Peer(peer) if peer.name == "p1"),
             );
             assert_eq!(body.to_string(), want, "input: {input}");
         }
@@ -777,8 +777,8 @@ mod tests {
             // Set in place: the comments stay.
             (
                 |body| {
-                    set_stmt(&mut body.items, BodyStmt::Setting(Setting::Asn(2)), |stmt| {
-                        matches!(stmt, BodyStmt::Setting(Setting::Asn(_)))
+                    set_stmt(&mut body.items, BgpStmt::Setting(Setting::Asn(2)), |stmt| {
+                        matches!(stmt, BgpStmt::Setting(Setting::Asn(_)))
                     })
                 },
                 "service bgp {\n  # our AS\n  asn 2 # public\n  router-id 1.1.1.1\n}",
@@ -787,14 +787,14 @@ mod tests {
             (
                 |body| {
                     remove_stmts(&mut body.items, |stmt| {
-                        matches!(stmt, BodyStmt::Setting(Setting::Asn(_)))
+                        matches!(stmt, BgpStmt::Setting(Setting::Asn(_)))
                     });
                 },
                 "service bgp {\n  router-id 1.1.1.1\n}",
             ),
             // A new line goes last.
             (
-                |body| push_stmt(&mut body.items, BodyStmt::Setting(Setting::HoldTime(30))),
+                |body| push_stmt(&mut body.items, BgpStmt::Setting(Setting::HoldTime(30))),
                 "service bgp {\n  # our AS\n  asn 1 # public\n  router-id 1.1.1.1\n  hold-time 30\n}",
             ),
             // A new block goes last, after a blank line.
@@ -803,7 +803,7 @@ mod tests {
                     let bgp_ls = BgpLsBlock {
                         items: lines([BgpLsStmt::InstanceId(5)]),
                     };
-                    push_block(&mut body.items, BodyStmt::BgpLs(bgp_ls))
+                    push_block(&mut body.items, BgpStmt::BgpLs(bgp_ls))
                 },
                 "service bgp {\n  # our AS\n  asn 1 # public\n  router-id 1.1.1.1\n\n  bgp-ls {\n    instance-id 5\n  }\n}",
             ),

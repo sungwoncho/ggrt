@@ -22,8 +22,8 @@ use rustyline::validate::Validator;
 use rustyline::Helper;
 
 use ggrt::conf::lang_bgp::{
-    BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, RpkiCacheKey, ServerGracefulRestartKey,
-    TopKey,
+    BgpKey, BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, RpkiCacheKey,
+    ServerGracefulRestartKey,
 };
 use ggrt::conf::lang_krib::KribKey;
 use ggrt::krib::grpc::proto::RouteState;
@@ -75,7 +75,7 @@ pub enum Command {
     ShowRunningConfig,
     ShowCandidate,
 
-    SetTop(TopKey),                    // args: [value]
+    SetTop(BgpKey),                    // args: [value]
     SetTopOriginate,                   // args: [prefix, nexthop]
     SetPeer(PeerKey),                  // args: [addr, value]
     SetPeerFamily(FamilyDirectiveKey), // args: [addr, afi, safi, name]
@@ -93,7 +93,7 @@ pub enum Command {
     SetGracefulRestart(ServerGracefulRestartKey),
     SetKrib(KribKey), // args: [value]
 
-    UnsetTop(TopKey),                             // args: []
+    UnsetTop(BgpKey),                             // args: []
     UnsetTopOriginate,                            // args: [prefix]
     UnsetPeer,                                    // args: [addr]
     UnsetPeerSetting(PeerKey),                    // args: [addr]
@@ -419,11 +419,11 @@ mod tests {
     #[test]
     fn test_parse_config_bgp_top_settings() {
         let (cmd, args) = parse_cfg_bgp("asn 65001");
-        assert_eq!(cmd, Command::SetTop(TopKey::Asn));
+        assert_eq!(cmd, Command::SetTop(BgpKey::Asn));
         assert_eq!(args, vec!["65001".to_string()]);
 
         let (cmd, args) = parse_cfg_bgp("router-id 1.2.3.4");
-        assert_eq!(cmd, Command::SetTop(TopKey::RouterId));
+        assert_eq!(cmd, Command::SetTop(BgpKey::RouterId));
         assert_eq!(args, vec!["1.2.3.4".to_string()]);
 
         let (cmd, args) = parse_cfg_bgp("originate 10.0.0.0/24 nexthop 192.168.1.1");
@@ -542,7 +542,7 @@ mod tests {
     #[test]
     fn test_parse_config_bgp_unset() {
         let (cmd, args) = parse_cfg_bgp("unset asn");
-        assert_eq!(cmd, Command::UnsetTop(TopKey::Asn));
+        assert_eq!(cmd, Command::UnsetTop(BgpKey::Asn));
         assert!(args.is_empty());
 
         let (cmd, args) = parse_cfg_bgp("unset peer 10.0.0.1");

@@ -36,8 +36,8 @@ use crate::conf::bgp::{
 };
 use crate::conf::lang::{parse, push_block, push_stmt, remove_stmts, set_stmt};
 use crate::conf::lang_bgp::{
-    BgpServiceBody, BodyStmt, FamilyDirective, FamilyDirectiveKey, OriginateLsRoute,
-    OriginateRoute, PeerBlock, PeerKey, Setting,
+    BgpServiceBody, BgpStmt, FamilyDirective, FamilyDirectiveKey, OriginateLsRoute, OriginateRoute,
+    PeerBlock, PeerKey, Setting,
 };
 use crate::net::IpNetwork;
 
@@ -425,7 +425,7 @@ impl BgpServer {
         }
         config.fill_name();
         let block = peer_block_from_config(&config);
-        let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, BodyStmt::Peer(block));
+        let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, BgpStmt::Peer(block));
         let _ = response.send(change_config(self, edit).await);
     }
 
@@ -446,7 +446,7 @@ impl BgpServer {
         let edit = |body: &mut BgpServiceBody| {
             remove_stmts(
                 &mut body.items,
-                |stmt| matches!(stmt, BodyStmt::Peer(peer) if peer.name == name),
+                |stmt| matches!(stmt, BgpStmt::Peer(peer) if peer.name == name),
             );
         };
         let _ = response.send(change_config(self, edit).await);
@@ -792,7 +792,7 @@ impl BgpServer {
             addr: addr.to_string(),
             statistics_timeout,
         };
-        let block = BodyStmt::BmpServer(bmp_block_from_config(&bmp));
+        let block = BgpStmt::BmpServer(bmp_block_from_config(&bmp));
         let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, block);
         let _ = response.send(change_config(self, edit).await);
     }
@@ -811,7 +811,7 @@ impl BgpServer {
         }
         let edit = |body: &mut BgpServiceBody| {
             remove_stmts(&mut body.items, |stmt| {
-                matches!(stmt, BodyStmt::BmpServer(bmp)
+                matches!(stmt, BgpStmt::BmpServer(bmp)
                     if bmp.addr.parse::<SocketAddr>().ok() == Some(addr))
             });
         };
@@ -875,7 +875,7 @@ impl BgpServer {
             ))));
             return;
         }
-        let block = BodyStmt::RpkiCache(rpki_block_from_config(&config));
+        let block = BgpStmt::RpkiCache(rpki_block_from_config(&config));
         let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, block);
         let _ = response.send(change_config(self, edit).await);
     }
@@ -899,7 +899,7 @@ impl BgpServer {
         }
         let edit = |body: &mut BgpServiceBody| {
             remove_stmts(&mut body.items, |stmt| {
-                matches!(stmt, BodyStmt::RpkiCache(rpki)
+                matches!(stmt, BgpStmt::RpkiCache(rpki)
                     if rpki.addr.parse::<SocketAddr>().ok() == Some(addr))
             });
         };
@@ -994,12 +994,12 @@ impl BgpServer {
         let edit = |body: &mut BgpServiceBody| {
             remove_stmts(&mut body.items, |stmt| {
                 let set_name = match (set_type, stmt) {
-                    (DefinedSetType::PrefixSet, BodyStmt::PrefixList(set)) => &set.name,
-                    (DefinedSetType::AsPathSet, BodyStmt::AsPathSet(set)) => &set.name,
-                    (DefinedSetType::CommunitySet, BodyStmt::CommunitySet(set)) => &set.name,
-                    (DefinedSetType::ExtCommunitySet, BodyStmt::ExtCommunitySet(set)) => &set.name,
-                    (DefinedSetType::NeighborSet, BodyStmt::NeighborSet(set)) => &set.name,
-                    (DefinedSetType::LargeCommunitySet, BodyStmt::LargeCommunitySet(set)) => {
+                    (DefinedSetType::PrefixSet, BgpStmt::PrefixList(set)) => &set.name,
+                    (DefinedSetType::AsPathSet, BgpStmt::AsPathSet(set)) => &set.name,
+                    (DefinedSetType::CommunitySet, BgpStmt::CommunitySet(set)) => &set.name,
+                    (DefinedSetType::ExtCommunitySet, BgpStmt::ExtCommunitySet(set)) => &set.name,
+                    (DefinedSetType::NeighborSet, BgpStmt::NeighborSet(set)) => &set.name,
+                    (DefinedSetType::LargeCommunitySet, BgpStmt::LargeCommunitySet(set)) => {
                         &set.name
                     }
                     _ => return false,
@@ -1133,12 +1133,12 @@ impl BgpServer {
             }
         };
         let is_policy =
-            |stmt: &BodyStmt| matches!(stmt, BodyStmt::Policy(policy) if policy.name == name);
+            |stmt: &BgpStmt| matches!(stmt, BgpStmt::Policy(policy) if policy.name == name);
         let edit = |body: &mut BgpServiceBody| {
             if body.policies().any(|policy| policy.name == name) {
-                set_stmt(&mut body.items, BodyStmt::Policy(block), is_policy)
+                set_stmt(&mut body.items, BgpStmt::Policy(block), is_policy)
             } else {
-                push_block(&mut body.items, BodyStmt::Policy(block))
+                push_block(&mut body.items, BgpStmt::Policy(block))
             }
         };
         let _ = response.send(change_config(self, edit).await);
@@ -1165,7 +1165,7 @@ impl BgpServer {
         let edit = |body: &mut BgpServiceBody| {
             remove_stmts(
                 &mut body.items,
-                |stmt| matches!(stmt, BodyStmt::Policy(policy) if policy.name == name),
+                |stmt| matches!(stmt, BgpStmt::Policy(policy) if policy.name == name),
             );
         };
         let _ = response.send(change_config(self, edit).await);

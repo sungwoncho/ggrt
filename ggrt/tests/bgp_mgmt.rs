@@ -41,7 +41,7 @@ use ggrt::conf::bgp::{
 use ggrt::conf::fs::{prev_path_for, ConfigChange};
 use ggrt::conf::lang::{lines, Root, Service};
 use ggrt::conf::lang_bgp::{
-    BgpServiceBody, BodyStmt, FamilyBlock, FamilyDirective, LsLinkBlock, LsNlriKind, LsNodeBlock,
+    BgpServiceBody, BgpStmt, FamilyBlock, FamilyDirective, LsLinkBlock, LsNlriKind, LsNodeBlock,
     LsPrefixBlock, OriginateLsBlock, OriginateLsRoute, OriginateRoute, PeerBlock, PeerStmt,
     PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, Setting,
 };
@@ -2605,14 +2605,14 @@ async fn test_ggsh_set_then_commit_persists() {
     };
     let body = BgpServiceBody {
         items: lines([
-            BodyStmt::Setting(Setting::Asn(asn)),
-            BodyStmt::Setting(Setting::RouterId(router_id)),
-            BodyStmt::Setting(Setting::ListenAddr(listen_addr.clone())),
-            BodyStmt::Setting(Setting::SysName("test-bgpgg-127.0.0.1".to_string())),
-            BodyStmt::Setting(Setting::SysDescr("test bgpgg router".to_string())),
-            BodyStmt::Peer(peer),
-            BodyStmt::Policy(policy),
-            BodyStmt::PrefixList(prefix_list),
+            BgpStmt::Setting(Setting::Asn(asn)),
+            BgpStmt::Setting(Setting::RouterId(router_id)),
+            BgpStmt::Setting(Setting::ListenAddr(listen_addr.clone())),
+            BgpStmt::Setting(Setting::SysName("test-bgpgg-127.0.0.1".to_string())),
+            BgpStmt::Setting(Setting::SysDescr("test bgpgg router".to_string())),
+            BgpStmt::Peer(peer),
+            BgpStmt::Policy(policy),
+            BgpStmt::PrefixList(prefix_list),
         ]),
     };
     let candidate = Root {

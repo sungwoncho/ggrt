@@ -41,7 +41,7 @@ use crate::conf::bgp::{AfiSafiConfig, BgpConfig, PeerConfig, TelemetrySink, Tunn
 use crate::conf::fs::{write_service_block, WRITE_LOCK_TIMEOUT};
 use crate::conf::lang::{remove_stmts, set_stmt};
 use crate::conf::lang_bgp::{
-    is_printable_word, AsSegment, AsSegmentType, BgpServiceBody, BodyStmt, LsAttrItem, LsLinkBlock,
+    is_printable_word, AsSegment, AsSegmentType, BgpServiceBody, BgpStmt, LsAttrItem, LsLinkBlock,
     LsNlriKind, LsNodeBlock, LsPrefixBlock, LsTlvEntry, OriginateLsBlock, OriginateLsRoute,
     OriginateRoute, RouteOrigin, Setting,
 };
@@ -394,13 +394,13 @@ pub(crate) async fn save_originates(
     );
     let edit = |body: &mut BgpServiceBody| {
         for (prefix, entry) in ip_entries {
-            let stmt = BodyStmt::Setting(Setting::Originate(Box::new(entry)));
+            let stmt = BgpStmt::Setting(Setting::Originate(Box::new(entry)));
             set_stmt(&mut body.items, stmt, |stmt| {
                 ip_stmt_key(stmt).as_ref() == Some(&prefix)
             });
         }
         for (nlri, entry) in ls_entries {
-            let stmt = BodyStmt::OriginateLs(OriginateLsBlock::from(&entry));
+            let stmt = BgpStmt::OriginateLs(OriginateLsBlock::from(&entry));
             set_stmt(&mut body.items, stmt, |stmt| {
                 ls_stmt_key(stmt, identifier).as_ref() == Some(&nlri)
             });
@@ -438,17 +438,17 @@ fn ls_key(entry: &OriginateLsRoute, identifier: u64) -> Option<LsNlri> {
 }
 
 /// The prefix of an `originate` statement.
-fn ip_stmt_key(stmt: &BodyStmt) -> Option<IpNetwork> {
+fn ip_stmt_key(stmt: &BgpStmt) -> Option<IpNetwork> {
     match stmt {
-        BodyStmt::Setting(Setting::Originate(entry)) => ip_key(entry),
+        BgpStmt::Setting(Setting::Originate(entry)) => ip_key(entry),
         _ => None,
     }
 }
 
 /// The NLRI of an `originate-ls` block.
-fn ls_stmt_key(stmt: &BodyStmt, identifier: u64) -> Option<LsNlri> {
+fn ls_stmt_key(stmt: &BgpStmt, identifier: u64) -> Option<LsNlri> {
     match stmt {
-        BodyStmt::OriginateLs(block) => ls_key(&block.route(), identifier),
+        BgpStmt::OriginateLs(block) => ls_key(&block.route(), identifier),
         _ => None,
     }
 }

@@ -23,12 +23,12 @@ use ggrt::conf::lang::{
     lines, parse, push_block, push_stmt, remove_stmts, set_stmt, stmts, Item, Root, Service,
 };
 use ggrt::conf::lang_bgp::{
-    BgpLsBlock, BgpLsKey, BgpLsStmt, BgpServiceBody, BmpServerBlock, BmpServerKey, BmpServerStmt,
-    BodyStmt, CloudwatchEmfBlock, CloudwatchEmfStmt, FamilyDirective, FamilyDirectiveKey,
+    BgpKey, BgpLsBlock, BgpLsKey, BgpLsStmt, BgpServiceBody, BgpStmt, BmpServerBlock, BmpServerKey,
+    BmpServerStmt, CloudwatchEmfBlock, CloudwatchEmfStmt, FamilyDirective, FamilyDirectiveKey,
     JsonBlock, OriginateRoute, PeerBlock, PeerKey, PeerStmt, PolicyBlock, PolicyRule,
     PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusStmt, RpkiCacheBlock,
     RpkiCacheKey, RpkiCacheStmt, ServerGracefulRestartBlock, ServerGracefulRestartKey,
-    ServerGracefulRestartStmt, Setting, TelemetryBlock, TelemetryStmt, TopKey,
+    ServerGracefulRestartStmt, Setting, TelemetryBlock, TelemetryStmt,
 };
 use ggrt::conf::lang_krib::{KribKey, KribServiceBody, KribStmt};
 use tonic::{Code, Status};
@@ -321,13 +321,13 @@ pub fn apply_edit(shell: &mut Shell, cmd: Command, args: &[String]) -> Result<()
     Ok(())
 }
 
-pub fn apply_set_top(shell: &mut Shell, key: TopKey, value: &str) -> Result<(), String> {
+pub fn apply_set_top(shell: &mut Shell, key: BgpKey, value: &str) -> Result<(), String> {
     let body = bgp_body_mut(shell)?;
     let setting = Setting::parse(key.as_str(), Some(value))?;
     set_stmt(
         &mut body.items,
-        BodyStmt::Setting(setting),
-        |stmt| matches!(stmt, BodyStmt::Setting(old) if key.matches(old)),
+        BgpStmt::Setting(setting),
+        |stmt| matches!(stmt, BgpStmt::Setting(old) if key.matches(old)),
     );
     Ok(())
 }
@@ -343,7 +343,7 @@ pub fn apply_set_top_originate(
         nexthop: nexthop.to_string(),
         ..Default::default()
     };
-    let stmt = BodyStmt::Setting(Setting::Originate(Box::new(route)));
+    let stmt = BgpStmt::Setting(Setting::Originate(Box::new(route)));
     set_stmt(&mut body.items, stmt, |stmt| is_originate(stmt, prefix));
     Ok(())
 }
@@ -468,7 +468,7 @@ pub fn apply_set_bgp_ls(shell: &mut Shell, key: BgpLsKey, value: &str) -> Result
         BgpLsKey::MaxLsEntries => BgpLsStmt::MaxLsEntries(parse_value(key.as_str(), value)?),
     };
     if body.bgp_ls().is_none() {
-        push_block(&mut body.items, BodyStmt::BgpLs(BgpLsBlock::default()));
+        push_block(&mut body.items, BgpStmt::BgpLs(BgpLsBlock::default()));
     }
     let block = body
         .bgp_ls_blocks_mut()
@@ -492,7 +492,7 @@ pub fn apply_set_graceful_restart(
     if body.graceful_restart().is_none() {
         push_block(
             &mut body.items,
-            BodyStmt::GracefulRestart(ServerGracefulRestartBlock::default()),
+            BgpStmt::GracefulRestart(ServerGracefulRestartBlock::default()),
         );
     }
     let block = body
@@ -577,11 +577,11 @@ pub fn apply_unset_krib(shell: &mut Shell, key: KribKey) -> Result<(), String> {
     Ok(())
 }
 
-pub fn apply_unset_top(shell: &mut Shell, key: TopKey) -> Result<(), String> {
+pub fn apply_unset_top(shell: &mut Shell, key: BgpKey) -> Result<(), String> {
     let body = bgp_body_mut(shell)?;
     let removed = remove_stmts(
         &mut body.items,
-        |stmt| matches!(stmt, BodyStmt::Setting(old) if key.matches(old)),
+        |stmt| matches!(stmt, BgpStmt::Setting(old) if key.matches(old)),
     );
     if !removed {
         return Err(format!("{} not set", key.as_str()));
@@ -601,7 +601,7 @@ pub fn apply_unset_peer(shell: &mut Shell, peer_name: &str) -> Result<(), String
     let body = bgp_body_mut(shell)?;
     let removed = remove_stmts(
         &mut body.items,
-        |stmt| matches!(stmt, BodyStmt::Peer(peer) if peer.name == peer_name),
+        |stmt| matches!(stmt, BgpStmt::Peer(peer) if peer.name == peer_name),
     );
     if !removed {
         return Err(format!("peer {} not found", peer_name));
@@ -678,7 +678,7 @@ pub fn apply_unset_policy(shell: &mut Shell, name: &str) -> Result<(), String> {
     let body = bgp_body_mut(shell)?;
     let removed = remove_stmts(
         &mut body.items,
-        |stmt| matches!(stmt, BodyStmt::Policy(policy) if policy.name == name),
+        |stmt| matches!(stmt, BgpStmt::Policy(policy) if policy.name == name),
     );
     if !removed {
         return Err(format!("policy {} not found", name));
@@ -690,7 +690,7 @@ pub fn apply_unset_prefix_list(shell: &mut Shell, name: &str) -> Result<(), Stri
     let body = bgp_body_mut(shell)?;
     let removed = remove_stmts(
         &mut body.items,
-        |stmt| matches!(stmt, BodyStmt::PrefixList(plist) if plist.name == name),
+        |stmt| matches!(stmt, BgpStmt::PrefixList(plist) if plist.name == name),
     );
     if !removed {
         return Err(format!("prefix-list {} not found", name));
@@ -718,7 +718,7 @@ pub fn apply_unset_bmp_server(shell: &mut Shell, addr: &str) -> Result<(), Strin
     let body = bgp_body_mut(shell)?;
     let removed = remove_stmts(
         &mut body.items,
-        |stmt| matches!(stmt, BodyStmt::BmpServer(bmp) if bmp.addr == addr),
+        |stmt| matches!(stmt, BgpStmt::BmpServer(bmp) if bmp.addr == addr),
     );
     if !removed {
         return Err(format!("bmp-server {} not found", addr));
@@ -749,7 +749,7 @@ pub fn apply_unset_rpki_cache(shell: &mut Shell, addr: &str) -> Result<(), Strin
     let body = bgp_body_mut(shell)?;
     let removed = remove_stmts(
         &mut body.items,
-        |stmt| matches!(stmt, BodyStmt::RpkiCache(rpki) if rpki.addr == addr),
+        |stmt| matches!(stmt, BgpStmt::RpkiCache(rpki) if rpki.addr == addr),
     );
     if !removed {
         return Err(format!("rpki-cache {} not found", addr));
@@ -775,7 +775,7 @@ pub fn apply_unset_rpki_cache_setting(
 
 pub fn apply_unset_bgp_ls(shell: &mut Shell) -> Result<(), String> {
     let body = bgp_body_mut(shell)?;
-    if !remove_stmts(&mut body.items, |stmt| matches!(stmt, BodyStmt::BgpLs(_))) {
+    if !remove_stmts(&mut body.items, |stmt| matches!(stmt, BgpStmt::BgpLs(_))) {
         return Err("bgp-ls not set".into());
     }
     Ok(())
@@ -796,7 +796,7 @@ pub fn apply_unset_bgp_ls_setting(shell: &mut Shell, key: BgpLsKey) -> Result<()
 pub fn apply_unset_graceful_restart(shell: &mut Shell) -> Result<(), String> {
     let body = bgp_body_mut(shell)?;
     if !remove_stmts(&mut body.items, |stmt| {
-        matches!(stmt, BodyStmt::GracefulRestart(_))
+        matches!(stmt, BgpStmt::GracefulRestart(_))
     }) {
         return Err("graceful-restart not set".into());
     }
@@ -820,7 +820,7 @@ pub fn apply_unset_graceful_restart_setting(
 pub fn apply_unset_telemetry(shell: &mut Shell) -> Result<(), String> {
     let body = bgp_body_mut(shell)?;
     if !remove_stmts(&mut body.items, |stmt| {
-        matches!(stmt, BodyStmt::Telemetry(_))
+        matches!(stmt, BgpStmt::Telemetry(_))
     }) {
         return Err("telemetry not set".into());
     }
@@ -908,8 +908,8 @@ fn push_service(config: &mut Root, service: Service) {
     config.items.push(Item::Newline);
 }
 
-fn is_originate(stmt: &BodyStmt, prefix: &str) -> bool {
-    matches!(stmt, BodyStmt::Setting(Setting::Originate(route)) if route.prefix == prefix)
+fn is_originate(stmt: &BgpStmt, prefix: &str) -> bool {
+    matches!(stmt, BgpStmt::Setting(Setting::Originate(route)) if route.prefix == prefix)
 }
 
 fn find_peer_mut<'a>(
@@ -931,7 +931,7 @@ fn peer_mut<'a>(
             name: peer_name.to_string(),
             items: Vec::new(),
         };
-        push_block(&mut body.items, BodyStmt::Peer(peer));
+        push_block(&mut body.items, BgpStmt::Peer(peer));
     }
     find_peer_mut(body, peer_name)
 }
@@ -943,7 +943,7 @@ fn policy_mut<'a>(body: &'a mut BgpServiceBody, name: &str) -> Result<&'a mut Po
             name: name.to_string(),
             items: Vec::new(),
         };
-        push_block(&mut body.items, BodyStmt::Policy(policy));
+        push_block(&mut body.items, BgpStmt::Policy(policy));
     }
     body.policies_mut()
         .find(|policy| policy.name == name)
@@ -960,7 +960,7 @@ fn prefix_list_mut<'a>(
             name: name.to_string(),
             items: Vec::new(),
         };
-        push_block(&mut body.items, BodyStmt::PrefixList(plist));
+        push_block(&mut body.items, BgpStmt::PrefixList(plist));
     }
     body.prefix_lists_mut()
         .find(|plist| plist.name == name)
@@ -977,7 +977,7 @@ fn bmp_server_mut<'a>(
             addr: addr.to_string(),
             items: Vec::new(),
         };
-        push_block(&mut body.items, BodyStmt::BmpServer(bmp));
+        push_block(&mut body.items, BgpStmt::BmpServer(bmp));
     }
     body.bmp_servers_mut()
         .find(|bmp| bmp.addr == addr)
@@ -994,7 +994,7 @@ fn rpki_cache_mut<'a>(
             addr: addr.to_string(),
             items: Vec::new(),
         };
-        push_block(&mut body.items, BodyStmt::RpkiCache(rpki));
+        push_block(&mut body.items, BgpStmt::RpkiCache(rpki));
     }
     body.rpki_caches_mut()
         .find(|rpki| rpki.addr == addr)
@@ -1006,7 +1006,7 @@ fn telemetry_mut(body: &mut BgpServiceBody) -> Result<&mut TelemetryBlock, Strin
     if body.telemetry().is_none() {
         push_block(
             &mut body.items,
-            BodyStmt::Telemetry(TelemetryBlock::default()),
+            BgpStmt::Telemetry(TelemetryBlock::default()),
         );
     }
     body.telemetry_blocks_mut()
@@ -1061,8 +1061,8 @@ fn flatten(root: &Root) -> Vec<String> {
     };
     for stmt in stmts(&body.items) {
         match stmt {
-            BodyStmt::Setting(setting) => lines.push(setting.to_string()),
-            BodyStmt::Peer(peer) => {
+            BgpStmt::Setting(setting) => lines.push(setting.to_string()),
+            BgpStmt::Peer(peer) => {
                 for stmt in stmts(&peer.items) {
                     match stmt {
                         PeerStmt::Family(family) => {
@@ -1094,42 +1094,42 @@ fn flatten(root: &Root) -> Vec<String> {
                     }
                 }
             }
-            BodyStmt::Policy(policy) => {
+            BgpStmt::Policy(policy) => {
                 for rule in policy.rules() {
                     lines.push(format!("policy {} {}", policy.name, rule));
                 }
             }
-            BodyStmt::PrefixList(plist) => {
+            BgpStmt::PrefixList(plist) => {
                 for prefix in plist.prefixes() {
                     lines.push(format!("prefix-list {} {}", plist.name, prefix));
                 }
             }
-            BodyStmt::BmpServer(bmp) => {
+            BgpStmt::BmpServer(bmp) => {
                 for stmt in stmts(&bmp.items) {
                     lines.push(format!("bmp-server {} {}", bmp.addr, stmt));
                 }
             }
-            BodyStmt::RpkiCache(rpki) => {
+            BgpStmt::RpkiCache(rpki) => {
                 for stmt in stmts(&rpki.items) {
                     lines.push(format!("rpki-cache {} {}", rpki.addr, stmt));
                 }
             }
-            BodyStmt::BgpLs(bgp_ls) => {
+            BgpStmt::BgpLs(bgp_ls) => {
                 for stmt in stmts(&bgp_ls.items) {
                     lines.push(format!("bgp-ls {}", stmt));
                 }
             }
-            BodyStmt::GracefulRestart(block) => {
+            BgpStmt::GracefulRestart(block) => {
                 for stmt in stmts(&block.items) {
                     lines.push(format!("graceful-restart {}", stmt));
                 }
             }
-            BodyStmt::Llgr(llgr) => {
+            BgpStmt::Llgr(llgr) => {
                 for stmt in stmts(&llgr.items) {
                     lines.push(format!("llgr {}", stmt));
                 }
             }
-            BodyStmt::Telemetry(telemetry) => {
+            BgpStmt::Telemetry(telemetry) => {
                 for stmt in stmts(&telemetry.items) {
                     match stmt {
                         TelemetryStmt::Json(_) => lines.push("telemetry json".to_string()),
@@ -1147,13 +1147,13 @@ fn flatten(root: &Root) -> Vec<String> {
                     }
                 }
             }
-            BodyStmt::NeighborSet(_)
-            | BodyStmt::AsPathSet(_)
-            | BodyStmt::CommunitySet(_)
-            | BodyStmt::ExtCommunitySet(_)
-            | BodyStmt::LargeCommunitySet(_)
-            | BodyStmt::TunnelSet(_)
-            | BodyStmt::OriginateLs(_) => {}
+            BgpStmt::NeighborSet(_)
+            | BgpStmt::AsPathSet(_)
+            | BgpStmt::CommunitySet(_)
+            | BgpStmt::ExtCommunitySet(_)
+            | BgpStmt::LargeCommunitySet(_)
+            | BgpStmt::TunnelSet(_)
+            | BgpStmt::OriginateLs(_) => {}
         }
     }
     lines
@@ -1205,7 +1205,7 @@ mod tests {
     #[test]
     fn test_exit_from_bgp_service_keeps_candidate() {
         let mut shell = setup_bgp();
-        apply_set_top(&mut shell, TopKey::Asn, "65001").unwrap();
+        apply_set_top(&mut shell, BgpKey::Asn, "65001").unwrap();
 
         // Stack: [Root, Configure, BgpService]. Pop BgpService -> Configure.
         assert_eq!(shell.exit_level(), None);
@@ -1224,7 +1224,7 @@ mod tests {
     #[test]
     fn test_rebase_onto() {
         let mut shell = setup_bgp();
-        type_edit(&mut shell, Command::SetTop(TopKey::Asn), &["65001"]);
+        type_edit(&mut shell, Command::SetTop(BgpKey::Asn), &["65001"]);
         type_edit(
             &mut shell,
             Command::SetPeer(PeerKey::Address),
@@ -1269,9 +1269,9 @@ mod tests {
     fn test_apply_set_top() {
         let mut shell = setup_bgp();
 
-        apply_set_top(&mut shell, TopKey::Asn, "65001").unwrap();
-        apply_set_top(&mut shell, TopKey::RouterId, "1.2.3.4").unwrap();
-        apply_set_top(&mut shell, TopKey::HoldTime, "120").unwrap();
+        apply_set_top(&mut shell, BgpKey::Asn, "65001").unwrap();
+        apply_set_top(&mut shell, BgpKey::RouterId, "1.2.3.4").unwrap();
+        apply_set_top(&mut shell, BgpKey::HoldTime, "120").unwrap();
 
         let body = bgp_body_mut(&mut shell).unwrap();
         assert!(body
@@ -1289,8 +1289,8 @@ mod tests {
     fn test_apply_set_top_replaces() {
         let mut shell = setup_bgp();
 
-        apply_set_top(&mut shell, TopKey::Asn, "65001").unwrap();
-        apply_set_top(&mut shell, TopKey::Asn, "65002").unwrap();
+        apply_set_top(&mut shell, BgpKey::Asn, "65001").unwrap();
+        apply_set_top(&mut shell, BgpKey::Asn, "65002").unwrap();
 
         let body = bgp_body_mut(&mut shell).unwrap();
         let asns: Vec<_> = body
@@ -1604,13 +1604,13 @@ mod tests {
     #[test]
     fn test_apply_unset_top() {
         let mut shell = setup_bgp();
-        apply_set_top(&mut shell, TopKey::Asn, "65001").unwrap();
+        apply_set_top(&mut shell, BgpKey::Asn, "65001").unwrap();
 
-        apply_unset_top(&mut shell, TopKey::Asn).unwrap();
+        apply_unset_top(&mut shell, BgpKey::Asn).unwrap();
         let body = bgp_body_mut(&mut shell).unwrap();
         assert!(!body.settings().any(|s| matches!(s, Setting::Asn(_))));
 
-        let err = apply_unset_top(&mut shell, TopKey::Asn).unwrap_err();
+        let err = apply_unset_top(&mut shell, BgpKey::Asn).unwrap_err();
         assert!(err.contains("not set"));
     }
 
@@ -1720,7 +1720,7 @@ mod tests {
         let mut shell = setup_bgp();
 
         for err in [
-            apply_unset_top(&mut shell, TopKey::Asn),
+            apply_unset_top(&mut shell, BgpKey::Asn),
             apply_unset_peer(&mut shell, "10.0.0.1"),
             apply_unset_policy(&mut shell, "p"),
             apply_unset_prefix_list(&mut shell, "p"),
@@ -1736,10 +1736,10 @@ mod tests {
     fn test_flatten_sorted_deterministic() {
         let mut shell = setup_bgp();
 
-        apply_set_top(&mut shell, TopKey::Asn, "65001").unwrap();
+        apply_set_top(&mut shell, BgpKey::Asn, "65001").unwrap();
         apply_set_peer(&mut shell, PeerKey::RemoteAs, "spine1", "65002").unwrap();
         apply_set_peer(&mut shell, PeerKey::Address, "spine1", "fe80::2%eth0").unwrap();
-        apply_set_top(&mut shell, TopKey::RouterId, "1.2.3.4").unwrap();
+        apply_set_top(&mut shell, BgpKey::RouterId, "1.2.3.4").unwrap();
 
         let mut lines = flatten(&shell.candidate.as_ref().unwrap().config);
         lines.sort();

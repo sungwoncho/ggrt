@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use ggrt::conf::lang_bgp::{
-    BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, PolicyRuleKey, RpkiCacheKey,
-    ServerGracefulRestartKey, TopKey, ValueKind,
+    BgpKey, BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, PolicyRuleKey, RpkiCacheKey,
+    ServerGracefulRestartKey, ValueKind,
 };
 use ggrt::conf::lang_krib::KribKey;
 use ggrt::krib::grpc::proto::RouteState;
@@ -76,18 +76,18 @@ trait SchemaKey: Copy + 'static {
     fn value_kind(&self) -> ValueKind;
 }
 
-impl SchemaKey for TopKey {
+impl SchemaKey for BgpKey {
     fn all() -> &'static [Self] {
-        TopKey::all()
+        BgpKey::all()
     }
     fn as_str(&self) -> &'static str {
-        TopKey::as_str(self)
+        BgpKey::as_str(self)
     }
     fn help(&self) -> &'static str {
-        TopKey::help(self)
+        BgpKey::help(self)
     }
     fn value_kind(&self) -> ValueKind {
-        TopKey::value_kind(self)
+        BgpKey::value_kind(self)
     }
 }
 
@@ -248,7 +248,7 @@ pub fn tree_config_bgp() -> Vec<Node> {
     let mut nodes = tree_config_service();
     nodes
         .push(Node::keyword("unset", "Remove a setting, peer, or block").children(unset_subtree()));
-    nodes.extend(setting_leaves::<TopKey>(Command::SetTop));
+    nodes.extend(setting_leaves::<BgpKey>(Command::SetTop));
     nodes.push(
         Node::keyword("originate", "Originate a prefix").children(vec![Node::arg(
             "<prefix>",
@@ -557,7 +557,7 @@ fn telemetry_subtree() -> Node {
 fn unset_subtree() -> Vec<Node> {
     let mut nodes = Vec::new();
 
-    for &key in TopKey::all() {
+    for &key in BgpKey::all() {
         nodes.push(Node::keyword(key.as_str(), key.help()).cmd(Command::UnsetTop(key)));
     }
     nodes.push(
@@ -708,7 +708,7 @@ mod tests {
     fn test_tree_config_bgp_has_all_top_keys() {
         let tree = tree_config_bgp();
         let names: Vec<&str> = tree.iter().map(|n| n.name).collect();
-        for &key in TopKey::all() {
+        for &key in BgpKey::all() {
             assert!(
                 names.contains(&key.as_str()),
                 "tree_config_bgp missing top key {}",

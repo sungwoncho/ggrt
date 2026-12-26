@@ -16,7 +16,7 @@ use crate::conf::fs::read_service_block;
 use crate::conf::lang::{self, lines, stmts, Item, Root, Service};
 use crate::conf::lang_bgp::{
     is_printable_word, AddPathSendMode as LangAddPathSendMode, AsPathSetBlock, BgpLsBlock,
-    BgpLsStmt, BgpServiceBody, BmpServerBlock, BmpServerStmt, BodyStmt, CloudwatchEmfBlock,
+    BgpLsStmt, BgpServiceBody, BgpStmt, BmpServerBlock, BmpServerStmt, CloudwatchEmfBlock,
     CloudwatchEmfStmt, CommunityOp, CommunityOpKind, CommunitySetBlock, Disposition,
     ExtCommunitySetBlock, FamilyBlock, FamilyDirective, GracefulRestartBlock, GracefulRestartStmt,
     JsonBlock, LabelRange, LargeCommunitySetBlock, LlgrBlock, LlgrStmt, MacAddr, MasklengthRange,
@@ -1045,29 +1045,29 @@ impl DefinedSetConfig {
     }
 
     /// The set's block in `service bgp`.
-    pub fn block(&self) -> Result<BodyStmt, String> {
+    pub fn block(&self) -> Result<BgpStmt, String> {
         Ok(match self {
-            DefinedSetConfig::PrefixSet(set) => BodyStmt::PrefixList(prefix_set_to_block(set)?),
-            DefinedSetConfig::NeighborSet(set) => BodyStmt::NeighborSet(NeighborSetBlock {
+            DefinedSetConfig::PrefixSet(set) => BgpStmt::PrefixList(prefix_set_to_block(set)?),
+            DefinedSetConfig::NeighborSet(set) => BgpStmt::NeighborSet(NeighborSetBlock {
                 name: set.name.clone(),
                 items: lines(set.neighbors.iter().cloned()),
             }),
-            DefinedSetConfig::AsPathSet(set) => BodyStmt::AsPathSet(AsPathSetBlock {
+            DefinedSetConfig::AsPathSet(set) => BgpStmt::AsPathSet(AsPathSetBlock {
                 name: set.name.clone(),
                 items: lines(set.patterns.iter().cloned()),
             }),
-            DefinedSetConfig::CommunitySet(set) => BodyStmt::CommunitySet(CommunitySetBlock {
+            DefinedSetConfig::CommunitySet(set) => BgpStmt::CommunitySet(CommunitySetBlock {
                 name: set.name.clone(),
                 items: lines(set.communities.iter().cloned()),
             }),
             DefinedSetConfig::ExtCommunitySet(set) => {
-                BodyStmt::ExtCommunitySet(ExtCommunitySetBlock {
+                BgpStmt::ExtCommunitySet(ExtCommunitySetBlock {
                     name: set.name.clone(),
                     items: lines(set.ext_communities.iter().cloned()),
                 })
             }
             DefinedSetConfig::LargeCommunitySet(set) => {
-                BodyStmt::LargeCommunitySet(LargeCommunitySetBlock {
+                BgpStmt::LargeCommunitySet(LargeCommunitySetBlock {
                     name: set.name.clone(),
                     items: lines(set.large_communities.iter().cloned()),
                 })
@@ -1781,24 +1781,24 @@ impl BgpConfig {
             settings.push(Setting::Originate(Box::new(route.clone())));
         }
 
-        let mut blocks: Vec<BodyStmt> = Vec::new();
+        let mut blocks: Vec<BgpStmt> = Vec::new();
         blocks.extend(
             self.peers
                 .iter()
-                .map(|peer| BodyStmt::Peer(peer_block_from_config(peer))),
+                .map(|peer| BgpStmt::Peer(peer_block_from_config(peer))),
         );
         blocks.extend(
             self.bmp_servers
                 .iter()
-                .map(|bmp| BodyStmt::BmpServer(bmp_block_from_config(bmp))),
+                .map(|bmp| BgpStmt::BmpServer(bmp_block_from_config(bmp))),
         );
         blocks.extend(
             self.rpki_caches
                 .iter()
-                .map(|rpki| BodyStmt::RpkiCache(rpki_block_from_config(rpki))),
+                .map(|rpki| BgpStmt::RpkiCache(rpki_block_from_config(rpki))),
         );
         for policy in &self.policy_definitions {
-            blocks.push(BodyStmt::Policy(policy_definition_to_block(policy)?));
+            blocks.push(BgpStmt::Policy(policy_definition_to_block(policy)?));
         }
         let sets = &self.defined_sets;
         let defined_sets = sets
@@ -1842,7 +1842,7 @@ impl BgpConfig {
         blocks.extend(
             sets.tunnel_sets
                 .iter()
-                .map(|set| BodyStmt::TunnelSet(tunnel_set_to_block(set))),
+                .map(|set| BgpStmt::TunnelSet(tunnel_set_to_block(set))),
         );
         let bgp_ls = [
             (self.bgp_ls.instance_id != 0)
@@ -1851,30 +1851,30 @@ impl BgpConfig {
                 .then_some(BgpLsStmt::MaxLsEntries(self.bgp_ls.max_ls_entries)),
         ];
         if bgp_ls.iter().any(Option::is_some) {
-            blocks.push(BodyStmt::BgpLs(BgpLsBlock {
+            blocks.push(BgpStmt::BgpLs(BgpLsBlock {
                 items: lines(bgp_ls.into_iter().flatten()),
             }));
         }
         blocks.extend(
             self.originate_ls
                 .iter()
-                .map(|route| BodyStmt::OriginateLs(OriginateLsBlock::from(route))),
+                .map(|route| BgpStmt::OriginateLs(OriginateLsBlock::from(route))),
         );
         if let Some(telemetry) = &self.telemetry {
-            blocks.push(BodyStmt::Telemetry(telemetry_block_from_config(telemetry)));
+            blocks.push(BgpStmt::Telemetry(telemetry_block_from_config(telemetry)));
         }
         if self.selection_deferral_secs != default_selection_deferral_time() {
             let secs = self.selection_deferral_secs;
-            blocks.push(BodyStmt::GracefulRestart(ServerGracefulRestartBlock {
+            blocks.push(BgpStmt::GracefulRestart(ServerGracefulRestartBlock {
                 items: lines([ServerGracefulRestartStmt::SelectionDeferralTime(secs)]),
             }));
         }
         if let Some(llgr) = &self.llgr {
-            blocks.push(BodyStmt::Llgr(llgr_block(llgr)));
+            blocks.push(BgpStmt::Llgr(llgr_block(llgr)));
         }
 
         // Settings first, then each block after a blank line.
-        let mut items = lines(settings.into_iter().map(BodyStmt::Setting));
+        let mut items = lines(settings.into_iter().map(BgpStmt::Setting));
         for block in blocks {
             lang::push_block(&mut items, block);
         }
