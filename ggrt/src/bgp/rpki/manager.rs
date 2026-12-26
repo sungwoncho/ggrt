@@ -107,6 +107,8 @@ pub enum CacheEvent {
     Batch(VrpBatch),
     /// TCP connection lost. Data stays until expire.
     Disconnected(SocketAddr),
+    /// Cache answered No Data Available. Data stays until expire.
+    NoData(SocketAddr),
     /// Expire timer fired -- data from this cache is no longer valid.
     Expired(SocketAddr),
 }
@@ -118,7 +120,8 @@ enum SyncState {
     Connecting,
     /// Delivered a batch since its last disconnect, not yet expired.
     Synced,
-    /// Disconnected since its last batch. The task keeps retrying.
+    /// Disconnected or answered No Data Available since its last batch.
+    /// The task keeps retrying.
     Down,
 }
 
@@ -135,7 +138,7 @@ struct CacheSessionHandle {
 pub struct RtrManager {
     /// Receives commands (AddCache, RemoveCache) from the server.
     command_rx: mpsc::UnboundedReceiver<RpkiOp>,
-    /// Receives events (Batch, Disconnected, Expired) from cache sessions.
+    /// Receives events (Batch, Disconnected, NoData, Expired) from cache sessions.
     event_rx: mpsc::UnboundedReceiver<CacheEvent>,
     /// Cloned to each cache session so they can send events back.
     event_tx: mpsc::UnboundedSender<CacheEvent>,
@@ -193,6 +196,9 @@ impl RtrManager {
                         }
                         Some(CacheEvent::Disconnected(addr)) => {
                             self.handle_disconnected(addr);
+                        }
+                        Some(CacheEvent::NoData(addr)) => {
+                            self.handle_no_data(addr);
                         }
                         Some(CacheEvent::Expired(addr)) => {
                             self.handle_expired(addr);
@@ -300,6 +306,16 @@ impl RtrManager {
         info!(%addr, "cache session disconnected");
         if let Some(handle) = self.sessions.get_mut(&addr) {
             handle.state = SyncState::Down;
+        }
+    }
+
+    /// RFC 8210 Section 8.4: worse tiers run again while this cache has no
+    /// new data. Its VRPs stay until they expire.
+    fn handle_no_data(&mut self, addr: SocketAddr) {
+        if let Some(handle) = self.sessions.get_mut(&addr) {
+            if handle.state == SyncState::Synced {
+                handle.state = SyncState::Down;
+            }
         }
     }
 

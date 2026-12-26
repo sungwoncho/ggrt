@@ -293,7 +293,7 @@ impl Peer {
                         }
                         PeerOp::Shutdown(subcode) => {
                             info!(peer_ip = %peer_ip, "shutdown requested");
-                            let reason = if self.keeps_routes_over_stop(&subcode) {
+                            let reason = if self.keeps_routes_over_stop(&subcode).await {
                                 PeerDownReason::LocalNoNotification(None)
                             } else {
                                 let notif =
