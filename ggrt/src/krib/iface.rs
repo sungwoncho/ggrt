@@ -14,16 +14,8 @@
 
 //! The kernel's interfaces and their addresses, and lookups in them.
 
-use std::ffi::CStr;
-use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr};
 use std::num::NonZeroU32;
-use std::ptr;
-
-use libc::{
-    c_uint, freeifaddrs, getifaddrs, if_nametoindex, ifaddrs, sockaddr_in, sockaddr_in6,
-    IFF_RUNNING, IFF_UP,
-};
 
 /// An interface's index in the kernel, never 0. A rename keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -63,77 +55,6 @@ impl InterfaceInfo {
     }
 }
 
-/// Every interface, with its addresses in the kernel's order.
-pub(super) fn read_ifaces() -> io::Result<Vec<InterfaceInfo>> {
-    let mut list: *mut ifaddrs = ptr::null_mut();
-    // SAFETY: getifaddrs fills `list`, freed below.
-    if unsafe { getifaddrs(&mut list) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    let mut ifaces: Vec<InterfaceInfo> = Vec::new();
-    let mut current = list;
-    while !current.is_null() {
-        // SAFETY: `current` is an entry of the list getifaddrs returned.
-        let entry = unsafe { &*current };
-        current = entry.ifa_next;
-        // SAFETY: `ifa_name` is a NUL-terminated string.
-        let name = unsafe { CStr::from_ptr(entry.ifa_name) };
-        let Ok(name_str) = name.to_str() else {
-            continue;
-        };
-        let position = match ifaces.iter().position(|iface| iface.name == name_str) {
-            Some(position) => position,
-            None => {
-                // SAFETY: `name` is a NUL-terminated string.
-                let index = unsafe { if_nametoindex(name.as_ptr()) };
-                let Some(index) = InterfaceIndex::new(index) else {
-                    continue;
-                };
-                let up_flags = (IFF_UP | IFF_RUNNING) as c_uint;
-                ifaces.push(InterfaceInfo {
-                    index,
-                    name: name_str.to_string(),
-                    addrs: Vec::new(),
-                    up: entry.ifa_flags & up_flags == up_flags,
-                });
-                ifaces.len() - 1
-            }
-        };
-        // SAFETY: a non-null `ifa_addr` points to a sockaddr of its family.
-        if let Some(addr) = unsafe { ip_addr(entry) } {
-            ifaces[position].addrs.push(addr);
-        }
-    }
-
-    // SAFETY: `list` came from getifaddrs and isn't used after this.
-    unsafe { freeifaddrs(list) };
-    Ok(ifaces)
-}
-
-/// The entry's IPv4 or IPv6 address.
-///
-/// # Safety
-/// A non-null `ifa_addr` must point to a sockaddr of its family.
-unsafe fn ip_addr(entry: &ifaddrs) -> Option<IpAddr> {
-    if entry.ifa_addr.is_null() {
-        return None;
-    }
-    match i32::from(unsafe { (*entry.ifa_addr).sa_family }) {
-        libc::AF_INET => {
-            let sockaddr = unsafe { &*entry.ifa_addr.cast::<sockaddr_in>() };
-            Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
-                sockaddr.sin_addr.s_addr,
-            ))))
-        }
-        libc::AF_INET6 => {
-            let sockaddr = unsafe { &*entry.ifa_addr.cast::<sockaddr_in6>() };
-            Some(IpAddr::V6(Ipv6Addr::from(sockaddr.sin6_addr.s6_addr)))
-        }
-        _ => None,
-    }
-}
-
 /// The index, which must be valid.
 #[cfg(test)]
 pub(super) fn iface_index(index: u32) -> InterfaceIndex {
@@ -143,16 +64,6 @@ pub(super) fn iface_index(index: u32) -> InterfaceIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_read_ifaces_has_loopback() {
-        let ifaces = read_ifaces().unwrap();
-        let loopback = ifaces
-            .iter()
-            .find(|iface| iface.addrs.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)))
-            .expect("loopback interface");
-        assert!(loopback.up);
-    }
 
     #[test]
     fn test_iface_index() {

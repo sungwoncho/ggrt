@@ -23,20 +23,21 @@ use libc::{
     AF_INET, AF_INET6, NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL,
     NLM_F_REPLACE, NLM_F_REQUEST, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY,
     RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE,
-    RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_GETROUTE, RTM_NEWADDR,
-    RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE,
-    RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
+    RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_GETADDR, RTM_GETLINK,
+    RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST,
+    RTN_UNREACHABLE, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
 use tokio::time::sleep;
 use tracing::warn;
 
-use super::iface::{read_ifaces, InterfaceIndex, InterfaceInfo};
+use super::iface::{InterfaceIndex, InterfaceInfo};
 use super::kernel::{
     FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent,
     KernelEventSender, NextHopGroupId, NextHopId, NextHopObject, Via, WATCH_RETRY,
 };
+use super::linux_iface::{add_addrs, decode_addr, decode_link, IFADDRMSG_LEN, IFINFOMSG_LEN};
 use super::linux_netlink::{
-    align, encode_batch, io_error, nlmsgerr_result, parse_nlmsgs, parse_rtattrs, push_attr,
+    align, encode_batch, nlmsgerr_result, parse_nlmsgs, parse_rtattrs, push_attr,
     read_batch_replies, read_u16, read_u32, write_header, NetlinkSocket, NLMSG_HDRLEN,
 };
 use super::linux_nh::{
@@ -300,8 +301,17 @@ impl Kernel for LinuxKernel {
         self.request(&encode_delete_nh(id.into())).await
     }
 
+    /// One pass, unlike `getifaddrs`: glibc's starts over for as long as
+    /// addresses keep changing. A change during the read is followed by its
+    /// event.
     async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
-        read_ifaces().map_err(io_error)
+        let links = self
+            .dump(RTM_GETLINK, IFINFOMSG_LEN, RTM_NEWLINK, decode_link)
+            .await?;
+        let addrs = self
+            .dump(RTM_GETADDR, IFADDRMSG_LEN, RTM_NEWADDR, decode_addr)
+            .await?;
+        Ok(add_addrs(links, addrs))
     }
 
     fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError> {
@@ -970,6 +980,17 @@ mod tests {
                 route
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_ifaces_has_loopback() {
+        let ifaces = LinuxKernel::new().unwrap().ifaces().await.unwrap();
+        let loopback = ifaces
+            .iter()
+            .find(|iface| iface.addrs.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)))
+            .expect("loopback interface");
+        assert_eq!(loopback.name, "lo");
+        assert!(loopback.up);
     }
 
     #[test]

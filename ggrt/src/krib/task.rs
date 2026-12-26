@@ -59,12 +59,21 @@ pub async fn start<B: Kernel>(
         route_install,
         ops,
         ifaces,
+        outdated: Outdated::default(),
         watchers: Vec::new(),
         install_failures: BTreeMap::new(),
     };
     task.rib.set_up_ifaces(up_ifaces(&task.ifaces));
     tokio::spawn(task.run());
     Ok(KribClient { tx, route_install })
+}
+
+/// What to read from the kernel again.
+#[derive(Default)]
+struct Outdated {
+    ifaces: bool,
+    routes: bool,
+    nh_groups: bool,
 }
 
 struct KribTask<B: Kernel> {
@@ -75,6 +84,7 @@ struct KribTask<B: Kernel> {
     /// From clients, and the kernel's events.
     ops: mpsc::UnboundedReceiver<KribOp>,
     ifaces: Vec<InterfaceInfo>,
+    outdated: Outdated,
     watchers: Vec<mpsc::UnboundedSender<KribEvent>>,
     /// Failed installs since start, per error reason.
     install_failures: BTreeMap<&'static str, u64>,
@@ -82,11 +92,11 @@ struct KribTask<B: Kernel> {
 
 impl<B: Kernel> KribTask<B> {
     /// Handles every op in the queue before each write, so a burst costs one
-    /// write.
+    /// write, and a burst of interface events one read.
     async fn run(mut self) {
         self.read_routes().await;
         loop {
-            if self.rib.has_work() && self.ops.is_empty() {
+            if self.has_work() && self.ops.is_empty() {
                 self.write_next().await;
                 continue;
             }
@@ -100,21 +110,36 @@ impl<B: Kernel> KribTask<B> {
         self.delete_installed().await;
     }
 
+    /// Whether there is anything to read again, resolve or write.
+    fn has_work(&self) -> bool {
+        let Outdated {
+            ifaces,
+            routes,
+            nh_groups,
+        } = self.outdated;
+        ifaces || routes || nh_groups || self.rib.has_work()
+    }
+
     /// Handles an op. Returns true after a shutdown.
     async fn handle_op(&mut self, op: KribOp) -> bool {
         match op {
             KribOp::InterfaceByName(name, reply) => {
+                self.read_outdated_ifaces().await;
                 let found = self.ifaces.iter().find(|iface| iface.name == name);
                 let _ = reply.send(found.cloned());
             }
             KribOp::InterfaceWithAddr(addr, reply) => {
+                self.read_outdated_ifaces().await;
                 let found = self.ifaces.iter().find(|iface| iface.addrs.contains(&addr));
                 let _ = reply.send(found.cloned());
             }
             KribOp::FibLookup(addr, reply) => {
+                self.read_outdated_ifaces().await;
+                self.read_outdated_routes().await;
                 let _ = reply.send(self.rib.kernel_lookup(addr));
             }
             KribOp::TrackNextHops(nhs) => {
+                self.read_outdated_ifaces().await;
                 self.rib.track_nhs(&nhs);
                 self.send_nh_changes();
             }
@@ -152,16 +177,10 @@ impl<B: Kernel> KribTask<B> {
     async fn handle_kernel_event(&mut self, event: KernelEvent) {
         let known_routes = match event {
             KernelEvent::InterfacesChanged => {
-                match self.read_ifaces().await {
-                    // A link going down, or its last address going away,
-                    // deletes its routes without an event.
-                    Ok(true) => self.read_routes().await,
-                    Ok(false) => {}
-                    Err(err) => warn!(%err, "failed to read interfaces"),
-                }
+                self.outdated.ifaces = true;
                 // Even if they look the same: a link that went down and
                 // straight back up lost its next hops.
-                self.read_nh_groups().await;
+                self.outdated.nh_groups = true;
                 true
             }
             KernelEvent::RouteAdded(route) => self.rib.kernel_route_added(route),
@@ -182,9 +201,35 @@ impl<B: Kernel> KribTask<B> {
         }
     }
 
+    async fn read_outdated_ifaces(&mut self) {
+        if !self.outdated.ifaces {
+            return;
+        }
+        match self.read_ifaces().await {
+            // A link going down, or its last address going away, deletes its
+            // routes without an event.
+            Ok(true) => self.outdated.routes = true,
+            Ok(false) => {}
+            Err(err) => warn!(%err, "failed to read interfaces"),
+        }
+    }
+
+    async fn read_outdated_routes(&mut self) {
+        if self.outdated.routes {
+            self.read_routes().await;
+        }
+    }
+
+    async fn read_outdated_nh_groups(&mut self) {
+        if self.outdated.nh_groups {
+            self.read_nh_groups().await;
+        }
+    }
+
     /// Reads the kernel's interfaces again. Returns true if they changed. On
     /// failure, keeps the old ones.
     async fn read_ifaces(&mut self) -> Result<bool, KernelError> {
+        self.outdated.ifaces = false;
         let ifaces = self.kernel.ifaces().await?;
         if self.ifaces == ifaces {
             return Ok(false);
@@ -197,6 +242,7 @@ impl<B: Kernel> KribTask<B> {
 
     /// Reads all the kernel's routes.
     async fn read_routes(&mut self) {
+        self.outdated.routes = false;
         match self.kernel.routes().await {
             Ok(routes) => self.rib.replace_kernel_routes(routes),
             Err(KernelError::Unsupported) => {}
@@ -206,6 +252,7 @@ impl<B: Kernel> KribTask<B> {
 
     /// Reads our next hop groups again, and finds those to write.
     async fn read_nh_groups(&mut self) {
+        self.outdated.nh_groups = false;
         if self.rib.nh_mode() == NextHopMode::Inline {
             return;
         }
@@ -227,8 +274,12 @@ impl<B: Kernel> KribTask<B> {
             .retain(|events_tx| events_tx.send(event.clone()).is_ok());
     }
 
-    /// Resolves next hops, then writes the next batch to the kernel.
+    /// Reads what is outdated and resolves next hops, then writes the next
+    /// batch to the kernel.
     async fn write_next(&mut self) {
+        self.read_outdated_ifaces().await;
+        self.read_outdated_routes().await;
+        self.read_outdated_nh_groups().await;
         self.rib.resolve_next_hops();
         self.send_nh_changes();
         let RouteInstall::On { metric } = self.route_install else {
@@ -485,7 +536,7 @@ mod tests {
 
     /// Writes until nothing is left to write.
     async fn write_all(task: &mut KribTask<MemoryKernel>) {
-        while task.rib.has_work() {
+        while task.has_work() {
             task.write_next().await;
         }
     }
@@ -504,6 +555,7 @@ mod tests {
             route_install: RouteInstall::On { metric: 20 },
             ops,
             ifaces: Vec::new(),
+            outdated: Outdated::default(),
             watchers: Vec::new(),
             install_failures: BTreeMap::new(),
         };
@@ -1709,6 +1761,18 @@ mod tests {
             krib.iface("eth0").await,
             Some(iface(3, "eth0", &["10.0.0.2"]))
         );
+
+        // A burst of changes costs one read. It reaches krib as a whole: this
+        // test runs on one thread.
+        let reads_before = kernel.iface_reads();
+        for index in 4..100 {
+            kernel.set_ifaces(vec![iface(index, "eth0", &["10.0.0.3"])]);
+        }
+        let last = Some(iface(99, "eth0", &["10.0.0.3"]));
+        assert_eq!(krib.iface("eth0").await, last);
+        let addr = "10.0.0.3".parse().unwrap();
+        assert_eq!(krib.iface_with_addr(addr).await, last);
+        assert_eq!(kernel.iface_reads(), reads_before + 1);
 
         let disconnected = KribClient::disconnected();
         assert!(!disconnected.is_connected());

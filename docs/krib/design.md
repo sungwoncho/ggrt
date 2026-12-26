@@ -52,8 +52,10 @@ How our routes look in the kernel.
 
 ## Interfaces
 
-- krib keeps links and addresses, read again on every link or address
-  event. They change rarely.
+- krib keeps links and addresses, read again after link or address events. A
+  burst of events costs one read or a few, not one each: some hosts add
+  thousands of addresses at once.
+- A lookup sees every change that came before it.
 - A link is up when it is admin up and has carrier.
 - If the event socket drops messages (`ENOBUFS`), krib reads everything
   again.
@@ -248,8 +250,10 @@ krib repeats these steps:
 1. Read every message that is waiting: route changes from BGP, and events
    from the kernel. They share one queue and are handled in the order they
    came. Update the table.
-2. Resolve the next hops that those changes affect.
-3. Write one batch to the kernel, the first of these that has any:
+2. If interfaces changed, read them again, and what else may have changed with
+   them: routes, and our next hop groups.
+3. Resolve the next hops that those changes affect.
+4. Write one batch to the kernel, the first of these that has any:
    1. Next hop groups that changed, up to 1000. Routes point to them, so they
       go first.
    2. Routes, up to 1000.
