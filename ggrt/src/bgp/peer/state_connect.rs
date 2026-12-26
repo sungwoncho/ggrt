@@ -59,6 +59,11 @@ impl Peer {
             let peer_addr = SocketAddr::new(self.addr, self.port);
 
             let md5_key = self.config.read_md5_key();
+            if md5_key.is_none() && self.config.md5_key_file.is_some() {
+                error!(peer_ip = %self.addr, "no usable MD5 key, not connecting");
+                self.try_process_event(&FsmEvent::TcpConnectionFails).await;
+                return false;
+            }
             let ttl_min = self.config.ttl_min;
             let if_index = match self.config.interface() {
                 Some(name) => match self.krib.iface(name).await {
