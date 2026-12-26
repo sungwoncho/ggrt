@@ -44,6 +44,7 @@ use crate::telemetry::{MetricRecord, Unit, Value};
 use collision::PendingConn;
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -504,8 +505,8 @@ pub struct PeerStatistics {
     pub adj_rib_in_count: u64,
 }
 
-/// How long a NOTIFICATION waits for a peer that isn't reading.
-const NOTIFICATION_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long we wait for a peer to read a NOTIFICATION and close.
+const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A message for the write task.
 enum Outgoing {
@@ -607,7 +608,7 @@ async fn write_messages(mut tx: OwnedWriteHalf, mut outgoing: mpsc::UnboundedRec
             None => match outgoing.recv().await {
                 Some(Outgoing::Message(bytes)) => bytes,
                 Some(Outgoing::Notification(bytes)) => {
-                    let _ = timeout(NOTIFICATION_WRITE_TIMEOUT, tx.write_all(&bytes)).await;
+                    let _ = timeout(NOTIFICATION_TIMEOUT, write_last(&mut tx, &bytes)).await;
                     return;
                 }
                 None => return,
@@ -636,11 +637,31 @@ async fn write_messages(mut tx: OwnedWriteHalf, mut outgoing: mpsc::UnboundedRec
         // Finish this message, then the NOTIFICATION.
         if let Some(notification) = notification {
             let start = Instant::now();
-            if let Ok(Ok(())) = timeout(NOTIFICATION_WRITE_TIMEOUT, &mut write).await {
-                let left = NOTIFICATION_WRITE_TIMEOUT.saturating_sub(start.elapsed());
-                let _ = timeout(left, tx.write_all(&notification)).await;
+            if let Ok(Ok(())) = timeout(NOTIFICATION_TIMEOUT, &mut write).await {
+                let left = NOTIFICATION_TIMEOUT.saturating_sub(start.elapsed());
+                let _ = timeout(left, write_last(&mut tx, &notification)).await;
             }
             return;
+        }
+    }
+}
+
+/// Write a NOTIFICATION, then discard what the peer still sends until it
+/// closes. Closing with input unread or still arriving resets the connection,
+/// which can lose the NOTIFICATION.
+async fn write_last(tx: &mut OwnedWriteHalf, notification: &[u8]) -> Result<(), Error> {
+    tx.write_all(notification).await?;
+    tx.shutdown().await?;
+
+    let stream: &TcpStream = tx.as_ref();
+    let mut discarded = [0; 4096];
+    loop {
+        stream.readable().await?;
+        match stream.try_read(&mut discarded) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
         }
     }
 }
@@ -1325,6 +1346,7 @@ pub mod test_helpers {
 mod tests {
     use super::test_helpers::*;
     use super::*;
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
@@ -1414,6 +1436,42 @@ mod tests {
                 timeout(Duration::from_secs(10), task).await.is_ok(),
                 "peer task still running in {state:?} (close={close})"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_notification_reaches_peer_that_is_sending() {
+        // Bytes queued ahead of the NOTIFICATION. The socket buffers don't
+        // hold the last one.
+        for queued in [0, 1024 * 1024, 16 * 1024 * 1024] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut remote, _) = listener.accept().await.unwrap();
+            let (tcp_rx, tcp_tx) = client.into_split();
+            let conn = PeerConn::new(tcp_tx, tcp_rx);
+            if queued > 0 {
+                conn.write(vec![0; queued]).unwrap();
+                remote.readable().await.unwrap();
+            }
+
+            // The read task stops at the bad header and leaves the rest.
+            remote.write_all(&[0; 64 * 1024]).await.unwrap();
+            let cease = NotificationMessage::new(
+                BgpError::Cease(CeaseSubcode::AdministrativeShutdown),
+                Vec::new(),
+            )
+            .serialize();
+            conn.write_notification(cease.clone()).unwrap();
+            drop(conn);
+
+            let mut received = Vec::new();
+            timeout(Duration::from_secs(10), remote.read_to_end(&mut received))
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{queued} queued: {e}"));
+            assert!(received.ends_with(&cease), "{queued} queued");
         }
     }
 

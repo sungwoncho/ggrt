@@ -35,8 +35,10 @@ Keepalives and timers keep running, and messages left unread still count
 as received for the hold timer.
 
 Each TCP connection has its own read and write tasks. A NOTIFICATION drops
-the messages still waiting and goes out next. We keep trying to send it for
-10 seconds, even after the session is closed.
+the messages still waiting and goes out next. Then we stop sending, and
+discard what the peer still sends until it closes the connection. Closing
+first could reset the connection and lose the NOTIFICATION. All of this
+takes at most 10 seconds and goes on after the session is closed.
 
 ## Routes
 
