@@ -67,6 +67,21 @@ pub enum GroupWrite {
     },
 }
 
+/// What follows from groups that are new or resolve differently.
+#[derive(Default)]
+pub struct GroupChanges {
+    pub writes: Vec<GroupWrite>,
+    /// Groups that now use another installed one, or none: their routes have to
+    /// be written.
+    pub moved: Vec<Arc<NextHopGroup>>,
+    /// Prefixes to write before the groups in `waiting` can be replaced.
+    pub write_first: Vec<IpNetwork>,
+}
+
+/// By installed group, prefixes of our routes in the kernel that use it, but have
+/// to use another group or go.
+pub type OutdatedRoutes = HashMap<NextHopGroupId, Vec<IpNetwork>>;
+
 #[derive(Default)]
 struct GroupEntry {
     /// Prefixes of its routes.
@@ -108,6 +123,8 @@ pub struct GroupTable {
     by_resolved: HashMap<ResolvedGroup, Vec<NextHopGroupId>>,
     /// Groups that are new or resolve differently.
     changed: HashSet<Arc<NextHopGroup>>,
+    /// Installed groups to replace once all routes that have to leave them did.
+    waiting: HashSet<NextHopGroupId>,
     /// Installed groups that nothing uses anymore.
     to_delete: Vec<NextHopGroupId>,
 }
@@ -176,31 +193,45 @@ impl GroupTable {
 
     /// Whether there are groups to write or delete.
     pub fn has_work(&self) -> bool {
-        self.has_changed() || !self.to_delete.is_empty()
+        self.has_changed() || !self.waiting.is_empty() || !self.to_delete.is_empty()
+    }
+
+    /// Handles the groups that wait to be replaced again: those that share them
+    /// count as changed. Returns false if none waits.
+    pub fn retry_waiting(&mut self) -> bool {
+        let waiting = mem::take(&mut self.waiting);
+        for id in &waiting {
+            if let Some(shared) = self.installed.get(id) {
+                self.changed.extend(shared.groups.iter().cloned());
+            }
+        }
+        !waiting.is_empty()
     }
 
     /// Finds an installed group for up to `max` groups in `changed`, and for
     /// those that share one with them. `resolve` tells what a group resolves to
-    /// now, if anything. Returns what to write, and the groups that now use
-    /// another installed one: their routes have to be written.
+    /// now, if anything.
     ///
     /// If all groups that share one move, we replace it: one write moves all
-    /// routes. If some stay, the others leave it.
+    /// routes. If some stay, the others leave it. If they move apart, those with
+    /// the most routes keep it, and we replace it after the routes of the others
+    /// left it: until then they would go through a gateway that isn't theirs.
+    /// `outdated_routes` finds routes that still have to leave.
     ///
     /// Inline, there are no groups to write, only the routes of all that changed.
     pub fn take_changed(
         &mut self,
         max: usize,
         resolve: impl Fn(&NextHopGroup) -> Option<ResolvedGroup>,
-    ) -> (Vec<GroupWrite>, Vec<Arc<NextHopGroup>>) {
+        outdated_routes: impl Fn(&Self) -> OutdatedRoutes,
+    ) -> GroupChanges {
+        let mut changes = GroupChanges::default();
         if self.mode == NextHopMode::Inline {
-            return (
-                Vec::new(),
-                mem::take(&mut self.changed).into_iter().collect(),
-            );
+            changes.moved = mem::take(&mut self.changed).into_iter().collect();
+            return changes;
         }
-        let mut writes = Vec::new();
-        let mut moved = Vec::new();
+        // Read only if we replace a group, as it goes through all changed routes.
+        let mut outdated: Option<OutdatedRoutes> = None;
         // Groups that aren't installed, and what they resolve to.
         let mut homeless = Vec::new();
         let groups: Vec<_> = self.changed.iter().take(max).cloned().collect();
@@ -223,6 +254,7 @@ impl GroupTable {
             for (_, member) in &members {
                 self.changed.remove(member);
             }
+            self.waiting.remove(&id);
             let mut kept = current.clone();
             if !members
                 .iter()
@@ -230,8 +262,19 @@ impl GroupTable {
             {
                 if let Some(new) = self.most_routes(&members) {
                     kept = new.clone();
-                    self.set_resolved(id, new.clone());
-                    writes.push(GroupWrite::Replace { id, resolved: new });
+                    let move_apart = members
+                        .iter()
+                        .any(|(resolved, _)| resolved.as_ref() != Some(&new));
+                    let outdated = outdated.get_or_insert_with(|| outdated_routes(self));
+                    let to_leave = outdated.remove(&id).unwrap_or_default();
+                    if move_apart || !to_leave.is_empty() {
+                        self.waiting.insert(id);
+                        changes.write_first.extend(to_leave);
+                    } else {
+                        self.set_resolved(id, new.clone());
+                        let replace = GroupWrite::Replace { id, resolved: new };
+                        changes.writes.push(replace);
+                    }
                 }
             }
             for (resolved, group) in members {
@@ -246,21 +289,24 @@ impl GroupTable {
         for (resolved, group) in homeless {
             let Some(resolved) = resolved else {
                 self.set_state(&group, GroupState::NotInstalled);
-                moved.push(group);
+                changes.moved.push(group);
                 continue;
             };
-            let id = self.by_resolved.get(&resolved).and_then(|ids| ids.first());
-            match id.copied() {
+            // One that waits will soon resolve to something else.
+            let ids = self.by_resolved.get(&resolved).into_iter().flatten();
+            let id = ids.copied().find(|id| !self.waiting.contains(id));
+            match id {
                 Some(id) => {
                     self.join_installed(&group, id);
-                    moved.push(group);
+                    changes.moved.push(group);
                 }
                 None => new_groups.entry(resolved).or_default().push(group),
             }
         }
         let created = new_groups.into_iter();
-        writes.extend(created.map(|(resolved, groups)| GroupWrite::Create { resolved, groups }));
-        (writes, moved)
+        let creates = created.map(|(resolved, groups)| GroupWrite::Create { resolved, groups });
+        changes.writes.extend(creates);
+        changes
     }
 
     /// Of what these groups resolve to, the one with the most routes.

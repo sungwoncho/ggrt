@@ -1356,8 +1356,156 @@ mod tests {
         }
     }
 
+    /// While next hops that share a group move apart, each route goes through
+    /// its own next hop's old or new gateway, never the other's.
+    #[tokio::test]
+    async fn test_shared_group_moves_apart() {
+        struct Case {
+            name: &'static str,
+            /// Gateways of 10.255.1.0/24 and 10.255.2.0/24 after each change,
+            /// 0 for none. We write everything after the first and last change, and
+            /// one batch after the others.
+            steps: Vec<(u32, u32)>,
+            /// 20.0.2.0/24 moves from the first next hop to 192.0.2.9 with the
+            /// last change.
+            route_moves: bool,
+            route_writes: usize,
+        }
+        let cases = [
+            Case {
+                name: "all move to one gateway: no route is written",
+                steps: vec![(1, 1), (2, 2)],
+                route_moves: false,
+                route_writes: 0,
+            },
+            Case {
+                name: "each moves to another: the routes of the smaller part leave",
+                steps: vec![(1, 1), (2, 3)],
+                route_moves: false,
+                route_writes: 1,
+            },
+            Case {
+                name: "one no longer resolves",
+                steps: vec![(1, 1), (2, 0)],
+                route_moves: false,
+                route_writes: 0,
+            },
+            Case {
+                name: "one moves, and the other before the first's routes left",
+                steps: vec![(1, 1), (1, 3), (2, 3)],
+                route_moves: false,
+                route_writes: 1,
+            },
+            Case {
+                name: "they move apart, and on before the routes left",
+                steps: vec![(1, 1), (2, 3), (3, 2)],
+                route_moves: false,
+                route_writes: 1,
+            },
+            Case {
+                name: "they move apart and back",
+                steps: vec![(1, 1), (2, 3), (1, 1)],
+                route_moves: false,
+                route_writes: 1,
+            },
+            Case {
+                name: "a route gets another next hop while its old one moves",
+                steps: vec![(1, 1), (2, 2)],
+                route_moves: true,
+                route_writes: 1,
+            },
+        ];
+        for case in cases {
+            let kernel = connect(MemoryKernel::with_nh_groups());
+            let (mut task, _client) = new_task_with_client(&kernel).await;
+            let via = |prefix: &str, nh: &str| {
+                KribChange::Set(ProtocolRoute {
+                    protocol: RouteProtocol::Bgp,
+                    prefix: net(prefix),
+                    nhs: BTreeMap::from([(NextHop::Recursive(nh.parse().unwrap()), Weight::ONE)]),
+                })
+            };
+            let changes = vec![
+                via("20.0.0.0/24", "10.255.1.1"),
+                via("20.0.1.0/24", "10.255.2.1"),
+                via("20.0.2.0/24", "10.255.1.1"),
+            ];
+            task.handle_op(KribOp::BestRouteChange(changes)).await;
+
+            let mut allowed: BTreeMap<&str, HashSet<String>> = BTreeMap::new();
+            let mut writes_before = 0;
+            let last = case.steps.len() - 1;
+            for (step, (first, second)) in case.steps.into_iter().enumerate() {
+                for (igp, host) in [("10.255.1.0/24", first), ("10.255.2.0/24", second)] {
+                    if host == 0 {
+                        kernel.delete_other_route(net(igp), 0, true);
+                    } else {
+                        let gateway = format!("192.0.2.{}", host);
+                        kernel.add_other_route(other_route(igp, 0, &gateway), true);
+                    }
+                }
+                let moves = case.route_moves && step == last;
+                if moves {
+                    let change = vec![via("20.0.2.0/24", "192.0.2.9")];
+                    task.handle_op(KribOp::BestRouteChange(change)).await;
+                }
+                let third = if moves { 9 } else { first };
+                let hosts = [
+                    ("20.0.0.0/24", first),
+                    ("20.0.1.0/24", second),
+                    ("20.0.2.0/24", third),
+                ];
+                for (prefix, host) in hosts {
+                    let gateways = allowed.entry(prefix).or_default();
+                    gateways.insert(format!("192.0.2.{}", host));
+                }
+                handle_queued_ops(&mut task).await;
+
+                loop {
+                    task.write_next().await;
+                    for (prefix, gateways) in kernel_gateways(&kernel) {
+                        assert!(
+                            gateways
+                                .iter()
+                                .all(|gateway| allowed[prefix.as_str()].contains(gateway)),
+                            "{}: {} via {:?}",
+                            case.name,
+                            prefix,
+                            gateways
+                        );
+                    }
+                    let one_batch = step != 0 && step != last;
+                    if one_batch || !task.rib.has_work() {
+                        break;
+                    }
+                }
+                if step == 0 {
+                    writes_before = kernel.route_writes();
+                    assert_eq!(kernel.nh_groups().len(), 1, "{}", case.name);
+                }
+                if step == last {
+                    let expected: BTreeMap<String, Vec<String>> = hosts
+                        .into_iter()
+                        .filter(|(_, host)| *host != 0)
+                        .map(|(prefix, host)| {
+                            (prefix.to_string(), vec![format!("192.0.2.{}", host)])
+                        })
+                        .collect();
+                    assert_eq!(kernel_gateways(&kernel), expected, "{}", case.name);
+                }
+            }
+            assert_eq!(
+                kernel.route_writes() - writes_before,
+                case.route_writes,
+                "{}",
+                case.name
+            );
+        }
+    }
+
     /// Random changes, with and without next hop groups in the kernel: the
-    /// routes must come out the same.
+    /// routes must come out the same, and never go through a gateway that none
+    /// of their next hops had.
     #[tokio::test]
     async fn test_random_changes_with_nh_groups() {
         let mut random = StdRng::seed_from_u64(1);
@@ -1369,6 +1517,12 @@ mod tests {
         for kernel in &kernels {
             tasks.push(new_task_with_client(kernel).await);
         }
+        // Since the last writes, the next hops of each route, and the gateways of
+        // each next hop.
+        let mut route_nhs: HashMap<IpNetwork, HashSet<NextHop>> = HashMap::new();
+        let mut nh_gateways: HashMap<NextHop, HashSet<IpAddr>> = HashMap::new();
+        let mut last_nhs: HashMap<IpNetwork, HashSet<NextHop>> = HashMap::new();
+        let mut last_gateways: HashMap<NextHop, HashSet<IpAddr>> = HashMap::new();
         for step in 0..5000 {
             let host = random.gen_range(1..5);
             let gateway = format!("192.0.2.{}", host);
@@ -1386,6 +1540,17 @@ mod tests {
                 })
                 .collect();
             let write = random.gen_bool(0.5);
+            if kind <= 3 {
+                let nhs: HashSet<NextHop> = nhs.keys().copied().collect();
+                route_nhs.entry(net(&prefix)).or_default().extend(&nhs);
+                last_nhs.insert(net(&prefix), nhs);
+            }
+            if let 5..=6 = kind {
+                let nh = NextHop::Recursive(igp.replace("0/24", "1").parse().unwrap());
+                let gateway: IpAddr = gateway.parse().unwrap();
+                nh_gateways.entry(nh).or_default().insert(gateway);
+                last_gateways.insert(nh, HashSet::from([gateway]));
+            }
             for (kernel, (task, _)) in kernels.iter().zip(&mut tasks) {
                 match kind {
                     0..=3 => {
@@ -1423,10 +1588,28 @@ mod tests {
             // Refused groups are tried again on the next event.
             kernels[1].set_nh_group_error(None);
             kernels[1].nh_groups_changed();
-            for (task, _) in &mut tasks {
+            for (kernel, (task, _)) in kernels.iter().zip(&mut tasks) {
                 handle_queued_ops(task).await;
-                write_all(task).await;
+                while task.rib.has_work() {
+                    task.write_next().await;
+                    for (prefix, nhs) in kernel.route_nhs() {
+                        let allowed: HashSet<IpAddr> = route_nhs[&prefix]
+                            .iter()
+                            .flat_map(|nh| match (nh, nh_gateways.get(nh)) {
+                                (_, Some(gateways)) => gateways.clone(),
+                                (NextHop::Recursive(addr), None) => HashSet::from([*addr]),
+                                (_, None) => HashSet::new(),
+                            })
+                            .collect();
+                        for nh in nhs {
+                            let addr = nh.gateway.addr;
+                            assert!(allowed.contains(&addr), "step {} {} {}", step, prefix, addr);
+                        }
+                    }
+                }
             }
+            route_nhs = last_nhs.clone();
+            nh_gateways = last_gateways.clone();
             let [plain, grouped] = [&kernels[0], &kernels[1]].map(MemoryKernel::route_nhs);
             assert_eq!(plain, grouped, "step {}", step);
             let used: HashSet<_> = kernels[1]
