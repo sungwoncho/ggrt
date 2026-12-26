@@ -338,17 +338,15 @@ pub fn proto_to_ls_attr(proto_attr: &proto::LsAttribute) -> LsAttr {
         if let Some(name) = &node.name {
             tlvs.push(LsAttrTlv::Node(NodeAttrTlv::Name(name.clone())));
         }
-        if !node.isis_area_id.is_empty() {
-            tlvs.push(LsAttrTlv::Node(NodeAttrTlv::IsisAreaId(
-                node.isis_area_id.clone(),
-            )));
+        for area in &node.isis_area_id {
+            tlvs.push(LsAttrTlv::Node(NodeAttrTlv::IsisAreaId(area.clone())));
         }
-        if let Some(ipv4) = &node.ipv4_router_id {
+        for ipv4 in &node.ipv4_router_id {
             if let Ok(addr) = ipv4.parse::<Ipv4Addr>() {
                 tlvs.push(LsAttrTlv::Node(NodeAttrTlv::Ipv4RouterId(addr)));
             }
         }
-        if let Some(ipv6) = &node.ipv6_router_id {
+        for ipv6 in &node.ipv6_router_id {
             if let Ok(addr) = ipv6.parse::<Ipv6Addr>() {
                 tlvs.push(LsAttrTlv::Node(NodeAttrTlv::Ipv6RouterId(addr)));
             }
@@ -357,22 +355,22 @@ pub fn proto_to_ls_attr(proto_attr: &proto::LsAttribute) -> LsAttr {
 
     // Convert typed link attributes
     if let Some(link) = &proto_attr.link {
-        if let Some(s) = &link.ipv4_router_id_local {
+        for s in &link.ipv4_router_id_local {
             if let Ok(addr) = s.parse::<Ipv4Addr>() {
                 tlvs.push(LsAttrTlv::Link(LinkAttrTlv::Ipv4RouterIdLocal(addr)));
             }
         }
-        if let Some(s) = &link.ipv6_router_id_local {
+        for s in &link.ipv6_router_id_local {
             if let Ok(addr) = s.parse::<Ipv6Addr>() {
                 tlvs.push(LsAttrTlv::Link(LinkAttrTlv::Ipv6RouterIdLocal(addr)));
             }
         }
-        if let Some(s) = &link.ipv4_router_id_remote {
+        for s in &link.ipv4_router_id_remote {
             if let Ok(addr) = s.parse::<Ipv4Addr>() {
                 tlvs.push(LsAttrTlv::Link(LinkAttrTlv::Ipv4RouterIdRemote(addr)));
             }
         }
-        if let Some(s) = &link.ipv6_router_id_remote {
+        for s in &link.ipv6_router_id_remote {
             if let Ok(addr) = s.parse::<Ipv6Addr>() {
                 tlvs.push(LsAttrTlv::Link(LinkAttrTlv::Ipv6RouterIdRemote(addr)));
             }
@@ -456,77 +454,56 @@ pub fn proto_to_ls_attr(proto_attr: &proto::LsAttribute) -> LsAttr {
 }
 
 /// Convert an internal LsAttr to proto LsAttribute with typed fields populated.
-pub fn ls_attr_to_proto(attr: &LsAttr) -> proto::LsAttribute {
+/// `is_link`: the attribute belongs to a Link NLRI.
+pub fn ls_attr_to_proto(attr: &LsAttr, is_link: bool) -> proto::LsAttribute {
     let mut node = proto::LsNodeAttribute::default();
     let mut link = proto::LsLinkAttribute::default();
     let mut prefix = proto::LsPrefixAttribute::default();
     let mut raw_tlvs = Vec::new();
 
-    let mut has_node = false;
-    let mut has_link = false;
-    let mut has_prefix = false;
-
     for tlv in &attr.tlvs {
         match tlv {
-            LsAttrTlv::Node(n) => {
-                has_node = true;
-                match n {
-                    NodeAttrTlv::FlagBits(v) => node.flag_bits = Some(*v as u32),
-                    NodeAttrTlv::Opaque(v) => node.opaque = Some(v.clone()),
-                    NodeAttrTlv::Name(v) => node.name = Some(v.clone()),
-                    NodeAttrTlv::IsisAreaId(v) => node.isis_area_id = v.clone(),
-                    NodeAttrTlv::Ipv4RouterId(v) => node.ipv4_router_id = Some(v.to_string()),
-                    NodeAttrTlv::Ipv6RouterId(v) => node.ipv6_router_id = Some(v.to_string()),
+            LsAttrTlv::Node(n) => match n {
+                NodeAttrTlv::FlagBits(v) => node.flag_bits = Some(*v as u32),
+                NodeAttrTlv::Opaque(v) => node.opaque = Some(v.clone()),
+                NodeAttrTlv::Name(v) => node.name = Some(v.clone()),
+                NodeAttrTlv::IsisAreaId(v) => node.isis_area_id.push(v.clone()),
+                NodeAttrTlv::Ipv4RouterId(v) => node.ipv4_router_id.push(v.to_string()),
+                NodeAttrTlv::Ipv6RouterId(v) => node.ipv6_router_id.push(v.to_string()),
+            },
+            LsAttrTlv::Link(l) => match l {
+                LinkAttrTlv::Ipv4RouterIdLocal(v) => link.ipv4_router_id_local.push(v.to_string()),
+                LinkAttrTlv::Ipv6RouterIdLocal(v) => link.ipv6_router_id_local.push(v.to_string()),
+                LinkAttrTlv::Ipv4RouterIdRemote(v) => {
+                    link.ipv4_router_id_remote.push(v.to_string())
                 }
-            }
-            LsAttrTlv::Link(l) => {
-                has_link = true;
-                match l {
-                    LinkAttrTlv::Ipv4RouterIdLocal(v) => {
-                        link.ipv4_router_id_local = Some(v.to_string())
-                    }
-                    LinkAttrTlv::Ipv6RouterIdLocal(v) => {
-                        link.ipv6_router_id_local = Some(v.to_string())
-                    }
-                    LinkAttrTlv::Ipv4RouterIdRemote(v) => {
-                        link.ipv4_router_id_remote = Some(v.to_string())
-                    }
-                    LinkAttrTlv::Ipv6RouterIdRemote(v) => {
-                        link.ipv6_router_id_remote = Some(v.to_string())
-                    }
-                    LinkAttrTlv::AdminGroup(v) => link.admin_group = Some(*v),
-                    LinkAttrTlv::MaxLinkBw(v) => link.max_link_bandwidth = Some(f32::from_bits(*v)),
-                    LinkAttrTlv::MaxRsvblLinkBw(v) => {
-                        link.max_reservable_bandwidth = Some(f32::from_bits(*v))
-                    }
-                    LinkAttrTlv::UnreservedBw(arr) => {
-                        link.unreserved_bandwidth =
-                            arr.iter().map(|v| f32::from_bits(*v)).collect();
-                    }
-                    LinkAttrTlv::TeDefaultMetric(v) => link.te_default_metric = Some(*v),
-                    LinkAttrTlv::LinkProtection(v) => link.link_protection = Some(*v as u32),
-                    LinkAttrTlv::MplsProtocolMask(v) => link.mpls_protocol_mask = Some(*v as u32),
-                    LinkAttrTlv::IgpMetric(v) => link.igp_metric = Some(*v),
-                    LinkAttrTlv::Srlg(v) => link.srlg = v.clone(),
-                    LinkAttrTlv::Opaque(v) => link.opaque = Some(v.clone()),
-                    LinkAttrTlv::Name(v) => link.name = Some(v.clone()),
+                LinkAttrTlv::Ipv6RouterIdRemote(v) => {
+                    link.ipv6_router_id_remote.push(v.to_string())
                 }
-            }
-            LsAttrTlv::Prefix(p) => {
-                has_prefix = true;
-                match p {
-                    PrefixAttrTlv::IgpFlags(v) => prefix.igp_flags = Some(*v as u32),
-                    PrefixAttrTlv::IgpRouteTag(v) => prefix.igp_route_tag = v.clone(),
-                    PrefixAttrTlv::IgpExtendedRouteTag(v) => {
-                        prefix.igp_extended_route_tag = v.clone()
-                    }
-                    PrefixAttrTlv::Metric(v) => prefix.metric = Some(*v),
-                    PrefixAttrTlv::OspfFwdAddr(v) => {
-                        prefix.ospf_forwarding_addr = Some(v.to_string())
-                    }
-                    PrefixAttrTlv::Opaque(v) => prefix.opaque = Some(v.clone()),
+                LinkAttrTlv::AdminGroup(v) => link.admin_group = Some(*v),
+                LinkAttrTlv::MaxLinkBw(v) => link.max_link_bandwidth = Some(f32::from_bits(*v)),
+                LinkAttrTlv::MaxRsvblLinkBw(v) => {
+                    link.max_reservable_bandwidth = Some(f32::from_bits(*v))
                 }
-            }
+                LinkAttrTlv::UnreservedBw(arr) => {
+                    link.unreserved_bandwidth = arr.iter().map(|v| f32::from_bits(*v)).collect();
+                }
+                LinkAttrTlv::TeDefaultMetric(v) => link.te_default_metric = Some(*v),
+                LinkAttrTlv::LinkProtection(v) => link.link_protection = Some(*v as u32),
+                LinkAttrTlv::MplsProtocolMask(v) => link.mpls_protocol_mask = Some(*v as u32),
+                LinkAttrTlv::IgpMetric(v) => link.igp_metric = Some(*v),
+                LinkAttrTlv::Srlg(v) => link.srlg = v.clone(),
+                LinkAttrTlv::Opaque(v) => link.opaque = Some(v.clone()),
+                LinkAttrTlv::Name(v) => link.name = Some(v.clone()),
+            },
+            LsAttrTlv::Prefix(p) => match p {
+                PrefixAttrTlv::IgpFlags(v) => prefix.igp_flags = Some(*v as u32),
+                PrefixAttrTlv::IgpRouteTag(v) => prefix.igp_route_tag = v.clone(),
+                PrefixAttrTlv::IgpExtendedRouteTag(v) => prefix.igp_extended_route_tag = v.clone(),
+                PrefixAttrTlv::Metric(v) => prefix.metric = Some(*v),
+                PrefixAttrTlv::OspfFwdAddr(v) => prefix.ospf_forwarding_addr = Some(v.to_string()),
+                PrefixAttrTlv::Opaque(v) => prefix.opaque = Some(v.clone()),
+            },
             LsAttrTlv::Unknown(t) => {
                 raw_tlvs.push(proto::LsTlv {
                     r#type: t.tlv_type as u32,
@@ -536,11 +513,20 @@ pub fn ls_attr_to_proto(attr: &LsAttr) -> proto::LsAttribute {
         }
     }
 
+    // Local Router-IDs have the same TLV types on nodes and links.
+    if is_link {
+        link.ipv4_router_id_local.append(&mut node.ipv4_router_id);
+        link.ipv6_router_id_local.append(&mut node.ipv6_router_id);
+    } else {
+        node.ipv4_router_id.append(&mut link.ipv4_router_id_local);
+        node.ipv6_router_id.append(&mut link.ipv6_router_id_local);
+    }
+
     proto::LsAttribute {
         tlvs: raw_tlvs,
-        node: if has_node { Some(node) } else { None },
-        link: if has_link { Some(link) } else { None },
-        prefix: if has_prefix { Some(prefix) } else { None },
+        node: (node != Default::default()).then_some(node),
+        link: (link != Default::default()).then_some(link),
+        prefix: (prefix != Default::default()).then_some(prefix),
     }
 }
 
@@ -659,8 +645,8 @@ mod tests {
                 opaque: None,
                 name: Some("router1".to_string()),
                 isis_area_id: vec![],
-                ipv4_router_id: Some("10.0.0.1".to_string()),
-                ipv6_router_id: None,
+                ipv4_router_id: vec!["10.0.0.1".to_string()],
+                ipv6_router_id: vec![],
             }),
             link: None,
             prefix: None,
@@ -669,11 +655,11 @@ mod tests {
         let internal = proto_to_ls_attr(&proto_attr);
         assert_eq!(internal.tlvs.len(), 3); // FlagBits + Name + Ipv4RouterId
 
-        let back = ls_attr_to_proto(&internal);
+        let back = ls_attr_to_proto(&internal, false);
         let node = back.node.as_ref().expect("should have node");
         assert_eq!(node.flag_bits, Some(0x01));
         assert_eq!(node.name, Some("router1".to_string()));
-        assert_eq!(node.ipv4_router_id, Some("10.0.0.1".to_string()));
+        assert_eq!(node.ipv4_router_id, vec!["10.0.0.1".to_string()]);
     }
 
     #[test]
@@ -682,10 +668,10 @@ mod tests {
             tlvs: vec![],
             node: None,
             link: Some(proto::LsLinkAttribute {
-                ipv4_router_id_local: None,
-                ipv6_router_id_local: None,
-                ipv4_router_id_remote: None,
-                ipv6_router_id_remote: None,
+                ipv4_router_id_local: vec![],
+                ipv6_router_id_local: vec![],
+                ipv4_router_id_remote: vec![],
+                ipv6_router_id_remote: vec![],
                 admin_group: Some(0xFF),
                 max_link_bandwidth: Some(1_000_000.0),
                 max_reservable_bandwidth: Some(500_000.0),
@@ -702,7 +688,7 @@ mod tests {
         };
 
         let internal = proto_to_ls_attr(&proto_attr);
-        let back = ls_attr_to_proto(&internal);
+        let back = ls_attr_to_proto(&internal, true);
         let link = back.link.as_ref().expect("should have link");
         assert_eq!(link.admin_group, Some(0xFF));
         assert_eq!(link.igp_metric, Some(10));

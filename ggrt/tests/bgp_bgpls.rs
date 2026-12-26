@@ -111,7 +111,7 @@ fn make_ls_node_attr(name: &str) -> LsAttribute {
     LsAttribute {
         node: Some(LsNodeAttribute {
             name: Some(name.to_string()),
-            ipv4_router_id: Some("10.0.0.1".to_string()),
+            ipv4_router_id: vec!["10.0.0.1".to_string()],
             ..Default::default()
         }),
         ..Default::default()
@@ -349,6 +349,62 @@ async fn test_ls_multiple_nlri_types() {
         "Timeout waiting for partial LS withdrawal",
     )
     .await;
+}
+
+/// RFC 9552 Sections 5.3.1.2, 5.3.1.4 and 5.3.2.1: area and Router-ID TLVs may
+/// repeat. Every one is listed, and local Router-IDs go by the NLRI type.
+#[tokio::test]
+async fn test_ls_repeated_attribute_tlvs() {
+    let (server1, server2) = setup_two_peered_servers(ls_peer_config()).await;
+
+    let strings = |values: [&str; 2]| values.map(String::from).to_vec();
+    let node_attr = LsAttribute {
+        node: Some(LsNodeAttribute {
+            isis_area_id: vec![vec![0x49, 0, 1], vec![0x49, 0, 2]],
+            ipv4_router_id: strings(["10.0.0.1", "10.9.9.9"]),
+            ipv6_router_id: strings(["2001:db8::1", "2001:db8::9"]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let link_attr = LsAttribute {
+        link: Some(LsLinkAttribute {
+            ipv4_router_id_local: strings(["10.0.0.1", "10.9.9.9"]),
+            ipv6_router_id_local: strings(["2001:db8::1", "2001:db8::9"]),
+            ipv4_router_id_remote: strings(["10.0.0.2", "10.8.8.8"]),
+            ipv6_router_id_remote: strings(["2001:db8::2", "2001:db8::8"]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let link_nlri = make_ls_link_nlri(
+        65002,
+        &[10, 0, 0, 2],
+        65001,
+        &[10, 0, 0, 1],
+        "192.168.1.2",
+        "192.168.1.1",
+    );
+
+    for (nlri, attribute) in [
+        (make_ls_node_nlri(65002, &[10, 0, 0, 2]), node_attr),
+        (link_nlri, link_attr),
+    ] {
+        announce_route(
+            &server2,
+            RouteParams::Ls(Box::new(LsRouteParams {
+                nlri: Some(nlri.clone()),
+                attribute: Some(attribute.clone()),
+                next_hop: Some(server2.addr.to_string()),
+            })),
+        )
+        .await;
+        poll_route_exists(
+            &server1,
+            expected_route(nlri, ls_path_params(&server2, attribute)),
+        )
+        .await;
+    }
 }
 
 /// Same NLRI with updated attribute should replace, not duplicate.

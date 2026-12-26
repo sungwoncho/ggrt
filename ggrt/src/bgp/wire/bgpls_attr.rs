@@ -246,7 +246,7 @@ fn parse_attr_tlv(tlv_type: u16, value: &[u8]) -> Option<LsAttrTlv> {
         LsAttrTlvType::Ipv4RouterIdLocal => {
             check_len(known, value, 4)?;
             // TLV 1028 appears in both Node and Link contexts.
-            // We default to Node here; the consumer can re-interpret based on NLRI type.
+            // We default to Node here; gRPC listings go by the NLRI type.
             LsAttrTlv::Node(NodeAttrTlv::Ipv4RouterId(Ipv4Addr::new(
                 value[0], value[1], value[2], value[3],
             )))
