@@ -746,7 +746,28 @@ CONF
     poll_until "route did not move to 10.200.0.4" 15 "$via 10\\.200\\.0\\.4 dev $VETH2 '"
     echo "  follows a more specific IGP route"
 
-    ip netns exec "$NS2" ip route del 10.255.0.1/32
+    # The kernel lists routes that use a next hop by its id only, and changes
+    # and deletes them without an event.
+    ip netns exec "$NS2" sysctl -qw net.ipv4.nexthop_compat_mode=0
+    ip netns exec "$NS2" ip nexthop add id 1 via 10.200.0.7 dev "$VETH2"
+    ip netns exec "$NS2" ip nexthop add id 2 via 10.200.0.8 dev "$VETH2"
+    ip netns exec "$NS2" ip nexthop add id 3 group 1/2
+    ip netns exec "$NS2" ip route replace 10.255.0.1/32 nhid 1
+    local gateways="ip netns exec $NS2 ip nexthop show proto 210"
+    poll_until "route did not move to 10.200.0.7" 15 \
+        "$gateways | grep 'via 10\\.200\\.0\\.7 dev $VETH2 ' >/dev/null"
+    ip netns exec "$NS2" ip route replace 10.255.0.1/32 nhid 3
+    poll_until "route did not move to the next hop group" 15 \
+        "$gateways | grep 'via 10\\.200\\.0\\.8 dev $VETH2 ' >/dev/null"
+    ip netns exec "$NS2" ip nexthop replace id 2 via 10.200.0.9 dev "$VETH2"
+    poll_until "route did not follow the replaced next hop" 15 \
+        "$gateways | grep 'via 10\\.200\\.0\\.9 dev $VETH2 ' >/dev/null"
+    ip netns exec "$NS2" ip nexthop del id 3
+    poll_until "route kept the deleted group" 15 \
+        "$gateways | grep 'via 10\\.200\\.0\\.3 dev $VETH2 ' >/dev/null"
+    ip netns exec "$NS2" sysctl -qw net.ipv4.nexthop_compat_mode=1
+    echo "  follows an IGP route that uses a next hop by id"
+
     ip netns exec "$NS2" ip route del 10.255.0.0/16
     poll_until "route not deleted" 15 "! $ours | grep -q 10.99.0.0/24"
     poll_until "route still selected" 15 "! $p2_show routes | grep -q 10.99.0.0/24"

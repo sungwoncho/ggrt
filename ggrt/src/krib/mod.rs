@@ -32,6 +32,7 @@ mod rib;
 mod task;
 mod tbl_group;
 mod tbl_nh;
+mod tbl_other_nh;
 mod tbl_route;
 
 use std::collections::BTreeMap;
@@ -44,7 +45,7 @@ pub use bsd::BsdKernel;
 pub use iface::{InterfaceIndex, InterfaceInfo, InterfaceName};
 pub use kernel::{
     FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent,
-    KernelEventSender, NextHopGroupId, NextHopId, NextHopObject, Via,
+    KernelEventSender, NextHopGroupId, NextHopId, NextHopObject, OtherNextHop, Via,
 };
 #[cfg(target_os = "linux")]
 pub use linux::LinuxKernel;

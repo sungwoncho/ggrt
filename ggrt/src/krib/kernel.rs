@@ -48,6 +48,12 @@ pub enum KernelEvent {
     /// Another process changed or deleted next hop groups of ours. Read them
     /// again.
     NextHopGroupsChanged,
+    /// Another process added or replaced a next hop or group of its own. The
+    /// routes that use it can change without an event.
+    OtherNextHopSet(NextHopGroupId, OtherNextHop),
+    /// Another process deleted a next hop or group of its own, or the kernel
+    /// did. The routes that use it are deleted without an event.
+    OtherNextHopDeleted(NextHopGroupId),
 }
 
 /// Sends kernel events to krib, in the same queue as its clients' ops. Doesn't
@@ -132,6 +138,18 @@ pub enum NextHopObject {
     Group(NextHopGroupId, Vec<(NextHopId, Weight)>),
 }
 
+/// Another program's next hop or group in the kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OtherNextHop {
+    Via(Via),
+    /// Drops traffic.
+    Blackhole,
+    /// Its next hops, by id, and their weights.
+    Group(Vec<(NextHopGroupId, Weight)>),
+    /// One we can't use in our routes, e.g. with encapsulation.
+    Unusable,
+}
+
 /// How a route in the kernel's table sends traffic, and out of which
 /// interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -182,7 +200,7 @@ pub struct FibRoute {
     pub kind: FibRouteKind,
     /// Several with ECMP. None unless unicast.
     pub nhs: Vec<FibNextHop>,
-    /// The next hop group it uses, if it is ours.
+    /// The next hop group it uses. For others' routes, also a single next hop.
     pub nh_group: Option<NextHopGroupId>,
 }
 
@@ -277,7 +295,8 @@ pub trait Kernel: Send + 'static {
     /// protocol ID, whatever its metric.
     fn delete_all_routes(&mut self) -> impl Future<Output = Result<(), KernelError>> + Send;
 
-    /// Every route in the main table, ours and others'.
+    /// Every route in the main table, ours and others'. One that uses another
+    /// program's next hop or group may have only its id, and no next hops.
     fn routes(&mut self) -> impl Future<Output = Result<Vec<FibRoute>, KernelError>> + Send;
 
     /// Every next hop and group of ours. A kernel supports all the next hop
@@ -286,6 +305,13 @@ pub trait Kernel: Send + 'static {
         &mut self,
     ) -> impl Future<Output = Result<Vec<NextHopObject>, KernelError>> + Send {
         future::ready(Err(KernelError::Unsupported))
+    }
+
+    /// Every next hop and group of other programs.
+    fn other_nhs(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<(NextHopGroupId, OtherNextHop)>, KernelError>> + Send {
+        future::ready(Ok(Vec::new()))
     }
 
     /// Creates a next hop. `Exists` if the id is taken, also by a group or

@@ -23,10 +23,11 @@ use std::sync::Arc;
 
 use tracing::{debug, info};
 
-use super::kernel::{FibRoute, KernelError, NextHopGroupId};
+use super::kernel::{FibRoute, KernelError, NextHopGroupId, OtherNextHop};
 use super::resolve::{split_weights, Gateways, Resolver};
 use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, ResolvedGroup};
 use super::tbl_nh::NextHopTable;
+use super::tbl_other_nh::OtherNextHopTable;
 use super::tbl_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
 use super::{
     InterfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopUpdate,
@@ -69,6 +70,10 @@ pub struct Rib {
     /// By interface index, prefixes of the kernel's routes through it.
     iface_routes: HashMap<InterfaceIndex, HashSet<IpNetwork>>,
     up_ifaces: HashSet<InterfaceIndex>,
+    other_nhs: OtherNextHopTable,
+    /// By others' next hop or group, prefixes of the kernel's routes that use
+    /// it.
+    other_nh_routes: HashMap<NextHopGroupId, HashSet<IpNetwork>>,
     /// Prefixes whose routes changed, ours or others': next hops inside them
     /// have to be resolved again.
     to_resolve: HashSet<IpNetwork>,
@@ -273,7 +278,8 @@ impl Rib {
         self.kernel_route_changed(route, true)
     }
 
-    fn kernel_route_changed(&mut self, route: FibRoute, replaces: bool) -> bool {
+    fn kernel_route_changed(&mut self, mut route: FibRoute, replaces: bool) -> bool {
+        self.other_nhs.fill_in(&mut route);
         let mut known_routes = true;
         let prefix = route.prefix;
         let metric = route.metric;
@@ -307,7 +313,9 @@ impl Rib {
     pub fn kernel_route_deleted(&mut self, route: &FibRoute) -> bool {
         let mut known_routes = true;
         if !route.ours {
-            let deleted = Route::from(route.clone());
+            let mut deleted = route.clone();
+            self.other_nhs.fill_in(&mut deleted);
+            let deleted = Route::from(deleted);
             match self.kernel_routes_at(&route.prefix, route.metric)[..] {
                 [] => {}
                 [existing] if *existing == deleted => {
@@ -320,6 +328,43 @@ impl Rib {
             self.write_again_if_lost(route.prefix, None);
         }
         known_routes
+    }
+
+    /// Replaces other programs' next hops and groups with a fresh read of all of
+    /// them. The routes that use them have to be read again too.
+    pub fn replace_other_nhs(&mut self, nhs: Vec<(NextHopGroupId, OtherNextHop)>) {
+        self.other_nhs = OtherNextHopTable::new(nhs);
+    }
+
+    /// Another program added or replaced a next hop or group. That changes the
+    /// routes that use it, also through a group.
+    pub fn other_nh_set(&mut self, id: NextHopGroupId, nh: OtherNextHop) {
+        self.other_nhs.set(id, nh);
+        let used = self.other_nh_routes.keys().copied();
+        let changed: Vec<NextHopGroupId> = used
+            .filter(|used| *used == id || self.other_nhs.has_member(*used, id))
+            .collect();
+        for id in changed {
+            let (kind, nhs) = self.other_nhs.look_up(id);
+            for prefix in self.other_nh_prefixes(id) {
+                self.update_kernel_routes(prefix, |dest| dest.set_kernel_nhs(id, kind, &nhs));
+            }
+        }
+    }
+
+    /// Another program's next hop or group was deleted, and the routes that use
+    /// it. The groups that had it have events of their own.
+    pub fn other_nh_deleted(&mut self, id: NextHopGroupId) {
+        self.other_nhs.remove(id);
+        for prefix in self.other_nh_prefixes(id) {
+            self.update_kernel_routes(prefix, |dest| dest.remove_kernel_nh_group(id));
+        }
+    }
+
+    /// Prefixes of the kernel's routes that use a next hop or group.
+    fn other_nh_prefixes(&self, id: NextHopGroupId) -> Vec<IpNetwork> {
+        let prefixes = self.other_nh_routes.get(&id);
+        prefixes.into_iter().flatten().copied().collect()
     }
 
     fn kernel_routes_at(&self, prefix: &IpNetwork, metric: u32) -> Vec<&Route> {
@@ -361,8 +406,9 @@ impl Rib {
     pub fn replace_kernel_routes(&mut self, routes: Vec<FibRoute>) {
         let mut ours = HashSet::new();
         let mut others: HashMap<IpNetwork, Destination> = HashMap::new();
-        for route in routes {
+        for mut route in routes {
             if !route.ours {
+                self.other_nhs.fill_in(&mut route);
                 let dest = others.entry(route.prefix).or_default();
                 dest.insert(Route::from(route));
             } else if route.metric == self.metric {
@@ -395,20 +441,15 @@ impl Rib {
         update: impl FnOnce(&mut Destination) -> bool,
     ) {
         let dest = self.routes.get_or_insert(prefix);
-        let before = dest.ifaces();
+        let before = (dest.ifaces(), dest.kernel_nh_groups());
         let updated = update(dest);
-        let after = dest.ifaces();
+        let after = (dest.ifaces(), dest.kernel_nh_groups());
         self.routes.remove_if_empty(&prefix);
         if !updated {
             return;
         }
-        for ifindex in before.difference(&after) {
-            unlink(&mut self.iface_routes, ifindex, &prefix);
-        }
-        for ifindex in after {
-            let routes = self.iface_routes.entry(ifindex).or_default();
-            routes.insert(prefix);
-        }
+        relink(&mut self.iface_routes, &before.0, after.0, prefix);
+        relink(&mut self.other_nh_routes, &before.1, after.1, prefix);
         self.to_resolve.insert(prefix);
     }
 
@@ -649,18 +690,33 @@ fn resolve_group(next_hops: &NextHopTable, group: &NextHopGroup) -> Option<Resol
     })
 }
 
-/// Removes `value` from the set of an interface, and the set once empty.
-pub(super) fn unlink<V: Eq + Hash>(
-    links: &mut HashMap<InterfaceIndex, HashSet<V>>,
-    ifindex: &InterfaceIndex,
+/// Moves `prefix` from the sets of the keys in `before` to those in `after`.
+fn relink<K: Eq + Hash>(
+    links: &mut HashMap<K, HashSet<IpNetwork>>,
+    before: &HashSet<K>,
+    after: HashSet<K>,
+    prefix: IpNetwork,
+) {
+    for key in before.difference(&after) {
+        unlink(links, key, &prefix);
+    }
+    for key in after {
+        links.entry(key).or_default().insert(prefix);
+    }
+}
+
+/// Removes `value` from the set of a key, and the set once empty.
+pub(super) fn unlink<K: Eq + Hash, V: Eq + Hash>(
+    links: &mut HashMap<K, HashSet<V>>,
+    key: &K,
     value: &V,
 ) {
-    let Some(values) = links.get_mut(ifindex) else {
+    let Some(values) = links.get_mut(key) else {
         return;
     };
     values.remove(value);
     if values.is_empty() {
-        links.remove(ifindex);
+        links.remove(key);
     }
 }
 
@@ -782,6 +838,7 @@ mod tests {
     fn assert_consistent(rib: &Rib, context: &str) {
         let mut group_routes: HashMap<Arc<NextHopGroup>, HashSet<IpNetwork>> = HashMap::new();
         let mut iface_routes: HashMap<InterfaceIndex, HashSet<IpNetwork>> = HashMap::new();
+        let mut other_nh_routes: HashMap<NextHopGroupId, HashSet<IpNetwork>> = HashMap::new();
         for (prefix, dest) in rib.routes.iter() {
             for (_, group) in dest.protocol_routes() {
                 let routes = group_routes.entry(Arc::clone(group)).or_default();
@@ -789,6 +846,9 @@ mod tests {
             }
             for ifindex in dest.ifaces() {
                 iface_routes.entry(ifindex).or_default().insert(prefix);
+            }
+            for id in dest.kernel_nh_groups() {
+                other_nh_routes.entry(id).or_default().insert(prefix);
             }
         }
         let kept: HashMap<Arc<NextHopGroup>, HashSet<IpNetwork>> = rib
@@ -798,6 +858,7 @@ mod tests {
             .collect();
         assert_eq!(kept, group_routes, "{}", context);
         assert_eq!(rib.iface_routes, iface_routes, "{}", context);
+        assert_eq!(rib.other_nh_routes, other_nh_routes, "{}", context);
 
         rib.next_hops
             .assert_consistent(group_routes.keys(), context);
@@ -1388,11 +1449,44 @@ mod tests {
                 _ => NextHop::Recursive(addr),
             }
         };
+        let nh_id = |id| NextHopGroupId::new(id).unwrap();
+        // Others' next hops are 1 and 2, and 3 is a group of them.
+        let group = nh_id(3);
+        let mut members: Vec<(NextHopGroupId, Weight)> = Vec::new();
         // What a protocol that tracks next hops knows.
         let mut tracked: HashMap<NextHop, NextHopState> = HashMap::new();
         for step in 0..20_000 {
             let prefix = prefix(&mut random);
-            match random.gen_range(0..11) {
+            match random.gen_range(0..12) {
+                11 => {
+                    let id = nh_id(random.gen_range(1..4));
+                    let mut deleted = Vec::new();
+                    if random.gen_bool(0.3) {
+                        deleted.push(id);
+                        let before = members.len();
+                        members.retain(|(member, _)| id != group && *member != id);
+                        if id != group && members.len() != before {
+                            // The kernel deletes a group with its last member.
+                            if members.is_empty() {
+                                deleted.push(group);
+                            } else {
+                                rib.other_nh_set(group, OtherNextHop::Group(members.clone()));
+                            }
+                        }
+                    } else if id == group {
+                        members = vec![(nh_id(1), Weight::ONE), (nh_id(2), Weight::ONE)];
+                        rib.other_nh_set(group, OtherNextHop::Group(members.clone()));
+                    } else if random.gen_bool(0.3) {
+                        rib.other_nh_set(id, OtherNextHop::Blackhole);
+                    } else {
+                        let ifindex = iface_index(random.gen_range(1..3));
+                        rib.other_nh_set(id, OtherNextHop::Via(Via::Interface(ifindex)));
+                    }
+                    for id in deleted {
+                        kernel.retain(|other| other.nh_group != Some(id));
+                        rib.other_nh_deleted(id);
+                    }
+                }
                 10 => {
                     let nh = next_hop(&mut random);
                     if tracked.remove(&nh).is_some() {
@@ -1419,7 +1513,11 @@ mod tests {
                     let metric = *[0, 20, 50].choose(&mut random).unwrap();
                     let gateway = random.gen_bool(0.7).then_some("192.0.2.3");
                     let ifindex = random.gen_range(1..3);
-                    let route = kernel_route(&prefix.to_string(), metric, gateway, ifindex);
+                    let mut route = kernel_route(&prefix.to_string(), metric, gateway, ifindex);
+                    if random.gen_bool(0.3) {
+                        route.nhs.clear();
+                        route.nh_group = Some(nh_id(random.gen_range(1..4)));
+                    }
                     let in_place = kernel
                         .iter()
                         .position(|other| other.prefix == prefix && other.metric == metric);
@@ -1476,8 +1574,10 @@ mod tests {
                     .sum();
                 assert_eq!(kept, kernel.len(), "step {}", step);
                 for other in &kernel {
+                    let mut other = other.clone();
+                    rib.other_nhs.fill_in(&mut other);
                     let kept = rib.kernel_routes_at(&other.prefix, other.metric);
-                    assert!(kept.contains(&&Route::from(other.clone())), "step {}", step);
+                    assert!(kept.contains(&&Route::from(other)), "step {}", step);
                 }
             }
         }

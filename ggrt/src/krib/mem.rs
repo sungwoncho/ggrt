@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use super::iface::InterfaceInfo;
 use super::kernel::{
     fib_route, FibRoute, Gateway, Kernel, KernelError, KernelEvent, KernelEventSender,
-    NextHopGroupId, NextHopId, NextHopObject,
+    NextHopGroupId, NextHopId, NextHopObject, OtherNextHop,
 };
 use super::{KernelNextHop, KernelNextHops, KernelRoute, Weight};
 use crate::net::IpNetwork;
@@ -38,6 +38,8 @@ struct MemoryState {
     subscribers: Vec<KernelEventSender>,
     /// Our next hops and groups. None if not supported.
     nh_objects: Option<MemoryNextHops>,
+    /// Other programs' next hops and groups.
+    other_nhs: HashMap<NextHopGroupId, OtherNextHop>,
     /// Ids of other programs' next hops and groups.
     taken_nh_ids: HashSet<NonZeroU32>,
     /// By gateway, why its next hop is refused.
@@ -190,6 +192,25 @@ impl MemoryKernel {
                 state.notify(KernelEvent::RouteDeleted(route));
             }
         }
+    }
+
+    /// Adds or replaces another program's next hop or group, with an event if
+    /// `notify`.
+    pub fn set_other_nh(&self, id: NextHopGroupId, nh: OtherNextHop, notify: bool) {
+        let mut state = self.lock();
+        state.other_nhs.insert(id, nh.clone());
+        if notify {
+            state.notify(KernelEvent::OtherNextHopSet(id, nh));
+        }
+    }
+
+    /// Deletes another program's next hop or group. Its routes go too, with no
+    /// event of their own, like Linux.
+    pub fn delete_other_nh(&self, id: NextHopGroupId) {
+        let mut state = self.lock();
+        state.other_nhs.remove(&id);
+        state.others.retain(|_, route| route.nh_group != Some(id));
+        state.notify(KernelEvent::OtherNextHopDeleted(id));
     }
 
     /// Tells subscribers that another program changed our next hop groups.
@@ -369,6 +390,12 @@ impl Kernel for MemoryKernel {
             .iter()
             .map(|(id, members)| NextHopObject::Group(*id, members.clone()));
         Ok(nhs.chain(groups).collect())
+    }
+
+    async fn other_nhs(&mut self) -> Result<Vec<(NextHopGroupId, OtherNextHop)>, KernelError> {
+        let state = self.lock();
+        let nhs = state.other_nhs.iter();
+        Ok(nhs.map(|(id, nh)| (*id, nh.clone())).collect())
     }
 
     async fn create_nh(&mut self, id: NextHopId, gateway: &Gateway) -> Result<(), KernelError> {
