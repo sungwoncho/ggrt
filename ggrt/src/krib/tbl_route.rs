@@ -46,6 +46,8 @@ pub enum Route {
         metric: u32,
         kind: FibRouteKind,
         nhs: Vec<FibNextHop>,
+        /// The next hop or group it uses.
+        nh_group: Option<NextHopGroupId>,
     },
 }
 
@@ -77,6 +79,7 @@ impl From<FibRoute> for Route {
             metric: route.metric,
             kind: route.kind,
             nhs: route.nhs,
+            nh_group: route.nh_group,
         }
     }
 }
@@ -246,6 +249,17 @@ impl Destination {
             .collect()
     }
 
+    /// Next hops and groups that the kernel's routes use.
+    pub fn kernel_nh_groups(&self) -> HashSet<NextHopGroupId> {
+        self.routes
+            .iter()
+            .filter_map(|route| match route {
+                Route::Kernel { nh_group, .. } => *nh_group,
+                Route::Protocol { .. } => None,
+            })
+            .collect()
+    }
+
     fn is_empty(&self) -> bool {
         self.routes.is_empty() && self.fib_state == FibState::NotInstalled
     }
@@ -331,13 +345,18 @@ impl RouteTable {
     pub fn kernel_lookup(&self, addr: IpAddr) -> Option<FibRoute> {
         self.covering(addr)
             .find_map(|(prefix, dest)| match dest.kernel_routes().next()? {
-                Route::Kernel { metric, kind, nhs } => Some(FibRoute {
+                Route::Kernel {
+                    metric,
+                    kind,
+                    nhs,
+                    nh_group,
+                } => Some(FibRoute {
                     prefix,
                     metric: *metric,
                     ours: false,
                     kind: *kind,
                     nhs: nhs.clone(),
-                    nh_group: None,
+                    nh_group: *nh_group,
                 }),
                 Route::Protocol { .. } => None,
             })
@@ -362,6 +381,7 @@ mod tests {
                 }),
                 weight: Weight::ONE,
             }],
+            nh_group: None,
         }
     }
 
@@ -432,6 +452,7 @@ mod tests {
                     metric: 0,
                     kind: FibRouteKind::Blackhole,
                     nhs: Vec::new(),
+                    nh_group: None,
                 },
             ),
         ];

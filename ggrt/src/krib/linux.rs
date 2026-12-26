@@ -16,6 +16,7 @@
 
 use std::iter;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -40,8 +41,8 @@ use super::linux_netlink::{
     read_batch_replies, read_u16, read_u32, write_header, NetlinkSocket, NLMSG_HDRLEN,
 };
 use super::linux_nh::{
-    decode_nh, encode_delete_nh, encode_group, encode_nh, is_ours, NHMSG_LEN, RTM_DELNEXTHOP,
-    RTM_GETNEXTHOP, RTM_NEWNEXTHOP,
+    decode_nh, decode_nh_id, encode_delete_nh, encode_get_nh, encode_group, encode_nh, is_group,
+    is_ours, NHMSG_LEN, RTM_DELNEXTHOP, RTM_GETNEXTHOP, RTM_NEWNEXTHOP,
 };
 use super::{KernelNextHop, KernelNextHops, KernelRoute, Weight};
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
@@ -188,6 +189,13 @@ impl LinuxKernel {
         }
     }
 
+    /// Waits until the kernel is done with a next hop write. It reports a
+    /// deleted next hop before it deletes the routes, and lists them until
+    /// then. A lookup of any id waits for that, even if there is no such id.
+    async fn wait_for_nh_writes(&mut self) {
+        let _ = self.request(&encode_get_nh(NonZeroU32::MIN)).await;
+    }
+
     /// Every route in the main table, IPv4 and IPv6.
     async fn dump_routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
         self.dump(RTM_GETROUTE, RTMSG_LEN, RTM_NEWROUTE, decode_route)
@@ -246,6 +254,7 @@ impl Kernel for LinuxKernel {
     }
 
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
+        self.wait_for_nh_writes().await;
         self.dump_routes().await
     }
 
@@ -372,7 +381,8 @@ async fn watch(mut socket: NetlinkSocket, own: Arc<AtomicU32>, events_tx: Kernel
 
 /// The events in a datagram: one `InterfacesChanged` for any link or
 /// address messages, one `NextHopGroupsChanged` for any about our next
-/// hops, and a route event for each route message.
+/// hops, and an event for each route message and each next hop of others that
+/// was deleted or group that changed.
 fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
     let mut events = Vec::new();
     let mut ifaces_changed = false;
@@ -380,7 +390,14 @@ fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
     for message in parse_nlmsgs(buf) {
         match message.msg_type {
             RTM_NEWLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR => ifaces_changed = true,
-            RTM_NEWNEXTHOP | RTM_DELNEXTHOP => nh_groups_changed |= is_ours(message.payload),
+            RTM_NEWNEXTHOP | RTM_DELNEXTHOP if is_ours(message.payload) => nh_groups_changed = true,
+            // A replaced next hop comes with route events, but a group that
+            // lost a deleted next hop doesn't.
+            RTM_NEWNEXTHOP if !is_group(message.payload) => {}
+            RTM_NEWNEXTHOP | RTM_DELNEXTHOP => {
+                let id = decode_nh_id(message.payload).map(NextHopGroupId::from);
+                events.extend(id.map(KernelEvent::OtherNextHopChanged))
+            }
             RTM_NEWROUTE => {
                 let event = if message.flags & NLM_F_REPLACE as u16 != 0 {
                     KernelEvent::RouteReplaced
@@ -556,7 +573,7 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
         ours,
         kind,
         nhs,
-        nh_group: nh_id.filter(|_| ours),
+        nh_group: nh_id,
     })
 }
 
@@ -636,6 +653,7 @@ mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::fib_route;
+    use crate::krib::linux_nh::{NHA_GATEWAY, NHA_GROUP, NHA_ID};
     use libc::RTPROT_STATIC;
     use std::slice;
     use FibRouteKind::{Blackhole, Prohibit, Unicast, Unreachable};
@@ -964,6 +982,15 @@ mod tests {
             write_header(&mut msg, msg_type, 0);
             msg
         };
+        // With an id and an attribute of 8 bytes.
+        let other_nh = |id: u32, attr_type: u16| {
+            let mut payload = vec![0, 0, RTPROT_STATIC, 0, 0, 0, 0, 0];
+            push_attr(&mut payload, NHA_ID, &id.to_ne_bytes());
+            push_attr(&mut payload, attr_type, &[1, 0, 0, 0, 0, 0, 0, 0]);
+            payload
+        };
+        let other_nh_changed =
+            |id: u32| KernelEvent::OtherNextHopChanged(NextHopGroupId::new(id).unwrap());
         let route = other_route("10.0.0.0/8", RTN_UNICAST, 0, &[]);
         let decoded = decode_route(&route).unwrap();
         let mut replaced = message(RTM_NEWROUTE, &route);
@@ -998,11 +1025,21 @@ mod tests {
                 vec![KernelEvent::NextHopGroupsChanged],
             ),
             (
-                "another program's next hop",
-                vec![message(
-                    RTM_DELNEXTHOP,
-                    &[0, 0, RTPROT_STATIC, 0, 0, 0, 0, 0],
-                )],
+                "others' next hops and group deleted",
+                vec![
+                    message(RTM_DELNEXTHOP, &other_nh(7, NHA_GATEWAY)),
+                    message(RTM_DELNEXTHOP, &other_nh(8, NHA_GROUP)),
+                ],
+                vec![other_nh_changed(7), other_nh_changed(8)],
+            ),
+            (
+                "another program's group changed",
+                vec![message(RTM_NEWNEXTHOP, &other_nh(8, NHA_GROUP))],
+                vec![other_nh_changed(8)],
+            ),
+            (
+                "another program's next hop added",
+                vec![message(RTM_NEWNEXTHOP, &other_nh(7, NHA_GATEWAY))],
                 vec![],
             ),
             (

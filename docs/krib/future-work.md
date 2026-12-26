@@ -8,7 +8,7 @@ Nothing here is built yet. In order:
 1. [FreeBSD route writes](#freebsd-route-writes)
 2. [Restarts](#restarts)
 3. [Others' next hop objects](#others-next-hop-objects)
-4. `ggsh show krib` and `show interfaces`
+4. `ggsh show interfaces`
 
 Later, when needed: a second protocol with admin distance, BGP
 multipath, VRFs, redistribution and the [other items](#later).
@@ -30,9 +30,6 @@ With `nexthop_compat_mode=0` the kernel lists a route through a next hop
 object by id only, and we skip the route. To resolve through it, krib reads
 others' next hop objects too (`ip nexthop show`, and next hop events), and an
 object that changes marks its routes changed.
-
-This also covers an object that someone deletes: the kernel then deletes its
-IPv4 routes without telling us, and we keep resolving through them.
 
 ## Restarts
 
@@ -66,5 +63,5 @@ IPv4 routes without telling us, and we keep resolving through them.
 - **Permission check at startup**: with `service krib` and no
   `CAP_NET_ADMIN`, the daemon exits instead of logging an error for every
   failed write.
-- **Small items**: a pending prefixes metric, a metric change without a
-  restart, timed retries of failed routes.
+- **Small items**: a pending prefixes metric, a `metric` change while the
+  daemon runs, timed retries of failed routes.

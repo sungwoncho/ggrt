@@ -23,14 +23,14 @@ use std::sync::Arc;
 
 use tracing::{debug, info};
 
-use super::kernel::{FibNextHop, FibRoute, KernelError, NextHopGroupId, Via};
-use super::resolve::{split_weights, Gateways, Resolver};
+use super::kernel::{FibNextHop, FibRoute, FibRouteKind, KernelError, NextHopGroupId, Via};
+use super::resolve::{split_weights, Gateways, ResolvedNextHop, Resolver};
 use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, ResolvedGroup};
 use super::tbl_nh::NextHopTable;
 use super::tbl_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
 use super::{
-    InterfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopUpdate,
-    ProtocolRoute, RouteFamilies, RouteProtocol, Weight,
+    InterfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopInfo,
+    NextHopUpdate, ProtocolRoute, RouteFamilies, RouteInfo, RouteProtocol, RouteState, Weight,
 };
 use crate::net::IpNetwork;
 
@@ -70,6 +70,9 @@ pub struct Rib {
     /// through it.
     iface_routes: HashMap<InterfaceIndex, HashSet<IpNetwork>>,
     up_ifaces: HashSet<InterfaceIndex>,
+    /// By others' next hop or group, prefixes of the kernel's routes that use
+    /// it.
+    other_nh_routes: HashMap<NextHopGroupId, HashSet<IpNetwork>>,
     /// Prefixes whose routes changed, ours or others': next hops inside them
     /// have to be resolved again.
     to_resolve: HashSet<IpNetwork>,
@@ -397,6 +400,12 @@ impl Rib {
         known_routes
     }
 
+    /// Another program deleted a next hop or changed a group. Returns false like
+    /// `kernel_route_added`.
+    pub fn other_nh_changed(&self, id: NextHopGroupId) -> bool {
+        !self.other_nh_routes.contains_key(&id)
+    }
+
     fn kernel_routes_at(&self, prefix: &IpNetwork, metric: u32) -> Vec<&Route> {
         let dest = self.routes.get(prefix);
         dest.map_or_else(Vec::new, |dest| dest.kernel_routes_at(metric))
@@ -478,20 +487,15 @@ impl Rib {
         update: impl FnOnce(&mut Destination) -> bool,
     ) {
         let dest = self.routes.get_or_insert(prefix);
-        let before = dest.ifaces();
+        let before = (dest.ifaces(), dest.kernel_nh_groups());
         let updated = update(dest);
-        let after = dest.ifaces();
+        let after = (dest.ifaces(), dest.kernel_nh_groups());
         self.routes.remove_if_empty(&prefix);
         if !updated {
             return;
         }
-        for ifindex in before.difference(&after) {
-            unlink(&mut self.iface_routes, ifindex, &prefix);
-        }
-        for ifindex in after {
-            let routes = self.iface_routes.entry(ifindex).or_default();
-            routes.insert(prefix);
-        }
+        relink(&mut self.iface_routes, &before.0, after.0, prefix);
+        relink(&mut self.other_nh_routes, &before.1, after.1, prefix);
         self.to_resolve.insert(prefix);
     }
 
@@ -729,6 +733,92 @@ impl Rib {
         self.prefixes(|dest| dest.fib_state.is_installed())
     }
 
+    /// Every prefix with a route, ours or the kernel's.
+    pub fn all_prefixes(&self) -> Vec<IpNetwork> {
+        self.prefixes(|_| true)
+    }
+
+    /// Every next hop in use.
+    pub fn nh_infos(&self) -> Vec<NextHopInfo> {
+        self.next_hops.infos()
+    }
+
+    /// The routes for `prefix`: ours, our stale one, then the kernel's by
+    /// metric.
+    pub fn route_infos(&self, prefix: &IpNetwork) -> Vec<RouteInfo> {
+        let Some(dest) = self.routes.get(prefix) else {
+            return Vec::new();
+        };
+        let mut infos = Vec::new();
+        if let Some((protocol, group)) = dest.selected() {
+            let nhs = self.route_nhs(prefix).unwrap_or_default();
+            let gateways: Vec<FibNextHop> = nhs.iter().map(FibNextHop::from).collect();
+            let state = if self.changed_prefixes.contains(prefix) {
+                RouteState::Pending
+            } else {
+                self.route_state(&dest.fib_state, group, !gateways.is_empty())
+            };
+            infos.push(RouteInfo {
+                prefix: *prefix,
+                protocol: Some(protocol),
+                metric: self.metric,
+                kind: FibRouteKind::Unicast,
+                nhs: group.nhs.keys().copied().collect(),
+                gateways,
+                state,
+            });
+        }
+        let in_kernel = |metric, kind, gateways: &[FibNextHop], state| RouteInfo {
+            prefix: *prefix,
+            protocol: None,
+            metric,
+            kind,
+            nhs: Vec::new(),
+            gateways: gateways.to_vec(),
+            state,
+        };
+        if let Some(stale) = dest.fib_state.stale() {
+            let info = in_kernel(stale.metric, stale.kind, &stale.nhs, RouteState::Stale);
+            infos.push(info);
+        }
+        for route in dest.kernel_routes() {
+            if let Route::Kernel { metric, kind, nhs } = route {
+                infos.push(in_kernel(*metric, *kind, nhs, RouteState::Kernel));
+            }
+        }
+        infos
+    }
+
+    /// The state of our route through `group`, with nothing left to write for
+    /// its prefix.
+    fn route_state(
+        &self,
+        fib_state: &FibState,
+        group: &NextHopGroup,
+        reachable: bool,
+    ) -> RouteState {
+        match fib_state {
+            FibState::Installed(_) => return RouteState::Installed,
+            FibState::Failed(err) => return RouteState::Failed(err.clone()),
+            FibState::NotInstalled | FibState::Stale(_) => {}
+        }
+        let mut blackhole = false;
+        for nh in group.nhs.keys() {
+            match self.next_hops.resolved(nh) {
+                None => return RouteState::Pending,
+                Some(ResolvedNextHop::Blackhole { .. }) => blackhole = true,
+                Some(_) => {}
+            }
+        }
+        if reachable {
+            RouteState::Pending
+        } else if blackhole {
+            RouteState::Blackhole
+        } else {
+            RouteState::Unreachable
+        }
+    }
+
     fn prefixes(&self, matches: impl Fn(&Destination) -> bool) -> Vec<IpNetwork> {
         self.routes
             .iter()
@@ -753,18 +843,33 @@ fn resolve_group(next_hops: &NextHopTable, group: &NextHopGroup) -> Option<Resol
     })
 }
 
-/// Removes `value` from the set of an interface, and the set once empty.
-pub(super) fn unlink<V: Eq + Hash>(
-    links: &mut HashMap<InterfaceIndex, HashSet<V>>,
-    ifindex: &InterfaceIndex,
+/// Moves `prefix` from the sets of the keys in `before` to those in `after`.
+fn relink<K: Eq + Hash>(
+    links: &mut HashMap<K, HashSet<IpNetwork>>,
+    before: &HashSet<K>,
+    after: HashSet<K>,
+    prefix: IpNetwork,
+) {
+    for key in before.difference(&after) {
+        unlink(links, key, &prefix);
+    }
+    for key in after {
+        links.entry(key).or_default().insert(prefix);
+    }
+}
+
+/// Removes `value` from the set of a key, and the set once empty.
+pub(super) fn unlink<K: Eq + Hash, V: Eq + Hash>(
+    links: &mut HashMap<K, HashSet<V>>,
+    key: &K,
     value: &V,
 ) {
-    let Some(values) = links.get_mut(ifindex) else {
+    let Some(values) = links.get_mut(key) else {
         return;
     };
     values.remove(value);
     if values.is_empty() {
-        links.remove(ifindex);
+        links.remove(key);
     }
 }
 

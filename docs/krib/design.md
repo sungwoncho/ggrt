@@ -170,6 +170,11 @@ routes without a message, so only a read shows what's gone. It also reads
 them again when an event doesn't tell which of several routes with the same
 prefix and metric changed.
 
+It also reads them again when someone deletes a next hop object that others'
+routes use (`ip nexthop del id 10`). The kernel deletes the IPv4 routes that use
+it without a message. If the object was in a group, the group's routes stay and
+use the rest of the group, also without a message.
+
 **If someone else deletes or changes our route**, we put it back. Say we
 installed `10.0.0.0/24 via 192.0.2.1 proto 210 metric 20`:
 
@@ -767,6 +772,7 @@ pub enum KernelEvent {
     RouteDeleted(FibRoute),
     RoutesLost,             // ENOBUFS: read everything again
     NextHopGroupsChanged,   // another process changed ours: read them again
+    OtherNextHopChanged(NextHopGroupId), // its routes may have changed silently
 }
 ```
 
@@ -995,6 +1001,9 @@ We log a warning when we don't use a route for this reason.
 ### Config
 
 - `service krib { }` turns installs and next hop tracking on.
-- `metric <n>`: default 20, not 0. Takes effect at restart.
+- `metric <n>`: default 20, not 0. Can't change while the daemon runs.
+- `retain-fib <bool>`: default true. Can change while the daemon runs. When BGP
+  stops, it asks krib for the value in use.
+- krib has its own `GetConfig` and `ApplyConfig` calls for its block.
 
 What comes next: [krib future work](future-work.md).
