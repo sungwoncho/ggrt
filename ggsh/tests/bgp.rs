@@ -161,6 +161,26 @@ async fn show_bgp_routes() {
     assert_all_modes(&ggrt, "show bgp routes", &[]);
 }
 
+/// A configured peer that is down has an empty table. An unknown one is an error.
+#[tokio::test]
+async fn show_bgp_peer_routes() {
+    let ggrt = Ggrt::new(SEED_WITH_PEER).await;
+    for direction in ["in", "out"] {
+        let args = ["show", "bgp", "peers", "192.0.2.1", direction];
+        assert_eq!(ggrt.ggsh_cmd(&args).trim(), "No routes");
+
+        let out = ggrt
+            .ggsh_command()
+            .args(["show", "bgp", "peers", "192.0.2.99", direction])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{direction}: {stderr}");
+        assert!(stderr.contains("not found"), "{direction}: {stderr}");
+        assert!(out.stdout.is_empty(), "{direction}: {:?}", out.stdout);
+    }
+}
+
 /// The Encapsulation extended community shows its tunnel type by name for
 /// the types we decode (RFC 9012 Section 4.1), and each tunnel of the Tunnel
 /// Encapsulation attribute gets a line.

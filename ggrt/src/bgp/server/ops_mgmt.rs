@@ -112,7 +112,7 @@ pub enum MgmtOp {
     GetRoutesStream {
         table: Table,
         afi_safi: Option<AfiSafi>,
-        tx: mpsc::UnboundedSender<Route>,
+        response: oneshot::Sender<Result<mpsc::UnboundedReceiver<Route>, Error>>,
     },
     GetPeersStream {
         tx: mpsc::UnboundedSender<GetPeersResponse>,
@@ -264,15 +264,9 @@ impl BgpServer {
             MgmtOp::GetRoutesStream {
                 table,
                 afi_safi,
-                tx,
+                response,
             } => {
-                if let Ok(routes) = self.get_routes(table, afi_safi) {
-                    for route in routes {
-                        if tx.send(route).is_err() {
-                            break;
-                        }
-                    }
-                }
+                self.handle_get_routes_stream(table, afi_safi, response);
             }
             MgmtOp::GetPeersStream { tx } => {
                 self.handle_get_peers_stream(tx);
@@ -775,6 +769,28 @@ impl BgpServer {
         }
     }
 
+    fn handle_get_routes_stream(
+        &self,
+        table: Table,
+        afi_safi: Option<AfiSafi>,
+        response: oneshot::Sender<Result<mpsc::UnboundedReceiver<Route>, Error>>,
+    ) {
+        let routes = match self.get_routes(table, afi_safi) {
+            Ok(routes) => routes,
+            Err(err) => {
+                let _ = response.send(Err(err));
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = response.send(Ok(rx));
+        for route in routes {
+            if tx.send(route).is_err() {
+                break;
+            }
+        }
+    }
+
     fn handle_get_peers_stream(&self, tx: mpsc::UnboundedSender<GetPeersResponse>) {
         for (addr, entry) in self.peers.iter() {
             if tx.send(self.peer_summary(*addr, entry)).is_err() {
@@ -1273,15 +1289,9 @@ impl BgpServer {
         peer_addr: IpAddr,
         afi_safi: Option<AfiSafi>,
     ) -> Result<Vec<Route>, Error> {
-        let peer_info = self
-            .peers
-            .get(&peer_addr)
-            .ok_or(Error::PeerNotFound(peer_addr))?;
-
-        if peer_info.established_conn().is_none() {
-            return Err(Error::PeerNotEstablished(peer_addr));
+        if !self.peers.contains_key(&peer_addr) {
+            return Err(Error::PeerNotFound(peer_addr));
         }
-
         Ok(self.rib.adj_in(peer_addr).get_routes(afi_safi))
     }
 
