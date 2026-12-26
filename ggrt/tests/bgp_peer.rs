@@ -2317,6 +2317,70 @@ async fn test_large_asn_requires_4byte_capability() {
     );
 }
 
+/// RFC 6793 Section 4.1: the peer's AS is the one in its four-octet AS
+/// capability, not the OPEN's My AS field, even when My AS isn't AS_TRANS.
+#[tokio::test]
+async fn test_four_octet_asn_capability_overrides_my_as() {
+    // (name, OPEN My AS, capability AS, should_establish)
+    let cases = [
+        ("capability matches", 65099, 65002, true),
+        ("capability differs", 65002, 65099, false),
+    ];
+
+    for (name, my_as, cap_asn, should_establish) in cases {
+        let server = start_test_server(bgp_config(
+            65001,
+            "127.0.0.1:0",
+            Ipv4Addr::new(1, 1, 1, 1),
+            300,
+        ))
+        .await;
+        server
+            .client
+            .add_peer(
+                "127.0.0.1".to_string(),
+                Some(SessionConfig {
+                    passive_mode: Some(true),
+                    asn: Some(65002),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        let mut peer = FakePeer::connect(None, &server).await;
+        peer.read_open().await;
+        let open = build_raw_open(
+            my_as,
+            300,
+            u32::from(Ipv4Addr::new(2, 2, 2, 2)),
+            RawOpenOptions {
+                capabilities: Some(vec![
+                    build_multiprotocol_capability_ipv4_unicast(),
+                    build_capability_4byte_asn(cap_asn),
+                ]),
+                ..Default::default()
+            },
+        );
+        peer.send_raw(&open).await;
+
+        if should_establish {
+            peer.read_keepalive().await;
+            peer.send_keepalive().await;
+            poll_peer_state(&server, BgpState::Established).await;
+            let peers = server.client.get_peers().await.unwrap();
+            assert_eq!(peers[0].asn, cap_asn, "{name}");
+        } else {
+            let notif = peer.read_notification().await;
+            assert_eq!(
+                notif.error(),
+                &BgpError::OpenMessageError(OpenMessageError::BadPeerAs),
+                "{name}"
+            );
+        }
+    }
+}
+
 /// Configured peer ASN validates remote ASN during OPEN exchange.
 /// Matching ASN establishes, mismatched ASN is rejected, None accepts any.
 #[tokio::test]
