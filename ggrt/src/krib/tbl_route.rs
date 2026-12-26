@@ -23,9 +23,26 @@ use super::{InterfaceIndex, NextHop, RouteProtocol, Weight};
 use crate::net::prefix::PrefixMap;
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 
-/// Next hops shared by every route with the same ones.
+/// Whether a route is for an IPv4 or IPv6 prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RouteFamily {
+    Ipv4,
+    Ipv6,
+}
+
+impl From<&IpNetwork> for RouteFamily {
+    fn from(prefix: &IpNetwork) -> Self {
+        match prefix {
+            IpNetwork::V4(_) => RouteFamily::Ipv4,
+            IpNetwork::V6(_) => RouteFamily::Ipv6,
+        }
+    }
+}
+
+/// Next hops shared by every route of a family with the same ones.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct NextHopGroup {
+    pub family: RouteFamily,
     /// Each next hop's weight. Several for ECMP.
     pub nhs: BTreeMap<NextHop, Weight>,
 }
@@ -338,6 +355,7 @@ mod tests {
             protocol: RouteProtocol::Bgp,
             metric,
             group: Arc::new(NextHopGroup {
+                family: RouteFamily::Ipv4,
                 nhs: BTreeMap::from([(NextHop::Direct(gateway.parse().unwrap()), Weight::ONE)]),
             }),
         }

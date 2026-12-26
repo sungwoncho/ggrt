@@ -110,7 +110,8 @@ enum Route {
     Kernel { metric: u32, kind: FibRouteKind, nhs: Vec<FibNextHop> },
 }
 
-struct NextHopGroup {                 // shared by routes with the same next hops
+struct NextHopGroup {                 // shared by a family's routes with the same next hops
+    family: RouteFamily,              // of the routes: IPv4 or IPv6
     nhs: BTreeMap<NextHop, Weight>,
 }
 
@@ -323,6 +324,8 @@ flowchart LR
   weights, in any order. `10.255.0.1, 10.255.0.2` and
   `10.255.0.2, 10.255.0.1` are the same group. With another weight on
   `10.255.0.2`, it is a different group.
+- IPv4 and IPv6 routes have separate groups, even with the same next hops: see
+  [Sharing groups](#next-hop-objects).
 - A group's next hops never change. A route whose next hops change
   moves to another group.
 - When the last route leaves a group, krib removes the group from the
@@ -405,6 +408,9 @@ group. If 1000 BGP next hops are all reached through `192.0.2.1`, one write move
 all their routes. This matters for IPv4, as the kernel walks its whole route
 table each time a group changes.
 
+- IPv4 and IPv6 routes don't share a group, even if both go through the same
+  IPv6 gateway. Linux refuses to give a group an IPv4 gateway while IPv6 routes
+  use it, so the IPv4 routes couldn't move to one.
 - If only some of those 1000 move, they get another group, and we rewrite their
   routes. The others keep theirs.
 - Two groups can end up the same. Say `10.255.0.1` is reached through

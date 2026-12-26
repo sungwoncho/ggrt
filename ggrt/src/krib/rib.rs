@@ -27,7 +27,7 @@ use super::kernel::{FibRoute, KernelError, NextHopGroupId};
 use super::resolve::{split_weights, Gateways, Resolver};
 use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, ResolvedGroup};
 use super::tbl_nh::NextHopTable;
-use super::tbl_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
+use super::tbl_route::{Destination, FibState, NextHopGroup, Route, RouteFamily, RouteTable};
 use super::{
     InterfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopUpdate,
     ProtocolRoute, RouteProtocol, Weight,
@@ -120,7 +120,7 @@ impl Rib {
             prefix,
             nhs,
         } = route;
-        let group = self.group(nhs);
+        let group = self.group(RouteFamily::from(&prefix), nhs);
         let metric = self.metric;
         let dest = self.routes.get_or_insert(prefix);
         let replaced = dest.remove_protocol(protocol);
@@ -162,8 +162,8 @@ impl Rib {
     }
 
     /// The group for these next hops: the one in use, or a new one.
-    fn group(&mut self, nhs: BTreeMap<NextHop, Weight>) -> Arc<NextHopGroup> {
-        let group = NextHopGroup { nhs };
+    fn group(&mut self, family: RouteFamily, nhs: BTreeMap<NextHop, Weight>) -> Arc<NextHopGroup> {
+        let group = NextHopGroup { family, nhs };
         if let Some(in_use) = self.groups.get(&group) {
             return Arc::clone(in_use);
         }
@@ -523,7 +523,7 @@ impl Rib {
 
     /// Compares our groups with a fresh read of them. Those that are missing,
     /// different or refused have to be written.
-    pub fn check_nh_groups(&mut self, in_kernel: &HashMap<NextHopGroupId, ResolvedGroup>) {
+    pub fn check_nh_groups(&mut self, in_kernel: &HashMap<NextHopGroupId, Gateways>) {
         for (id, groups) in self.groups.check_installed(in_kernel) {
             debug!(id = id.get(), "our next hop group is gone from the kernel");
             // The kernel deleted its routes too.
@@ -645,6 +645,7 @@ fn resolve_group(next_hops: &NextHopTable, group: &NextHopGroup) -> Option<Resol
         return None;
     }
     Some(ResolvedGroup {
+        family: group.family,
         gateways: split_weights(&resolved),
     })
 }

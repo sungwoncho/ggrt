@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use super::kernel::{KernelError, NextHopGroupId};
 use super::resolve::Gateways;
-use super::tbl_route::NextHopGroup;
+use super::tbl_route::{NextHopGroup, RouteFamily};
 use super::KernelNextHop;
 use crate::net::IpNetwork;
 
@@ -40,6 +40,9 @@ pub enum NextHopMode {
 /// What a next hop group resolves to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolvedGroup {
+    /// Of its routes. Linux refuses to give a group an IPv4 gateway while IPv6
+    /// routes use it, so IPv4 routes never share one with them.
+    pub family: RouteFamily,
     pub gateways: Gateways,
 }
 
@@ -427,7 +430,7 @@ impl GroupTable {
     /// too.
     pub fn check_installed(
         &mut self,
-        in_kernel: &HashMap<NextHopGroupId, ResolvedGroup>,
+        in_kernel: &HashMap<NextHopGroupId, Gateways>,
     ) -> Vec<(NextHopGroupId, Vec<Arc<NextHopGroup>>)> {
         let refused = self
             .groups
@@ -442,7 +445,7 @@ impl GroupTable {
             let Some(shared) = self.installed.get(&id) else {
                 continue;
             };
-            let Some(resolved) = in_kernel.get(&id) else {
+            let Some(gateways) = in_kernel.get(&id) else {
                 let groups = self.sharing(id);
                 for group in &groups {
                     self.set_state(group, GroupState::NotInstalled);
@@ -454,9 +457,13 @@ impl GroupTable {
                 missing.push((id, groups));
                 continue;
             };
-            if *resolved != shared.resolved && !shared.groups.is_empty() {
+            if *gateways != shared.resolved.gateways && !shared.groups.is_empty() {
+                let resolved = ResolvedGroup {
+                    family: shared.resolved.family,
+                    gateways: gateways.clone(),
+                };
                 self.changed.extend(shared.groups.iter().cloned());
-                self.set_resolved(id, resolved.clone());
+                self.set_resolved(id, resolved);
             }
         }
         missing
