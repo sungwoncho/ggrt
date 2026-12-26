@@ -17,14 +17,18 @@
 mod utils;
 pub use utils::*;
 
+use ggrt::bgp::grpc::proto::extended_community::{
+    Community as ProtoExtCommunity, TwoOctetAsSpecific, Unknown as ProtoUnknownExtCommunity,
+};
 use ggrt::bgp::grpc::proto::{
     add_route_request, remove_route_request, route, AddIpRouteRequest, AddLsRouteRequest,
     AddPathSendMode as ProtoAddPathSendMode, AddRouteRequest, AddRpkiCacheRequest, AdminState,
-    AfiSafi as ProtoAfiSafi, AsPathSegment, AsPathSegmentType, BgpState, GracefulRestartConfig,
-    LargeCommunity, ListRoutesRequest, LlgrConfig as ProtoLlgrConfig, LsAttribute, LsNlri,
-    LsNlriType, LsNodeAttribute, LsNodeDescriptor, LsProtocolId,
-    MaxPrefixAction as ProtoMaxPrefixAction, MaxPrefixSetting as ProtoMaxPrefixSetting, Origin,
-    RemoveRouteRequest, RibType, Route, SessionConfig,
+    AfiSafi as ProtoAfiSafi, AfiSafiConfig as ProtoAfiSafiConfig, AsPathSegment, AsPathSegmentType,
+    BgpState, ExtendedCommunity as ProtoExtendedCommunity, GracefulRestartConfig, LargeCommunity,
+    ListRoutesRequest, LlgrConfig as ProtoLlgrConfig, LsAttribute, LsNlri, LsNlriType,
+    LsNodeAttribute, LsNodeDescriptor, LsProtocolId, MaxPrefixAction as ProtoMaxPrefixAction,
+    MaxPrefixSetting as ProtoMaxPrefixSetting, Origin, RemoveRouteRequest, RibType, Route,
+    SessionConfig,
 };
 use ggrt::bgp::metrics;
 use ggrt::bgp::peer::BgpState as FsmState;
@@ -38,10 +42,10 @@ use ggrt::conf::bgp::{
     AddPathSend, Afi, AfiSafi, AfiSafiConfig, BgpConfig, BmpConfig, LlgrConfig, MaxPrefixAction,
     MaxPrefixSetting, PeerAddr, PeerConfig as ConfPeerConfig, PrefixMatchConfig, Safi,
 };
-use ggrt::conf::fs::prev_path_for;
-use ggrt::conf::language::{lines, Root, Service};
-use ggrt::conf::language_bgp::{
-    BgpServiceBody, BodyStmt, FamilyBlock, FamilyDirective, LsLinkBlock, LsNlriKind, LsNodeBlock,
+use ggrt::conf::fs::{prev_path_for, ConfigChange};
+use ggrt::conf::lang::{lines, Root, Service};
+use ggrt::conf::lang_bgp::{
+    BgpServiceBody, BgpStmt, FamilyBlock, FamilyDirective, LsLinkBlock, LsNlriKind, LsNodeBlock,
     LsPrefixBlock, OriginateLsBlock, OriginateLsRoute, OriginateRoute, PeerBlock, PeerStmt,
     PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, Setting,
 };
@@ -469,6 +473,151 @@ async fn test_get_peer_stalled_peer_does_not_block_server() {
 
     let (peer, _) = get_peer.await.unwrap().unwrap();
     assert_eq!(peer.unwrap().state, BgpState::Established as i32);
+}
+
+#[tokio::test]
+async fn test_grpc_refuses_out_of_range_numbers() {
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+
+    // Each value is out of range for its field; none may be narrowed or replaced.
+    let peer_cases = [
+        SessionConfig {
+            port: Some(65715),
+            ..Default::default()
+        },
+        SessionConfig {
+            afi_safis: vec![ProtoAfiSafiConfig {
+                afi: 65537,
+                safi: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        SessionConfig {
+            afi_safis: vec![ProtoAfiSafiConfig {
+                afi: 1,
+                safi: 257,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        SessionConfig {
+            afi_safis: vec![ProtoAfiSafiConfig {
+                afi: 1,
+                safi: 1,
+                add_path_send: Some(99),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        SessionConfig {
+            llgr: Some(ProtoLlgrConfig {
+                afi_safis: vec![ProtoAfiSafi {
+                    afi: 65538,
+                    safi: 1,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        SessionConfig {
+            max_prefix: Some(ProtoMaxPrefixSetting {
+                limit: 10,
+                action: 9,
+            }),
+            ..Default::default()
+        },
+        SessionConfig {
+            add_path_send: Some(99),
+            ..Default::default()
+        },
+    ];
+    for config in peer_cases {
+        let err = server
+            .client
+            .add_peer("127.0.0.2".to_string(), Some(config.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "{:?}", config);
+    }
+    assert!(server.client.get_peers().await.unwrap().is_empty());
+
+    let route_cases = [
+        AddIpRouteRequest {
+            as_path: vec![AsPathSegment {
+                segment_type: 7,
+                asns: vec![65001],
+            }],
+            ..Default::default()
+        },
+        AddIpRouteRequest {
+            extended_communities: vec![ProtoExtendedCommunity {
+                community: Some(ProtoExtCommunity::TwoOctetAs(TwoOctetAsSpecific {
+                    is_transitive: true,
+                    sub_type: 258,
+                    asn: 65001,
+                    local_admin: 100,
+                })),
+            }],
+            ..Default::default()
+        },
+        AddIpRouteRequest {
+            extended_communities: vec![ProtoExtendedCommunity {
+                community: Some(ProtoExtCommunity::Unknown(ProtoUnknownExtCommunity {
+                    type_code: 384,
+                    value: vec![0; 7],
+                })),
+            }],
+            ..Default::default()
+        },
+    ];
+    for ip in route_cases {
+        let request = AddRouteRequest {
+            route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
+                prefix: "10.0.0.0/24".to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                origin: Origin::Igp as i32,
+                ..ip
+            }))),
+        };
+        let err = server.client.add_route(request).await.unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "{}", err.message());
+    }
+
+    let err = server
+        .client
+        .list_routes(ListRoutesRequest {
+            rib_type: Some(7),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(server
+        .client
+        .list_routes(ListRoutesRequest::default())
+        .await
+        .unwrap()
+        .is_empty());
+
+    let err = server
+        .client
+        .add_rpki_cache(AddRpkiCacheRequest {
+            addr: "127.0.0.1:3323".to_string(),
+            preference: Some(256),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    let caches = server.client.list_rpki_caches().await.unwrap().caches;
+    assert!(caches.is_empty());
 }
 
 #[tokio::test]
@@ -1792,20 +1941,38 @@ async fn test_apply_config_expected_hash() {
 
     let mut candidate = server.read_conf();
     candidate.bmp_servers.clear();
+    let mut change = ConfigChange {
+        text: candidate.to_conf_str().unwrap(),
+        expected_hash: Some(start.hash),
+        check_only: false,
+    };
     let err = server
         .client
-        .apply_config(candidate.to_conf_str().unwrap(), Some(start.hash))
+        .apply_config(change.clone())
         .await
         .expect_err("stale expected hash");
     assert_eq!(err.code(), Code::Aborted, "{}", err.message());
     assert_eq!(server.client.get_config().await.unwrap(), current);
     assert_eq!(server.read_conf().bmp_servers.len(), 1);
 
-    let hash = server
-        .client
-        .apply_config(candidate.to_conf_str().unwrap(), Some(current.hash))
-        .await
-        .unwrap();
+    // Only checked: nothing changes, and a bad config is refused.
+    change.expected_hash = Some(current.hash.clone());
+    change.check_only = true;
+    let hash = server.client.apply_config(change.clone()).await.unwrap();
+    assert_eq!(hash, current.hash);
+    let mut asn_change = candidate.clone();
+    asn_change.asn = 65099;
+    let bad = ConfigChange {
+        text: asn_change.to_conf_str().unwrap(),
+        ..change.clone()
+    };
+    let err = server.client.apply_config(bad).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{}", err.message());
+    assert_eq!(server.client.get_config().await.unwrap(), current);
+    assert_eq!(server.read_conf().bmp_servers.len(), 1);
+
+    change.check_only = false;
+    let hash = server.client.apply_config(change).await.unwrap();
     let after = server.client.get_config().await.unwrap();
     assert_eq!(after.hash, hash);
     assert!(server.read_conf().bmp_servers.is_empty());
@@ -2543,7 +2710,7 @@ async fn test_added_routes_survive_restart() {
 /// Validates that the brace-format text produced by ggsh's per-block AST
 /// (via `Display`) round-trips through the daemon's ApplyConfig and lands
 /// in both `self.config` and on-disk `ggrt.conf`. The candidate is built
-/// directly from `ggrt::conf::language_bgp` types to mirror what the
+/// directly from `ggrt::conf::lang_bgp` types to mirror what the
 /// `apply_set_*` functions in `ggsh/src/cmd_configure.rs` produce.
 #[tokio::test]
 async fn test_ggsh_set_then_commit_persists() {
@@ -2587,14 +2754,14 @@ async fn test_ggsh_set_then_commit_persists() {
     };
     let body = BgpServiceBody {
         items: lines([
-            BodyStmt::Setting(Setting::Asn(asn)),
-            BodyStmt::Setting(Setting::RouterId(router_id)),
-            BodyStmt::Setting(Setting::ListenAddr(listen_addr.clone())),
-            BodyStmt::Setting(Setting::SysName("test-bgpgg-127.0.0.1".to_string())),
-            BodyStmt::Setting(Setting::SysDescr("test bgpgg router".to_string())),
-            BodyStmt::Peer(peer),
-            BodyStmt::Policy(policy),
-            BodyStmt::PrefixList(prefix_list),
+            BgpStmt::Setting(Setting::Asn(asn)),
+            BgpStmt::Setting(Setting::RouterId(router_id)),
+            BgpStmt::Setting(Setting::ListenAddr(listen_addr.clone())),
+            BgpStmt::Setting(Setting::SysName("test-bgpgg-127.0.0.1".to_string())),
+            BgpStmt::Setting(Setting::SysDescr("test bgpgg router".to_string())),
+            BgpStmt::Peer(peer),
+            BgpStmt::Policy(policy),
+            BgpStmt::PrefixList(prefix_list),
         ]),
     };
     let candidate = Root {

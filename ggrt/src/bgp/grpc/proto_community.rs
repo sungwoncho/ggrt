@@ -21,6 +21,10 @@ use super::proto;
 use crate::bgp::wire::ext_community::*;
 use std::net::Ipv4Addr;
 
+fn sub_type(value: u32) -> Result<u8, String> {
+    u8::try_from(value).map_err(|_| format!("Sub-type {} exceeds 8-bit max (255)", value))
+}
+
 /// Convert proto ExtendedCommunity to internal u64 representation
 pub(super) fn proto_extcomm_to_u64(proto: &proto::ExtendedCommunity) -> Result<u64, String> {
     let community = proto
@@ -33,7 +37,7 @@ pub(super) fn proto_extcomm_to_u64(proto: &proto::ExtendedCommunity) -> Result<u
             if ec.asn > 65535 {
                 return Err(format!("ASN {} exceeds 16-bit max (65535)", ec.asn));
             }
-            let mut val = from_two_octet_as(ec.sub_type as u8, ec.asn as u16, ec.local_admin);
+            let mut val = from_two_octet_as(sub_type(ec.sub_type)?, ec.asn as u16, ec.local_admin);
             // Set non-transitive bit if needed
             if !ec.is_transitive {
                 val |= (TYPE_NON_TRANSITIVE_BIT as u64) << 56;
@@ -52,7 +56,7 @@ pub(super) fn proto_extcomm_to_u64(proto: &proto::ExtendedCommunity) -> Result<u
                 .addr
                 .parse()
                 .map_err(|_| format!("Invalid IPv4 address: {}", ec.addr))?;
-            let mut val = from_ipv4(ec.sub_type as u8, u32::from(ip), ec.local_admin as u16);
+            let mut val = from_ipv4(sub_type(ec.sub_type)?, u32::from(ip), ec.local_admin as u16);
             // Set non-transitive bit if needed
             if !ec.is_transitive {
                 val |= (TYPE_NON_TRANSITIVE_BIT as u64) << 56;
@@ -67,7 +71,7 @@ pub(super) fn proto_extcomm_to_u64(proto: &proto::ExtendedCommunity) -> Result<u
                     ec.local_admin
                 ));
             }
-            let mut val = from_four_octet_as(ec.sub_type as u8, ec.asn, ec.local_admin as u16);
+            let mut val = from_four_octet_as(sub_type(ec.sub_type)?, ec.asn, ec.local_admin as u16);
             // Set non-transitive bit if needed
             if !ec.is_transitive {
                 val |= (TYPE_NON_TRANSITIVE_BIT as u64) << 56;
@@ -156,7 +160,8 @@ pub(super) fn proto_extcomm_to_u64(proto: &proto::ExtendedCommunity) -> Result<u
                 ));
             }
             let mut bytes = [0u8; 8];
-            bytes[0] = ec.type_code as u8;
+            bytes[0] = u8::try_from(ec.type_code)
+                .map_err(|_| format!("Type code {} exceeds 8-bit max (255)", ec.type_code))?;
             bytes[1..8].copy_from_slice(&ec.value);
             Ok(u64::from_be_bytes(bytes))
         }
