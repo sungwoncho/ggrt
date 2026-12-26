@@ -1111,6 +1111,63 @@ async fn test_update_duplicate_mp_attributes() {
     }
 }
 
+/// RFC 4271 Section 6.3: the NOTIFICATION for MP_REACH_NLRI with wrong flags
+/// carries the whole attribute.
+#[tokio::test]
+async fn test_update_mp_reach_flags_error_data() {
+    let mut value = vec![0, 1, 1, 4]; // IPv4 unicast, 4-byte next hop
+    value.extend_from_slice(&[10, 0, 0, 1, 0]);
+    value.extend_from_slice(&[24, 10, 11, 12]);
+    let len = value.len() as u8;
+
+    // (name, attribute header)
+    let test_cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "transitive",
+            vec![attr_flags::TRANSITIVE, attr_type_code::MP_REACH_NLRI, len],
+        ),
+        (
+            "optional transitive",
+            vec![
+                attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+                attr_type_code::MP_REACH_NLRI,
+                len,
+            ],
+        ),
+        (
+            "extended length",
+            vec![
+                attr_flags::TRANSITIVE | attr_flags::EXTENDED_LENGTH,
+                attr_type_code::MP_REACH_NLRI,
+                0,
+                len,
+            ],
+        ),
+    ];
+
+    for (name, mut attr) in test_cases {
+        let (_server, mut peer) = setup_server_and_fake_peer().await;
+        attr.extend_from_slice(&value);
+
+        let msg = build_raw_update(
+            &[],
+            &[&attr_origin_igp(), &attr_as_path_empty(), &attr],
+            &[],
+            None,
+        );
+        peer.send_raw(&msg).await;
+
+        let notif = peer.read_notification().await;
+        assert_eq!(
+            notif.error(),
+            &BgpError::UpdateMessageError(UpdateMessageError::AttributeFlagsError),
+            "Test case: {}",
+            name
+        );
+        assert_eq!(notif.data(), &attr, "Test case: {}", name);
+    }
+}
+
 /// RFC 7606 Section 4: runt attribute header (fewer than 3 bytes remaining) -> treat-as-withdraw
 #[tokio::test]
 async fn test_update_runt_attribute_header() {

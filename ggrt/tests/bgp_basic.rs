@@ -26,7 +26,7 @@ use ggrt::bgp::wire::msg_update::{PathAttrValue, UpdateMessage};
 use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code, NextHopAddr, Nlri};
 use ggrt::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use ggrt::conf::bgp::PeerConfig as ConfPeerConfig;
-use ggrt::conf::language_bgp::OriginateRoute;
+use ggrt::conf::lang_bgp::OriginateRoute;
 use ggrt::net::IpNetwork;
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};

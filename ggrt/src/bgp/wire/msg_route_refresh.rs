@@ -111,7 +111,7 @@ impl RouteRefreshMessage {
 
             return Err(ParserError::BgpError {
                 error: BgpError::MessageHeaderError(MessageHeaderError::BadMessageLength),
-                data: (body.len() as u16).to_be_bytes().to_vec(),
+                data: (full_msg.len() as u16).to_be_bytes().to_vec(),
             });
         }
 
@@ -310,6 +310,8 @@ mod tests {
                     );
                     if matches!(error, BgpError::RouteRefreshMessageError(_)) {
                         assert_eq!(data, full_msg, "data must be the complete message");
+                    } else {
+                        assert_eq!(data, full_msg[16..18], "data must be the Length field");
                     }
                 }
                 other => panic!("expected BgpError, got {:?}", other),

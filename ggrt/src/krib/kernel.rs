@@ -25,7 +25,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::WeakUnboundedSender;
 
 use super::iface::{InterfaceIndex, InterfaceInfo};
-use super::{KernelNextHops, KernelRoute, KribOp, Weight};
+use super::{KernelNextHop, KernelNextHops, KernelRoute, KribOp, Weight};
 use crate::net::IpNetwork;
 
 /// Wait before opening a new watch socket after an error.
@@ -202,6 +202,15 @@ pub enum KernelError {
     Io(i32),
 }
 
+impl From<&KernelNextHop> for FibNextHop {
+    fn from(nh: &KernelNextHop) -> Self {
+        FibNextHop {
+            via: Via::Gateway(nh.gateway),
+            weight: nh.weight,
+        }
+    }
+}
+
 /// Our route as the kernel's table has it. One with a group has no next hops
 /// of its own.
 pub(super) fn fib_route(route: &KernelRoute, metric: u32) -> FibRoute {
@@ -214,13 +223,7 @@ pub(super) fn fib_route(route: &KernelRoute, metric: u32) -> FibRoute {
         metric,
         ours: true,
         kind: FibRouteKind::Unicast,
-        nhs: nhs
-            .iter()
-            .map(|next_hop| FibNextHop {
-                via: Via::Gateway(next_hop.gateway),
-                weight: next_hop.weight,
-            })
-            .collect(),
+        nhs: nhs.iter().map(FibNextHop::from).collect(),
         nh_group: route.nhs.nh_group(),
     }
 }
