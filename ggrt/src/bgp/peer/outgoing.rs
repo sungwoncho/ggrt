@@ -874,11 +874,15 @@ fn build_withdrawals_for_route(
 /// Unified for both ADD-PATH and non-ADD-PATH peers. The only difference is:
 /// - Candidate selection: all paths (ADD-PATH) vs best path only
 /// - Withdrawal NLRIs: path_id included (ADD-PATH) vs omitted
+///
+/// A route for which `is_held` is true is only withdrawn, if the peer gets no
+/// path for it. Otherwise what we sent before stays.
 pub fn propagate_routes_to_peer(
     ctx: &PeerExportContext,
     delta: &RouteDelta,
     loc_rib: &LocRib,
     adj_rib_out: &mut AdjRibOut,
+    is_held: impl Fn(&RouteKey) -> bool,
 ) {
     let add_path = &ctx.send_format.add_path;
     for afi_safi in ctx.afi_safis() {
@@ -898,6 +902,7 @@ pub fn propagate_routes_to_peer(
                 let export_paths = select_paths_for_export(route_key, send_add_path, loc_rib, ctx);
                 (route_key, export_paths)
             })
+            .filter(|(route_key, export_paths)| export_paths.is_empty() || !is_held(route_key))
             .collect();
         let announcements: Vec<RoutePath> = selected
             .iter()

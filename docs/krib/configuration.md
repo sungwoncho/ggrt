@@ -63,6 +63,9 @@ metric 0.
 - Without `service krib`, for example on a route reflector or a route
   server, BGP doesn't check next hops.
 
+With `service krib`, peers get a new best route only after we tried to
+install it. A route the kernel refuses is still advertised.
+
 When a link goes down or loses carrier, the next hops on it can't be
 reached: BGP picks other paths, and we delete our routes through the link.
 On carrier loss the kernel keeps other programs' routes through it and

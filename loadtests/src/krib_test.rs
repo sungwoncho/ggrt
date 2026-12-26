@@ -200,6 +200,7 @@ async fn run(next_hops: usize, nh_groups: bool) {
     let started = Instant::now();
     for first in (0..PREFIXES).step_by(BATCH) {
         krib.update(
+            0,
             (first..first + BATCH)
                 .map(|index| route(index, next_hops))
                 .collect(),
