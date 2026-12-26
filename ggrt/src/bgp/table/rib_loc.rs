@@ -378,6 +378,7 @@ mod tests {
                     ls_attr: None,
                     tunnel_encap: None,
                     partial_attrs: ThinVec::new(),
+                    tunnels_attached: false,
                 },
             )
             .expect("add_local_route should succeed");
@@ -419,6 +420,7 @@ mod tests {
                     ls_attr: None,
                     tunnel_encap: None,
                     partial_attrs: ThinVec::new(),
+                    tunnels_attached: false,
                 },
             )
             .expect("add_local_route should succeed");
@@ -746,6 +748,7 @@ mod tests {
                     ls_attr: None,
                     tunnel_encap: None,
                     partial_attrs: ThinVec::new(),
+                    tunnels_attached: false,
                 },
             )
             .expect("add_local_route should succeed");

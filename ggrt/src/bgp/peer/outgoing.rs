@@ -27,14 +27,18 @@ use crate::bgp::table::{
 use crate::bgp::wire::bgpls_nlri::LsNlri;
 use crate::bgp::wire::community;
 use crate::bgp::wire::ext_community::{
-    from_rpki_state_community, is_encapsulation, is_rpki_state_community, is_transitive,
+    from_encapsulation, from_rpki_state_community, is_encapsulation, is_rpki_state_community,
+    is_transitive,
 };
 use crate::bgp::wire::msg::{AfiSafiMask, Message, MessageFormat, MAX_MESSAGE_SIZE};
-use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, UpdateMessage};
+use crate::bgp::wire::msg_update::{
+    attr_type_code, AsPathSegment, AsPathSegmentType, UpdateMessage,
+};
 use crate::bgp::wire::msg_update_types::{
     NextHopAddr, PathAttribute, NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED,
 };
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
+use crate::bgp::wire::tunnel_encap::TunnelEncap;
 use crate::net::IpNetwork;
 
 #[cfg(test)]
@@ -603,7 +607,7 @@ fn build_export_attrs(
         build_export_rr_attrs(path, ctx, ctx.is_ibgp())
     };
 
-    Some(PathAttrs {
+    let mut attrs = PathAttrs {
         origin: path.attrs.origin,
         as_path: build_export_as_path(path, ctx),
         next_hop: build_export_next_hop(path, ctx, route_key)?,
@@ -626,7 +630,42 @@ fn build_export_attrs(
             .clone()
             .filter(|_| ctx.tunnel_encap_send),
         partial_attrs: path.attrs.partial_attrs.clone(),
-    })
+        tunnels_attached: false,
+    };
+    if path.source().is_local() || path.attrs.tunnels_attached {
+        move_barebones_tunnels(&mut attrs);
+    }
+    Some(attrs)
+}
+
+/// Move barebones tunnels from the Tunnel Encapsulation attribute to
+/// Encapsulation extended communities (RFC 9012 Section 4.1).
+fn move_barebones_tunnels(attrs: &mut PathAttrs) {
+    let Some(encap) = &attrs.tunnel_encap else {
+        return;
+    };
+    let (barebones, tunnels): (Vec<_>, Vec<_>) = encap
+        .tunnels
+        .iter()
+        .cloned()
+        .partition(|tunnel| tunnel.is_barebones(&attrs.next_hop));
+    if barebones.is_empty() {
+        return;
+    }
+    for tunnel in barebones {
+        let community = from_encapsulation(tunnel.tunnel_type);
+        if !attrs.extended_communities.contains(&community) {
+            attrs.extended_communities.push(community);
+        }
+    }
+    if tunnels.is_empty() {
+        attrs.tunnel_encap = None;
+        attrs
+            .partial_attrs
+            .retain(|code| *code != attr_type_code::TUNNEL_ENCAPSULATION);
+    } else {
+        attrs.tunnel_encap = Some(Arc::new(TunnelEncap { tunnels }));
+    }
 }
 
 /// Build RR attributes for export (originator_id, cluster_list).
@@ -950,7 +989,7 @@ mod tests {
     };
     use crate::bgp::wire::msg_update::{attr_flags, Origin, PathAttrFlag, PathAttrValue};
     use crate::bgp::wire::multiprotocol::Safi;
-    use crate::bgp::wire::tunnel_encap::TunnelEncap;
+    use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP};
     use crate::net::{IpNetwork, Ipv4Net};
 
     fn test_ip(last: u8) -> IpAddr {
@@ -980,6 +1019,7 @@ mod tests {
             ls_attr: None,
             tunnel_encap: None,
             partial_attrs: ThinVec::new(),
+            tunnels_attached: false,
         })
     }
 
@@ -1976,6 +2016,7 @@ mod tests {
             ls_attr: None,
             tunnel_encap: None,
             partial_attrs: ThinVec::new(),
+            tunnels_attached: false,
         });
 
         // iBGP: include LOCAL_PREF
@@ -2150,6 +2191,7 @@ mod tests {
                 ls_attr: None,
                 tunnel_encap: None,
                 partial_attrs: ThinVec::new(),
+                tunnels_attached: false,
             });
 
             let ctx = make_peer_export_ctx(
@@ -2437,6 +2479,7 @@ mod tests {
                 ls_attr: None,
                 tunnel_encap: None,
                 partial_attrs: ThinVec::new(),
+                tunnels_attached: false,
             })
             .with_rpki_state(test_case.rpki_state);
 
@@ -2578,6 +2621,95 @@ mod tests {
                 vec![route_target]
             };
             assert_eq!(attrs.extended_communities, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_move_barebones_tunnels() {
+        let tunnel =
+            |endpoint: &str| Tunnel::new_ip_in_ip(TunnelEndpoint::Addr(endpoint.parse().unwrap()));
+        let next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1));
+        let global: Ipv6Addr = "2001:470::1".parse().unwrap();
+        let with_link_local = NextHopAddr::Ipv6WithLinkLocal(global, "fe80::1".parse().unwrap());
+        let encap = from_encapsulation(IP_IN_IP);
+        let partial = vec![attr_type_code::TUNNEL_ENCAPSULATION];
+
+        // (name, next hop, tunnels, ext communities, tunnels left, ext
+        //  communities after)
+        let cases = [
+            (
+                "endpoint is the next hop",
+                next_hop,
+                vec![tunnel("10.0.0.1")],
+                vec![],
+                vec![],
+                vec![encap],
+            ),
+            (
+                "community already there",
+                next_hop,
+                vec![tunnel("10.0.0.1"), tunnel("10.0.0.1")],
+                vec![encap],
+                vec![],
+                vec![encap],
+            ),
+            (
+                "next hop with link-local",
+                with_link_local,
+                vec![tunnel("2001:470::1")],
+                vec![],
+                vec![],
+                vec![encap],
+            ),
+            (
+                "address family 0",
+                next_hop,
+                vec![Tunnel::new_ip_in_ip(TunnelEndpoint::NextHop)],
+                vec![],
+                vec![],
+                vec![encap],
+            ),
+            (
+                "other tunnels stay",
+                next_hop,
+                vec![
+                    tunnel("10.0.0.2"),
+                    tunnel("10.0.0.1"),
+                    tunnel("10.0.0.1").with_color(10),
+                ],
+                vec![],
+                vec![tunnel("10.0.0.2"), tunnel("10.0.0.1").with_color(10)],
+                vec![encap],
+            ),
+            (
+                "none barebones",
+                next_hop,
+                vec![tunnel("10.0.0.2"), tunnel("10.0.0.1").with_ds(46)],
+                vec![],
+                vec![tunnel("10.0.0.2"), tunnel("10.0.0.1").with_ds(46)],
+                vec![],
+            ),
+        ];
+        for (name, next_hop, tunnels, ext_communities, want_tunnels, want_ext) in cases {
+            let mut attrs = PathAttrs {
+                tunnel_encap: Some(Arc::new(TunnelEncap { tunnels })),
+                extended_communities: ext_communities.into(),
+                partial_attrs: partial.clone().into(),
+                ..PathAttrs::local(next_hop)
+            };
+            move_barebones_tunnels(&mut attrs);
+            let want_partial = if want_tunnels.is_empty() {
+                vec![]
+            } else {
+                partial.clone()
+            };
+            assert_eq!(attrs.partial_attrs, want_partial, "{name}");
+            assert_eq!(
+                attrs.tunnel_encap.map(|encap| encap.tunnels.clone()),
+                (!want_tunnels.is_empty()).then_some(want_tunnels),
+                "{name}"
+            );
+            assert_eq!(attrs.extended_communities, want_ext, "{name}");
         }
     }
 
@@ -2734,6 +2866,7 @@ mod tests {
                 ls_attr: None,
                 tunnel_encap: None,
                 partial_attrs: ThinVec::new(),
+                tunnels_attached: false,
             })
         };
 

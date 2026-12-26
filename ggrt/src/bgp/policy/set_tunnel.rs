@@ -21,7 +21,7 @@ use crate::bgp::wire::tunnel_encap::{
     ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETHERTYPE_MPLS,
 };
 use crate::conf::bgp::{TunnelConfig, TunnelSetConfig};
-use crate::conf::language_bgp::{
+use crate::conf::lang_bgp::{
     TunnelEndpointConfig, TunnelLabelHandling, TunnelProtocol, TunnelTypeConfig,
 };
 use crate::net::is_martian;
@@ -79,6 +79,7 @@ impl TunnelSet {
                 tunnels: self.tunnels.clone(),
             })
         });
+        attrs.tunnels_attached = attrs.tunnel_encap.is_some();
     }
 }
 
@@ -251,7 +252,7 @@ fn label_handling(handling: TunnelLabelHandling) -> LabelHandling {
 mod tests {
     use super::*;
     use crate::bgp::wire::tunnel_encap::{IP_IN_IP, VXLAN};
-    use crate::conf::language_bgp::{LabelRange, MacAddr};
+    use crate::conf::lang_bgp::{LabelRange, MacAddr};
 
     fn addr(text: &str) -> TunnelEndpointConfig {
         TunnelEndpointConfig::Addr(text.parse().unwrap())

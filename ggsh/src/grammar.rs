@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ggrt::conf::language_bgp::{
-    BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, PolicyRuleKey, RpkiCacheKey,
-    ServerGracefulRestartKey, TopKey, ValueKind,
+use ggrt::conf::lang_bgp::{
+    BgpKey, BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, PolicyRuleKey, RpkiCacheKey,
+    ServerGracefulRestartKey, ValueKind,
 };
+use ggrt::conf::lang_krib::KribKey;
+use ggrt::krib::grpc::proto::RouteState;
 
-use crate::parser::{BgpggCommand, Command, ServiceKind};
+use crate::cmd_krib::route_state_name;
+use crate::parser::{BgpggCommand, Command, KribCommand, ServiceKind};
 
 #[derive(Clone)]
 pub(crate) struct Node {
@@ -73,18 +76,18 @@ trait SchemaKey: Copy + 'static {
     fn value_kind(&self) -> ValueKind;
 }
 
-impl SchemaKey for TopKey {
+impl SchemaKey for BgpKey {
     fn all() -> &'static [Self] {
-        TopKey::all()
+        BgpKey::all()
     }
     fn as_str(&self) -> &'static str {
-        TopKey::as_str(self)
+        BgpKey::as_str(self)
     }
     fn help(&self) -> &'static str {
-        TopKey::help(self)
+        BgpKey::help(self)
     }
     fn value_kind(&self) -> ValueKind {
-        TopKey::value_kind(self)
+        BgpKey::value_kind(self)
     }
 }
 
@@ -163,6 +166,21 @@ impl SchemaKey for ServerGracefulRestartKey {
     }
 }
 
+impl SchemaKey for KribKey {
+    fn all() -> &'static [Self] {
+        KribKey::all()
+    }
+    fn as_str(&self) -> &'static str {
+        KribKey::as_str(self)
+    }
+    fn help(&self) -> &'static str {
+        KribKey::help(self)
+    }
+    fn value_kind(&self) -> ValueKind {
+        KribKey::value_kind(self)
+    }
+}
+
 /// Generates `<key> <value>` leaves for every variant of `K`, with `make_cmd`
 /// turning the key into the command attached at the value node.
 fn setting_leaves<K: SchemaKey>(make_cmd: impl Fn(K) -> Command) -> Vec<Node> {
@@ -191,11 +209,12 @@ pub fn tree() -> Vec<Node> {
 /// `(config)>` grammar — session verbs only.
 pub fn tree_config() -> Vec<Node> {
     vec![
-        Node::keyword("service", "Enter a service block").children(vec![Node::keyword(
-            "bgp",
-            "Enter the BGP service",
-        )
-        .cmd(Command::EnterService(ServiceKind::Bgp))]),
+        Node::keyword("service", "Enter a service block").children(vec![
+            Node::keyword("bgp", "Enter the BGP service")
+                .cmd(Command::EnterService(ServiceKind::Bgp)),
+            Node::keyword("krib", "Enter the krib service")
+                .cmd(Command::EnterService(ServiceKind::Krib)),
+        ]),
         Node::keyword("commit", "Apply candidate, persist, return to operational")
             .cmd(Command::Commit),
         Node::keyword("exit", "Discard candidate and return to operational").cmd(Command::Exit),
@@ -203,16 +222,33 @@ pub fn tree_config() -> Vec<Node> {
     ]
 }
 
-/// `(config-bgp)>` grammar — full BGP service editing.
-pub fn tree_config_bgp() -> Vec<Node> {
-    let mut nodes = vec![
+/// Verbs of every service's config level.
+fn tree_config_service() -> Vec<Node> {
+    vec![
         Node::keyword("commit", "Apply candidate, persist, return to operational")
             .cmd(Command::Commit),
         Node::keyword("exit", "Return to (config)").cmd(Command::Exit),
-        Node::keyword("show", "Show information").children(tree_show_cfg_bgp()),
-        Node::keyword("unset", "Remove a setting, peer, or block").children(unset_subtree()),
-    ];
-    nodes.extend(setting_leaves::<TopKey>(Command::SetTop));
+        Node::keyword("show", "Show information").children(tree_show_cfg_service()),
+    ]
+}
+
+/// `(config-krib)>` grammar.
+pub fn tree_config_krib() -> Vec<Node> {
+    let mut nodes = tree_config_service();
+    let unset = KribKey::all()
+        .iter()
+        .map(|&key| Node::keyword(key.as_str(), key.help()).cmd(Command::UnsetKrib(key)));
+    nodes.push(Node::keyword("unset", "Remove a setting").children(unset.collect()));
+    nodes.extend(setting_leaves::<KribKey>(Command::SetKrib));
+    nodes
+}
+
+/// `(config-bgp)>` grammar — full BGP service editing.
+pub fn tree_config_bgp() -> Vec<Node> {
+    let mut nodes = tree_config_service();
+    nodes
+        .push(Node::keyword("unset", "Remove a setting, peer, or block").children(unset_subtree()));
+    nodes.extend(setting_leaves::<BgpKey>(Command::SetTop));
     nodes.push(
         Node::keyword("originate", "Originate a prefix").children(vec![Node::arg(
             "<prefix>",
@@ -241,6 +277,7 @@ pub fn tree_config_bgp() -> Vec<Node> {
 fn tree_show() -> Vec<Node> {
     vec![
         Node::keyword("bgp", "BGP information").children(tree_show_bgp()),
+        Node::keyword("krib", "Routes and next hops in krib").children(tree_show_krib()),
         Node::keyword("rpki", "RPKI information").children(tree_show_rpki()),
         Node::keyword("version", "Version information").cmd(Command::Version),
     ]
@@ -255,9 +292,8 @@ fn tree_show_cfg() -> Vec<Node> {
     ]
 }
 
-/// `show` subtree available in `(config-bgp)`. Adds bare `show` for the
-/// candidate.
-fn tree_show_cfg_bgp() -> Vec<Node> {
+/// `show` subtree available in a service's config level. Adds the candidate.
+fn tree_show_cfg_service() -> Vec<Node> {
     vec![
         Node::keyword("diff", "Candidate vs running config").cmd(Command::ShowDiff),
         Node::keyword("running-config", "Currently running config").cmd(Command::ShowRunningConfig),
@@ -313,6 +349,42 @@ fn tree_show_bgp() -> Vec<Node> {
                 );
                 nodes
             }),
+    ]
+}
+
+fn tree_show_krib() -> Vec<Node> {
+    let states = [
+        (RouteState::Installed, "Routes the kernel has from us"),
+        (RouteState::Pending, "Routes not written yet"),
+        (
+            RouteState::Unreachable,
+            "Routes whose next hops can't be reached",
+        ),
+        (
+            RouteState::Blackhole,
+            "Routes whose next hop is routed to a blackhole",
+        ),
+        (RouteState::Failed, "Routes the kernel refused"),
+        (RouteState::Stale, "Our routes from the last run"),
+        (RouteState::Kernel, "Routes of the OS and other programs"),
+    ];
+    let mut filters: Vec<Node> = states
+        .into_iter()
+        .map(|(state, help)| {
+            Node::keyword(route_state_name(state), help)
+                .cmd(Command::Krib(KribCommand::RoutesInState(state)))
+        })
+        .collect();
+    filters.push(
+        Node::arg("<prefix>", "Prefix in CIDR format", ValueKind::Prefix)
+            .cmd(Command::Krib(KribCommand::Routes)),
+    );
+    vec![
+        Node::keyword("routes", "Routes and whether the kernel has them")
+            .cmd(Command::Krib(KribCommand::Routes))
+            .children(filters),
+        Node::keyword("nexthops", "Next hops and how they are reached")
+            .cmd(Command::Krib(KribCommand::NextHops)),
     ]
 }
 
@@ -485,7 +557,7 @@ fn telemetry_subtree() -> Node {
 fn unset_subtree() -> Vec<Node> {
     let mut nodes = Vec::new();
 
-    for &key in TopKey::all() {
+    for &key in BgpKey::all() {
         nodes.push(Node::keyword(key.as_str(), key.help()).cmd(Command::UnsetTop(key)));
     }
     nodes.push(
@@ -636,7 +708,7 @@ mod tests {
     fn test_tree_config_bgp_has_all_top_keys() {
         let tree = tree_config_bgp();
         let names: Vec<&str> = tree.iter().map(|n| n.name).collect();
-        for &key in TopKey::all() {
+        for &key in BgpKey::all() {
             assert!(
                 names.contains(&key.as_str()),
                 "tree_config_bgp missing top key {}",

@@ -190,6 +190,7 @@ pub fn create_update_message(
         ls_attr: None,
         tunnel_encap: None,
         partial_attrs: ThinVec::new(),
+        tunnels_attached: false,
     });
 
     let update = UpdateMessage::new(
@@ -328,5 +329,6 @@ pub fn proto_path_to_rib_path(proto_path: &ggrt::bgp::grpc::proto::Path) -> Resu
         ls_attr: None,
         tunnel_encap: None,
         partial_attrs: ThinVec::new(),
+        tunnels_attached: false,
     }))
 }

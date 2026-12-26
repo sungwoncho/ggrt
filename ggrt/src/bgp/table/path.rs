@@ -63,6 +63,8 @@ pub struct PathAttrs {
     /// RFC 4271 Section 5: type codes of recognized optional transitive
     /// attributes received with Partial set.
     pub partial_attrs: ThinVec<u8>,
+    /// Whether a tunnel-set replaced the tunnels in `tunnel_encap`.
+    pub tunnels_attached: bool,
 }
 
 impl Intern for PathAttrs {
@@ -94,6 +96,7 @@ impl PathAttrs {
             ls_attr: None,
             tunnel_encap: None,
             partial_attrs: ThinVec::new(),
+            tunnels_attached: false,
         }
     }
 }
@@ -267,6 +270,7 @@ impl Path {
             ls_attr: update_msg.ls_attr().map(Box::new),
             tunnel_encap: update_msg.tunnel_encap().map(Arc::new),
             partial_attrs: update_msg.partial_attrs().into(),
+            tunnels_attached: false,
         }))
     }
 
@@ -611,6 +615,7 @@ mod tests {
             ls_attr: None,
             tunnel_encap: None,
             partial_attrs: ThinVec::new(),
+            tunnels_attached: false,
         })
     }
 
@@ -952,6 +957,7 @@ mod tests {
             ls_attr: None,
             tunnel_encap: None,
             partial_attrs: ThinVec::new(),
+            tunnels_attached: false,
         });
         let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
         let update = UpdateMessage::new(&path, vec![prefix], DEFAULT_FORMAT);
