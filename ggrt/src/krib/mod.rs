@@ -114,8 +114,13 @@ pub enum NextHop {
 pub enum NextHopState {
     /// No route to it can be used.
     Unreachable,
-    /// The routes to it need each other.
-    Loop,
+    /// The routes to it need each other, or it is reached through routes that
+    /// do.
+    Loop {
+        /// The lowest next hop of the loop itself. Dropping its routes ends the
+        /// loop.
+        lowest: NextHop,
+    },
     Reachable {
         /// 0 if directly connected, else the metric of the kernel route that
         /// the last lookup matched. The lowest if there are several.

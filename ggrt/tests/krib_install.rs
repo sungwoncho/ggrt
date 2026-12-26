@@ -701,3 +701,103 @@ async fn test_routes_that_need_each_other_settle() {
     )
     .await;
 }
+
+/// Reads UPDATEs until one announces `last`. Returns the withdrawn and the
+/// announced prefixes, without `last`.
+async fn read_changes_until(peer: &mut FakePeer, last: &str) -> (Vec<String>, Vec<String>) {
+    let mut withdrawn = Vec::new();
+    let mut announced = Vec::new();
+    loop {
+        let update = peer.read_update().await;
+        withdrawn.extend(
+            update
+                .withdrawn_routes()
+                .iter()
+                .map(|nlri| nlri.prefix.to_string()),
+        );
+        announced.extend(
+            update
+                .nlri_list()
+                .iter()
+                .map(|nlri| nlri.prefix.to_string()),
+        );
+        if let Some(index) = announced.iter().position(|prefix| prefix == last) {
+            announced.remove(index);
+            withdrawn.sort();
+            return (withdrawn, announced);
+        }
+    }
+}
+
+/// Two pairs of routes come to need each other. Of each pair, one route is
+/// withdrawn. The routes reached through them stay.
+#[tokio::test]
+async fn test_routes_behind_a_loop_are_not_withdrawn() {
+    let kernel = kernel_with_lo();
+    kernel.add_other_route(other_route("10.0.0.0/8", Some("127.0.0.8")), false);
+    for prefix in ["10.2.0.0/16", "10.4.0.0/16"] {
+        kernel.add_other_route(other_route(prefix, Some("127.0.0.9")), false);
+    }
+    let peers = [("127.0.0.2", 65001), ("127.0.0.4", 65004)];
+    let (server, mut sessions) = setup_peers(&kernel, &peers).await;
+
+    // The routes of the pairs, then those behind them. Their next hops are
+    // lower than those of the pairs.
+    let routes: [(&[u8], &str); 9] = [
+        (&[16, 10, 1], "10.2.0.1"),
+        (&[16, 10, 2], "10.1.255.1"),
+        (&[16, 10, 3], "10.4.0.1"),
+        (&[16, 10, 4], "10.3.255.1"),
+        (&[24, 20, 0, 1], "10.1.0.1"),
+        (&[24, 20, 0, 2], "10.1.0.2"),
+        (&[24, 20, 0, 3], "10.1.0.3"),
+        (&[24, 20, 0, 4], "10.3.0.1"),
+        (&[24, 20, 0, 5], "10.3.0.2"),
+    ];
+    for (nlri, nh) in routes {
+        announce(&mut sessions[0], nlri, nh, vec![65010], Some(100)).await;
+    }
+    let behind = [
+        "20.0.1.0/24",
+        "20.0.2.0/24",
+        "20.0.3.0/24",
+        "20.0.4.0/24",
+        "20.0.5.0/24",
+    ];
+    let mut all = vec!["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16", "10.4.0.0/16"];
+    all.extend(behind);
+    poll_kernel(&kernel, installed(&all, "127.0.0.9")).await;
+
+    let marker = |host| [32, 30, 0, 0, host];
+    announce(
+        &mut sessions[0],
+        &marker(1),
+        "127.0.0.2",
+        vec![65010],
+        Some(100),
+    )
+    .await;
+    read_changes_until(&mut sessions[1], "30.0.0.1/32").await;
+
+    for prefix in ["10.2.0.0/16", "10.4.0.0/16"] {
+        kernel.delete_other_route(prefix.parse().unwrap(), 0, true);
+    }
+    let mut kept = vec!["10.1.0.0/16", "10.3.0.0/16"];
+    kept.extend(behind);
+    let mut expected = installed(&kept, "127.0.0.8");
+    expected.extend(installed(&["30.0.0.1/32"], "127.0.0.2"));
+    poll_kernel(&kernel, expected).await;
+
+    announce(
+        &mut sessions[0],
+        &marker(2),
+        "127.0.0.2",
+        vec![65010],
+        Some(100),
+    )
+    .await;
+    let (withdrawn, announced) = read_changes_until(&mut sessions[1], "30.0.0.2/32").await;
+    assert_eq!(withdrawn, ["10.2.0.0/16", "10.4.0.0/16"]);
+    assert!(announced.is_empty(), "{:?}", announced);
+    assert!(!has_route(&server, "10.2.0.0/16").await);
+}
