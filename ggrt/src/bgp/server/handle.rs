@@ -23,19 +23,13 @@ use crate::bgp::rpki::vrp::{RpkiValidation, Vrp};
 use crate::bgp::table::{PathAttrs, Route, RouteKey};
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{BgpConfig, DefinedSetConfig, PeerConfig, RpkiCacheConfig, StatementConfig};
+use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 use crate::net::IpNetwork;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-
-/// A config text and its hash.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigSnapshot {
-    pub hash: String,
-    pub text: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -209,7 +203,9 @@ impl Server {
 
     /// Originate a route, replacing any we originate for the same key. It is
     /// saved to the config as an `originate` or `originate-ls` entry. A
-    /// BGP-LS NLRI gets the configured instance-id as its Identifier.
+    /// BGP-LS NLRI gets the configured instance-id as its Identifier. Fails
+    /// if `tunnel_encap` is set: use `apply_config` with an `originate` entry
+    /// that names a tunnel-set.
     pub async fn add_route(&self, key: RouteKey, attrs: PathAttrs) -> Result<(), Error> {
         self.add_routes(vec![(key, attrs)]).await
     }
@@ -405,19 +401,10 @@ impl Server {
         self.call(|response| MgmtOp::GetConfig { response }).await
     }
 
-    /// Replace the whole config with `text`. With `expected_hash`, fails with
-    /// `Error::Conflict` unless the running config still has it. Returns
-    /// the new hash.
-    pub async fn apply_config(
-        &self,
-        text: String,
-        expected_hash: Option<String>,
-    ) -> Result<String, Error> {
-        self.call(|response| MgmtOp::ApplyConfig {
-            text,
-            expected_hash,
-            response,
-        })
-        .await
+    /// Replace the whole config. Fails with `Error::Conflict` if the running
+    /// config doesn't have the expected hash. Returns the running config's hash.
+    pub async fn apply_config(&self, change: ConfigChange) -> Result<String, Error> {
+        self.call(|response| MgmtOp::ApplyConfig { change, response })
+            .await
     }
 }

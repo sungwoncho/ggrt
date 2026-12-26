@@ -33,15 +33,17 @@ use ggrt::bgp::server::BgpServer;
 use ggrt::bgp::wire::msg::BgpMessage;
 use ggrt::bgp::wire::msg_notification::{BgpError, CeaseSubcode};
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, NextHopAddr, UpdateMessage};
-use ggrt::bgp::{Error as ApiError, Table};
+use ggrt::bgp::{
+    Error as ApiError, PathAttrs, RouteKey, Table, Tunnel, TunnelEncap, TunnelEndpoint,
+};
 use ggrt::conf::bgp::{
     AddPathSend, Afi, AfiSafi, AfiSafiConfig, BgpConfig, BmpConfig, LlgrConfig, MaxPrefixAction,
     MaxPrefixSetting, PeerAddr, PeerConfig as ConfPeerConfig, PrefixMatchConfig, Safi,
 };
-use ggrt::conf::fs::prev_path_for;
-use ggrt::conf::language::{lines, Root, Service};
-use ggrt::conf::language_bgp::{
-    BgpServiceBody, BodyStmt, FamilyBlock, FamilyDirective, LsLinkBlock, LsNlriKind, LsNodeBlock,
+use ggrt::conf::fs::{prev_path_for, ConfigChange};
+use ggrt::conf::lang::{lines, Root, Service};
+use ggrt::conf::lang_bgp::{
+    BgpServiceBody, BgpStmt, FamilyBlock, FamilyDirective, LsLinkBlock, LsNlriKind, LsNodeBlock,
     LsPrefixBlock, OriginateLsBlock, OriginateLsRoute, OriginateRoute, PeerBlock, PeerStmt,
     PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, Setting,
 };
@@ -225,6 +227,51 @@ async fn test_bgp_handle() {
         assert_eq!(got, want);
     }
     assert!(bgp.routes(Table::Loc, None).await.unwrap().is_empty());
+}
+
+/// A route with inline tunnels is refused. An `originate` line that names a
+/// tunnel-set adds it on a running server.
+#[tokio::test]
+async fn test_add_route_with_tunnels() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    let bgp = &server.bgp;
+    let tunnel =
+        Tunnel::new_ip_in_ip(TunnelEndpoint::Addr("10.0.0.10".parse().unwrap())).with_color(10);
+    let tunnel_encap = Some(Arc::new(TunnelEncap {
+        tunnels: vec![tunnel],
+    }));
+
+    let key = RouteKey::Prefix("10.10.0.0/16".parse().unwrap());
+    let attrs = PathAttrs {
+        tunnel_encap: tunnel_encap.clone(),
+        ..PathAttrs::local(NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)))
+    };
+    assert_eq!(
+        bgp.add_route(key, attrs).await.unwrap_err(),
+        ApiError::InvalidArgument(
+            "can't add a route with tunnels: use an originate line that names a tunnel-set".into()
+        )
+    );
+    assert!(bgp.routes(Table::Loc, None).await.unwrap().is_empty());
+
+    let text = bgp.config().await.unwrap().text;
+    let body = text.trim_end().strip_suffix('}').unwrap();
+    let text = format!(
+        "{body}
+  tunnel-set edge-tunnels {{
+    tunnel ip-in-ip {{
+      endpoint 10.0.0.10
+      color 10
+    }}
+  }}
+  originate 10.10.0.0/16 nexthop 192.0.2.1 tunnel-encap edge-tunnels
+}}
+"
+    );
+    bgp.apply_config(text, None).await.unwrap();
+    let routes = bgp.routes(Table::Loc, None).await.unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].paths[0].attrs.tunnel_encap, tunnel_encap);
 }
 
 #[tokio::test]
@@ -1792,20 +1839,38 @@ async fn test_apply_config_expected_hash() {
 
     let mut candidate = server.read_conf();
     candidate.bmp_servers.clear();
+    let mut change = ConfigChange {
+        text: candidate.to_conf_str().unwrap(),
+        expected_hash: Some(start.hash),
+        check_only: false,
+    };
     let err = server
         .client
-        .apply_config(candidate.to_conf_str().unwrap(), Some(start.hash))
+        .apply_config(change.clone())
         .await
         .expect_err("stale expected hash");
     assert_eq!(err.code(), Code::Aborted, "{}", err.message());
     assert_eq!(server.client.get_config().await.unwrap(), current);
     assert_eq!(server.read_conf().bmp_servers.len(), 1);
 
-    let hash = server
-        .client
-        .apply_config(candidate.to_conf_str().unwrap(), Some(current.hash))
-        .await
-        .unwrap();
+    // Only checked: nothing changes, and a bad config is refused.
+    change.expected_hash = Some(current.hash.clone());
+    change.check_only = true;
+    let hash = server.client.apply_config(change.clone()).await.unwrap();
+    assert_eq!(hash, current.hash);
+    let mut asn_change = candidate.clone();
+    asn_change.asn = 65099;
+    let bad = ConfigChange {
+        text: asn_change.to_conf_str().unwrap(),
+        ..change.clone()
+    };
+    let err = server.client.apply_config(bad).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{}", err.message());
+    assert_eq!(server.client.get_config().await.unwrap(), current);
+    assert_eq!(server.read_conf().bmp_servers.len(), 1);
+
+    change.check_only = false;
+    let hash = server.client.apply_config(change).await.unwrap();
     let after = server.client.get_config().await.unwrap();
     assert_eq!(after.hash, hash);
     assert!(server.read_conf().bmp_servers.is_empty());
@@ -2543,7 +2608,7 @@ async fn test_added_routes_survive_restart() {
 /// Validates that the brace-format text produced by ggsh's per-block AST
 /// (via `Display`) round-trips through the daemon's ApplyConfig and lands
 /// in both `self.config` and on-disk `ggrt.conf`. The candidate is built
-/// directly from `ggrt::conf::language_bgp` types to mirror what the
+/// directly from `ggrt::conf::lang_bgp` types to mirror what the
 /// `apply_set_*` functions in `ggsh/src/cmd_configure.rs` produce.
 #[tokio::test]
 async fn test_ggsh_set_then_commit_persists() {
@@ -2587,14 +2652,14 @@ async fn test_ggsh_set_then_commit_persists() {
     };
     let body = BgpServiceBody {
         items: lines([
-            BodyStmt::Setting(Setting::Asn(asn)),
-            BodyStmt::Setting(Setting::RouterId(router_id)),
-            BodyStmt::Setting(Setting::ListenAddr(listen_addr.clone())),
-            BodyStmt::Setting(Setting::SysName("test-bgpgg-127.0.0.1".to_string())),
-            BodyStmt::Setting(Setting::SysDescr("test bgpgg router".to_string())),
-            BodyStmt::Peer(peer),
-            BodyStmt::Policy(policy),
-            BodyStmt::PrefixList(prefix_list),
+            BgpStmt::Setting(Setting::Asn(asn)),
+            BgpStmt::Setting(Setting::RouterId(router_id)),
+            BgpStmt::Setting(Setting::ListenAddr(listen_addr.clone())),
+            BgpStmt::Setting(Setting::SysName("test-bgpgg-127.0.0.1".to_string())),
+            BgpStmt::Setting(Setting::SysDescr("test bgpgg router".to_string())),
+            BgpStmt::Peer(peer),
+            BgpStmt::Policy(policy),
+            BgpStmt::PrefixList(prefix_list),
         ]),
     };
     let candidate = Root {
