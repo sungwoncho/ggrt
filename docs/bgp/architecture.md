@@ -308,6 +308,8 @@ A malformed attribute doesn't reset the session:
 
 - eBGP peers, and peers with `next-hop-self`, get our own address.
 - iBGP peers and route server clients get the route's next hop unchanged.
+  A link-local address only works on the link it was learned on, so iBGP
+  peers get the global address alone, or our own address if there is none.
 
 Our own address comes from the session. For the other family, we use the
 first address of that family on the session's interface, skipping loopback,
