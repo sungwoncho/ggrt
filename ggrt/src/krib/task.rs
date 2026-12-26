@@ -626,6 +626,7 @@ mod tests {
                 weight: Weight::ONE,
             }],
             nh_group: None,
+            other_attrs: 0,
         }
     }
 
@@ -641,6 +642,7 @@ mod tests {
                 weight: Weight::ONE,
             }],
             nh_group: None,
+            other_attrs: 0,
         }
     }
 
@@ -983,6 +985,40 @@ mod tests {
             task.rib.kernel_lookup(addr),
             Some(other_route("10.255.0.0/16", 0, "192.0.2.2"))
         );
+    }
+
+    /// NetworkManager adds a route per address: two in one subnet differ only
+    /// in the source address.
+    #[tokio::test]
+    async fn test_route_that_differs_in_other_attrs() {
+        let subnet = |other_attrs| FibRoute {
+            other_attrs,
+            ..connected_route("192.0.2.0/24", 2)
+        };
+        let kernel = connected_kernel();
+        kernel.add_other_route(subnet(1), false);
+        let mut task = new_task(&kernel).await;
+        task.handle_op(KribOp::BestRouteChange(vec![set(
+            "10.0.0.0/24",
+            "192.0.2.1",
+        )]))
+        .await;
+        // (name, event, whether our route stays)
+        let steps = [
+            ("second added", KernelEvent::RouteAdded(subnet(2)), true),
+            ("second deleted", KernelEvent::RouteDeleted(subnet(2)), true),
+            (
+                "deleted, but a read came first",
+                KernelEvent::RouteDeleted(subnet(2)),
+                true,
+            ),
+            ("first deleted", KernelEvent::RouteDeleted(subnet(1)), false),
+        ];
+        for (name, event, stays) in steps {
+            task.handle_kernel_event(event).await;
+            write_all(&mut task).await;
+            assert_eq!(!kernel.routes().is_empty(), stays, "{}", name);
+        }
     }
 
     #[tokio::test]

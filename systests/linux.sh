@@ -804,11 +804,21 @@ CONF
     poll_until "route not installed through a BGP route" 15 "$via 10\\.200\\.0\\.5 dev $VETH2 '"
     echo "  installed through a BGP route"
 
+    # A second address with its own route to the subnet, as NetworkManager
+    # adds it: the two routes differ only in the source address.
+    ip netns exec "$NS2" ip addr add 10.200.0.7/24 dev "$VETH2" noprefixroute
+    ip netns exec "$NS2" ip route append 10.200.0.0/24 dev "$VETH2" \
+        proto kernel scope link src 10.200.0.7
+    ip netns exec "$NS2" ip addr del 10.200.0.7/24 dev "$VETH2"
+    # Not grep -q: it stops reading early, which fails `ip` with pipefail.
+    poll_while "lost with a second address in the subnet" 5 \
+        "${via/-qE/-E} 10\\.200\\.0\\.5 dev $VETH2 ' >/dev/null"
+    echo "  stays when a second address in the subnet goes"
+
     # The same subnet on a second interface, without carrier.
     ip netns exec "$NS2" ip link add nocarrier0 type veth peer name nocarrier1
     ip netns exec "$NS2" ip addr add 10.200.0.6/24 dev nocarrier0
     ip netns exec "$NS2" ip link set nocarrier0 up
-    # Not grep -q: it stops reading early, which fails `ip` with pipefail.
     poll_while "lost to an interface without carrier" 5 \
         "${via/-qE/-E} 10\\.200\\.0\\.5 dev $VETH2 ' >/dev/null"
     echo "  stays with its subnet on a second interface"

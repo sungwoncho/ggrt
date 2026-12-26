@@ -945,6 +945,7 @@ mod tests {
                 weight: Weight::ONE,
             }],
             nh_group: None,
+            other_attrs: 0,
         }
     }
 
@@ -1663,7 +1664,10 @@ mod tests {
                     let metric = *[0, 20, 50].choose(&mut random).unwrap();
                     let gateway = random.gen_bool(0.7).then_some("192.0.2.3");
                     let ifindex = random.gen_range(1..3);
-                    let route = kernel_route(&prefix.to_string(), metric, gateway, ifindex);
+                    let route = FibRoute {
+                        other_attrs: random.gen_range(0..2),
+                        ..kernel_route(&prefix.to_string(), metric, gateway, ifindex)
+                    };
                     let in_place = kernel
                         .iter()
                         .position(|other| other.prefix == prefix && other.metric == metric);

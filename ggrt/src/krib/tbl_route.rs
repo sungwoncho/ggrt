@@ -46,6 +46,8 @@ pub enum Route {
         metric: u32,
         kind: FibRouteKind,
         nhs: Vec<FibNextHop>,
+        /// As in `FibRoute`.
+        other_attrs: u64,
     },
 }
 
@@ -77,6 +79,7 @@ impl From<FibRoute> for Route {
             metric: route.metric,
             kind: route.kind,
             nhs: route.nhs,
+            other_attrs: route.other_attrs,
         }
     }
 }
@@ -331,13 +334,19 @@ impl RouteTable {
     pub fn kernel_lookup(&self, addr: IpAddr) -> Option<FibRoute> {
         self.covering(addr)
             .find_map(|(prefix, dest)| match dest.kernel_routes().next()? {
-                Route::Kernel { metric, kind, nhs } => Some(FibRoute {
+                Route::Kernel {
+                    metric,
+                    kind,
+                    nhs,
+                    other_attrs,
+                } => Some(FibRoute {
                     prefix,
                     metric: *metric,
                     ours: false,
                     kind: *kind,
                     nhs: nhs.clone(),
                     nh_group: None,
+                    other_attrs: *other_attrs,
                 }),
                 Route::Protocol { .. } => None,
             })
@@ -362,6 +371,7 @@ mod tests {
                 }),
                 weight: Weight::ONE,
             }],
+            other_attrs: 0,
         }
     }
 
@@ -432,6 +442,7 @@ mod tests {
                     metric: 0,
                     kind: FibRouteKind::Blackhole,
                     nhs: Vec::new(),
+                    other_attrs: 0,
                 },
             ),
         ];
