@@ -115,6 +115,8 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 
 `graceful-restart { ... }` sets Graceful Restart (RFC 4724): `enabled` (default `true`) and `restart-time` in seconds (default 120, at most 4095).
 
+ggrt can't keep forwarding while it restarts, so it only helps peers that restart: it tells peers to drop its routes as soon as its session goes down, except for families in its `llgr` block, which they keep for `restart-time` and then `stale-time`.
+
 `llgr { ... }` sets Long-Lived Graceful Restart (RFC 9494): `enabled` (default `true`), `stale-time` in seconds, and one `family <afi> <safi>` line per family. LLGR needs Graceful Restart. An `llgr` block in `service bgp` applies to every peer without its own.
 
 Some changes to a peer reset its session, see [Commit Constraints](../ggrt/ggsh.md#commit-constraints).
