@@ -113,6 +113,7 @@ impl Kernel for CountingKernel {
             index: eth0_index(),
             name: "eth0".to_string(),
             addrs: vec!["192.0.2.10".parse().unwrap()],
+            subnets: vec![],
             up: true,
         }])
     }

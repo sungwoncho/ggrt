@@ -42,6 +42,7 @@ fn kernel_with_lo() -> MemoryKernel {
         index: lo_index(),
         name: "lo".to_string(),
         addrs: vec!["127.0.0.1".parse().unwrap()],
+        subnets: vec![],
         up: true,
     }]);
     kernel.add_other_route(other_route("127.0.0.0/8", None), false);
@@ -381,6 +382,7 @@ fn iface(idx: u32, name: &str, addrs: &[&str]) -> InterfaceInfo {
         index: InterfaceIndex::new(idx).unwrap(),
         name: name.to_string(),
         addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
+        subnets: Vec::new(),
         up: true,
     }
 }
