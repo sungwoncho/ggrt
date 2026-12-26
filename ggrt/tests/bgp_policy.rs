@@ -1697,3 +1697,197 @@ async fn test_undefined_peer_policy_rejected() {
     }
     assert_eq!(server.client.get_config().await.unwrap(), before);
 }
+
+/// A commit that changes both routes and policies sends routes only under the
+/// new policies.
+#[tokio::test]
+async fn test_commit_sends_routes_under_new_policy() {
+    const PREFIX: &str = "10.1.0.0/24";
+    const MARKER: &str = "10.9.0.0/24";
+
+    struct Setup<'a> {
+        source_peer: &'a str,
+        originate: &'a str,
+        backup_import: &'a str,
+        export: &'a str,
+    }
+    let source_peer = |admin_down: &str| {
+        format!(
+            "peer source {{
+    addr 127.0.0.2
+    passive true
+    {admin_down}
+    family ipv4 unicast {{
+      import policy accept-all
+    }}
+  }}"
+        )
+    };
+    let source_up = source_peer("");
+    let source_down = source_peer("admin-down true");
+    let originate = format!("originate {PREFIX} nexthop 192.168.1.1");
+    let marker = format!("originate {MARKER} nexthop 192.168.1.1");
+    let config_text = |setup: &Setup, marker: &str| {
+        let Setup {
+            source_peer,
+            originate,
+            backup_import,
+            export,
+        } = setup;
+        format!(
+            "service bgp {{
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr 127.0.0.1:0
+  prefix-list forbidden {{
+    {PREFIX}
+  }}
+  {originate}
+  {marker}
+  policy accept-all {{
+    default accept
+  }}
+  policy tight {{
+    match forbidden reject
+    default accept
+  }}
+  {source_peer}
+  peer backup {{
+    addr 127.0.0.4
+    passive true
+    family ipv4 unicast {{
+      import policy {backup_import}
+    }}
+  }}
+  peer receiver {{
+    addr 127.0.0.3
+    passive true
+    family ipv4 unicast {{
+      export policy {export}
+    }}
+  }}
+}}
+"
+        )
+    };
+    let before = Setup {
+        source_peer: &source_up,
+        originate: "",
+        backup_import: "accept-all",
+        export: "accept-all",
+    };
+    let cases = [
+        (
+            "peer removed, export tightened",
+            Setup {
+                source_peer: "",
+                export: "tight",
+                ..before
+            },
+        ),
+        (
+            "peer removed, import tightened",
+            Setup {
+                source_peer: "",
+                backup_import: "tight",
+                ..before
+            },
+        ),
+        (
+            "peer admin-down, export tightened",
+            Setup {
+                source_peer: &source_down,
+                export: "tight",
+                ..before
+            },
+        ),
+        (
+            "originate added, export tightened",
+            Setup {
+                originate: &originate,
+                export: "tight",
+                ..before
+            },
+        ),
+    ];
+
+    let prefix: IpNetwork = PREFIX.parse().unwrap();
+    let marker_prefix: IpNetwork = MARKER.parse().unwrap();
+    for (name, after) in cases {
+        let config = BgpConfig::from_conf_str(&config_text(&before, "")).unwrap();
+        let server = start_test_server(config).await;
+        let mut sources = Vec::new();
+        for (addr, asns) in [
+            ("127.0.0.2", vec![65002]),
+            ("127.0.0.4", vec![65004, 65005]),
+        ] {
+            let mut source = FakePeer::connect_and_handshake(
+                Some(addr),
+                &server,
+                u32::from(asns[0]),
+                addr.parse().unwrap(),
+                None,
+            )
+            .await;
+            source
+                .send_raw(&build_raw_update(
+                    &[],
+                    &[
+                        &attr_origin_igp(),
+                        &attr_as_path_2byte(asns),
+                        &attr_next_hop(addr.parse().unwrap()),
+                    ],
+                    &[24, 10, 1, 0],
+                    None,
+                ))
+                .await;
+            sources.push(source);
+        }
+        poll_until(
+            || async {
+                let routes = server
+                    .client
+                    .list_routes(ListRoutesRequest::default())
+                    .await
+                    .unwrap();
+                routes.iter().map(|route| route.paths.len()).sum::<usize>() == 2
+            },
+            &format!("{name}: both paths arrive"),
+        )
+        .await;
+        let mut receiver = FakePeer::connect_and_handshake(
+            Some("127.0.0.3"),
+            &server,
+            65003,
+            Ipv4Addr::new(3, 3, 3, 3),
+            None,
+        )
+        .await;
+        assert_eq!(
+            receiver.read_update().await.nlri_prefixes(),
+            [prefix],
+            "{name}"
+        );
+
+        server.apply_config(config_text(&after, "")).await.unwrap();
+        // The marker route ends what the first commit sent.
+        server
+            .apply_config(config_text(&after, &marker))
+            .await
+            .unwrap();
+        let mut withdrawn = false;
+        loop {
+            let update = receiver.read_update().await;
+            let announced = update.nlri_prefixes();
+            assert!(
+                !announced.contains(&prefix),
+                "{name}: announced a forbidden route"
+            );
+            withdrawn |= !update.withdrawn_routes().is_empty();
+            if announced.contains(&marker_prefix) {
+                break;
+            }
+        }
+        assert!(withdrawn, "{name}: not withdrawn");
+    }
+}
