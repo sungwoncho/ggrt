@@ -20,6 +20,7 @@ use crate::bgp::server::{
     AdminState, Error, GetPeersResponse, PolicyDirection, ResetType, Server, Table,
 };
 use crate::bgp::table::{PathAttrs, Route, RouteKey, RouteSource};
+use crate::bgp::wire::bgpls_nlri::LsNlriType;
 use crate::bgp::wire::msg_update::{
     AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathAttrValue,
 };
@@ -140,6 +141,11 @@ fn route_to_proto(route: Route) -> ProtoRoute {
         ))),
     };
 
+    let is_ls_link = matches!(
+        &route.key,
+        RouteKey::LinkState(nlri) if nlri.nlri_type == LsNlriType::Link as u16
+    );
+
     let proto_paths: Vec<ProtoPath> = route
         .paths
         .into_iter()
@@ -232,7 +238,7 @@ fn route_to_proto(route: Route) -> ProtoRoute {
                 .attrs
                 .ls_attr
                 .as_deref()
-                .map(proto_ls::ls_attr_to_proto),
+                .map(|attr| proto_ls::ls_attr_to_proto(attr, is_ls_link)),
             tunnel_encap: path
                 .attrs
                 .tunnel_encap

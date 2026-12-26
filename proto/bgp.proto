@@ -936,17 +936,17 @@ message LsNodeAttribute {
     optional uint32 flag_bits = 1;
     optional bytes opaque = 2;
     optional string name = 3;
-    bytes isis_area_id = 4;
-    optional string ipv4_router_id = 5;
-    optional string ipv6_router_id = 6;
+    repeated bytes isis_area_id = 4;
+    repeated string ipv4_router_id = 5;
+    repeated string ipv6_router_id = 6;
 }
 
 // Link attributes (RFC 9552 Section 5.3.2)
 message LsLinkAttribute {
-    optional string ipv4_router_id_local = 1;
-    optional string ipv6_router_id_local = 2;
-    optional string ipv4_router_id_remote = 3;
-    optional string ipv6_router_id_remote = 4;
+    repeated string ipv4_router_id_local = 1;
+    repeated string ipv6_router_id_local = 2;
+    repeated string ipv4_router_id_remote = 3;
+    repeated string ipv6_router_id_remote = 4;
     optional uint32 admin_group = 5;
     optional float max_link_bandwidth = 6;
     optional float max_reservable_bandwidth = 7;
@@ -972,7 +972,7 @@ message LsPrefixAttribute {
 
 // BGP-LS Attribute (path attribute type 29)
 message LsAttribute {
-    repeated LsTlv tlvs = 1;               // Raw TLVs (always populated)
+    repeated LsTlv tlvs = 1;               // TLVs without a typed field
     optional LsNodeAttribute node = 2;     // Typed node attributes
     optional LsLinkAttribute link = 3;     // Typed link attributes
     optional LsPrefixAttribute prefix = 4; // Typed prefix attributes

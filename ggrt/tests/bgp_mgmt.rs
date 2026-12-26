@@ -1490,7 +1490,7 @@ fn make_ls_attr(name: &str) -> LsAttribute {
     LsAttribute {
         node: Some(LsNodeAttribute {
             name: Some(name.to_string()),
-            ipv4_router_id: Some("10.0.0.1".to_string()),
+            ipv4_router_id: vec!["10.0.0.1".to_string()],
             ..Default::default()
         }),
         ..Default::default()
@@ -1548,7 +1548,7 @@ async fn test_add_ls_route() {
     let ls_attr = route.paths[0].ls_attribute.as_ref().unwrap();
     let node_attr = ls_attr.node.as_ref().unwrap();
     assert_eq!(node_attr.name, Some("router1".to_string()));
-    assert_eq!(node_attr.ipv4_router_id, Some("10.0.0.1".to_string()));
+    assert_eq!(node_attr.ipv4_router_id, vec!["10.0.0.1".to_string()]);
 }
 
 #[tokio::test]
