@@ -121,7 +121,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 
 `graceful-restart { ... }` in a peer sets Graceful Restart (RFC 4724): `enabled` (default `true`) and `restart-time` in seconds (default 120, at most 4095).
 
-`llgr { ... }` sets Long-Lived Graceful Restart (RFC 9494): `enabled` (default `true`), `stale-time` in seconds, and one `family <afi> <safi>` line per family. LLGR needs Graceful Restart. An `llgr` block in `service bgp` applies to every peer without its own.
+`llgr { ... }` sets Long-Lived Graceful Restart (RFC 9494): `enabled` (default `true`), `stale-time` in seconds, and one `family <afi> <safi>` line per family. LLGR needs Graceful Restart. An `llgr` block in `service bgp` applies to every peer without its own, except peers with graceful restart disabled, which get no LLGR.
 
 Some changes to a peer reset its session, see [Commit Constraints](../ggrt/ggsh.md#commit-constraints).
 
