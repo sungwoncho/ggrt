@@ -18,10 +18,10 @@
 // the printed text must build exactly when the original does.
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
 use ggrt::conf::bgp::BgpConfig;
-use ggrt::conf::language::parse;
+use ggrt::conf::lang::parse;
 use ggrt_fuzz::check;
+use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {

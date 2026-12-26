@@ -17,9 +17,9 @@
 // tunnels never adds one, and what is left decodes to the same attribute.
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
 use ggrt::bgp::wire::tunnel_encap::TunnelEncap;
 use ggrt_fuzz::{check, hex};
+use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let Some(attr) = TunnelEncap::from_bytes(data) else {

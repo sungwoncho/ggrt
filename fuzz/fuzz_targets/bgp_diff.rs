@@ -40,7 +40,11 @@ fn kit_prefixes(list: &[NetworkPrefix]) -> HashSet<Prefix> {
     list.iter()
         .filter(|prefix| !matches!(prefix.prefix.addr(), IpAddr::V4(addr) if addr.is_multicast()))
         .map(|prefix| {
-            Prefix::from_ip(prefix.prefix.addr(), prefix.prefix.prefix_len(), prefix.path_id)
+            Prefix::from_ip(
+                prefix.prefix.addr(),
+                prefix.prefix.prefix_len(),
+                prefix.path_id,
+            )
         })
         .collect()
 }
@@ -135,7 +139,8 @@ fuzz_target!(|data: &[u8]| {
     }
     // bgpkit-parser guesses ADD-PATH for an NLRI block starting with 0x00;
     // we follow the negotiated capability.
-    let guessed = |prefixes: &HashSet<Prefix>| prefixes.iter().any(|prefix| prefix.path_id.is_some());
+    let guessed =
+        |prefixes: &HashSet<Prefix>| prefixes.iter().any(|prefix| prefix.path_id.is_some());
     if !add_path && (guessed(&kit_announced) || guessed(&kit_withdrawn)) {
         return;
     }

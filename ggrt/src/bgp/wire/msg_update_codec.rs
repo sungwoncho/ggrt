@@ -228,7 +228,7 @@ fn validate_mp_next_hop_len(
             next_hop_len == 16 || next_hop_len == 32
         }
         (Afi::LinkState, Safi::LinkStateVpn) => {
-            next_hop_len == RD_LEN + 4 || next_hop_len == RD_LEN + 16
+            next_hop_len == RD_LEN + 4 || next_hop_len == RD_LEN + 16 || next_hop_len == RD_LEN + 32
         }
         (Afi::LinkState, Safi::LinkState) => {
             next_hop_len == 4 || next_hop_len == 16 || next_hop_len == 32
@@ -254,7 +254,7 @@ fn parse_mp_next_hop(next_hop: &[u8], afi: Afi) -> Result<NextHopAddr, ParserErr
         // VPN (SAFI 72) prepends 8-byte all-zero RD: skip it to reach the address.
         Afi::LinkState => {
             let addr = match next_hop.len() {
-                n if n == RD_LEN + 4 || n == RD_LEN + 16 => next_hop
+                n if n == RD_LEN + 4 || n == RD_LEN + 16 || n == RD_LEN + 32 => next_hop
                     .split_at_checked(RD_LEN)
                     .map_or(next_hop, |(_rd, addr)| addr),
                 _ => next_hop,
@@ -2490,27 +2490,55 @@ mod tests {
             None,
         )];
 
-        let mp_reach = MpReachNlri {
-            afi: Afi::LinkState,
-            safi: Safi::LinkState,
-            next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
-            nlri: vec![],
-            ls_nlri: ls_entries,
-        };
+        let ipv4 = NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1));
+        let ipv6 = NextHopAddr::Ipv6("2001:db8::1".parse().unwrap());
+        let ipv6_ll = NextHopAddr::Ipv6WithLinkLocal(
+            "2001:db8::1".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+        );
+        // RFC 9552 Section 5.5: (SAFI, next hop, next hop length on the wire)
+        let cases = [
+            (Safi::LinkState, ipv4, 4),
+            (Safi::LinkState, ipv6, 16),
+            (Safi::LinkState, ipv6_ll, 32),
+            (Safi::LinkStateVpn, ipv4, RD_LEN + 4),
+            (Safi::LinkStateVpn, ipv6, RD_LEN + 16),
+            (Safi::LinkStateVpn, ipv6_ll, RD_LEN + 32),
+        ];
 
-        let reach_bytes = write_attr_mp_reach_nlri(&mp_reach);
-        let parsed = read_attr_mp_reach_nlri(&reach_bytes, DEFAULT_FORMAT).unwrap();
+        for (safi, next_hop, next_hop_len) in cases {
+            let mut ls_nlri = ls_entries.clone();
+            if safi == Safi::LinkStateVpn {
+                ls_nlri[0].route_distinguisher = Some([0, 0, 0xfd, 0xe8, 0, 0, 0, 100]);
+            }
+            let mp_reach = MpReachNlri {
+                afi: Afi::LinkState,
+                safi,
+                next_hop,
+                nlri: vec![],
+                ls_nlri,
+            };
 
-        assert_eq!(parsed.afi, Afi::LinkState);
-        assert_eq!(parsed.safi, Safi::LinkState);
-        assert!(parsed.nlri.is_empty());
-        assert_eq!(parsed.ls_nlri.len(), 1);
-        assert_eq!(parsed.ls_nlri[0].nlri_type, LsNlriType::Node as u16);
-        let body = parsed.ls_nlri[0]
-            .body
-            .as_ref()
-            .expect("expected parsed body");
-        assert_eq!(body.protocol_id(), Some(LsProtocolId::Direct));
+            let reach_bytes = write_attr_mp_reach_nlri(&mp_reach);
+            assert_eq!(
+                usize::from(reach_bytes[3]),
+                next_hop_len,
+                "{safi:?} {next_hop:?}"
+            );
+            let parsed = read_attr_mp_reach_nlri(&reach_bytes, DEFAULT_FORMAT).unwrap();
+
+            assert_eq!(parsed.afi, Afi::LinkState);
+            assert_eq!(parsed.safi, safi);
+            assert_eq!(parsed.next_hop, next_hop, "{safi:?}");
+            assert!(parsed.nlri.is_empty());
+            assert_eq!(parsed.ls_nlri.len(), 1);
+            assert_eq!(parsed.ls_nlri[0].nlri_type, LsNlriType::Node as u16);
+            let body = parsed.ls_nlri[0]
+                .body
+                .as_ref()
+                .expect("expected parsed body");
+            assert_eq!(body.protocol_id(), Some(LsProtocolId::Direct));
+        }
     }
 
     #[test]
