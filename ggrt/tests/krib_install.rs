@@ -592,6 +592,72 @@ async fn test_ibgp_next_hop_resolves_through_kernel_routes() {
     poll_kernel(&kernel, HashMap::new()).await;
 }
 
+/// Every interface has fe80::/64, so a link-local address in the global next hop
+/// field must not be looked up.
+#[tokio::test]
+async fn test_link_local_in_global_field_not_looked_up() {
+    let kernel = kernel_with_lo();
+    kernel.add_other_route(other_route("fe80::/64", None), false);
+    kernel.add_other_route(other_route("2001:db8:1::/64", None), false);
+    let config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    let server = start_test_server_with_krib(config, kernel.clone()).await;
+    let session = SessionConfig {
+        afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+        passive_mode: Some(true),
+        ..Default::default()
+    };
+    server
+        .client
+        .add_peer("127.0.0.2".to_string(), Some(session))
+        .await
+        .unwrap();
+    apply_permit_all(&server, "127.0.0.2").await;
+    // An iBGP peer: its next hops are looked up.
+    let mut peer = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65001,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![build_multiprotocol_capability_ipv6_unicast()]),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+
+    let mut announce = async |global: &str, prefix_bytes: &[u8]| {
+        let mp_reach = attr_mp_reach_ipv6_with_link_local(
+            global.parse().unwrap(),
+            "fe80::9".parse().unwrap(),
+            32,
+            prefix_bytes,
+        );
+        peer.send_raw(&build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_empty(),
+                &attr_local_pref(100),
+                &mp_reach,
+            ],
+            &[],
+            None,
+        ))
+        .await;
+    };
+    announce("fe80::9", &[0x20, 0x01, 0x0d, 0xb9]).await;
+    announce("2001:db8:1::9", &[0x20, 0x01, 0x0d, 0xba]).await;
+
+    // krib answers in order: the first route would be installed by now.
+    poll_kernel(&kernel, installed(&["2001:dba::/32"], "2001:db8:1::9")).await;
+    poll_while(
+        || async { kernel.routes().len() == 1 && !has_route(&server, "2001:db9::/32").await },
+        Duration::from_secs(1),
+        "link-local next hop looked up",
+    )
+    .await;
+    let received = routes_of(&server, RibType::AdjIn, "127.0.0.2").await;
+    assert_eq!(received.len(), 2);
+}
+
 async fn routes_of(server: &TestServer, rib_type: RibType, peer_addr: &str) -> Vec<Route> {
     server
         .client

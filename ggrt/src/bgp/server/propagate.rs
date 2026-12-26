@@ -334,8 +334,8 @@ mod tests {
         let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
         let eth1 = || InterfaceIndex::new(3);
         let on_eth1 = NextHop::LinkLocal(link_local, InterfaceIndex::new(3).unwrap());
-        let path = |next_hop, multihop| {
-            let peer_ip = "192.0.2.9".parse().unwrap();
+        let path_from = |peer_ip: &str, next_hop, multihop| {
+            let peer_ip = peer_ip.parse().unwrap();
             let bgp_id = Ipv4Addr::new(192, 0, 2, 9);
             Some(create_test_path_with(peer_ip, bgp_id, |path| {
                 path.update_attrs(|attrs| {
@@ -348,6 +348,8 @@ mod tests {
                 })
             }))
         };
+        let path = |next_hop, multihop| path_from("192.0.2.9", next_hop, multihop);
+        let in_both = NextHopAddr::Ipv6WithLinkLocal(link_local, link_local);
         let set = |next_hop| {
             Some(KribChange::Set(ProtocolRoute {
                 protocol: RouteProtocol::Bgp,
@@ -416,7 +418,7 @@ mod tests {
                 "only link-local without an interface",
                 path(NextHopAddr::Ipv6(link_local), false),
                 None,
-                remove,
+                remove.clone(),
             ),
             (
                 "ipv4 from a multihop peer",
@@ -448,6 +450,30 @@ mod tests {
                     NextHopAddr::Ipv6WithLinkLocal(Ipv6Addr::UNSPECIFIED, link_local),
                     true,
                 ),
+                eth1(),
+                set(on_eth1),
+            ),
+            (
+                "link-local in both fields",
+                path(in_both, false),
+                eth1(),
+                set(on_eth1),
+            ),
+            (
+                "link-local in both fields without an interface",
+                path(in_both, false),
+                None,
+                remove.clone(),
+            ),
+            (
+                "link-local in both fields from a multihop peer",
+                path(in_both, true),
+                eth1(),
+                remove,
+            ),
+            (
+                "link-local in both fields from a multihop peer with a link-local address",
+                path_from("fe80::9", in_both, true),
                 eth1(),
                 set(on_eth1),
             ),
