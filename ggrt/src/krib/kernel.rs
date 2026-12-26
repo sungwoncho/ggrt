@@ -48,6 +48,9 @@ pub enum KernelEvent {
     /// Another process changed or deleted next hop groups of ours. Read them
     /// again.
     NextHopGroupsChanged,
+    /// Another process deleted a next hop or group of its own, or changed a
+    /// group. The routes that use it may have changed without an event.
+    OtherNextHopChanged(NextHopGroupId),
 }
 
 /// Sends kernel events to krib, in the same queue as its clients' ops. Doesn't
@@ -182,7 +185,7 @@ pub struct FibRoute {
     pub kind: FibRouteKind,
     /// Several with ECMP. None unless unicast.
     pub nhs: Vec<FibNextHop>,
-    /// The next hop group it uses, if it is ours.
+    /// The next hop group it uses. For others' routes, also a single next hop.
     pub nh_group: Option<NextHopGroupId>,
 }
 

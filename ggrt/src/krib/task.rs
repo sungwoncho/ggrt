@@ -269,6 +269,7 @@ impl<B: Kernel> KribTask<B> {
                 self.read_nh_groups().await;
                 true
             }
+            KernelEvent::OtherNextHopChanged(id) => self.rib.other_nh_changed(id),
         };
         if !known_routes {
             self.read_routes().await;
@@ -983,6 +984,46 @@ mod tests {
             task.rib.kernel_lookup(addr),
             Some(other_route("10.255.0.0/16", 0, "192.0.2.2"))
         );
+    }
+
+    #[tokio::test]
+    async fn test_other_next_hop_deleted() {
+        let addr = "10.255.0.1".parse().unwrap();
+        let nh_id = |id| NextHopGroupId::new(id).unwrap();
+        // (name, next hop ids of the route: at start, then with each event,
+        // deleted next hop, whether we read the routes again)
+        let cases: [(_, Option<u32>, &[u32], _, _); 5] = [
+            ("of a route read at start", Some(7), &[], 7, true),
+            ("of a route added later", None, &[7], 7, true),
+            ("of a replaced route", Some(7), &[8], 8, true),
+            ("that the route no longer uses", Some(7), &[8], 7, false),
+            ("that no route uses", Some(7), &[], 8, false),
+        ];
+        for (name, at_start, later, deleted, expect_read) in cases {
+            let kernel = connected_kernel();
+            let add_route = |id, notify| {
+                let route = FibRoute {
+                    nh_group: Some(nh_id(id)),
+                    ..other_route("10.255.0.0/16", 0, "192.0.2.1")
+                };
+                kernel.add_other_route(route, notify);
+            };
+            if let Some(id) = at_start {
+                add_route(id, false);
+            }
+            let (mut task, _client) = new_task_with_client(&kernel).await;
+            for id in later {
+                add_route(*id, true);
+            }
+            handle_queued_ops(&mut task).await;
+            assert!(task.rib.kernel_lookup(addr).is_some(), "{}", name);
+
+            kernel.delete_other_route(net("10.255.0.0/16"), 0, false);
+            kernel.other_nh_changed(nh_id(deleted));
+            handle_queued_ops(&mut task).await;
+            let read = task.rib.kernel_lookup(addr).is_none();
+            assert_eq!(read, expect_read, "{}", name);
+        }
     }
 
     #[tokio::test]

@@ -31,9 +31,6 @@ object by id only, and we skip the route. To resolve through it, krib reads
 others' next hop objects too (`ip nexthop show`, and next hop events), and an
 object that changes marks its routes changed.
 
-This also covers an object that someone deletes: the kernel then deletes its
-IPv4 routes without telling us, and we keep resolving through them.
-
 ## Restarts
 
 - A panic in a protocol's task restarts that task. krib keeps its routes

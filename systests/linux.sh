@@ -794,7 +794,22 @@ CONF
     poll_until "route did not move to 10.200.0.4" 15 "$via 10\\.200\\.0\\.4 dev $VETH2 '"
     echo "  follows a more specific IGP route"
 
+    # The kernel deletes or changes the routes of a deleted next hop silently.
     ip netns exec "$NS2" ip route del 10.255.0.1/32
+    ip netns exec "$NS2" ip nexthop add id 1 via 10.200.0.7 dev "$VETH2"
+    ip netns exec "$NS2" ip nexthop add id 2 via 10.200.0.8 dev "$VETH2"
+    ip netns exec "$NS2" ip nexthop add id 3 group 1/2
+    ip netns exec "$NS2" ip route add 10.255.0.1/32 nhid 3
+    poll_until "route did not move to the next hop group" 15 \
+        "$ours | grep -E '10\\.200\\.0\\.7 .*10\\.200\\.0\\.8 ' >/dev/null"
+    ip netns exec "$NS2" ip nexthop del id 1
+    poll_until "route kept the group's deleted next hop" 15 \
+        "$via 10\\.200\\.0\\.8 dev $VETH2 ' && ! $ours | grep -q 10.200.0.7"
+    ip netns exec "$NS2" ip route replace 10.255.0.1/32 nhid 2
+    ip netns exec "$NS2" ip nexthop del id 2
+    poll_until "route kept a deleted next hop" 15 "$via 10\\.200\\.0\\.3 dev $VETH2 '"
+    echo "  leaves a next hop object that is deleted"
+
     ip netns exec "$NS2" ip route del 10.255.0.0/16
     poll_until "route not deleted" 15 "! $ours | grep -q 10.99.0.0/24"
     poll_until "route still selected" 15 "! $p2_show routes | grep -q 10.99.0.0/24"

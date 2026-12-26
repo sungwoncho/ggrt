@@ -70,6 +70,9 @@ pub struct Rib {
     /// through it.
     iface_routes: HashMap<InterfaceIndex, HashSet<IpNetwork>>,
     up_ifaces: HashSet<InterfaceIndex>,
+    /// By others' next hop or group, prefixes of the kernel's routes that use
+    /// it.
+    other_nh_routes: HashMap<NextHopGroupId, HashSet<IpNetwork>>,
     /// Prefixes whose routes changed, ours or others': next hops inside them
     /// have to be resolved again.
     to_resolve: HashSet<IpNetwork>,
@@ -397,6 +400,12 @@ impl Rib {
         known_routes
     }
 
+    /// Another program deleted a next hop or changed a group. Returns false like
+    /// `kernel_route_added`.
+    pub fn other_nh_changed(&self, id: NextHopGroupId) -> bool {
+        !self.other_nh_routes.contains_key(&id)
+    }
+
     fn kernel_routes_at(&self, prefix: &IpNetwork, metric: u32) -> Vec<&Route> {
         let dest = self.routes.get(prefix);
         dest.map_or_else(Vec::new, |dest| dest.kernel_routes_at(metric))
@@ -478,20 +487,15 @@ impl Rib {
         update: impl FnOnce(&mut Destination) -> bool,
     ) {
         let dest = self.routes.get_or_insert(prefix);
-        let before = dest.ifaces();
+        let before = (dest.ifaces(), dest.kernel_nh_groups());
         let updated = update(dest);
-        let after = dest.ifaces();
+        let after = (dest.ifaces(), dest.kernel_nh_groups());
         self.routes.remove_if_empty(&prefix);
         if !updated {
             return;
         }
-        for ifindex in before.difference(&after) {
-            unlink(&mut self.iface_routes, ifindex, &prefix);
-        }
-        for ifindex in after {
-            let routes = self.iface_routes.entry(ifindex).or_default();
-            routes.insert(prefix);
-        }
+        relink(&mut self.iface_routes, &before.0, after.0, prefix);
+        relink(&mut self.other_nh_routes, &before.1, after.1, prefix);
         self.to_resolve.insert(prefix);
     }
 
@@ -839,18 +843,33 @@ fn resolve_group(next_hops: &NextHopTable, group: &NextHopGroup) -> Option<Resol
     })
 }
 
-/// Removes `value` from the set of an interface, and the set once empty.
-pub(super) fn unlink<V: Eq + Hash>(
-    links: &mut HashMap<InterfaceIndex, HashSet<V>>,
-    ifindex: &InterfaceIndex,
+/// Moves `prefix` from the sets of the keys in `before` to those in `after`.
+fn relink<K: Eq + Hash>(
+    links: &mut HashMap<K, HashSet<IpNetwork>>,
+    before: &HashSet<K>,
+    after: HashSet<K>,
+    prefix: IpNetwork,
+) {
+    for key in before.difference(&after) {
+        unlink(links, key, &prefix);
+    }
+    for key in after {
+        links.entry(key).or_default().insert(prefix);
+    }
+}
+
+/// Removes `value` from the set of a key, and the set once empty.
+pub(super) fn unlink<K: Eq + Hash, V: Eq + Hash>(
+    links: &mut HashMap<K, HashSet<V>>,
+    key: &K,
     value: &V,
 ) {
-    let Some(values) = links.get_mut(ifindex) else {
+    let Some(values) = links.get_mut(key) else {
         return;
     };
     values.remove(value);
     if values.is_empty() {
-        links.remove(ifindex);
+        links.remove(key);
     }
 }
 

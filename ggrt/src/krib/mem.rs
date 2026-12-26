@@ -197,6 +197,12 @@ impl MemoryKernel {
         self.lock().notify(KernelEvent::NextHopGroupsChanged);
     }
 
+    /// Tells subscribers that another program deleted a next hop of its own or
+    /// changed a group.
+    pub fn other_nh_changed(&self, id: NextHopGroupId) {
+        self.lock().notify(KernelEvent::OtherNextHopChanged(id));
+    }
+
     /// Tells subscribers that route events were lost, as on `ENOBUFS`.
     pub fn lose_route_events(&self) {
         self.lock().notify(KernelEvent::RoutesLost);

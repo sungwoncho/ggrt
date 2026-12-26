@@ -31,10 +31,10 @@ use super::Weight;
 pub(super) const RTM_NEWNEXTHOP: u16 = 104;
 pub(super) const RTM_DELNEXTHOP: u16 = 105;
 pub(super) const RTM_GETNEXTHOP: u16 = 106;
-const NHA_ID: u16 = 1;
-const NHA_GROUP: u16 = 2;
+pub(super) const NHA_ID: u16 = 1;
+pub(super) const NHA_GROUP: u16 = 2;
 const NHA_OIF: u16 = 5;
-const NHA_GATEWAY: u16 = 6;
+pub(super) const NHA_GATEWAY: u16 = 6;
 
 /// Size of `struct nhmsg`.
 pub(super) const NHMSG_LEN: usize = 8;
@@ -82,6 +82,13 @@ pub(super) fn encode_delete_nh(id: NonZeroU32) -> Vec<u8> {
     buf
 }
 
+/// A lookup of a next hop or group by id.
+pub(super) fn encode_get_nh(id: NonZeroU32) -> Vec<u8> {
+    let mut buf = encode_nhmsg(id, AF_UNSPEC as u8, 0, 0);
+    write_header(&mut buf, RTM_GETNEXTHOP, (NLM_F_REQUEST | NLM_F_ACK) as u16);
+    buf
+}
+
 /// The header space, `struct nhmsg` (family, scope, protocol, reserved,
 /// flags) and the id.
 fn encode_nhmsg(id: NonZeroU32, family: u8, protocol: u8, nh_flags: u8) -> Vec<u8> {
@@ -96,6 +103,24 @@ fn encode_nhmsg(id: NonZeroU32, family: u8, protocol: u8, nh_flags: u8) -> Vec<u
 /// next hop or group of ours.
 pub(super) fn is_ours(payload: &[u8]) -> bool {
     payload.len() >= NHMSG_LEN && payload[2] == RTPROT_GGRT
+}
+
+/// The attribute of an `RTM_NEWNEXTHOP` or `RTM_DELNEXTHOP` payload.
+fn nh_attr(payload: &[u8], wanted: u16) -> Option<&[u8]> {
+    parse_rtattrs(payload.get(NHMSG_LEN..)?)
+        .into_iter()
+        .find_map(|(attr_type, data)| (attr_type == wanted).then_some(data))
+}
+
+/// Whether an `RTM_NEWNEXTHOP` payload is about a group.
+pub(super) fn is_group(payload: &[u8]) -> bool {
+    nh_attr(payload, NHA_GROUP).is_some()
+}
+
+/// The id in an `RTM_NEWNEXTHOP` or `RTM_DELNEXTHOP` payload.
+pub(super) fn decode_nh_id(payload: &[u8]) -> Option<NonZeroU32> {
+    let data = nh_attr(payload, NHA_ID).filter(|data| data.len() >= 4)?;
+    NonZeroU32::new(read_u32(data))
 }
 
 /// A next hop or group of ours, from an `RTM_NEWNEXTHOP` payload.
