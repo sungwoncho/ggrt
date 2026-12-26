@@ -1027,7 +1027,8 @@ pub(super) fn read_path_attribute(
     let attr_val = match known_type {
         Some(attr_type) => {
             // RFC 7606 Section 3(c): flag errors SHOULD use treat-as-withdraw,
-            // except ATOMIC_AGGREGATE/AGGREGATOR which use attribute-discard per Section 3(f).
+            // except ATOMIC_AGGREGATE/AGGREGATOR which use attribute-discard per Section 3(f),
+            // and AS4_PATH/AS4_AGGREGATOR, which RFC 6793 Section 6 says to discard.
             if let Err(err) =
                 validate_attribute_flags(attribute_flag.0, &attr_type, attr_type_code, attr_len)
             {
@@ -1040,9 +1041,10 @@ pub(super) fn read_path_attribute(
                     return Err(err);
                 }
                 let action = match attr_type_code {
-                    attr_type_code::ATOMIC_AGGREGATE | attr_type_code::AGGREGATOR => {
-                        PathAttrError::Discard
-                    }
+                    attr_type_code::ATOMIC_AGGREGATE
+                    | attr_type_code::AGGREGATOR
+                    | attr_type_code::AS4_PATH
+                    | attr_type_code::AS4_AGGREGATOR => PathAttrError::Discard,
                     _ => PathAttrError::TreatAsWithdraw,
                 };
                 return Ok((PathAttrResult::Malformed(action), total_offset as u16));
