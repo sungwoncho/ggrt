@@ -17,9 +17,10 @@ mod handle;
 mod krib;
 pub(crate) mod metrics;
 mod restart;
+pub use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
-pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
+pub use handle::{Error, Server, ServerInfo};
 pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
@@ -48,8 +49,8 @@ use crate::conf::bgp::{
     TransportType,
 };
 use crate::conf::fs::read_service_block;
-use crate::conf::language::parse;
-use crate::conf::language_bgp::BgpServiceBody;
+use crate::conf::lang::parse;
+use crate::conf::lang_bgp::BgpServiceBody;
 use crate::krib::{
     start as start_krib, InterfaceIndex, KernelError, KribClient, RouteInstall, RouteProtocol,
     SystemKernel,
@@ -84,6 +85,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::{self, JoinHandle};
+use tokio::time::sleep_until;
 
 /// Parse a CIDR prefix and forwarding next-hop address into runtime types.
 pub(crate) fn parse_prefix_and_nexthop(
@@ -607,6 +609,9 @@ const METRICS_INTERVAL: Duration = Duration::from_secs(60);
 /// How long shutdown waits for peer tasks to send Cease and exit.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Pause before accepting again after a failed accept.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
 impl BgpServer {
     /// Read the `service bgp` block of `ggrt.conf` at `config_path`, then
     /// construct the server. Other blocks are not parsed. Every config
@@ -827,6 +832,8 @@ impl BgpServer {
     }
 
     async fn serve(mut self, listener: TcpListener) {
+        let mut listener = BgpListener::new(listener);
+
         // Periodic metrics (peer counts, uptime, RIB sizes, memory)
         let mut metrics_interval = tokio::time::interval(METRICS_INTERVAL);
         metrics_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -837,7 +844,7 @@ impl BgpServer {
             let deferral_deadline = self.deferral_deadline();
             tokio::select! {
                 // Handle incoming BGP connections
-                Ok((stream, _)) = listener.accept() => {
+                stream = listener.accept() => {
                     self.accept_peer(stream).await;
                 }
 
@@ -889,7 +896,8 @@ impl BgpServer {
     /// RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
-        if !self.krib.retains_fib() {
+        let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
+        if retains_fib != Ok(Some(true)) {
             self.krib.remove_protocol(RouteProtocol::Bgp);
         }
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
@@ -1507,6 +1515,49 @@ impl BgpServer {
         });
 
         task_tx
+    }
+}
+
+/// The BGP port's listener. Failed accepts are logged and retried.
+struct BgpListener {
+    listener: TcpListener,
+    retry_at: Option<Instant>,
+    failing: bool,
+}
+
+impl BgpListener {
+    fn new(listener: TcpListener) -> Self {
+        Self {
+            listener,
+            retry_at: None,
+            failing: false,
+        }
+    }
+
+    /// The next connection. Cancel safe: a pending retry keeps its deadline.
+    async fn accept(&mut self) -> TcpStream {
+        loop {
+            if let Some(retry_at) = self.retry_at {
+                sleep_until(retry_at.into()).await;
+                self.retry_at = None;
+            }
+            match self.listener.accept().await {
+                Ok((stream, _)) => {
+                    if self.failing {
+                        self.failing = false;
+                        info!("accepting BGP connections again");
+                    }
+                    return stream;
+                }
+                Err(e) => {
+                    if !self.failing {
+                        self.failing = true;
+                        warn!(error = %e, "failed to accept BGP connection; retrying");
+                    }
+                    self.retry_at = Some(Instant::now() + ACCEPT_RETRY);
+                }
+            }
+        }
     }
 }
 
