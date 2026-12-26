@@ -21,7 +21,7 @@ use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute, SessionType};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
-use crate::bgp::rpki::vrp::{Vrp, VrpTable};
+use crate::bgp::rpki::vrp::{RpkiValidation, Vrp, VrpTable};
 use crate::bgp::table::Interned;
 use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{
@@ -1283,6 +1283,18 @@ fn has_route_reflector_loop(path: &Path, local_bgp_id: Ipv4Addr, cluster_id: Ipv
     path.cluster_list().contains(&cluster_id)
 }
 
+/// RFC 6811 validation state of a path. An empty AS_PATH has the local AS as
+/// origin.
+pub(super) fn validate_origin(
+    vrp_table: &VrpTable,
+    local_asn: u32,
+    prefix: &IpNetwork,
+    path: &Path,
+) -> RpkiValidation {
+    let origin = path.origin_as().unwrap_or(local_asn);
+    vrp_table.validate(*prefix, origin)
+}
+
 /// Shared import policy evaluation: stamp RPKI validation state, run the
 /// import policies for the route's AFI/SAFI, then set default LOCAL_PREF.
 fn apply_import(
@@ -1293,8 +1305,7 @@ fn apply_import(
     path: &mut Path,
 ) -> bool {
     if let RouteKey::Prefix(prefix) = route_key {
-        let origin = path.origin_as().unwrap_or(local_asn);
-        path.rpki_state = vrp_table.validate(*prefix, origin);
+        path.rpki_state = validate_origin(vrp_table, local_asn, prefix, path);
     }
     let policies = import_policies
         .get(&route_key.afi_safi())
