@@ -671,7 +671,8 @@ pub struct Peer {
     /// Consecutive disconnect count for DampPeerOscillations backoff (RFC 4271 8.1.1)
     consecutive_down_count: u32,
     /// RFC 5492: peer rejected capabilities (NOTIFICATION code 2 subcode 4).
-    /// When true, OPEN messages are sent without capabilities.
+    /// When true, OPEN messages are sent without capabilities. Cleared when a
+    /// connection with such an OPEN ends.
     capabilities_suppressed: bool,
     /// True if ManualStop was received - disables auto-reconnect until ManualStart
     manually_stopped: bool,
@@ -877,11 +878,11 @@ impl Peer {
     /// Whether the peer should keep using our routes after we stop, until we are
     /// back or its restart timer expires. It does that only if the session ends
     /// without a NOTIFICATION (RFC 4724 Section 4).
-    fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
+    async fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
         *subcode == CeaseSubcode::AdministrativeShutdown
-            && self.krib.retains_fib()
             && self.config.graceful_restart.enabled
             && self.capabilities.graceful_restart.is_some()
+            && self.krib.retains_fib().await == Some(true)
     }
 
     /// Operator stop: no automatic restart, and no GR restart timer, since
@@ -989,6 +990,12 @@ impl Peer {
         } else {
             vec![]
         };
+
+        // The bare OPEN had its turn: offer capabilities again on the next
+        // connection.
+        if self.sent_capabilities() == Some(false) {
+            self.capabilities_suppressed = false;
+        }
 
         self.conn = None;
         self.conn_pending = None;
