@@ -38,7 +38,7 @@ use tokio::sync::{mpsc, oneshot};
 pub use iface::{InterfaceIndex, InterfaceInfo, InterfaceName};
 pub use kernel::{
     FibNextHop, FibRoute, FibRouteKind, Kernel, KernelError, KernelEvent, KernelEventSender,
-    Neighbor, Via,
+    LinkState, Neighbor, Via,
 };
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 pub use kernel_bsd::BsdKernel;

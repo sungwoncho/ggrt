@@ -159,6 +159,11 @@ impl NextHopTable {
         }
     }
 
+    /// Whether there are link-local next hops on an interface.
+    pub fn has_link_local_on(&self, ifindex: &InterfaceIndex) -> bool {
+        self.link_local.contains_key(ifindex)
+    }
+
     pub fn needs_resolving(&self) -> bool {
         !self.to_resolve.is_empty()
     }
