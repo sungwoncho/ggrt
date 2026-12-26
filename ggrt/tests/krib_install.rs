@@ -526,6 +526,68 @@ async fn test_best_path_follows_nh_state() {
     assert!(kernel.routes().is_empty(), "blackhole next hop installed");
 }
 
+/// More routes than we import again in one go.
+#[tokio::test]
+async fn test_many_routes_follow_nh_state() {
+    const ROUTES: usize = 2500;
+    let gateways = [
+        ("10.255.0.1/32", "127.0.0.8"),
+        ("10.255.0.2/32", "127.0.0.9"),
+    ];
+    let kernel = kernel_with_lo();
+    for (prefix, gateway) in gateways {
+        kernel.add_other_route(other_route(prefix, Some(gateway)), false);
+    }
+    let peers = [("127.0.0.2", 65001), ("127.0.0.3", 65001)];
+    let (_server, mut sessions) = setup_peers(&kernel, &peers).await;
+    let prefixes: Vec<[u8; 4]> = (0..ROUTES)
+        .map(|index| [24, 20, (index >> 8) as u8, index as u8])
+        .collect();
+    // The first path wins by LOCAL_PREF.
+    for (session, (nh, local_pref)) in sessions
+        .iter_mut()
+        .zip([("10.255.0.1", 200), ("10.255.0.2", 100)])
+    {
+        for nlri in prefixes.chunks(500) {
+            announce(session, &nlri.concat(), nh, vec![65010], Some(local_pref)).await;
+        }
+    }
+
+    let first: IpNetwork = gateways[0].0.parse().unwrap();
+    type Change<'a> = Box<dyn Fn() + 'a>;
+    // (name, change in the kernel, gateway of every route)
+    let steps: [(&str, Change, &str); 3] = [
+        ("best path", Box::new(|| {}), "127.0.0.8"),
+        (
+            "its next hop is unreachable",
+            Box::new(|| kernel.delete_other_route(first, 0, true)),
+            "127.0.0.9",
+        ),
+        (
+            "reachable again",
+            Box::new(|| {
+                kernel.add_other_route(other_route(gateways[0].0, Some(gateways[0].1)), true)
+            }),
+            "127.0.0.8",
+        ),
+    ];
+    for (name, change, gateway) in steps {
+        change();
+        let gateway: IpAddr = gateway.parse().unwrap();
+        poll_until(
+            || async {
+                let routes = kernel.routes();
+                routes.len() == ROUTES
+                    && routes
+                        .values()
+                        .all(|route| route.nhs[0].neighbor.addr == gateway)
+            },
+            &format!("{}: not every route goes via {}", name, gateway),
+        )
+        .await;
+    }
+}
+
 /// A peer moves a route to a next hop we haven't seen: other peers get the new
 /// path, without a withdrawal first.
 #[tokio::test]
