@@ -39,8 +39,8 @@ use crate::bgp::wire::msg_update_types::{Aggregator, AsPathSegment, AsPathSegmen
 use crate::bgp::wire::multiprotocol::{Afi, Safi};
 use crate::conf::bgp::{AfiSafiConfig, BgpConfig, PeerConfig, TelemetrySink, TunnelSetConfig};
 use crate::conf::fs::{write_service_block, WRITE_LOCK_TIMEOUT};
-use crate::conf::language::{remove_stmts, set_stmt};
-use crate::conf::language_bgp::{
+use crate::conf::lang::{remove_stmts, set_stmt};
+use crate::conf::lang_bgp::{
     is_printable_word, AsSegment, AsSegmentType, BgpServiceBody, BodyStmt, LsAttrItem, LsLinkBlock,
     LsNlriKind, LsNodeBlock, LsPrefixBlock, LsTlvEntry, OriginateLsBlock, OriginateLsRoute,
     OriginateRoute, RouteOrigin, Setting,
@@ -971,7 +971,7 @@ mod tests {
     use crate::bgp::wire::ext_community::from_encapsulation;
     use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP};
     use crate::conf::bgp::TelemetryConfig;
-    use crate::conf::language_bgp::ORIGINATE_LS_EXAMPLE;
+    use crate::conf::lang_bgp::ORIGINATE_LS_EXAMPLE;
     use std::net::Ipv4Addr;
     use thin_vec::thin_vec;
     use AsPathSegmentType::{AsSequence, AsSet};

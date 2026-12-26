@@ -48,8 +48,8 @@ use crate::conf::bgp::{
     TransportType,
 };
 use crate::conf::fs::read_service_block;
-use crate::conf::language::parse;
-use crate::conf::language_bgp::BgpServiceBody;
+use crate::conf::lang::parse;
+use crate::conf::lang_bgp::BgpServiceBody;
 use crate::krib::{
     start as start_krib, InterfaceIndex, KernelError, KribClient, RouteInstall, RouteProtocol,
     SystemKernel,

@@ -33,8 +33,8 @@ use crate::conf::bgp::{
     NeighborSetConfig, PeerConfig, PolicyDefinitionConfig, PrefixMatchConfig, PrefixSetConfig,
     RpkiCacheConfig, StatementConfig,
 };
-use crate::conf::language::{parse, push_block, push_stmt, remove_stmts, set_stmt};
-use crate::conf::language_bgp::{
+use crate::conf::lang::{parse, push_block, push_stmt, remove_stmts, set_stmt};
+use crate::conf::lang_bgp::{
     BgpServiceBody, BodyStmt, FamilyDirective, FamilyDirectiveKey, OriginateLsRoute,
     OriginateRoute, PeerBlock, PeerKey, Setting,
 };

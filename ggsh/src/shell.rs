@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use ggrt::bgp::grpc::BgpClient;
-use ggrt::conf::language::Root;
+use ggrt::conf::lang::Root;
 use rustyline::error::ReadlineError;
 use rustyline::Editor;
 

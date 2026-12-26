@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ggrt::conf::language_bgp::{
+use ggrt::conf::lang_bgp::{
     BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, PolicyRuleKey, RpkiCacheKey,
     ServerGracefulRestartKey, TopKey, ValueKind,
 };

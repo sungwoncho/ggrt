@@ -17,10 +17,10 @@ use std::str::FromStr;
 
 use ggrt::bgp::ConfigSnapshot;
 use ggrt::conf::bgp::{Afi, Safi};
-use ggrt::conf::language::{
+use ggrt::conf::lang::{
     lines, parse, push_block, push_stmt, remove_stmts, set_stmt, stmts, Item, Root, Service,
 };
-use ggrt::conf::language_bgp::{
+use ggrt::conf::lang_bgp::{
     BgpLsBlock, BgpLsKey, BgpLsStmt, BgpServiceBody, BmpServerBlock, BmpServerKey, BmpServerStmt,
     BodyStmt, CloudwatchEmfBlock, CloudwatchEmfStmt, FamilyDirective, FamilyDirectiveKey,
     JsonBlock, OriginateRoute, PeerBlock, PeerKey, PeerStmt, PolicyBlock, PolicyRule,

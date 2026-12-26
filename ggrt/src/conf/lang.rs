@@ -34,8 +34,8 @@
 use std::fmt;
 use std::ops::Range;
 
-use crate::conf::language_bgp::{self, BgpServiceBody};
-use crate::conf::language_krib::{self, KribServiceBody};
+use crate::conf::lang_bgp::{self, BgpServiceBody};
+use crate::conf::lang_krib::{self, KribServiceBody};
 
 /// Root of the parsed config file.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -676,11 +676,11 @@ fn parse_root(tokens: &[Token], pos: &mut usize) -> Result<Root, ParseError> {
         expect_open_brace(tokens, pos)?;
         match name.as_str() {
             "bgp" => {
-                let body = language_bgp::parse_bgp_body(tokens, pos)?;
+                let body = lang_bgp::parse_bgp_body(tokens, pos)?;
                 root.items.push(Item::Stmt(Service::Bgp(body)));
             }
             "krib" => {
-                let body = language_krib::parse_krib_body(tokens, pos)?;
+                let body = lang_krib::parse_krib_body(tokens, pos)?;
                 root.items.push(Item::Stmt(Service::Krib(body)));
             }
             other => {
@@ -694,7 +694,7 @@ fn parse_root(tokens: &[Token], pos: &mut usize) -> Result<Root, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conf::language_bgp::{BgpLsBlock, BgpLsStmt, BodyStmt, Setting};
+    use crate::conf::lang_bgp::{BgpLsBlock, BgpLsStmt, BodyStmt, Setting};
 
     #[test]
     fn test_parse_empty() {

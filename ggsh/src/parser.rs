@@ -21,7 +21,7 @@ use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::Helper;
 
-use ggrt::conf::language_bgp::{
+use ggrt::conf::lang_bgp::{
     BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, RpkiCacheKey, ServerGracefulRestartKey,
     TopKey,
 };

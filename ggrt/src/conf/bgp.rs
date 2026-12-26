@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use crate::conf::fs::read_service_block;
-use crate::conf::language::{self, lines, stmts, Item, Root, Service};
-use crate::conf::language_bgp::{
+use crate::conf::lang::{self, lines, stmts, Item, Root, Service};
+use crate::conf::lang_bgp::{
     is_printable_word, AddPathSendMode as LangAddPathSendMode, AsPathSetBlock, BgpLsBlock,
     BgpLsStmt, BgpServiceBody, BmpServerBlock, BmpServerStmt, BodyStmt, CloudwatchEmfBlock,
     CloudwatchEmfStmt, CommunityOp, CommunityOpKind, CommunitySetBlock, Disposition,
@@ -1573,7 +1573,7 @@ impl BgpConfig {
 
     /// Parse a ggrt.conf string into a BgpConfig.
     pub fn from_conf_str(input: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let root = language::parse(input)?;
+        let root = lang::parse(input)?;
         let bgp = root.bgp().ok_or("missing 'service bgp' block")?;
         Ok(BgpConfig::from_body(bgp)?)
     }
@@ -1876,7 +1876,7 @@ impl BgpConfig {
         // Settings first, then each block after a blank line.
         let mut items = lines(settings.into_iter().map(BodyStmt::Setting));
         for block in blocks {
-            language::push_block(&mut items, block);
+            lang::push_block(&mut items, block);
         }
         Ok(BgpServiceBody { items })
     }
@@ -1899,13 +1899,13 @@ pub fn peer_block_from_config(peer: &PeerConfig) -> PeerBlock {
     }
     let mut items = lines(stmts);
     if let Some(block) = graceful_restart_block(&peer.graceful_restart) {
-        language::push_block(&mut items, PeerStmt::GracefulRestart(block));
+        lang::push_block(&mut items, PeerStmt::GracefulRestart(block));
     }
     if let Some(llgr) = &peer.llgr {
-        language::push_block(&mut items, PeerStmt::Llgr(llgr_block(llgr)));
+        lang::push_block(&mut items, PeerStmt::Llgr(llgr_block(llgr)));
     }
     for family in families_from_peer_config(peer) {
-        language::push_block(&mut items, PeerStmt::Family(family));
+        lang::push_block(&mut items, PeerStmt::Family(family));
     }
     PeerBlock {
         name: peer.name.clone(),
@@ -3004,7 +3004,7 @@ fn families_from_peer_config(peer: &PeerConfig) -> Vec<FamilyBlock> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conf::language_bgp::{AsSegment, AsSegmentType, RouteOrigin};
+    use crate::conf::lang_bgp::{AsSegment, AsSegmentType, RouteOrigin};
     use std::env;
     use std::fs::{self, File};
     use std::io::Write;

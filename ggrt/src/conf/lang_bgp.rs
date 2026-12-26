@@ -40,7 +40,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use crate::conf::bgp::{Afi, PeerAddr, Safi, TransportType};
-use crate::conf::language::{
+use crate::conf::lang::{
     expect_open_brace, expect_word, finish_statement, lines, parse_err, parse_items, peek_kind,
     push_block, remove_stmts, set_stmt, skip_newlines, stmts, stmts_mut, take_word, write_block,
     Item, ParseError, Token, TokenKind,
@@ -4988,7 +4988,7 @@ service bgp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conf::language::parse;
+    use crate::conf::lang::parse;
 
     #[test]
     fn test_parse_bgp_basic() {

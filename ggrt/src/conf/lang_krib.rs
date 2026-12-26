@@ -16,7 +16,7 @@
 
 use std::fmt;
 
-use crate::conf::language::{
+use crate::conf::lang::{
     expect_word, finish_statement, parse_err, parse_items, stmts, write_block, Item, ParseError,
     Token,
 };
@@ -119,7 +119,7 @@ pub(crate) fn parse_krib_body(
 
 #[cfg(test)]
 mod tests {
-    use crate::conf::language::parse;
+    use crate::conf::lang::parse;
 
     #[test]
     fn test_parse_krib() {

@@ -39,8 +39,8 @@ use ggrt::conf::bgp::{
     MaxPrefixSetting, PeerAddr, PeerConfig as ConfPeerConfig, PrefixMatchConfig, Safi,
 };
 use ggrt::conf::fs::prev_path_for;
-use ggrt::conf::language::{lines, Root, Service};
-use ggrt::conf::language_bgp::{
+use ggrt::conf::lang::{lines, Root, Service};
+use ggrt::conf::lang_bgp::{
     BgpServiceBody, BodyStmt, FamilyBlock, FamilyDirective, LsLinkBlock, LsNlriKind, LsNodeBlock,
     LsPrefixBlock, OriginateLsBlock, OriginateLsRoute, OriginateRoute, PeerBlock, PeerStmt,
     PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, Setting,
@@ -2543,7 +2543,7 @@ async fn test_added_routes_survive_restart() {
 /// Validates that the brace-format text produced by ggsh's per-block AST
 /// (via `Display`) round-trips through the daemon's ApplyConfig and lands
 /// in both `self.config` and on-disk `ggrt.conf`. The candidate is built
-/// directly from `ggrt::conf::language_bgp` types to mirror what the
+/// directly from `ggrt::conf::lang_bgp` types to mirror what the
 /// `apply_set_*` functions in `ggsh/src/cmd_configure.rs` produce.
 #[tokio::test]
 async fn test_ggsh_set_then_commit_persists() {

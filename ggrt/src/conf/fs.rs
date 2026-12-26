@@ -19,7 +19,7 @@
 //! `service <kind> { ... }` block and leaves the rest of the file byte for
 //! byte, including blocks of daemons it can't parse.
 
-use crate::conf::language::blocks;
+use crate::conf::lang::blocks;
 use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Write};

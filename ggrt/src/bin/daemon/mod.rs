@@ -19,8 +19,8 @@ use ggrt::bgp::grpc::BgpGrpcService;
 use ggrt::bgp::server::BgpServer;
 use ggrt::bgp::Server as Bgp;
 use ggrt::conf::fs as conf_fs;
-use ggrt::conf::language::parse;
-use ggrt::conf::language_krib::KribServiceBody;
+use ggrt::conf::lang::parse;
+use ggrt::conf::lang_krib::KribServiceBody;
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 use ggrt::krib::BsdKernel;
 #[cfg(target_os = "linux")]
