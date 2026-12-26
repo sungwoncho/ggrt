@@ -818,6 +818,26 @@ CONF
         "$via 198\\.51\\.100\\.1 dev $VETH2 .*onlink'"
     echo "  installed via an onlink gateway"
 
+    # An ECMP route to the next hop. One link loses its only IPv4 address but
+    # stays up: the kernel marks that gateway dead. One BGP route is installed
+    # before that, one after.
+    ip netns exec "$NS2" ip link add ecmp0 type veth peer name ecmp1
+    ip netns exec "$NS2" ip addr add 10.202.0.1/24 dev ecmp0
+    ip netns exec "$NS2" ip link set ecmp0 up
+    ip netns exec "$NS2" ip link set ecmp1 up
+    ip netns exec "$NS2" ip route replace 10.255.0.1/32 \
+        nexthop via 10.200.0.7 dev "$VETH2" nexthop via 10.202.0.2 dev ecmp0
+    local both="$ours | grep '^10\\.99\\.0\\.0/24 ' | grep 'via 10\\.200\\.0\\.7 ' | grep 'via 10\\.202\\.0\\.2 ' >/dev/null"
+    local live="$ours | grep '^PREFIX\\.0\\.0/24 ' | grep -v 'via 10\\.202\\.0\\.2 ' | grep 'via 10\\.200\\.0\\.7 ' >/dev/null"
+    poll_until "route not installed via both gateways" 15 "$both"
+    ip netns exec "$NS2" ip addr del 10.202.0.1/24 dev ecmp0
+    poll_until "route not moved off the dead gateway" 15 "${live/PREFIX/10\\.99}"
+    ggsh_configure "$NS1" "$p1_grpc" "originate 10.98.0.0/24 nexthop 10.255.0.1"
+    poll_until "new route not installed via the live gateway" 15 "${live/PREFIX/10\\.98}"
+    ip netns exec "$NS2" ip addr add 10.202.0.1/24 dev ecmp0
+    poll_until "route not back on both gateways" 15 "$both"
+    echo "  skips a dead gateway of an ECMP route until it is back"
+
     cleanup
 }
 
