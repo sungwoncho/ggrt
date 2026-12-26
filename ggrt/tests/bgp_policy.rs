@@ -31,7 +31,8 @@ use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
 use ggrt::bgp::server::BgpServer;
 use ggrt::bgp::wire::community;
 use ggrt::bgp::wire::ext_community::{
-    from_encapsulation, from_rpki_state_community, from_two_octet_as, SUBTYPE_ROUTE_TARGET,
+    from_encapsulation, from_router_mac, from_rpki_state_community, from_two_octet_as,
+    SUBTYPE_ROUTE_TARGET,
 };
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, UpdateMessage};
 use ggrt::bgp::wire::tunnel_encap::{
@@ -1182,6 +1183,7 @@ async fn test_policy_tunnel_encap() {
     let route_target = from_two_octet_as(SUBTYPE_ROUTE_TARGET, 65001, 100);
     let encap_ip_in_ip = from_encapsulation(IP_IN_IP);
     let encap_vxlan = from_encapsulation(VXLAN);
+    let router_mac = from_router_mac([0x02, 0, 0, 0, 0, 0x01]);
     let ip_in_ip = Tunnel::new_ip_in_ip(TunnelEndpoint::Addr("10.0.0.10".parse().unwrap()));
     let colored = ip_in_ip.clone().with_color(10);
     let vxlan = Tunnel::new(
@@ -1342,6 +1344,27 @@ async fn test_policy_tunnel_encap() {
             vec![encap_vxlan, encap_ip_in_ip],
             vec![ip_in_ip.clone()],
             vec![encap_ip_in_ip],
+            None,
+        ),
+        // RFC 9135 Section 8.1
+        (
+            "set router-mac",
+            "statement { set tunnel-encap overlay-tunnels\n set ext-community add router-mac:02:00:00:00:00:01\n accept }",
+            accept_all,
+            vec![],
+            vec![route_target],
+            vec![vxlan.clone().with_udp_port(4790), gre.clone()],
+            vec![route_target, router_mac, encap_vxlan],
+            None,
+        ),
+        (
+            "remove router-mac",
+            accept_all,
+            "statement { set ext-community remove router-mac:02:00:00:00:00:01\n accept }",
+            vec![],
+            vec![encap_vxlan, router_mac],
+            vec![],
+            vec![encap_vxlan],
             None,
         ),
     ];

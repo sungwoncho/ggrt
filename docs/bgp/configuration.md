@@ -106,7 +106,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `enforce-first-as` | bool | Reject UPDATE if peer ASN is not first in AS_PATH (default `true`). |
 | `send-rpki-community` | bool | Attach RPKI Origin Validation State extended community (RFC 8097). |
 | `extended-next-hop` | bool | Negotiate IPv4 routes with IPv6 next hops (RFC 8950). |
-| `tunnel-encap-accept` | bool | Keep the Tunnel Encapsulation attribute and Encapsulation extended community on received routes (default `false`). See [Tunnel Encapsulation](tunnel-encapsulation.md). |
+| `tunnel-encap-accept` | bool | Keep the Tunnel Encapsulation attribute and the Encapsulation and Router's MAC extended communities on received routes (default `false`). See [Tunnel Encapsulation](tunnel-encapsulation.md). |
 | `tunnel-encap-send` | bool | Keep them on sent routes (default `false`). |
 | `admin-down` | bool | Administratively disable the peer. |
 | `idle-hold-time-secs` | u64 | Idle hold time before retry. |
@@ -170,7 +170,7 @@ After `nexthop`, a line can set any of these path attributes:
 | `atomic-aggregate` | No value |
 | `aggregator` | `<asn>:<ipv4>` |
 | `community` | Comma-separated, `65000:100` or decimal |
-| `ext-community` | Comma-separated, e.g. `rt:65000:1`, or raw hex `0x...` |
+| `ext-community` | Comma-separated, e.g. `rt:65000:1`, `router-mac:02:00:00:00:00:01`, or raw hex `0x...` |
 | `large-community` | Comma-separated, `65000:1:2` |
 | `originator-id` | IPv4 address |
 | `cluster-list` | Comma-separated IPv4 addresses |
