@@ -15,8 +15,7 @@
 //! RTR (RPKI-to-Router) Protocol v1 codec (RFC 8210).
 //!
 //! Parse and serialize messages for communication with RPKI cache servers.
-//! Protocol version 1 only -- v0 messages are rejected with Error Report
-//! code 4 (Unsupported Protocol Version).
+//! Protocol version 1 only.
 
 use crate::bgp::log::warn;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -664,8 +663,8 @@ pub enum RtrReadError {
     Eof,
     /// IO error during read.
     Io(std::io::Error),
-    /// RTR parse error on a complete PDU.
-    Parse(ParseError),
+    /// RTR parse error on a complete PDU, with the PDU's bytes (at least the header).
+    Parse { err: ParseError, pdu: Vec<u8> },
     /// Message length field exceeds MAX_MESSAGE_SIZE.
     MessageTooLarge(usize),
 }
@@ -696,10 +695,16 @@ impl<R: AsyncReadExt + Unpin> RtrReader<R> {
                     return Err(RtrReadError::MessageTooLarge(msg_len));
                 }
                 if self.buf.len() >= msg_len {
-                    let (msg, consumed) =
-                        Message::from_bytes(&self.buf[..msg_len]).map_err(RtrReadError::Parse)?;
-                    self.buf.drain(..consumed);
-                    return Ok(msg);
+                    return match Message::from_bytes(&self.buf[..msg_len]) {
+                        Ok((msg, consumed)) => {
+                            self.buf.drain(..consumed);
+                            Ok(msg)
+                        }
+                        Err(err) => {
+                            let pdu = self.buf.drain(..msg_len.max(HEADER_SIZE)).collect();
+                            Err(RtrReadError::Parse { err, pdu })
+                        }
+                    };
                 }
             }
 

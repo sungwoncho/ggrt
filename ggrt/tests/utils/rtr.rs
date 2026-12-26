@@ -176,6 +176,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FakeCache<S> {
         stream.write_all(bytes).await.unwrap();
     }
 
+    /// Expect the CacheSession to close the connection without sending anything.
+    pub async fn read_close(&mut self) {
+        let stream = self.stream.as_mut().expect("not connected");
+        let mut buf = vec![0u8; 4096];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(n, 0, "expected close, got {:?}", &buf[..n]);
+        self.stream = None;
+    }
+
     /// Drop the TCP connection.
     pub fn disconnect(&mut self) {
         self.stream = None;
@@ -260,6 +269,10 @@ impl FakeTcpCache {
 
     pub async fn send_raw(&mut self, bytes: &[u8]) {
         self.cache.send_raw(bytes).await;
+    }
+
+    pub async fn read_close(&mut self) {
+        self.cache.read_close().await;
     }
 
     pub fn disconnect(&mut self) {

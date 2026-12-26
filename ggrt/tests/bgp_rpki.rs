@@ -19,7 +19,7 @@ use ggrt::bgp::grpc::proto::{
     extended_community::{Community, Opaque},
     ExtendedCommunity, ListRoutesRequest, Route, RpkiValidation, SessionConfig,
 };
-use ggrt::bgp::rpki::rtr::ErrorCode;
+use ggrt::bgp::rpki::rtr::{ErrorCode, Message};
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
 use ggrt::bgp::wire::ext_community::from_rpki_state_community;
 use ggrt::conf::bgp::{
@@ -1284,6 +1284,84 @@ async fn test_rpki_expire_enforced() {
             .await;
         }
     }
+}
+
+/// RFC 8210 Sections 7 and 12: PDUs with another protocol version, an
+/// unknown type or an unknown error code. A Serial Notify of any version
+/// before the first response is ignored; an Error Report is never answered
+/// with one.
+#[tokio::test]
+async fn test_rpki_unexpected_pdus() {
+    let mut cache = FakeTcpCache::listen().await;
+    let (server1, server2) = setup_rpki_peer(
+        vec![RpkiCacheConfig {
+            addr: cache.addr(),
+            ..Default::default()
+        }],
+        65002,
+    )
+    .await;
+
+    // Header: version, type, session id / error code, length.
+    fn pdu(version: u8, pdu_type: u8, field: u16, body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![version, pdu_type];
+        bytes.extend_from_slice(&field.to_be_bytes());
+        bytes.extend_from_slice(&(8 + body.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(body);
+        bytes
+    }
+    let empty_report = [0u8; 8];
+
+    // (name, PDU, sent after a sync, expected Error Report code or None for a silent close)
+    let cases = [
+        ("v0 error report", pdu(0, 10, 4, &empty_report), false, None),
+        (
+            "unknown error code",
+            pdu(1, 10, 42, &empty_report),
+            true,
+            None,
+        ),
+        (
+            "v2 cache response",
+            pdu(2, 3, 1, &[]),
+            false,
+            Some(ErrorCode::UnsupportedProtocolVersion),
+        ),
+        (
+            "unknown pdu type",
+            pdu(1, 11, 0, &[]),
+            true,
+            Some(ErrorCode::UnsupportedMessageType),
+        ),
+        (
+            "v0 notify after sync",
+            pdu(0, 0, 1, &[0, 0, 0, 9]),
+            true,
+            Some(ErrorCode::UnexpectedProtocolVersion),
+        ),
+    ];
+    for (name, bytes, after_sync, expected) in cases {
+        cache.accept().await;
+        cache.read_reset_query().await;
+        if after_sync {
+            cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
+        }
+        cache.send_raw(&bytes).await;
+        if let Some(code) = expected {
+            match cache.read_message().await {
+                Message::ErrorReport(report) => assert_eq!(report.error_code, code, "{name}"),
+                other => panic!("{name}: expected Error Report, got {other:?}"),
+            }
+        }
+        cache.read_close().await;
+    }
+
+    // A v0 Serial Notify before the first response is ignored.
+    cache.accept().await;
+    cache.read_reset_query().await;
+    cache.send_raw(&pdu(0, 0, 1, &[0, 0, 0, 9])).await;
+    cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
+    announce_and_verify_rpki(&server2, &server1, "10.0.0.0/24", RpkiValidation::RpkiValid).await;
 }
 
 /// IPv6 VRP validation: Valid, Invalid, NotFound with IPv6 prefixes and max_length.
