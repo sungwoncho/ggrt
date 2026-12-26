@@ -370,6 +370,66 @@ async fn test_remove_defined_set() {
 }
 
 #[tokio::test]
+async fn test_remove_all_defined_sets() {
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+    let client = &server.client;
+
+    for set in [
+        prefix_set_config("p1", vec![("10.0.0.0/8", None)]),
+        prefix_set_config("p2", vec![("20.0.0.0/8", None)]),
+        neighbor_set_config("n1", vec!["10.0.0.1"]),
+    ] {
+        client.add_defined_set(set, false).await.unwrap();
+    }
+    client
+        .add_policy(
+            "uses-p2".to_string(),
+            vec![statement_with_prefix_set("p2", "any", true, None)],
+        )
+        .await
+        .unwrap();
+
+    let sorted_names = |sets: Vec<DefinedSetInfo>| {
+        let mut names: Vec<String> = sets.into_iter().map(|set| set.name).collect();
+        names.sort();
+        names
+    };
+
+    // A set in use blocks the removal, and nothing is removed.
+    let err = client
+        .remove_all_defined_sets("prefix-set".to_string())
+        .await
+        .unwrap_err();
+    assert!(
+        err.message().contains("'p2'") && err.message().contains("uses-p2"),
+        "{}",
+        err.message()
+    );
+    let sets = client.list_defined_sets().await.unwrap();
+    assert_eq!(sorted_names(sets), vec!["n1", "p1", "p2"]);
+
+    client.remove_policy("uses-p2".to_string()).await.unwrap();
+    client
+        .remove_all_defined_sets("prefix-set".to_string())
+        .await
+        .unwrap();
+    let sets = client.list_defined_sets().await.unwrap();
+    assert_eq!(
+        sets,
+        vec![expected_neighbor_set_info("n1", vec!["10.0.0.1"])]
+    );
+
+    let conf = fs::read_to_string(server.config_path()).unwrap();
+    assert!(!conf.contains("prefix-list"), "{}", conf);
+}
+
+#[tokio::test]
 async fn test_add_policy() {
     let server = start_test_server(bgp_config(
         65001,

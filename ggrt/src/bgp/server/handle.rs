@@ -23,19 +23,13 @@ use crate::bgp::rpki::vrp::{RpkiValidation, Vrp};
 use crate::bgp::table::{PathAttrs, Route, RouteKey};
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{BgpConfig, DefinedSetConfig, PeerConfig, RpkiCacheConfig, StatementConfig};
+use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 use crate::net::IpNetwork;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-
-/// A config text and its hash.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigSnapshot {
-    pub hash: String,
-    pub text: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -309,7 +303,17 @@ impl Server {
     ) -> Result<(), Error> {
         self.call(|response| MgmtOp::RemoveDefinedSet {
             set_type,
-            name,
+            name: Some(name),
+            response,
+        })
+        .await
+    }
+
+    /// Removes every defined set of the given type.
+    pub async fn remove_all_defined_sets(&self, set_type: DefinedSetType) -> Result<(), Error> {
+        self.call(|response| MgmtOp::RemoveDefinedSet {
+            set_type,
+            name: None,
             response,
         })
         .await
@@ -405,19 +409,10 @@ impl Server {
         self.call(|response| MgmtOp::GetConfig { response }).await
     }
 
-    /// Replace the whole config with `text`. With `expected_hash`, fails with
-    /// `Error::Conflict` unless the running config still has it. Returns
-    /// the new hash.
-    pub async fn apply_config(
-        &self,
-        text: String,
-        expected_hash: Option<String>,
-    ) -> Result<String, Error> {
-        self.call(|response| MgmtOp::ApplyConfig {
-            text,
-            expected_hash,
-            response,
-        })
-        .await
+    /// Replace the whole config. Fails with `Error::Conflict` if the running
+    /// config doesn't have the expected hash. Returns the running config's hash.
+    pub async fn apply_config(&self, change: ConfigChange) -> Result<String, Error> {
+        self.call(|response| MgmtOp::ApplyConfig { change, response })
+            .await
     }
 }

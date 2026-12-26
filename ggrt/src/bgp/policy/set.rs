@@ -325,6 +325,20 @@ impl DefinedSets {
         }
     }
 
+    /// Names of the sets of the given type.
+    pub fn names(&self, set_type: DefinedSetType) -> Vec<String> {
+        match set_type {
+            DefinedSetType::PrefixSet => self.prefix_sets.keys().cloned().collect(),
+            DefinedSetType::AsPathSet => self.as_path_sets.keys().cloned().collect(),
+            DefinedSetType::CommunitySet => self.community_sets.keys().cloned().collect(),
+            DefinedSetType::ExtCommunitySet => self.ext_community_sets.keys().cloned().collect(),
+            DefinedSetType::LargeCommunitySet => {
+                self.large_community_sets.keys().cloned().collect()
+            }
+            DefinedSetType::NeighborSet => self.neighbor_sets.keys().cloned().collect(),
+        }
+    }
+
     /// Remove a set with given name for the specified type, returns true if removed
     pub fn remove(&mut self, set_type: DefinedSetType, name: &str) -> bool {
         match set_type {
