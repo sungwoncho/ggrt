@@ -1503,6 +1503,10 @@ async fn test_ipv6_link_local_nexthop() {
     fake1
         .send_raw(&update("2001:db9::/32", "::", "fe80::1"))
         .await;
+    // fake1 sends the link-local in both fields. fake2 gets nothing.
+    fake1
+        .send_raw(&update("2001:dba::/32", "fe80::1", "fe80::1"))
+        .await;
     // fake1 sends next hop 2001:db8::1 + fe80::1. fake2 gets 2001:db8::1 only.
     fake1
         .send_raw(&update("2001:db8::/32", "2001:db8::1", "fe80::1"))
@@ -1521,7 +1525,7 @@ async fn test_ipv6_link_local_nexthop() {
         Some(NextHopAddr::Ipv6("2001:db8::1".parse().unwrap()))
     );
 
-    // Both routes are in the Loc-RIB with their received next hops, but only
+    // All routes are in the Loc-RIB with their received next hops, but only
     // 2001:db8::/32 is in the Adj-RIB-Out toward the iBGP peer.
     let expected = |prefix: &str, next_hop: &str| {
         expected_route(
@@ -1541,6 +1545,7 @@ async fn test_ipv6_link_local_nexthop() {
         vec![
             expected("2001:db8::/32", "2001:db8::1"),
             expected("2001:db9::/32", "::"),
+            expected("2001:dba::/32", "fe80::1"),
         ],
     )])
     .await;
