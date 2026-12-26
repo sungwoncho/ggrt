@@ -18,6 +18,10 @@ JSON and CloudWatch EMF are push sinks and are mutually exclusive. Prometheus
 is a separate pull endpoint and can run alongside either. Enable a sink with a
 `telemetry` block.
 
+JSON and CloudWatch EMF lines go to stdout, like the logs. If whatever reads
+stdout stops reading, routing goes on: up to 16 MB of lines wait, and more are
+dropped. Once it reads again, a warning in the log says how many were lost.
+
 ## Configuration
 
 Emit operational metrics to a sink. `json` and `cloudwatch-emf` are push sinks

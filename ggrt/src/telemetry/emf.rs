@@ -17,14 +17,13 @@
 //! CloudWatch silently drops malformed EMF, so the byte-exact tests here are
 //! load-bearing.
 
-use std::io;
 use std::io::Write;
 use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Map, Value as JsonValue};
 
-use crate::telemetry::{write_line, Clock, MetricRecord, Sink, SystemClock};
+use crate::telemetry::{write_line, Clock, MetricRecord, NonBlockingStdout, Sink, SystemClock};
 
 pub struct EmfSink {
     namespace: String,
@@ -37,7 +36,7 @@ impl EmfSink {
         Self {
             namespace: namespace.into(),
             clock: Box::new(SystemClock),
-            out: Mutex::new(Box::new(io::stdout())),
+            out: Mutex::new(Box::new(NonBlockingStdout)),
         }
     }
 }

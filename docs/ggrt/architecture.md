@@ -46,6 +46,9 @@ report separately.
   so keep it on loopback unless the network is trusted.
 - Event metrics are emitted when the event happens. Gauges are emitted
   every 60 seconds.
+- Metric and log lines are printed by their own thread, so a stdout that
+  nobody reads never holds up routing. Lines that don't fit its queue are
+  dropped and counted.
 
 ## Config
 

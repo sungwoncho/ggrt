@@ -15,13 +15,12 @@
 //! Plain JSON sink: one self-contained line per metric, extracted platform-side
 //! (GCP log-based metrics, Datadog, Azure, Alibaba SLS, Loki).
 
-use std::io;
 use std::io::Write;
 use std::sync::Mutex;
 
 use serde_json::{Map, Value as JsonValue};
 
-use crate::telemetry::{write_line, Clock, MetricRecord, Sink, SystemClock};
+use crate::telemetry::{write_line, Clock, MetricRecord, NonBlockingStdout, Sink, SystemClock};
 
 pub struct JsonSink {
     clock: Box<dyn Clock>,
@@ -32,7 +31,7 @@ impl JsonSink {
     pub fn new() -> Self {
         Self {
             clock: Box::new(SystemClock),
-            out: Mutex::new(Box::new(io::stdout())),
+            out: Mutex::new(Box::new(NonBlockingStdout)),
         }
     }
 }

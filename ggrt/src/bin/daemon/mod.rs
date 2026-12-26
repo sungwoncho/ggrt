@@ -26,6 +26,7 @@ use ggrt::krib::BsdKernel;
 #[cfg(target_os = "linux")]
 use ggrt::krib::LinuxKernel;
 use ggrt::krib::{self, KribClient, RouteInstall};
+use ggrt::telemetry::NonBlockingStdout;
 use std::error::Error;
 use std::ffi::c_char;
 use std::fs;
@@ -64,6 +65,9 @@ static MALLOC_CONF: MallocConf =
 
 /// How long shutdown waits for krib, which may have to delete our routes.
 const KRIB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long exit waits for the last log lines to be printed.
+const STDOUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Runs krib with `service krib` and BGP with `service bgp` until SIGTERM
 /// or SIGINT. With `need_bgp`, a config without `service bgp` is an error.
@@ -105,10 +109,13 @@ pub fn run(config: PathBuf, grpc_socket: PathBuf, need_bgp: bool) -> Result<(), 
         .json()
         .with_current_span(false)
         .with_span_events(FmtSpan::NONE)
+        .with_writer(|| NonBlockingStdout)
         .init();
 
     let runtime = Builder::new_multi_thread().enable_all().build()?;
-    runtime.block_on(serve(grpc_socket, server, krib_body))
+    let result = runtime.block_on(serve(grpc_socket, server, krib_body));
+    NonBlockingStdout::drain(STDOUT_DRAIN_TIMEOUT);
+    result
 }
 
 async fn serve(
