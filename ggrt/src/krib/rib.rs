@@ -23,14 +23,14 @@ use std::sync::Arc;
 
 use tracing::{debug, info};
 
-use super::kernel::{FibNextHop, FibRoute, KernelError, NextHopGroupId, Via};
-use super::resolve::{split_weights, Gateways, Resolver};
+use super::kernel::{FibNextHop, FibRoute, FibRouteKind, KernelError, NextHopGroupId, Via};
+use super::resolve::{split_weights, Gateways, ResolvedNextHop, Resolver};
 use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, ResolvedGroup};
 use super::tbl_nh::NextHopTable;
 use super::tbl_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
 use super::{
-    InterfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopUpdate,
-    ProtocolRoute, RouteFamilies, RouteProtocol, Weight,
+    InterfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopInfo,
+    NextHopUpdate, ProtocolRoute, RouteFamilies, RouteInfo, RouteProtocol, RouteState, Weight,
 };
 use crate::net::IpNetwork;
 
@@ -729,6 +729,92 @@ impl Rib {
         self.prefixes(|dest| dest.fib_state.is_installed())
     }
 
+    /// Every prefix with a route, ours or the kernel's.
+    pub fn all_prefixes(&self) -> Vec<IpNetwork> {
+        self.prefixes(|_| true)
+    }
+
+    /// Every next hop in use.
+    pub fn nh_infos(&self) -> Vec<NextHopInfo> {
+        self.next_hops.infos()
+    }
+
+    /// The routes for `prefix`: ours, our stale one, then the kernel's by
+    /// metric.
+    pub fn route_infos(&self, prefix: &IpNetwork) -> Vec<RouteInfo> {
+        let Some(dest) = self.routes.get(prefix) else {
+            return Vec::new();
+        };
+        let mut infos = Vec::new();
+        if let Some((protocol, group)) = dest.selected() {
+            let nhs = self.route_nhs(prefix).unwrap_or_default();
+            let gateways: Vec<FibNextHop> = nhs.iter().map(FibNextHop::from).collect();
+            let state = if self.changed_prefixes.contains(prefix) {
+                RouteState::Pending
+            } else {
+                self.route_state(&dest.fib_state, group, !gateways.is_empty())
+            };
+            infos.push(RouteInfo {
+                prefix: *prefix,
+                protocol: Some(protocol),
+                metric: self.metric,
+                kind: FibRouteKind::Unicast,
+                nhs: group.nhs.keys().copied().collect(),
+                gateways,
+                state,
+            });
+        }
+        let in_kernel = |metric, kind, gateways: &[FibNextHop], state| RouteInfo {
+            prefix: *prefix,
+            protocol: None,
+            metric,
+            kind,
+            nhs: Vec::new(),
+            gateways: gateways.to_vec(),
+            state,
+        };
+        if let Some(stale) = dest.fib_state.stale() {
+            let info = in_kernel(stale.metric, stale.kind, &stale.nhs, RouteState::Stale);
+            infos.push(info);
+        }
+        for route in dest.kernel_routes() {
+            if let Route::Kernel { metric, kind, nhs } = route {
+                infos.push(in_kernel(*metric, *kind, nhs, RouteState::Kernel));
+            }
+        }
+        infos
+    }
+
+    /// The state of our route through `group`, with nothing left to write for
+    /// its prefix.
+    fn route_state(
+        &self,
+        fib_state: &FibState,
+        group: &NextHopGroup,
+        reachable: bool,
+    ) -> RouteState {
+        match fib_state {
+            FibState::Installed(_) => return RouteState::Installed,
+            FibState::Failed(err) => return RouteState::Failed(err.clone()),
+            FibState::NotInstalled | FibState::Stale(_) => {}
+        }
+        let mut blackhole = false;
+        for nh in group.nhs.keys() {
+            match self.next_hops.resolved(nh) {
+                None => return RouteState::Pending,
+                Some(ResolvedNextHop::Blackhole { .. }) => blackhole = true,
+                Some(_) => {}
+            }
+        }
+        if reachable {
+            RouteState::Pending
+        } else if blackhole {
+            RouteState::Blackhole
+        } else {
+            RouteState::Unreachable
+        }
+    }
+
     fn prefixes(&self, matches: impl Fn(&Destination) -> bool) -> Vec<IpNetwork> {
         self.routes
             .iter()
@@ -859,6 +945,7 @@ mod tests {
                 weight: Weight::ONE,
             }],
             nh_group: None,
+            other_attrs: 0,
         }
     }
 
@@ -1577,7 +1664,10 @@ mod tests {
                     let metric = *[0, 20, 50].choose(&mut random).unwrap();
                     let gateway = random.gen_bool(0.7).then_some("192.0.2.3");
                     let ifindex = random.gen_range(1..3);
-                    let route = kernel_route(&prefix.to_string(), metric, gateway, ifindex);
+                    let route = FibRoute {
+                        other_attrs: random.gen_range(0..2),
+                        ..kernel_route(&prefix.to_string(), metric, gateway, ifindex)
+                    };
                     let in_place = kernel
                         .iter()
                         .position(|other| other.prefix == prefix && other.metric == metric);

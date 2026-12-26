@@ -14,6 +14,7 @@
 
 //! Linux kernel: routes and interface events over rtnetlink.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::iter;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -21,11 +22,11 @@ use std::sync::Arc;
 
 use libc::{
     AF_INET, AF_INET6, NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL,
-    NLM_F_REPLACE, NLM_F_REQUEST, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY,
-    RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE,
-    RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_GETROUTE, RTM_NEWADDR,
-    RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE,
-    RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
+    NLM_F_REPLACE, NLM_F_REQUEST, RTA_DST, RTA_FLOW, RTA_GATEWAY, RTA_METRICS, RTA_MULTIPATH,
+    RTA_OIF, RTA_PREFSRC, RTA_PRIORITY, RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE,
+    RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE, RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE,
+    RTM_F_CLONED, RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE,
+    RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
 use tokio::time::sleep;
 use tracing::warn;
@@ -62,6 +63,10 @@ const RTA_NH_ID: u16 = 30;
 pub(super) const RTNH_F_ONLINK: u8 = 4;
 /// Changes to next hops and their groups.
 const RTMGRP_NEXTHOP: u32 = 1 << 31;
+
+/// Attributes that only tell routes apart. The kernel can have two routes that
+/// differ in nothing else.
+const OTHER_ATTRS: [u16; 5] = [RTA_PREFSRC, RTA_METRICS, RTA_FLOW, RTA_ENCAP, RTA_NH_ID];
 
 /// Creates a next hop or group. Fails if the id is taken.
 const CREATE_FLAGS: u16 = (NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL) as u16;
@@ -516,8 +521,14 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
     let mut metric = 0;
     let mut multipath = None;
     let mut nh_id = None;
+    let (tos, scope) = (payload[3], payload[6]);
+    let mut other_attrs = DefaultHasher::new();
+    (tos, protocol, scope).hash(&mut other_attrs);
     let attrs = &payload[RTMSG_LEN..];
     for (attr_type, data) in parse_rtattrs(attrs) {
+        if OTHER_ATTRS.contains(&attr_type) {
+            (attr_type, data).hash(&mut other_attrs);
+        }
         match attr_type {
             RTA_DST => dst = Some(data),
             RTA_PRIORITY if data.len() >= 4 => metric = read_u32(data),
@@ -557,6 +568,7 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
         kind,
         nhs,
         nh_group: nh_id.filter(|_| ours),
+        other_attrs: if ours { 0 } else { other_attrs.finish() },
     })
 }
 
@@ -1148,6 +1160,45 @@ mod tests {
                 "{}",
                 name
             );
+        }
+    }
+
+    #[test]
+    fn test_decode_other_attrs() {
+        let oif = (RTA_OIF, 2u32.to_ne_bytes().to_vec());
+        let src = |last: u8| (RTA_PREFSRC, vec![192, 0, 2, last]);
+        let decode = |flags, attrs: &[(u16, Vec<u8>)], header: Option<(usize, u8)>| {
+            let mut payload = other_route("192.0.2.0/24", RTN_UNICAST, flags, attrs);
+            if let Some((offset, value)) = header {
+                payload[offset] = value;
+            }
+            decode_route(&payload).unwrap()
+        };
+        let first = [oif.clone(), src(10)];
+        let route = decode(0, &first, None);
+        // `RTNH_F_LINKDOWN`, missing from libc.
+        let linkdown = 1 << 4;
+        // (name, another route, whether it is the same)
+        let cases = [
+            ("same", decode(0, &first, None), true),
+            ("no carrier", decode(linkdown, &first, None), true),
+            ("source", decode(0, &[oif.clone(), src(11)], None), false),
+            ("no source", decode(0, &[oif], None), false),
+            ("TOS", decode(0, &first, Some((3, 0x10))), false),
+            (
+                "protocol",
+                decode(0, &first, Some((5, libc::RTPROT_KERNEL))),
+                false,
+            ),
+            (
+                "scope",
+                decode(0, &first, Some((6, libc::RT_SCOPE_LINK))),
+                false,
+            ),
+        ];
+        for (name, other, same) in cases {
+            assert_eq!(route == other, same, "{}", name);
+            assert_eq!(route.nhs, other.nhs, "{}", name);
         }
     }
 

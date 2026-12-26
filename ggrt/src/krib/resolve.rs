@@ -446,6 +446,7 @@ mod tests {
                 weight: Weight::ONE,
             }],
             nh_group: None,
+            other_attrs: 0,
         }
     }
 

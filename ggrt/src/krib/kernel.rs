@@ -25,7 +25,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::WeakUnboundedSender;
 
 use super::iface::{InterfaceIndex, InterfaceInfo};
-use super::{KernelNextHops, KernelRoute, KribOp, Weight};
+use super::{KernelNextHop, KernelNextHops, KernelRoute, KribOp, Weight};
 use crate::net::IpNetwork;
 
 /// Wait before opening a new watch socket after an error.
@@ -184,6 +184,9 @@ pub struct FibRoute {
     pub nhs: Vec<FibNextHop>,
     /// The next hop group it uses, if it is ours.
     pub nh_group: Option<NextHopGroupId>,
+    /// Hash of the attributes we don't use, e.g. the source address. It tells
+    /// apart others' routes that are the same in all else. 0 for ours.
+    pub other_attrs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +205,15 @@ pub enum KernelError {
     Io(i32),
 }
 
+impl From<&KernelNextHop> for FibNextHop {
+    fn from(nh: &KernelNextHop) -> Self {
+        FibNextHop {
+            via: Via::Gateway(nh.gateway),
+            weight: nh.weight,
+        }
+    }
+}
+
 /// Our route as the kernel's table has it. One with a group has no next hops
 /// of its own.
 pub(super) fn fib_route(route: &KernelRoute, metric: u32) -> FibRoute {
@@ -214,14 +226,9 @@ pub(super) fn fib_route(route: &KernelRoute, metric: u32) -> FibRoute {
         metric,
         ours: true,
         kind: FibRouteKind::Unicast,
-        nhs: nhs
-            .iter()
-            .map(|next_hop| FibNextHop {
-                via: Via::Gateway(next_hop.gateway),
-                weight: next_hop.weight,
-            })
-            .collect(),
+        nhs: nhs.iter().map(FibNextHop::from).collect(),
         nh_group: route.nhs.nh_group(),
+        other_attrs: 0,
     }
 }
 

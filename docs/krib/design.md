@@ -107,7 +107,7 @@ enum Route {
     // from a protocol: we select among these and install one
     Protocol { protocol: RouteProtocol, metric: u32, group: Arc<NextHopGroup> },
     // already in the kernel: only used to resolve next hops
-    Kernel { metric: u32, kind: FibRouteKind, nhs: Vec<FibNextHop> },
+    Kernel { metric: u32, kind: FibRouteKind, nhs: Vec<FibNextHop>, other_attrs: u64 },
 }
 
 struct NextHopGroup {                 // shared by routes with the same next hops
@@ -158,6 +158,10 @@ krib follows every route in the main table, connected subnets included.
   `192.0.2.10/24` on eth0 and `192.0.2.11/24` on eth1, it has
   `192.0.2.0/24` twice. We keep both, so if eth1 loses carrier, next hops
   in that subnet go through eth0.
+- Two of them can differ only in something we don't use, like the source
+  address: NetworkManager adds a route for each address in a subnet. We
+  keep a hash of the rest (`other_attrs`), so when one is deleted, we know
+  the other is still there.
 - Ours are in the table already, as `Route::Protocol`. When the kernel
   reports one of them, we don't store it a second time: `fib_state` says
   whether the kernel has it.
@@ -995,6 +999,9 @@ We log a warning when we don't use a route for this reason.
 ### Config
 
 - `service krib { }` turns installs and next hop tracking on.
-- `metric <n>`: default 20, not 0. Takes effect at restart.
+- `metric <n>`: default 20, not 0. Can't change while the daemon runs.
+- `retain-fib <bool>`: default true. Can change while the daemon runs. When BGP
+  stops, it asks krib for the value in use.
+- krib has its own `GetConfig` and `ApplyConfig` calls for its block.
 
 What comes next: [krib future work](future-work.md).
