@@ -17,9 +17,10 @@ mod handle;
 mod krib;
 pub(crate) mod metrics;
 mod restart;
+pub use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
-pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
+pub use handle::{Error, Server, ServerInfo};
 pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
@@ -48,8 +49,8 @@ use crate::conf::bgp::{
     TransportType,
 };
 use crate::conf::fs::read_service_block;
-use crate::conf::language::parse;
-use crate::conf::language_bgp::BgpServiceBody;
+use crate::conf::lang::parse;
+use crate::conf::lang_bgp::BgpServiceBody;
 use crate::krib::{
     start as start_krib, InterfaceIndex, KernelError, KribClient, RouteInstall, RouteProtocol,
     SystemKernel,
@@ -889,7 +890,8 @@ impl BgpServer {
     /// RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
-        if !self.krib.retains_fib() {
+        let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
+        if retains_fib != Ok(Some(true)) {
             self.krib.remove_protocol(RouteProtocol::Bgp);
         }
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
@@ -1003,7 +1005,7 @@ impl BgpServer {
                 }
             }
             if route_refresh {
-                self.refresh_received_routes(ip);
+                self.refresh_received_routes(ip).await;
             }
             if rerun_routes {
                 refresh_peers.push(ip);
@@ -1023,15 +1025,16 @@ impl BgpServer {
 
     /// Ask the peer for its routes again. A peer that is down sends them in
     /// its next session.
-    fn refresh_received_routes(&mut self, peer_ip: IpAddr) {
-        let families = self
+    async fn refresh_received_routes(&mut self, peer_ip: IpAddr) {
+        let (families, route_refresh) = self
             .peers
             .get(&peer_ip)
             .and_then(|peer| peer.established_conn())
             .and_then(|conn| conn.capabilities.as_ref())
-            .map(PeerCapabilities::afi_safis)
+            .map(|caps| (caps.afi_safis(), caps.route_refresh))
             .unwrap_or_default();
-        self.handle_reset_soft_in(peer_ip, &families, None);
+        self.handle_reset_soft_in(peer_ip, &families, route_refresh, None)
+            .await;
     }
 
     /// Stop a peer's session and keep it stopped. Returns false if unknown.

@@ -17,7 +17,7 @@
 mod utils;
 pub use utils::*;
 
-use ggrt::bgp::grpc::proto::{ListRoutesRequest, ResetType};
+use ggrt::bgp::grpc::proto::{ActionsConfig, ListRoutesRequest, ResetType, StatementConfig};
 use ggrt::bgp::wire::msg::BgpMessage;
 use ggrt::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use ggrt::conf::bgp::PeerConfig as ConfPeerConfig;
@@ -148,6 +148,64 @@ async fn test_basic_route_refresh() {
         reset(ResetType::Hard).await.unwrap();
         fake.read_notification().await;
     }
+}
+
+/// A peer without the Route Refresh capability cannot be asked to resend, so
+/// ResetPeer SOFT_IN must re-run import policy on the stored Adj-RIB-In.
+#[tokio::test]
+async fn test_soft_in_without_route_refresh_capability() {
+    let mut config = test_config(65001, 1);
+    add_passive_peer(&mut config, "127.0.0.2");
+    let server = start_test_server(config).await;
+    let mut fake = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            build_capability_4byte_asn(65002),
+            build_multiprotocol_capability_ipv4_unicast(),
+        ]),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    apply_permit_all(&server, "127.0.0.2").await;
+
+    fake_announce_prefix(&server, &mut fake, &[24, 10, 0, 1], "10.0.1.0/24").await;
+
+    server
+        .client
+        .add_policy(
+            "reject-all".to_string(),
+            vec![StatementConfig {
+                conditions: None,
+                actions: Some(ActionsConfig {
+                    reject: Some(true),
+                    ..Default::default()
+                }),
+            }],
+        )
+        .await
+        .unwrap();
+    apply_policy_to_common_families(&server, "127.0.0.2", "import", "reject-all").await;
+
+    server
+        .client
+        .reset_peer("127.0.0.2".to_string(), ResetType::SoftIn, None, None)
+        .await
+        .unwrap();
+
+    poll_until(
+        || async {
+            server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|routes| routes.is_empty())
+        },
+        "Timeout waiting for SOFT_IN to apply the new import policy",
+    )
+    .await;
 }
 
 /// RFC 7313: BoRR marks routes stale, re-advertisement replaces them,
