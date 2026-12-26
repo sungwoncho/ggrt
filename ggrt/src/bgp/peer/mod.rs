@@ -421,6 +421,7 @@ impl From<PeerError> for Error {
 }
 
 /// RFC 4271 8.1.1: Maximum IdleHoldTime for DampPeerOscillations backoff.
+/// A configured base above this is kept as the cap, so damping never shortens it.
 const MAX_IDLE_HOLD_TIME: Duration = Duration::from_secs(120);
 
 /// Operations that can be sent to a peer task
@@ -877,11 +878,11 @@ impl Peer {
     /// Whether the peer should keep using our routes after we stop, until we are
     /// back or its restart timer expires. It does that only if the session ends
     /// without a NOTIFICATION (RFC 4724 Section 4).
-    fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
+    async fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
         *subcode == CeaseSubcode::AdministrativeShutdown
-            && self.krib.retains_fib()
             && self.config.graceful_restart.enabled
             && self.capabilities.graceful_restart.is_some()
+            && self.krib.retains_fib().await == Some(true)
     }
 
     /// Operator stop: no automatic restart, and no GR restart timer, since
@@ -1047,7 +1048,7 @@ impl Peer {
         } else {
             let exp = self.consecutive_down_count.min(6);
             let backoff = base * 2u32.pow(exp);
-            Some(backoff.min(MAX_IDLE_HOLD_TIME))
+            Some(backoff.min(MAX_IDLE_HOLD_TIME.max(base)))
         }
     }
 
@@ -1521,6 +1522,8 @@ mod tests {
             (Some(10), true, 3, Some(80)),   // 10*8
             (Some(10), true, 6, Some(120)),  // 10*64=640, capped at 120
             (Some(10), true, 10, Some(120)), // exp capped at 6 -> 10*64=640, capped at 120
+            (Some(300), true, 1, Some(300)), // Base above the cap is kept, not cut to 120
+            (Some(150), true, 3, Some(150)), // Base above the cap is kept, not cut to 120
             (None, true, 0, None),           // Disabled -> None
             (None, true, 5, None),           // Disabled with damping -> still None
         ];
