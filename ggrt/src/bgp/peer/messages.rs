@@ -310,25 +310,81 @@ impl Peer {
         Ok(())
     }
 
-    /// RFC 6286 2.2: reject an OPEN from an internal peer carrying our own
-    /// BGP Identifier (duplicate router ID).
-    async fn validate_peer_bgp_id(&mut self, params: &BgpOpenParams) -> Result<(), io::Error> {
+    /// Parameters of an OPEN received from the peer.
+    pub(super) fn open_params(&self, open: &OpenMessage) -> BgpOpenParams {
+        BgpOpenParams {
+            peer_asn: open.asn,
+            peer_hold_time: open.hold_time,
+            peer_bgp_id: open.bgp_identifier,
+            local_asn: self.local_config.asn,
+            local_hold_time: self.local_config.hold_time,
+            peer_capabilities: extract_capabilities(open),
+        }
+    }
+
+    /// The NOTIFICATION that refuses the peer's OPEN, or None if we accept it.
+    /// `local_capabilities` are those we advertised on the connection.
+    pub(super) fn open_error(
+        &self,
+        params: &BgpOpenParams,
+        local_capabilities: &PeerCapabilities,
+    ) -> Option<NotificationMessage> {
+        // RFC 6286 Section 2.2: an internal peer can't have our BGP Identifier.
         if params.peer_asn == self.local_config.asn
             && params.peer_bgp_id == u32::from(self.local_config.bgp_id)
         {
             warn!(peer_ip = %self.addr, bgp_id = %self.local_config.bgp_id,
                   "rejecting session: internal peer presented our own BGP Identifier (duplicate router ID)");
-            let notif = NotificationMessage::new(
+            return Some(NotificationMessage::new(
                 BgpError::OpenMessageError(OpenMessageError::BadBgpIdentifier),
                 vec![],
-            );
-            self.send_notification(notif)?;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "duplicate router ID",
             ));
         }
-        Ok(())
+
+        if let Some(expected_asn) = self.config.asn {
+            if params.peer_asn != expected_asn {
+                warn!(peer_ip = %self.addr,
+                      expected_asn = expected_asn,
+                      received_asn = params.peer_asn,
+                      "rejecting session: peer ASN mismatch");
+                return Some(NotificationMessage::new(
+                    BgpError::OpenMessageError(OpenMessageError::BadPeerAs),
+                    vec![],
+                ));
+            }
+        }
+
+        // RFC 5492 Section 5: reject if peer advertised multiprotocol but
+        // none overlap with ours. Skip the check when peer sent no multiprotocol
+        // caps: base BGP-4 (RFC 4271) carries IPv4 Unicast without capabilities.
+        let negotiated = PeerCapabilities::negotiate(local_capabilities, &params.peer_capabilities);
+        if negotiated.multiprotocol.is_empty() && !params.peer_capabilities.multiprotocol.is_empty()
+        {
+            warn!(peer_ip = %self.addr, "no common AFI/SAFI with peer");
+            let data: Vec<u8> = local_capabilities
+                .afi_safis()
+                .iter()
+                .flat_map(|afi_safi| Capability::new_multiprotocol(afi_safi).to_bytes())
+                .collect();
+            return Some(NotificationMessage::new(
+                BgpError::OpenMessageError(OpenMessageError::UnsupportedCapability),
+                data,
+            ));
+        }
+
+        // RFC 6793 Section 4.2.1: Peering between NEW and OLD speakers is only
+        // possible if the NEW speaker has a two-octet AS number
+        let local_asn = self.local_config.asn;
+        if local_asn > MAX_2BYTE_ASN && negotiated.four_octet_asn.is_none() {
+            warn!(local_asn = local_asn,
+                  peer_ip = %self.addr,
+                  "rejecting session: peer does not support 4-byte ASNs but local ASN exceeds 65535");
+            return Some(NotificationMessage::new(
+                BgpError::OpenMessageError(OpenMessageError::UnsupportedOptionalParameter),
+                vec![],
+            ));
+        }
+        None
     }
 
     /// Handle entering OpenConfirm state - negotiate timers, send KEEPALIVE, notify server
@@ -346,30 +402,10 @@ impl Peer {
             .map(extract_capabilities)
             .unwrap_or_default();
 
-        self.validate_peer_bgp_id(params).await?;
-
-        // Validate peer ASN if configured
-        if let Some(expected_asn) = self.config.asn {
-            if peer_asn != expected_asn {
-                warn!(peer_ip = %self.addr,
-                      expected_asn = expected_asn,
-                      received_asn = peer_asn,
-                      "rejecting session: peer ASN mismatch");
-
-                let notif = NotificationMessage::new(
-                    BgpError::OpenMessageError(OpenMessageError::BadPeerAs),
-                    vec![],
-                );
-                self.send_notification(notif)?;
-
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "remote ASN mismatch: expected {}, received {}",
-                        expected_asn, peer_asn
-                    ),
-                ));
-            }
+        if let Some(notif) = self.open_error(params, &local_capabilities) {
+            let reason = format!("rejected OPEN: {:?}", notif.error());
+            self.send_notification(notif)?;
+            return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
         }
 
         // Set peer ASN and determine session type
@@ -377,56 +413,12 @@ impl Peer {
         self.session_type = Some(SessionType::new(params.local_asn, peer_asn));
 
         // Negotiate multiprotocol capabilities (intersection of local and peer)
-        let negotiated = PeerCapabilities::negotiate(&local_capabilities, peer_capabilities);
-
-        // RFC 5492 Section 5: reject if peer advertised multiprotocol but
-        // none overlap with ours. Skip the check when peer sent no multiprotocol
-        // caps — base BGP-4 (RFC 4271) carries IPv4 Unicast without capabilities.
-        if negotiated.multiprotocol.is_empty() && !peer_capabilities.multiprotocol.is_empty() {
-            warn!(peer_ip = %self.addr, "no common AFI/SAFI with peer");
-            let data: Vec<u8> = local_capabilities
-                .afi_safis()
-                .iter()
-                .flat_map(|afi_safi| Capability::new_multiprotocol(afi_safi).to_bytes())
-                .collect();
-            let notif = NotificationMessage::new(
-                BgpError::OpenMessageError(OpenMessageError::UnsupportedCapability),
-                data,
-            );
-            self.send_notification(notif)?;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "no common AFI/SAFI",
-            ));
-        }
-        self.capabilities = negotiated;
+        self.capabilities = PeerCapabilities::negotiate(&local_capabilities, peer_capabilities);
 
         // RFC 4724: Update FSM with GR status
         // GR is active if peer advertised it (received, not what we sent)
         let gr_active = self.capabilities.graceful_restart.is_some();
         self.fsm.set_graceful_restart_negotiated(gr_active);
-
-        // RFC 6793 Section 4.2.1: Peering between NEW and OLD speakers is only
-        // possible if the NEW speaker has a two-octet AS number
-        let local_asn = self.local_config.asn;
-        if local_asn > MAX_2BYTE_ASN && self.capabilities.four_octet_asn.is_none() {
-            // We have a large ASN but peer doesn't support 4-byte ASNs
-            // This violates RFC 6793 - the session cannot function correctly
-            warn!(local_asn = local_asn,
-                  peer_ip = %self.addr,
-                  "rejecting session: peer does not support 4-byte ASNs but local ASN exceeds 65535");
-
-            let notif = NotificationMessage::new(
-                BgpError::OpenMessageError(OpenMessageError::UnsupportedOptionalParameter),
-                vec![],
-            );
-            self.send_notification(notif)?;
-
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "peer does not support 4-byte ASNs (RFC 6793)",
-            ));
-        }
 
         info!(multiprotocol = ?self.capabilities.multiprotocol,
               route_refresh = self.capabilities.route_refresh,
@@ -489,6 +481,12 @@ impl Peer {
             return Ok(());
         };
         conn.write_notification(notif_msg.serialize())?;
+        self.notification_sent(&notif_msg);
+        Ok(())
+    }
+
+    /// Count a NOTIFICATION sent to the peer.
+    pub(super) fn notification_sent(&mut self, notif_msg: &NotificationMessage) {
         self.statistics.notification_sent += 1;
         self.metric(
             metrics::NOTIFICATION_SENT_COUNT,
@@ -502,7 +500,6 @@ impl Peer {
             &[("Subcode", &notif_msg.error().error_subcode())],
         );
         warn!(peer_ip = %self.addr, error = ?notif_msg.error(), "sent NOTIFICATION");
-        Ok(())
     }
 
     /// Process a received BGP message from the TCP stream
@@ -610,18 +607,8 @@ impl Peer {
                     open_msg.bgp_identifier.to_be_bytes(),
                 ));
 
-                // Extract capabilities from OPEN message
-                let peer_capabilities = extract_capabilities(open_msg);
-
-                self.process_event(&FsmEvent::BgpOpenReceived(BgpOpenParams {
-                    peer_asn: open_msg.asn,
-                    peer_hold_time: open_msg.hold_time,
-                    peer_bgp_id: open_msg.bgp_identifier,
-                    local_asn: self.local_config.asn,
-                    local_hold_time: self.local_config.hold_time,
-                    peer_capabilities,
-                }))
-                .await?;
+                self.process_event(&FsmEvent::BgpOpenReceived(self.open_params(open_msg)))
+                    .await?;
             }
             BgpMessage::Update(_) => {
                 self.process_event(&FsmEvent::BgpUpdateReceived).await?;
