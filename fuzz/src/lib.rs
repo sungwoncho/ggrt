@@ -125,6 +125,12 @@ impl Prefix {
         }
     }
 
+    /// An IPv4 prefix in 224.0.0.0/4, which an UPDATE must not carry as
+    /// unicast (RFC 4271 Section 6.3).
+    fn is_ipv4_multicast(&self) -> bool {
+        self.afi == 1 && self.len >= 4 && self.addr[0] & 0xf0 == 224
+    }
+
     pub fn from_ip(addr: IpAddr, len: u8, path_id: Option<u32>) -> Self {
         let path_id = path_id.map(PathId::from);
         match addr {
@@ -152,13 +158,15 @@ pub fn prefix_set(nlri: &[Nlri]) -> HashSet<Prefix> {
 /// NLRI of an UPDATE, decoded without ggrt.
 #[derive(Debug, Default)]
 pub struct Decoded {
-    /// IPv4/IPv6 unicast withdrawals (classic field and MP_UNREACH_NLRI).
+    /// IPv4/IPv6 unicast withdrawals (classic field and MP_UNREACH_NLRI),
+    /// without IPv4 multicast prefixes, which are ignored.
     pub withdrawn: HashSet<Prefix>,
-    /// IPv4/IPv6 unicast announcements (classic field and MP_REACH_NLRI).
+    /// IPv4/IPv6 unicast announcements (classic field and MP_REACH_NLRI),
+    /// without IPv4 multicast prefixes.
     pub announced: HashSet<Prefix>,
     /// Prefixes in MP attributes with an IP AFI but another SAFI, read as
-    /// plain prefixes both with and without path IDs. These must never
-    /// reach the unicast tables.
+    /// plain prefixes both with and without path IDs, unless the UPDATE also
+    /// carries them as unicast. These must never reach the unicast tables.
     pub foreign: HashSet<Prefix>,
 }
 
@@ -255,6 +263,14 @@ pub fn decode_update(body: &[u8], add_path: bool) -> Option<Decoded> {
     if alen > 0 {
         decoded.announced.extend(read_prefixes(nlri, 1, add_path)?);
     }
+    let Decoded {
+        withdrawn,
+        announced,
+        foreign,
+    } = &mut decoded;
+    withdrawn.retain(|prefix| !prefix.is_ipv4_multicast());
+    announced.retain(|prefix| !prefix.is_ipv4_multicast());
+    foreign.retain(|prefix| !withdrawn.contains(prefix) && !announced.contains(prefix));
     Some(decoded)
 }
 
@@ -265,7 +281,8 @@ mod tests {
     #[test]
     fn test_decode_update() {
         // Withdraw 10.0.0.0/8; MP_REACH IPv6 unicast 2001:db8::/32;
-        // MP_UNREACH IPv4 multicast 10.1.0.0/16; classic NLRI 192.168.1.1/24.
+        // MP_UNREACH IPv4 multicast 10.1.0.0/16; classic NLRI 192.168.1.1/24
+        // and 224.254.0.0/24, which is ignored.
         let body = [
             &[0x00, 0x02, 8, 10][..],
             &[0x00, 38],
@@ -273,7 +290,7 @@ mod tests {
             &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
             &[0, 32, 0x20, 0x01, 0x0d, 0xb8],
             &[0x80, 15, 6, 0, 1, 2, 16, 10, 1],
-            &[24, 192, 168, 1],
+            &[24, 192, 168, 1, 24, 224, 254, 0],
         ]
         .concat();
         let decoded = decode_update(&body, false).unwrap();
@@ -291,6 +308,27 @@ mod tests {
         assert!(decoded
             .foreign
             .contains(&Prefix::new(1, 16, &[10, 1], None)));
+    }
+
+    #[test]
+    fn test_decode_update_foreign_overlaps_unicast() {
+        // ADD-PATH. MP_UNREACH IPv4 SAFI 0 whose bytes also read as
+        // 0.0.0.0/0 path id 0; classic NLRI 0.0.0.0/0 path id 0.
+        let body = [
+            &[0x00, 0x00, 0x00, 25][..],
+            &[0x88, 0, 0],
+            &[0x02, 15, 19, 0, 1, 0],
+            &[0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 0],
+            &[0, 0, 0, 0, 0],
+        ]
+        .concat();
+        let decoded = decode_update(&body, true).unwrap();
+        let default = Prefix::new(1, 0, &[], Some(0));
+        assert_eq!(decoded.announced, HashSet::from([default.clone()]));
+        assert!(!decoded.foreign.contains(&default));
+        assert!(decoded
+            .foreign
+            .contains(&Prefix::new(1, 16, &[0, 0], Some(0))));
     }
 
     #[test]
