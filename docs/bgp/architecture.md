@@ -186,7 +186,8 @@ routes while it sends them again, then remove the ones it didn't resend.
   server remembers which families a restart marked, so routes stale only
   from a route refresh are kept.
 - **LLGR** keeps stale routes longer at low preference. When it starts,
-  routes tagged NO_LLGR are dropped and the rest are tagged LLGR_STALE.
+  routes tagged NO_LLGR, by the peer or by import policy, are dropped and the
+  rest are tagged LLGR_STALE.
 - **Route refresh** marks when the peer sends a BoRR and sweeps on EoRR or
   when the stale timer expires.
 
