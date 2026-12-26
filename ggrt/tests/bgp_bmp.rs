@@ -28,8 +28,10 @@ use ggrt::bgp::grpc::proto::{
 use ggrt::bgp::wire::msg::{AfiSafiMask, MessageFormat, BGP_HEADER_SIZE_BYTES, MAX_MESSAGE_SIZE};
 use ggrt::bgp::wire::msg_update::UpdateMessage;
 use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code};
+use ggrt::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use ggrt::conf::bgp::BmpConfig;
 use ggrt::net::{IpNetwork, Ipv4Net};
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
 #[tokio::test]
@@ -268,6 +270,12 @@ async fn test_route_monitoring_on_updates() {
 
     // Read PeerUp message (sent when BMP server added to already-established peer)
     let _peer_up = bmp_server.read_peer_up().await;
+    // The dump of the empty adj-rib-in: End-of-RIB for IPv4 unicast
+    assert!(bmp_server
+        .read_route_monitoring()
+        .await
+        .bgp_update()
+        .is_eor());
 
     // Announce routes from server2
     announce_route(
@@ -722,4 +730,52 @@ async fn test_route_monitoring_large_update_is_split() {
         coalesced > 0,
         "withdrawals were never coalesced, test proves nothing"
     );
+}
+
+/// RFC 7854 Section 5: the dump to a new collector ends with an End-of-RIB
+/// for each of the peer's address families, after the peer's routes.
+#[tokio::test]
+async fn test_initial_dump_sends_eor_per_family() {
+    let mut server = start_test_server(test_config(65001, 1)).await;
+    // Negotiates IPv4 and IPv6 unicast
+    let mut peer = connect_fake_peer(&server, "127.0.0.3", 65002).await;
+    apply_import_accept_all(&server, "127.0.0.3").await;
+    let (announce, _) = same_attr_updates(1, 1);
+    peer.send_raw(&announce).await;
+    poll_until(
+        || async {
+            server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|routes| routes.len() == 1)
+        },
+        "Timeout waiting for route",
+    )
+    .await;
+
+    let mut bmp_server = FakeBmpServer::new().await;
+    setup_bmp_monitoring(&mut server, &mut bmp_server).await;
+    let expected = HashSet::from([
+        AfiSafi::new(Afi::Ipv4, Safi::Unicast),
+        AfiSafi::new(Afi::Ipv6, Safi::Unicast),
+    ]);
+    let mut eors = HashSet::new();
+    let mut announced = 0;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while eors != expected {
+            let Some((_, update)) = read_route_monitoring_update(&mut bmp_server).await else {
+                continue;
+            };
+            match update.eor_afi_safi() {
+                Some(afi_safi) => {
+                    assert_eq!(announced, 1, "End-of-RIB before the route");
+                    assert!(eors.insert(afi_safi), "duplicate End-of-RIB {afi_safi}");
+                }
+                None => announced += update.nlri_prefixes().len(),
+            }
+        }
+    })
+    .await
+    .expect("no End-of-RIB for every family");
 }
