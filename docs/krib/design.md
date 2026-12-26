@@ -43,7 +43,7 @@ How our routes look in the kernel.
   metric, even someone else's. Their routes at other metrics stay.
 - Others' routes never take part in selection. The kernel picks between
   theirs and ours by metric.
-- On Linux 5.3+ our routes point to next hop objects, which are ours too:
+- On Linux 5.3+ most of our routes point to next hop objects, which are ours too:
   see [Next hop objects](#next-hop-objects).
 - An IPv4 route with an IPv6 gateway uses `RTA_VIA` (Linux 5.2+).
 - On carrier loss the kernel keeps routes with their own gateway, flagged
@@ -398,7 +398,23 @@ ip nexthop add id 210000002 via 192.0.2.9 dev eth0 protocol 210
 ip nexthop replace id 210000001 group 210000002 protocol 210
 ```
 
-A route always points to a group, even if there is only one gateway.
+A route points to a group even if there is only one gateway. The exception is
+IPv4 routes of a small group.
+
+**Small IPv4 groups.** When a link goes down, Linux walks its whole IPv4 route
+table once for each group on it that has IPv4 routes. Nothing else on the host
+can change a route or a link meanwhile. With 500,000 routes and 300 next hops at
+an IXP, that takes many seconds. For routes with their own gateways, one walk
+does all of them. So krib writes the gateways into the IPv4 routes of a small
+group, as on older Linux:
+
+- A group's IPv4 routes point to it once they are 1/16 of all IPv4 routes. They
+  stop when they fall below 1/32. So at most 32 groups have IPv4 routes, however
+  many next hops there are.
+- When the gateway of a small group changes, we write its routes again. There are
+  few of them.
+- We write the group anyway. Its IPv6 routes always point to it, and if it is
+  gone after a fast link bounce, we know that its IPv4 routes are too.
 
 **Sharing groups.** BGP next hops with the same gateways and weights share one
 group. If 1000 BGP next hops are all reached through `192.0.2.1`, one write moves

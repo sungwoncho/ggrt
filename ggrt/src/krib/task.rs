@@ -384,6 +384,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::net::IpAddr;
+    use std::ops::Range;
     use std::slice;
 
     use rand::rngs::StdRng;
@@ -1356,6 +1357,150 @@ mod tests {
         }
     }
 
+    /// IPv4 routes point to a group only while it has a large share of them.
+    #[tokio::test]
+    async fn test_small_ipv4_groups() {
+        let kernel = connect(MemoryKernel::with_nh_groups());
+        kernel.add_other_route(connected_route("2001:db8::/64", 2), false);
+        let (mut task, _client) = new_task_with_client(&kernel).await;
+        let igp = |gateway: &str| {
+            kernel.add_other_route(other_route("10.255.0.0/16", 0, gateway), true);
+        };
+        igp("192.0.2.1");
+        let small = |hosts: Range<u8>| -> Vec<KribChange> {
+            let routes = hosts.map(|host| ProtocolRoute {
+                protocol: RouteProtocol::Bgp,
+                prefix: net(&format!("20.0.{}.0/24", host)),
+                nhs: BTreeMap::from([(
+                    NextHop::Recursive("10.255.0.1".parse().unwrap()),
+                    Weight::ONE,
+                )]),
+            });
+            routes.map(KribChange::Set).collect()
+        };
+        let rest: Vec<KribChange> = (0..100)
+            .map(|host| set(&format!("30.0.{}.0/24", host), "192.0.2.9"))
+            .collect();
+
+        type Change<'a> = Box<dyn Fn() -> Vec<KribChange> + 'a>;
+        // (name, what changes, routes with the recursive next hop, whether
+        // they point to a group, their gateway, route writes)
+        let steps: Vec<(&str, Change, usize, bool, &str, usize)> = vec![
+            (
+                "small table",
+                Box::new(|| small(0..3)),
+                3,
+                true,
+                "192.0.2.1",
+                3,
+            ),
+            (
+                "the table grows: they get their own gateways",
+                Box::new(|| rest.clone()),
+                3,
+                false,
+                "192.0.2.1",
+                103,
+            ),
+            (
+                "the IGP's gateway moves: they are written again",
+                Box::new(|| {
+                    igp("192.0.2.2");
+                    vec![]
+                }),
+                3,
+                false,
+                "192.0.2.2",
+                3,
+            ),
+            (
+                "fast link bounce: they are written again",
+                Box::new(|| {
+                    for host in 0..3 {
+                        kernel.remove_route(&net(&format!("20.0.{}.0/24", host)));
+                    }
+                    kernel.remove_gateway("192.0.2.2".parse().unwrap());
+                    kernel.nh_groups_changed();
+                    vec![]
+                }),
+                3,
+                false,
+                "192.0.2.2",
+                3,
+            ),
+            (
+                "IPv6 routes always point to a group",
+                Box::new(|| vec![set("2001:db8:1::/48", "2001:db8::1")]),
+                3,
+                false,
+                "192.0.2.2",
+                1,
+            ),
+            (
+                "it grows large: they point to it again",
+                Box::new(|| small(3..10)),
+                10,
+                true,
+                "192.0.2.2",
+                10,
+            ),
+            (
+                "one write moves them",
+                Box::new(|| {
+                    igp("192.0.2.1");
+                    vec![]
+                }),
+                10,
+                true,
+                "192.0.2.1",
+                0,
+            ),
+            (
+                "slightly smaller: they stay",
+                Box::new(|| {
+                    let hosts = 5..10;
+                    hosts
+                        .map(|host| remove(&format!("20.0.{}.0/24", host)))
+                        .collect()
+                }),
+                5,
+                true,
+                "192.0.2.1",
+                0,
+            ),
+        ];
+        for (name, change, count, points_to_group, gateway, route_writes) in steps {
+            let writes_before = kernel.route_writes();
+            let changes = change();
+            task.handle_op(KribOp::BestRouteChange(changes)).await;
+            handle_queued_ops(&mut task).await;
+            write_all(&mut task).await;
+
+            let mut found = 0;
+            let nhs = kernel.route_nhs();
+            for (prefix, route) in kernel.routes() {
+                let has_group = route.nhs.nh_group().is_some();
+                if !prefix.to_string().starts_with("20.") {
+                    assert!(has_group, "{}: {}", name, prefix);
+                    continue;
+                }
+                found += 1;
+                assert_eq!(has_group, points_to_group, "{}: {}", name, prefix);
+                let gateways: Vec<String> = nhs[&prefix]
+                    .iter()
+                    .map(|nh| nh.gateway.addr.to_string())
+                    .collect();
+                assert_eq!(gateways, [gateway], "{}: {}", name, prefix);
+            }
+            assert_eq!(found, count, "{}", name);
+            let writes = kernel.route_writes() - writes_before;
+            assert_eq!(writes, route_writes, "{}", name);
+        }
+        task.delete_installed().await;
+        assert!(kernel.routes().is_empty());
+        assert!(kernel.nh_groups().is_empty());
+    }
+
     /// Random changes, with and without next hop groups in the kernel: the
     /// routes must come out the same.
     #[tokio::test]
@@ -1434,8 +1579,13 @@ mod tests {
                 .into_values()
                 .filter_map(|route| route.nhs.nh_group())
                 .collect();
-            let groups: HashSet<_> = kernels[1].nh_groups().into_keys().collect();
-            assert_eq!(used, groups, "step {}", step);
+            // Routes of a small group have its gateways themselves.
+            let groups = kernels[1].nh_groups();
+            assert!(used.iter().all(|id| groups.contains_key(id)));
+            for (id, nhs) in groups {
+                let in_use = used.contains(&id) || grouped.values().any(|route| *route == nhs);
+                assert!(in_use, "step {}", step);
+            }
             let nhs = kernels[1].nh_groups().into_values().flatten();
             let used: HashSet<Gateway> = nhs.map(|nh| nh.gateway).collect();
             let gateways = kernels[1].nh_gateways();

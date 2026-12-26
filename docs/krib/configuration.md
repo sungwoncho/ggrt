@@ -19,7 +19,8 @@ service krib {
 
 Our routes use kernel protocol 210 and the main table. `ip route show
 proto 210` lists them. On Linux 5.3 and later they point to next hop
-objects, also with protocol 210: `ip nexthop show proto 210`. The
+objects, also with protocol 210: `ip nexthop show proto 210`. IPv4
+routes whose gateways few others share have their own instead. The
 metric is ours: we may replace or delete any route at it in the main
 table. We never change routes at other metrics.
 

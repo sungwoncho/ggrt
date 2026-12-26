@@ -248,6 +248,10 @@ impl RouteTable {
         }
     }
 
+    pub fn ipv4_len(&self) -> usize {
+        self.ipv4.len()
+    }
+
     /// Removes a prefix with nothing left in it.
     pub fn remove_if_empty(&mut self, prefix: &IpNetwork) {
         if !self.get(prefix).is_some_and(Destination::is_empty) {

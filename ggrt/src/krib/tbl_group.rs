@@ -26,11 +26,18 @@ use super::tbl_route::NextHopGroup;
 use super::KernelNextHop;
 use crate::net::IpNetwork;
 
+/// IPv4 routes point to a group once it has 1 in this many of them. When a link
+/// goes down, Linux walks its whole IPv4 table for each group they point to.
+const LARGE_GROUP_SHARE: usize = 16;
+/// They stop once it has fewer than 1 in this many. The gap avoids rewriting
+/// them back and forth.
+const SMALL_GROUP_SHARE: usize = 32;
+
 /// How we write a route's next hops, depending on the kernel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NextHopMode {
     /// Routes point to a next hop group in the kernel. One write to the group
-    /// moves them all.
+    /// moves them all. IPv4 routes of a small group have their own gateways.
     Group,
     /// Each route has its own gateways, for a kernel without next hop groups.
     #[default]
@@ -71,6 +78,7 @@ pub enum GroupWrite {
 struct GroupEntry {
     /// Prefixes of its routes.
     routes: HashSet<IpNetwork>,
+    ipv4_routes: usize,
     state: GroupState,
 }
 
@@ -94,6 +102,27 @@ struct InstalledGroup {
     groups: HashSet<Arc<NextHopGroup>>,
     /// How many of our routes in the kernel use it.
     installed_routes: usize,
+    /// How many IPv4 routes the groups that share it have.
+    ipv4_routes: usize,
+    /// Large enough for its IPv4 routes to point to it. Otherwise they have
+    /// their own gateways.
+    large: bool,
+}
+
+impl InstalledGroup {
+    /// Whether it should be large, with `ipv4_routes` in the whole table.
+    fn is_large(&self, ipv4_routes: usize) -> bool {
+        let share = if self.large {
+            SMALL_GROUP_SHARE
+        } else {
+            LARGE_GROUP_SHARE
+        };
+        self.ipv4_routes.saturating_mul(share) >= ipv4_routes
+    }
+}
+
+fn is_ipv4(prefix: &IpNetwork) -> bool {
+    matches!(prefix, IpNetwork::V4(_))
 }
 
 /// Every group in use. If the kernel supports groups, each is also installed
@@ -110,6 +139,11 @@ pub struct GroupTable {
     changed: HashSet<Arc<NextHopGroup>>,
     /// Installed groups that nothing uses anymore.
     to_delete: Vec<NextHopGroupId>,
+    /// Installed groups that got IPv4 routes since `resize`.
+    grown: HashSet<NextHopGroupId>,
+    /// How many IPv4 routes there were when all groups were last compared
+    /// with that.
+    compared_with: usize,
 }
 
 impl GroupTable {
@@ -139,8 +173,18 @@ impl GroupTable {
     }
 
     pub fn add_route(&mut self, group: &Arc<NextHopGroup>, prefix: IpNetwork) {
-        if let Some(entry) = self.groups.get_mut(group) {
-            entry.routes.insert(prefix);
+        let Some(entry) = self.groups.get_mut(group) else {
+            return;
+        };
+        if !entry.routes.insert(prefix) || !is_ipv4(&prefix) {
+            return;
+        }
+        entry.ipv4_routes += 1;
+        if let GroupState::Installed(id) = entry.state {
+            if let Some(shared) = self.installed.get_mut(&id) {
+                shared.ipv4_routes += 1;
+                self.grown.insert(id);
+            }
         }
     }
 
@@ -149,7 +193,14 @@ impl GroupTable {
         let Some(entry) = self.groups.get_mut(group) else {
             return false;
         };
-        entry.routes.remove(prefix);
+        if entry.routes.remove(prefix) && is_ipv4(prefix) {
+            entry.ipv4_routes -= 1;
+            if let GroupState::Installed(id) = entry.state {
+                if let Some(shared) = self.installed.get_mut(&id) {
+                    shared.ipv4_routes -= 1;
+                }
+            }
+        }
         if !entry.routes.is_empty() {
             return false;
         }
@@ -293,6 +344,8 @@ impl GroupTable {
                             resolved: resolved.clone(),
                             groups: HashSet::new(),
                             installed_routes: 0,
+                            ipv4_routes: 0,
+                            large: false,
                         });
                         self.by_resolved.entry(resolved).or_default().push(id);
                     }
@@ -333,6 +386,38 @@ impl GroupTable {
         }
     }
 
+    /// Whether a route for `prefix` with this installed group points to it.
+    /// Otherwise it has its own gateways.
+    pub fn points_to(&self, prefix: &IpNetwork, id: NextHopGroupId) -> bool {
+        !is_ipv4(prefix) || self.installed.get(&id).is_some_and(|shared| shared.large)
+    }
+
+    /// Finds the installed groups that became large or small, with
+    /// `ipv4_routes` in the whole table. Returns the groups that share them:
+    /// their IPv4 routes have to be written.
+    pub fn resize(&mut self, ipv4_routes: usize) -> Vec<Arc<NextHopGroup>> {
+        let grown = mem::take(&mut self.grown);
+        let became_large = grown
+            .iter()
+            .filter_map(|id| self.installed.get(id))
+            .any(|shared| shared.is_large(ipv4_routes) && !shared.large);
+        // Comparing all of them for each batch of routes would be slow.
+        let table_changed = ipv4_routes.abs_diff(self.compared_with) > self.compared_with / 8;
+        if !became_large && !table_changed {
+            return Vec::new();
+        }
+        self.compared_with = ipv4_routes;
+        let mut resized = Vec::new();
+        for shared in self.installed.values_mut() {
+            let large = shared.is_large(ipv4_routes);
+            if large != shared.large {
+                shared.large = large;
+                resized.extend(shared.groups.iter().cloned());
+            }
+        }
+        resized
+    }
+
     /// Why the kernel refused the group.
     pub fn error(&self, group: &NextHopGroup) -> Option<&KernelError> {
         match &self.groups.get(group)?.state {
@@ -351,7 +436,10 @@ impl GroupTable {
         let entry = self.groups.get_mut(group);
         if let (Some(entry), Some(shared)) = (entry, self.installed.get_mut(&id)) {
             entry.state = GroupState::Installed(id);
-            shared.groups.insert(Arc::clone(group));
+            if shared.groups.insert(Arc::clone(group)) {
+                shared.ipv4_routes += entry.ipv4_routes;
+                self.grown.insert(id);
+            }
         }
     }
 
@@ -361,10 +449,13 @@ impl GroupTable {
             return;
         };
         self.set_state(group, GroupState::NotInstalled);
+        let ipv4_routes = self.groups.get(group).map_or(0, |entry| entry.ipv4_routes);
         let Some(shared) = self.installed.get_mut(&id) else {
             return;
         };
-        shared.groups.remove(group);
+        if shared.groups.remove(group) {
+            shared.ipv4_routes -= ipv4_routes;
+        }
         if shared.groups.is_empty() {
             let resolved = shared.resolved.clone();
             self.remove_from_resolved(&resolved, id);

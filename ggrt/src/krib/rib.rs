@@ -438,6 +438,8 @@ impl Rib {
                 return Some(KernelWrites::Groups(groups));
             }
         }
+        let resized = self.groups.resize(self.routes.ipv4_len());
+        self.write_routes_of(&resized);
         while !self.changed_prefixes.is_empty() {
             let routes = self.take_route_writes(max);
             if !routes.is_empty() {
@@ -492,9 +494,9 @@ impl Rib {
         self.write_routes_of(&groups);
     }
 
-    /// Selected routes of these groups have to be written, unless they use the
-    /// group's installed one already. If it has none, they have to be deleted,
-    /// or fail.
+    /// Selected routes of these groups have to be written, unless they point to
+    /// the group's installed one already. If it has none, they have to be
+    /// deleted, or fail.
     fn write_routes_of(&mut self, groups: &[Arc<NextHopGroup>]) {
         if self.nh_mode() == NextHopMode::Inline {
             // Each route has the gateways itself, so all of them change.
@@ -508,7 +510,10 @@ impl Rib {
             let routes = self.groups.routes(group).filter(|prefix| {
                 self.routes.get(prefix).is_some_and(|dest| {
                     dest.selected().map(|(_, selected)| selected) == Some(group)
-                        && (installed.is_none() || dest.fib_state.nh_group() != installed)
+                        && installed.is_none_or(|id| {
+                            !self.groups.points_to(prefix, id)
+                                || dest.fib_state.nh_group() != Some(id)
+                        })
                 })
             });
             self.changed_prefixes.extend(routes);
@@ -596,7 +601,14 @@ impl Rib {
     pub fn kernel_route(&self, prefix: &IpNetwork) -> Option<KernelRoute> {
         let (_, group) = self.routes.get(prefix)?.selected()?;
         let nhs = match self.nh_mode() {
-            NextHopMode::Group => KernelNextHops::Group(self.groups.installed_id(group)?),
+            NextHopMode::Group => {
+                let id = self.groups.installed_id(group)?;
+                if self.groups.points_to(prefix, id) {
+                    KernelNextHops::Group(id)
+                } else {
+                    KernelNextHops::Inline(self.route_nhs(prefix)?)
+                }
+            }
             NextHopMode::Inline => KernelNextHops::Inline(self.route_nhs(prefix)?),
         };
         Some(KernelRoute {
