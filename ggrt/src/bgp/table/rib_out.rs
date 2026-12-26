@@ -149,6 +149,7 @@ impl AdjRibOut {
                             attrs: sent.attrs.clone(),
                             stale: false,
                             rpki_state: RpkiValidation::NotFound,
+                            received_at: 0,
                         })
                     })
                     .collect(),

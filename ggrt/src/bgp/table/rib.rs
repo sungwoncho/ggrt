@@ -66,12 +66,17 @@ impl Destination {
     }
 
     /// Add a path `peer_ip` sent, in place of its path with the same
-    /// remote path ID.
-    fn insert_received(&mut self, peer_ip: IpAddr, path: Arc<Path>) {
+    /// remote path ID. The same attributes again keep the receive time.
+    fn insert_received(&mut self, peer_ip: IpAddr, mut path: Arc<Path>) {
         match self.received.iter_mut().find(|existing| {
             existing.is_from_peer(peer_ip) && existing.remote_path_id == path.remote_path_id
         }) {
-            Some(existing) => *existing = path,
+            Some(existing) => {
+                if existing.attrs == path.attrs && existing.received_at != path.received_at {
+                    Arc::make_mut(&mut path).received_at = existing.received_at;
+                }
+                *existing = path;
+            }
             None => self.received.push(path),
         }
     }

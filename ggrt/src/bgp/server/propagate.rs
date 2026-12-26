@@ -26,6 +26,7 @@ use crate::krib::{InterfaceIndex, KribChange, ProtocolRoute, RouteProtocol, Weig
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 impl BgpServer {
     /// Broadcast a BMP operation to all active BMP tasks
@@ -245,6 +246,7 @@ impl BgpServer {
     ) {
         // Mirror the actual BGP session encoding
         let format = bmp_route_format(self.peers.get(&peer_ip));
+        let received_at = SystemTime::now();
 
         // Send withdrawals: IP, LS, and LS-VPN in separate UPDATEs, each split
         // to fit MAX_MESSAGE_SIZE like on the BGP session
@@ -264,6 +266,7 @@ impl BgpServer {
                 peer_ip,
                 peer_as,
                 peer_bgp_id,
+                received_at,
                 update,
             });
         }
@@ -276,6 +279,7 @@ impl BgpServer {
                     peer_ip,
                     peer_as,
                     peer_bgp_id,
+                    received_at,
                     update,
                 });
             }

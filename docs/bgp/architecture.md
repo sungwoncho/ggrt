@@ -334,8 +334,10 @@ The daemon connects to BMP collectors (default port 11019) and streams:
 - Statistics, if `statistics-timeout` is set.
 
 A collector added while the daemon runs first gets Peer Up for every
-established peer, then each peer's current routes. Messages are batched
-(up to 100 messages or 100 ms). A lost collector is retried with backoff,
+established peer, then each peer's current routes, stamped with the time
+each was received, to the second. A peer sending the same route again
+doesn't change its time. Messages are batched (up to 100 messages or
+100 ms). A lost collector is retried with backoff,
 up to 30 seconds.
 
 ```
