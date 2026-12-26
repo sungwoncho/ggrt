@@ -15,7 +15,7 @@ ggrtd --config /path/to/ggrt.conf
 
 The daemon rewrites the file on every config change: a `ggsh` [configure mode](ggsh.md#configure-mode) commit, and gRPC calls that change config such as `AddPeer`, `DisablePeer` or `AddPolicy`. Each write keeps the file it replaced as `ggrt.conf.prev`.
 
-All daemons share one `ggrt.conf`, one `service` block each. A daemon rewrites only its own block and leaves the rest of the file as it is. Edit the file by hand only while the daemon is stopped: the next config change overwrites the block.
+All daemons share one `ggrt.conf`, one `service` block each. A daemon rewrites only its own block and leaves the rest of the file as it is. Edit the file by hand only while the daemon is stopped: the next config change overwrites the block. SIGHUP doesn't reload the file: the daemon ignores it.
 
 The daemon keeps your lines in their order, with their `#` comments and blank lines.
 
