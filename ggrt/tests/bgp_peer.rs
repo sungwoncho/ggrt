@@ -1885,7 +1885,8 @@ async fn test_graceful_restart_sweeps_stale() {
         name: &'static str,
         forwarding_preserved: bool,
         resend: &'static [&'static str],
-        send_eor: bool,
+        /// Raw UPDATEs sent after `resend`.
+        updates: Vec<Vec<u8>>,
         expected: &'static [&'static str],
     }
     let cases = [
@@ -1893,14 +1894,26 @@ async fn test_graceful_restart_sweeps_stale() {
             name: "F=0 clears stale on reconnect",
             forwarding_preserved: false,
             resend: &[],
-            send_eor: false,
+            updates: vec![],
             expected: &[],
         },
         Case {
             name: "EoR sweeps routes not sent again",
             forwarding_preserved: true,
             resend: &["10.1.0.0/24"],
-            send_eor: true,
+            updates: vec![build_raw_update(&[], &[], &[], None)],
+            expected: &["10.1.0.0/24"],
+        },
+        // Neither UPDATE is End-of-RIB (RFC 4724 Section 2). The second one
+        // withdraws its NLRI (RFC 7606 Section 3).
+        Case {
+            name: "multicast withdraw and NLRI without attributes don't sweep",
+            forwarding_preserved: true,
+            resend: &[],
+            updates: vec![
+                build_raw_update(&[4, 224], &[], &[], None),
+                build_raw_update(&[], &[], &[24, 10, 2, 0], None),
+            ],
             expected: &["10.1.0.0/24"],
         },
     ];
@@ -2017,8 +2030,8 @@ async fn test_graceful_restart_sweeps_stale() {
         for prefix in case.resend {
             peer.send_raw(&announce(prefix)).await;
         }
-        if case.send_eor {
-            peer.send_raw(&build_raw_update(&[], &[], &[], None)).await;
+        for update in &case.updates {
+            peer.send_raw(update).await;
         }
 
         poll_until(
