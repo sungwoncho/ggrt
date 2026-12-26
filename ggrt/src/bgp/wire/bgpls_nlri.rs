@@ -25,8 +25,9 @@ const TLV_HEADER_LEN: usize = 4; // Type(2) + Length(2)
 const NLRI_BODY_HEADER_LEN: usize = 9; // Protocol-ID(1) + Identifier(8)
 
 /// Errors encountered while parsing BGP-LS NLRI descriptor TLVs.
-/// These are recoverable at the NLRI level: the malformed NLRI is discarded
-/// but other NLRIs in the same UPDATE are processed normally.
+/// These are recoverable at the NLRI level: other NLRIs in the same UPDATE
+/// are processed normally. Syntactic errors (RFC 9552 Section 8.2.2) discard
+/// the NLRI; semantic ones keep it as opaque for propagation.
 #[derive(Debug)]
 enum LsNlriError {
     BodyTooShort(usize),
@@ -47,6 +48,10 @@ enum LsNlriError {
     },
     MissingTlv(&'static str),
     DuplicateSubTlv(u16),
+    SubTlvOrdering {
+        prev_type: u16,
+        curr_type: u16,
+    },
     InvalidLength {
         name: &'static str,
         actual: usize,
@@ -93,6 +98,15 @@ impl fmt::Display for LsNlriError {
             LsNlriError::MissingTlv(name) => write!(f, "missing {name}"),
             LsNlriError::DuplicateSubTlv(tlv_type) => {
                 write!(f, "duplicate Node Descriptor sub-TLV type {tlv_type}")
+            }
+            LsNlriError::SubTlvOrdering {
+                prev_type,
+                curr_type,
+            } => {
+                write!(
+                    f,
+                    "Node Descriptor sub-TLV ordering violation: type {prev_type} followed by type {curr_type}"
+                )
             }
             LsNlriError::InvalidLength {
                 name,
@@ -290,6 +304,8 @@ fn make_parser_error() -> ParserError {
 /// For SAFI 72 (LinkStateVpn), each body starts with an 8-byte Route Distinguisher
 /// before the Protocol-ID + Identifier + descriptor TLVs (RFC 9552 Section 5.2).
 /// Unknown NLRI types are preserved as opaque per RFC 9552 Section 5.2.
+/// A known-type NLRI that fails a syntactic check of RFC 9552 Section 8.2.2
+/// is discarded; one that is only semantically wrong is kept as opaque.
 /// Returns Err only for unrecoverable length errors that prevent parsing
 /// the rest of the UPDATE.
 pub fn parse_ls_nlri_list(bytes: &[u8], safi: Safi) -> Result<Vec<LsNlri>, ParserError> {
@@ -339,20 +355,34 @@ pub fn parse_ls_nlri_list(bytes: &[u8], safi: Safi) -> Result<Vec<LsNlri>, Parse
             (None, full_body)
         };
 
-        let raw = ls_body.to_vec();
         let parsed = match LsNlriType::from_u16(nlri_type) {
-            Some(known_type) => match parse_ls_nlri_body(known_type, ls_body) {
-                Ok(nlri) => Some(nlri),
-                Err(nlri_err) => {
+            Some(known_type) => {
+                // RFC 9552 Section 8.2.2: a syntactically malformed NLRI is
+                // handled as "NLRI discard".
+                if let Err(nlri_err) = validate_ls_nlri_syntax(ls_body) {
                     warn!(
                         nlri_type = ?known_type,
                         "BGP-LS NLRI malformed, discarding: {nlri_err}"
                     );
-                    None
+                    cursor += total_len;
+                    continue;
                 }
-            },
+                // RFC 9552 Section 8.2.2: semantic errors don't make the
+                // NLRI malformed, so it is propagated as opaque.
+                match parse_ls_nlri_body(known_type, ls_body) {
+                    Ok(nlri) => Some(nlri),
+                    Err(nlri_err) => {
+                        warn!(
+                            nlri_type = ?known_type,
+                            "BGP-LS NLRI not understood, propagating as opaque: {nlri_err}"
+                        );
+                        None
+                    }
+                }
+            }
             None => None,
         };
+        let raw = ls_body.to_vec();
 
         entries.push(LsNlri {
             nlri_type,
@@ -367,7 +397,28 @@ pub fn parse_ls_nlri_list(bytes: &[u8], safi: Safi) -> Result<Vec<LsNlri>, Parse
     Ok(entries)
 }
 
-/// Parse the body of a single known-type BGP-LS NLRI.
+/// Syntactic checks of RFC 9552 Section 8.2.2 on a known-type NLRI body:
+/// the fixed header fits, TLV and Node Descriptor sub-TLV lengths add up,
+/// TLVs follow the Section 5.1 ordering, and Node Descriptor sub-TLVs are
+/// unique and in ascending order (Section 5.2.1.4).
+fn validate_ls_nlri_syntax(body: &[u8]) -> Result<(), LsNlriError> {
+    if body.len() < NLRI_BODY_HEADER_LEN {
+        return Err(LsNlriError::BodyTooShort(body.len()));
+    }
+    let tlvs = parse_tlv_list(&body[NLRI_BODY_HEADER_LEN..])?;
+    validate_tlv_ordering(&tlvs)?;
+    for tlv in &tlvs {
+        if tlv.tlv_type == LsTlvType::LocalNodeDescriptors as u16
+            || tlv.tlv_type == LsTlvType::RemoteNodeDescriptors as u16
+        {
+            validate_subtlv_ordering(&parse_tlv_list(&tlv.value)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Parse the body of a single known-type BGP-LS NLRI that passed
+/// validate_ls_nlri_syntax.
 ///
 /// Body format: Protocol-ID (1) + Identifier (8) + descriptor TLVs.
 fn parse_ls_nlri_body(nlri_type: LsNlriType, body: &[u8]) -> Result<LsNlriBody, LsNlriError> {
@@ -395,7 +446,6 @@ fn parse_ls_nlri_descriptors(
     bytes: &[u8],
 ) -> Result<LsDescriptors, LsNlriError> {
     let tlvs = parse_tlv_list(bytes)?;
-    validate_tlv_ordering(&tlvs)?;
     // Type order is wire order, so unknown TLVs keep it.
     let mut tlv_map: BTreeMap<u16, Vec<LsTlv>> = BTreeMap::new();
     for tlv in tlvs {
@@ -492,14 +542,20 @@ fn validate_tlv_ordering(tlvs: &[LsTlv]) -> Result<(), LsNlriError> {
     Ok(())
 }
 
-/// At most one instance of each sub-TLV type (RFC 9552 Section 5.2.1.4).
-fn validate_unique_tlv(tlvs: &[LsTlv]) -> Result<(), LsNlriError> {
-    let mut seen_types = Vec::new();
-    for tlv in tlvs {
-        if seen_types.contains(&tlv.tlv_type) {
-            return Err(LsNlriError::DuplicateSubTlv(tlv.tlv_type));
+/// Node Descriptor sub-TLVs: at most one instance of each type, in ascending
+/// order by type (RFC 9552 Section 5.2.1.4).
+fn validate_subtlv_ordering(tlvs: &[LsTlv]) -> Result<(), LsNlriError> {
+    for window in tlvs.windows(2) {
+        let (prev_type, curr_type) = (window[0].tlv_type, window[1].tlv_type);
+        if prev_type == curr_type {
+            return Err(LsNlriError::DuplicateSubTlv(curr_type));
         }
-        seen_types.push(tlv.tlv_type);
+        if prev_type > curr_type {
+            return Err(LsNlriError::SubTlvOrdering {
+                prev_type,
+                curr_type,
+            });
+        }
     }
     Ok(())
 }
@@ -507,9 +563,6 @@ fn validate_unique_tlv(tlvs: &[LsTlv]) -> Result<(), LsNlriError> {
 /// Parse Node Descriptor sub-TLVs (RFC 9552 Section 5.2.1.4).
 fn parse_node_descriptor(bytes: &[u8]) -> Result<NodeDescriptor, LsNlriError> {
     let sub_tlvs = parse_tlv_list(bytes)?;
-
-    validate_unique_tlv(&sub_tlvs)?;
-
     let mut descriptor = NodeDescriptor::default();
 
     for tlv in sub_tlvs {
@@ -880,6 +933,7 @@ fn write_prefix_descriptor_tlvs(buf: &mut Vec<u8>, desc: &PrefixDescriptor) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::slice;
 
     fn sample_node(asn: u32, router_id: &[u8]) -> NodeDescriptor {
         NodeDescriptor {
@@ -1382,13 +1436,28 @@ mod tests {
         wire.extend_from_slice(&good_entry.raw);
 
         let parsed = parse_ls_nlri_list(&wire, Safi::LinkState).expect("list-level should succeed");
-        assert_eq!(parsed.len(), 2, "both NLRIs preserved");
-        assert!(parsed[0].body.is_none(), "bad NLRI not parsed");
-        assert_eq!(unwrap_body(&parsed[1]).identifier, 2);
+        assert_eq!(parsed.len(), 1, "bad NLRI discarded, good one kept");
+        assert_eq!(unwrap_body(&parsed[0]).identifier, 2);
     }
 
+    /// Node NLRI body whose Local Node Descriptors hold the given sub-TLVs, in order.
+    fn node_body_with_subtlvs(sub_tlvs: &[(LsTlvType, &[u8])]) -> Vec<u8> {
+        let mut body = vec![LsProtocolId::Direct as u8];
+        body.extend_from_slice(&1u64.to_be_bytes());
+        let mut inner = Vec::new();
+        for (tlv_type, value) in sub_tlvs {
+            write_tlv(&mut inner, *tlv_type, value);
+        }
+        write_tlv(&mut body, LsTlvType::LocalNodeDescriptors, &inner);
+        body
+    }
+
+    /// RFC 9552 Section 8.2.2: syntactic errors make the NLRI malformed and
+    /// it is discarded; the NLRIs around it survive.
     #[test]
-    fn test_malformed_nlri_discarded() {
+    fn test_syntactic_errors_discard_nlri() {
+        let asn = 65001u32.to_be_bytes();
+        let router_id = [10, 0, 0, 1];
         // (name, nlri_type, body)
         let cases: Vec<(&str, LsNlriType, Vec<u8>)> = vec![
             (
@@ -1396,28 +1465,140 @@ mod tests {
                 LsNlriType::Node,
                 vec![LsProtocolId::Direct as u8, 0, 0, 0], // 4 bytes < 9
             ),
+            ("empty body", LsNlriType::Node, vec![]),
+            (
+                "duplicate node descriptor sub-TLV",
+                LsNlriType::Node,
+                node_body_with_subtlvs(&[
+                    (LsTlvType::AutonomousSystem, &asn),
+                    (LsTlvType::AutonomousSystem, &65002u32.to_be_bytes()),
+                ]),
+            ),
+            (
+                "duplicate node descriptor sub-TLV, not adjacent",
+                LsNlriType::Node,
+                node_body_with_subtlvs(&[
+                    (LsTlvType::IgpRouterId, &router_id),
+                    (LsTlvType::AutonomousSystem, &asn),
+                    (LsTlvType::IgpRouterId, &router_id),
+                ]),
+            ),
+            (
+                "node descriptor sub-TLVs out of order",
+                LsNlriType::Node,
+                node_body_with_subtlvs(&[
+                    (LsTlvType::IgpRouterId, &router_id),
+                    (LsTlvType::AutonomousSystem, &asn),
+                ]),
+            ),
+            (
+                "node descriptor sub-TLV overruns its TLV",
+                LsNlriType::Node,
+                {
+                    let mut body = node_body_with_subtlvs(&[(LsTlvType::AutonomousSystem, &asn)]);
+                    // Sub-TLV length 4 -> 5, TLV length unchanged.
+                    body[NLRI_BODY_HEADER_LEN + TLV_HEADER_LEN + 3] = 5;
+                    body
+                },
+            ),
+            ("TLV overruns the NLRI", LsNlriType::Node, {
+                let mut body = node_body_with_subtlvs(&[(LsTlvType::AutonomousSystem, &asn)]);
+                body[NLRI_BODY_HEADER_LEN + 3] += 1;
+                body
+            }),
+            ("truncated TLV header", LsNlriType::Node, {
+                let mut body = node_body_with_subtlvs(&[(LsTlvType::AutonomousSystem, &asn)]);
+                body.extend_from_slice(&[0x01, 0x07]);
+                body
+            }),
+            ("remote node descriptor before local", LsNlriType::Link, {
+                let mut body = vec![LsProtocolId::OspfV2 as u8];
+                body.extend_from_slice(&1u64.to_be_bytes());
+                let mut inner = Vec::new();
+                write_tlv(&mut inner, LsTlvType::AutonomousSystem, &asn);
+                write_tlv(&mut body, LsTlvType::RemoteNodeDescriptors, &inner);
+                write_tlv(&mut body, LsTlvType::LocalNodeDescriptors, &inner);
+                body
+            }),
+            (
+                "remote node descriptor with repeated sub-TLV, no local",
+                LsNlriType::Link,
+                {
+                    let mut body = vec![LsProtocolId::OspfV2 as u8];
+                    body.extend_from_slice(&1u64.to_be_bytes());
+                    let mut inner = Vec::new();
+                    write_tlv(&mut inner, LsTlvType::AutonomousSystem, &asn);
+                    write_tlv(&mut inner, LsTlvType::AutonomousSystem, &asn);
+                    write_tlv(&mut body, LsTlvType::RemoteNodeDescriptors, &inner);
+                    body
+                },
+            ),
+        ];
+
+        let good = build_ls_nlri(
+            LsNlriType::Node,
+            LsProtocolId::Direct,
+            2,
+            LsDescriptors::Node {
+                local_node: sample_node(65002, &[10, 0, 0, 2]),
+            },
+            None,
+        );
+        for (name, nlri_type, body) in cases {
+            let mut wire = wrap_nlri_raw(nlri_type, body);
+            wire.extend_from_slice(&wrap_nlri_raw(LsNlriType::Node, good.raw.clone()));
+            let parsed = parse_ls_nlri_list(&wire, Safi::LinkState)
+                .unwrap_or_else(|_| panic!("{name}: list-level parse should succeed"));
+            assert_eq!(parsed.len(), 1, "{name}: malformed NLRI discarded");
+            assert_eq!(unwrap_body(&parsed[0]).identifier, 2, "{name}");
+        }
+    }
+
+    /// SAFI 72: an NLRI holding only its Route Distinguisher, or a malformed
+    /// body after it, is discarded like a SAFI 71 one (RFC 9552 Section 8.2.2).
+    #[test]
+    fn test_vpn_syntactic_errors_discard_nlri() {
+        let rd = [0, 0, 0xfd, 0xe8, 0, 0, 0, 0x64];
+        let good = build_ls_nlri(
+            LsNlriType::Node,
+            LsProtocolId::Direct,
+            2,
+            LsDescriptors::Node {
+                local_node: sample_node(65002, &[10, 0, 0, 2]),
+            },
+            Some(rd),
+        );
+        let mut ordering = rd.to_vec();
+        ordering.extend_from_slice(&node_body_with_subtlvs(&[
+            (LsTlvType::IgpRouterId, &[10, 0, 0, 1]),
+            (LsTlvType::AutonomousSystem, &65001u32.to_be_bytes()),
+        ]));
+        // (name, body including the RD)
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("Route Distinguisher only", rd.to_vec()),
+            ("node descriptor sub-TLVs out of order", ordering),
+        ];
+        for (name, body) in cases {
+            let mut wire = wrap_nlri_raw(LsNlriType::Node, body);
+            wire.extend_from_slice(&write_ls_nlri_list(slice::from_ref(&good)));
+            let parsed = parse_ls_nlri_list(&wire, Safi::LinkStateVpn)
+                .unwrap_or_else(|_| panic!("{name}: list-level parse should succeed"));
+            assert_eq!(parsed.len(), 1, "{name}: malformed NLRI discarded");
+            assert_eq!(parsed[0].route_distinguisher, Some(rd), "{name}");
+            assert_eq!(unwrap_body(&parsed[0]).identifier, 2, "{name}");
+        }
+    }
+
+    /// RFC 9552 Section 8.2.2: semantic errors don't make the NLRI malformed;
+    /// it is kept, as opaque, for propagation.
+    #[test]
+    fn test_semantic_errors_keep_nlri_opaque() {
+        // (name, nlri_type, body)
+        let cases: Vec<(&str, LsNlriType, Vec<u8>)> = vec![
             ("missing local node descriptor", LsNlriType::Node, {
                 let mut body = Vec::new();
                 body.push(LsProtocolId::Direct as u8);
                 body.extend_from_slice(&1u64.to_be_bytes());
-                body
-            }),
-            ("duplicate node descriptor sub-TLV", LsNlriType::Node, {
-                let mut body = Vec::new();
-                body.push(LsProtocolId::Direct as u8);
-                body.extend_from_slice(&1u64.to_be_bytes());
-                let mut inner = Vec::new();
-                write_tlv(
-                    &mut inner,
-                    LsTlvType::AutonomousSystem,
-                    &65001u32.to_be_bytes(),
-                );
-                write_tlv(
-                    &mut inner,
-                    LsTlvType::AutonomousSystem,
-                    &65002u32.to_be_bytes(),
-                );
-                write_tlv(&mut body, LsTlvType::LocalNodeDescriptors, &inner);
                 body
             }),
             (
@@ -1482,7 +1663,7 @@ mod tests {
             let parsed = parse_ls_nlri_list(&wire, Safi::LinkState).unwrap_or_else(|_| {
                 panic!("{name}: list-level parse should succeed");
             });
-            assert_eq!(parsed.len(), 1, "{name}: NLRI preserved for propagation");
+            assert_eq!(parsed.len(), 1, "{name}: NLRI kept for propagation");
             assert!(parsed[0].body.is_none(), "{name}: body should be None");
         }
     }
