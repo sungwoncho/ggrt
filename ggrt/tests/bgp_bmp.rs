@@ -27,7 +27,7 @@ use ggrt::bgp::grpc::proto::{
 };
 use ggrt::bgp::wire::msg::{AfiSafiMask, MessageFormat, BGP_HEADER_SIZE_BYTES, MAX_MESSAGE_SIZE};
 use ggrt::bgp::wire::msg_update::UpdateMessage;
-use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code};
+use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code, AS_TRANS};
 use ggrt::conf::bgp::BmpConfig;
 use ggrt::net::{IpNetwork, Ipv4Net};
 use std::net::Ipv4Addr;
@@ -722,4 +722,154 @@ async fn test_route_monitoring_large_update_is_split() {
         coalesced > 0,
         "withdrawals were never coalesced, test proves nothing"
     );
+}
+
+/// Read Route Monitoring messages until both `wanted` prefixes have been
+/// seen. Return the peer flags, BGP length and UPDATE of each one carrying
+/// NLRI. The UPDATE is decoded as the A flag says.
+async fn read_route_monitoring_until(
+    bmp_server: &mut FakeBmpServer,
+    wanted: &[IpNetwork],
+) -> Vec<(u8, u16, UpdateMessage)> {
+    let mut seen = Vec::new();
+    let mut found = 0;
+    while found < wanted.len() {
+        let (message_type, body) = bmp_server.read_message().await;
+        if message_type != BmpMessageType::RouteMonitoring.as_u8() {
+            continue;
+        }
+        let flags = body[1];
+        let format = MessageFormat {
+            use_4byte_asn: flags & 0b0010_0000 == 0,
+            add_path: AfiSafiMask::NONE,
+            afi_safis: AfiSafiMask::ALL,
+            is_ebgp: false,
+            enhanced_rr: false,
+            extended_next_hop: AfiSafiMask::NONE,
+        };
+        let bgp = &body[PEER_HEADER_SIZE..];
+        let length = u16::from_be_bytes([bgp[16], bgp[17]]);
+        let update =
+            UpdateMessage::from_bytes(bgp[BGP_HEADER_SIZE_BYTES..].to_vec(), format, &[]).unwrap();
+        if update.nlri_prefixes().is_empty() {
+            continue;
+        }
+        found += wanted
+            .iter()
+            .filter(|prefix| update.nlri_prefixes().contains(prefix))
+            .count();
+        seen.push((flags, length, update));
+    }
+    seen
+}
+
+/// RFC 7854 Section 4.2: routes from a 2-byte peer are sent with a 4-byte
+/// AS_PATH, the A flag clear and no AS4_PATH (ggrt keeps only the merged
+/// path, not the AS4_PATH as received). A route that no longer fits 4096
+/// octets in that form is not sent, live or in the table dump.
+#[tokio::test]
+async fn test_route_monitoring_two_byte_peer_four_byte_path() {
+    let mut bmp_server = FakeBmpServer::new().await;
+    let (mut server, mut peer) = setup_server_and_fake_peer().await;
+    setup_bmp_monitoring(&mut server, &mut bmp_server).await;
+    let _peer_up = bmp_server.read_peer_up().await;
+
+    let prefix = |third: u8| {
+        IpNetwork::V4(Ipv4Net {
+            addr: Ipv4Addr::new(10, 0, third, 0),
+            prefix_length: 24,
+        })
+    };
+    let origin = attr_origin_igp();
+    let next_hop = attr_next_hop(Ipv4Addr::new(192, 168, 1, 1));
+    let as4_path = build_attr_bytes(
+        attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+        attr_type_code::AS4_PATH,
+        6,
+        &[&[2u8, 1][..], &4_200_000_000u32.to_be_bytes()].concat(),
+    );
+
+    // 10.0.0.0/24: AS_PATH [65002, AS_TRANS] with AS4_PATH [4200000000]
+    let small_path = attr_as_path_2byte(vec![65002, AS_TRANS]);
+    let small = build_raw_update(
+        &[],
+        &[&origin, &small_path, &as4_path, &next_hop],
+        &[24, 10, 0, 0],
+        None,
+    );
+
+    // 10.0.1.0/24: 4047 octets with a 100-hop 2-byte AS_PATH, 4248 with
+    // the path in 4 bytes (extended-length AS_PATH)
+    let long_path =
+        attr_as_path_2byte(std::iter::once(65002).chain(100..199).collect::<Vec<u16>>());
+    let filler_len: u16 = 3800;
+    let mut filler = vec![
+        attr_flags::OPTIONAL | attr_flags::TRANSITIVE | attr_flags::EXTENDED_LENGTH,
+        222,
+    ];
+    filler.extend_from_slice(&filler_len.to_be_bytes());
+    filler.resize(4 + filler_len as usize, 0xab);
+    let large = build_raw_update(
+        &[],
+        &[&origin, &long_path, &next_hop, &filler],
+        &[24, 10, 0, 1],
+        None,
+    );
+    assert_eq!(large.len(), 4047);
+
+    // 10.0.2.0/24: sent last, so its Route Monitoring follows any for the
+    // large one
+    let marker_path = attr_as_path_2byte(vec![65002]);
+    let marker = build_raw_update(
+        &[],
+        &[&origin, &marker_path, &next_hop],
+        &[24, 10, 0, 2],
+        None,
+    );
+
+    for (update, count) in [(&small, 1), (&large, 2), (&marker, 3)] {
+        peer.send_raw(update).await;
+        poll_until(
+            || async {
+                server
+                    .client
+                    .list_routes(ListRoutesRequest::default())
+                    .await
+                    .is_ok_and(|routes| routes.len() == count)
+            },
+            "Timeout waiting for routes",
+        )
+        .await;
+    }
+
+    let check = |seen: Vec<(u8, u16, UpdateMessage)>| {
+        for (flags, length, update) in &seen {
+            assert_eq!(flags & 0b0010_0000, 0, "A flag set");
+            assert!(*length <= MAX_MESSAGE_SIZE, "UPDATE of {length} octets");
+            assert!(update.as4_path().is_none(), "AS4_PATH sent");
+            assert!(
+                !update.nlri_prefixes().contains(&prefix(1)),
+                "oversized route sent"
+            );
+        }
+        let (_, _, update) = seen
+            .iter()
+            .find(|(_, _, update)| update.nlri_prefixes().contains(&prefix(0)))
+            .unwrap();
+        let asns: Vec<u32> = update
+            .as_path()
+            .unwrap()
+            .iter()
+            .flat_map(|segment| segment.asn_list.clone())
+            .collect();
+        assert_eq!(asns, vec![65002, 4_200_000_000]);
+    };
+
+    // Live Route Monitoring
+    check(read_route_monitoring_until(&mut bmp_server, &[prefix(0), prefix(2)]).await);
+
+    // Table dump to a second collector
+    let mut dump_server = FakeBmpServer::new().await;
+    setup_bmp_monitoring(&mut server, &mut dump_server).await;
+    check(read_route_monitoring_until(&mut dump_server, &[prefix(0), prefix(2)]).await);
 }

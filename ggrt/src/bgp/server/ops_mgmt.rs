@@ -18,8 +18,8 @@ use super::config::{
 use super::metrics::STATS_TIMEOUT;
 use super::Error;
 use super::{
-    bmp_route_format, AdminState, BgpServer, BmpOp, BmpPeerStats, ConfigSnapshot, GetPeerResponse,
-    GetPeersResponse, PeerInfo, PolicyDirection, ResetType, Table,
+    bmp_route_format, bmp_update_fits, AdminState, BgpServer, BmpOp, BmpPeerStats, ConfigSnapshot,
+    GetPeerResponse, GetPeersResponse, PeerInfo, PolicyDirection, ResetType, Table,
 };
 use crate::bgp::log::info;
 use crate::bgp::peer::{PeerOp, PeerStatistics};
@@ -1411,7 +1411,11 @@ pub(super) fn send_initial_bmp_state(
                 })
                 .collect();
             let batches = batch_announcements(&announcements, &format.add_path);
-            for update in batches.iter().flat_map(|batch| batch.to_updates(format)) {
+            for update in batches
+                .iter()
+                .flat_map(|batch| batch.to_updates(format))
+                .filter(|update| bmp_update_fits(peer_ip, update))
+            {
                 let _ = task_tx.send(Arc::new(BmpOp::RouteMonitoring {
                     peer_ip,
                     peer_as: asn,
