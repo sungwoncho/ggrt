@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::bgp::log::{debug, error, info};
+use crate::bgp::log::{debug, error, info, warn};
 use crate::bgp::server::ops::ServerOp;
 use crate::bgp::table::{RouteKey, RoutePath, Withdrawal};
 use crate::bgp::types::PeerDownReason;
@@ -569,7 +569,7 @@ impl PeerConn {
         let local_addr = tx.local_addr().ok();
         let remote_addr = tx.peer_addr().ok();
         let (msg_tx, outgoing) = mpsc::unbounded_channel();
-        tokio::spawn(write_messages(tx, outgoing));
+        tokio::spawn(write_messages(tx, remote_addr, outgoing));
 
         PeerConn {
             msg_rx,
@@ -599,7 +599,11 @@ impl PeerConn {
 
 /// Write `outgoing` to the socket in order until the connection is dropped. A
 /// NOTIFICATION replaces the messages still queued and is written last.
-async fn write_messages(mut tx: OwnedWriteHalf, mut outgoing: mpsc::UnboundedReceiver<Outgoing>) {
+async fn write_messages(
+    mut tx: OwnedWriteHalf,
+    remote_addr: Option<SocketAddr>,
+    mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
+) {
     let mut queue = VecDeque::new();
     loop {
         let bytes = match queue.pop_front() {
@@ -620,7 +624,8 @@ async fn write_messages(mut tx: OwnedWriteHalf, mut outgoing: mpsc::UnboundedRec
         let notification = loop {
             tokio::select! {
                 written = &mut write => {
-                    if written.is_err() {
+                    if let Err(e) = written {
+                        warn!(?remote_addr, error = %e, "failed to write to peer");
                         return;
                     }
                     break None;
