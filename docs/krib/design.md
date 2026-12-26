@@ -162,13 +162,15 @@ krib follows every route in the main table, connected subnets included.
   reports one of them, we don't store it a second time: `fib_state` says
   whether the kernel has it.
 - Each route is unicast with next hops, or blackhole, unreachable or
-  prohibit. Other tables and cached routes are left out.
+  prohibit. Other types (`throw`, `local`), other tables and cached routes
+  are left out.
 
 **Updates** come as kernel events. krib reads every route again when
 interfaces change and after lost events. A link going down deletes its
 routes without a message, so only a read shows what's gone. It also reads
 them again when an event doesn't tell which of several routes with the same
-prefix and metric changed.
+prefix and metric changed, or when a type we leave out replaces a route: the
+kernel doesn't report the old one as deleted.
 
 **If someone else deletes or changes our route**, we put it back. Say we
 installed `10.0.0.0/24 via 192.0.2.1 proto 210 metric 20`:
@@ -177,6 +179,7 @@ installed `10.0.0.0/24 via 192.0.2.1 proto 210 metric 20`:
 |---|---|
 | `ip route del 10.0.0.0/24 metric 20` | adds ours again |
 | `ip route replace 10.0.0.0/24 via 192.0.2.9 metric 20` | replaces it with ours: metric 20 is ours |
+| `ip route replace throw 10.0.0.0/24 metric 20` | the same |
 
 A route someone adds at another metric is a separate route next to ours.
 We leave it alone, and the kernel uses the one with the lower metric.
@@ -995,6 +998,9 @@ We log a warning when we don't use a route for this reason.
 ### Config
 
 - `service krib { }` turns installs and next hop tracking on.
-- `metric <n>`: default 20, not 0. Takes effect at restart.
+- `metric <n>`: default 20, not 0. Can't change while the daemon runs.
+- `retain-fib <bool>`: default true. Can change while the daemon runs. When BGP
+  stops, it asks krib for the value in use.
+- krib has its own `GetConfig` and `ApplyConfig` calls for its block.
 
 What comes next: [krib future work](future-work.md).

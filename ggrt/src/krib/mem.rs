@@ -182,6 +182,17 @@ impl MemoryKernel {
         }
     }
 
+    /// Replaces the route at this prefix and metric, ours or another
+    /// program's, by one that `routes` leaves out, e.g. a `throw` route.
+    pub fn replace_by_ignored_route(&self, prefix: IpNetwork, metric: u32) {
+        let mut state = self.lock();
+        state.others.remove(&(prefix, metric));
+        if matches!(state.routes.get(&prefix), Some((_, ours)) if *ours == metric) {
+            state.routes.remove(&prefix);
+        }
+        state.notify(KernelEvent::RouteReplacedByIgnored { prefix, metric });
+    }
+
     /// Deletes another program's route, with an event if `notify`.
     pub fn delete_other_route(&self, prefix: IpNetwork, metric: u32, notify: bool) {
         let mut state = self.lock();

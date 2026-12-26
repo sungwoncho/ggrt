@@ -47,7 +47,10 @@ pub async fn start<B: Kernel>(
     let mut task = KribTask::new(kernel, route_install, ops);
     task.init(events_tx).await?;
     tokio::spawn(task.run());
-    Ok(KribClient { tx, route_install })
+    Ok(KribClient {
+        tx,
+        metric: route_install.metric(),
+    })
 }
 
 struct KribTask<B: Kernel> {
@@ -66,7 +69,7 @@ struct KribTask<B: Kernel> {
 impl<B: Kernel> KribTask<B> {
     fn new(kernel: B, route_install: RouteInstall, ops: mpsc::UnboundedReceiver<KribOp>) -> Self {
         KribTask {
-            rib: Rib::new(route_install.metric(), NextHopMode::Inline),
+            rib: Rib::new(route_install.metric().unwrap_or(0), NextHopMode::Inline),
             kernel,
             nh_mgr: NextHopManager::new(),
             route_install,
@@ -177,6 +180,29 @@ impl<B: Kernel> KribTask<B> {
             KribOp::UntrackNextHops(nhs) => self.rib.untrack_nhs(&nhs),
             KribOp::Watch(events_tx) => self.watchers.push(events_tx),
             KribOp::KernelEvent(event) => self.handle_kernel_event(event).await,
+            KribOp::ListInterfaces(reply) => {
+                let _ = reply.send(self.ifaces.clone());
+            }
+            KribOp::ListPrefixes(reply) => {
+                let _ = reply.send(self.rib.all_prefixes());
+            }
+            KribOp::ListRoutes(prefixes, reply) => {
+                let routes = prefixes
+                    .iter()
+                    .flat_map(|prefix| self.rib.route_infos(prefix));
+                let _ = reply.send(routes.collect());
+            }
+            KribOp::ListNextHops(reply) => {
+                let _ = reply.send(self.rib.nh_infos());
+            }
+            KribOp::GetRetainFib(reply) => {
+                let _ = reply.send(self.route_install.retain_fib());
+            }
+            KribOp::SetRetainFib(new) => {
+                if let RouteInstall::On { retain_fib, .. } = &mut self.route_install {
+                    *retain_fib = new;
+                }
+            }
             KribOp::Stats(reply) => {
                 let stats = match self.route_install {
                     RouteInstall::Off => None,
@@ -233,6 +259,9 @@ impl<B: Kernel> KribTask<B> {
             }
             KernelEvent::RouteAdded(route) => self.rib.kernel_route_added(route),
             KernelEvent::RouteReplaced(route) => self.rib.kernel_route_replaced(route),
+            KernelEvent::RouteReplacedByIgnored { prefix, metric } => {
+                self.rib.kernel_route_replaced_by_ignored(&prefix, metric)
+            }
             KernelEvent::RouteDeleted(route) => self.rib.kernel_route_deleted(&route),
             KernelEvent::RoutesLost => {
                 self.read_routes().await;
@@ -579,7 +608,7 @@ mod tests {
         task.read_routes().await;
         let krib = KribClient {
             tx,
-            route_install: INSTALL,
+            metric: INSTALL.metric(),
         };
         (task, krib)
     }
@@ -1004,6 +1033,15 @@ mod tests {
             HashMap::from([(prefix, installed("10.0.0.0/24", "192.0.2.1"))])
         );
 
+        kernel.replace_by_ignored_route(prefix, 20);
+        assert!(kernel.routes().is_empty());
+        handle_queued_ops(&mut task).await;
+        write_all(&mut task).await;
+        assert_eq!(
+            kernel.routes(),
+            HashMap::from([(prefix, installed("10.0.0.0/24", "192.0.2.1"))])
+        );
+
         // (name, event, whether we write our route again)
         let ours = |metric: u32, gateway: &str| FibRoute {
             ours: true,
@@ -1158,6 +1196,18 @@ mod tests {
             (
                 "deleted",
                 Box::new(|kernel| kernel.delete_other_route(net("10.0.0.0/8"), 0, true)),
+                "192.0.2.1",
+            ),
+            (
+                "added again",
+                Box::new(|kernel| {
+                    kernel.add_other_route(other_route("10.0.0.0/8", 0, "192.0.2.2"), true)
+                }),
+                "192.0.2.2",
+            ),
+            (
+                "replaced by a route we ignore",
+                Box::new(|kernel| kernel.replace_by_ignored_route(net("10.0.0.0/8"), 0)),
                 "192.0.2.1",
             ),
             (
@@ -1899,8 +1949,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_retain_fib() {
-        // (retain the FIB, stopped by an op or because every client is gone)
-        for (retain_fib, by_op) in [(true, true), (true, false), (false, true), (false, false)] {
+        // (retain the FIB at start, changed to, stopped by an op or because
+        // every client is gone)
+        let cases = [
+            (true, None, true),
+            (true, None, false),
+            (false, None, true),
+            (false, None, false),
+            (true, Some(false), true),
+            (false, Some(true), true),
+        ];
+        for (retain_fib, change, by_op) in cases {
             let kernel = connect(MemoryKernel::with_nh_groups());
             let (tx, ops) = mpsc::unbounded_channel();
             let events_tx = KernelEventSender::new(tx.downgrade());
@@ -1916,18 +1975,22 @@ mod tests {
             write_all(&mut task).await;
             assert_eq!((kernel.routes().len(), kernel.nh_groups().len()), (1, 1));
 
+            if let Some(change) = change {
+                tx.send(KribOp::SetRetainFib(change)).unwrap();
+            }
             if by_op {
                 let (reply_tx, _reply_rx) = oneshot::channel();
                 tx.send(KribOp::Shutdown(reply_tx)).unwrap();
             }
             drop(tx);
             task.run().await;
-            let left = usize::from(retain_fib);
+            let left = usize::from(change.unwrap_or(retain_fib));
             assert_eq!(
                 (kernel.routes().len(), kernel.nh_groups().len()),
                 (left, left),
-                "retain {}, op {}",
+                "retain {}, change {:?}, op {}",
                 retain_fib,
+                change,
                 by_op
             );
         }
