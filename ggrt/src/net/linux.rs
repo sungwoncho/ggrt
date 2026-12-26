@@ -20,6 +20,13 @@ use std::net::IpAddr;
 use std::os::unix::io::RawFd;
 use std::ptr::addr_of_mut;
 
+const IPV6_HEADER_LEN: usize = 40;
+const TCP_MIN_HEADER_LEN: usize = 20;
+const TCPOPT_EOL: u8 = 0;
+const TCPOPT_NOP: u8 = 1;
+/// RFC 2385 Section 3.0
+const TCPOPT_MD5SIG: u8 = 19;
+
 /// struct tcp_md5sig (linux/tcp.h)
 #[repr(C)]
 struct TcpMd5sig {
@@ -96,6 +103,59 @@ pub fn apply_gtsm(fd: RawFd, addr: IpAddr, min_ttl: u8) -> io::Result<()> {
     Ok(())
 }
 
+/// Keeps the SYN of each connection a listener accepts.
+pub fn save_syn(fd: RawFd) -> io::Result<()> {
+    setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_SAVE_SYN, 1 as libc::c_int)
+}
+
+/// Whether the SYN that opened an accepted connection was signed (RFC 2385).
+/// None if the kernel has no saved SYN, as with SYN cookies. The kernel
+/// hands the SYN out once.
+pub fn syn_has_md5(fd: RawFd) -> io::Result<Option<bool>> {
+    let mut buf = [0u8; 512];
+    let mut len = buf.len() as libc::socklen_t;
+    let ret = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_SAVED_SYN,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len == 0 {
+        return Ok(None);
+    }
+    let syn = buf.get(..len as usize).unwrap_or(&buf);
+    Ok(Some(has_md5_option(syn).unwrap_or(false)))
+}
+
+/// Whether a segment, from its IP header on, has the TCP MD5 option. None if
+/// it's malformed.
+fn has_md5_option(segment: &[u8]) -> Option<bool> {
+    let ip_header_len = match segment.first()? >> 4 {
+        4 => usize::from(segment[0] & 0x0f) * 4,
+        6 => IPV6_HEADER_LEN,
+        _ => return None,
+    };
+    let tcp = segment.get(ip_header_len..)?;
+    let tcp_header_len = usize::from(tcp.get(12)? >> 4) * 4;
+    let mut options = tcp.get(TCP_MIN_HEADER_LEN..tcp_header_len)?;
+    while let Some(&kind) = options.first() {
+        let len = match kind {
+            TCPOPT_EOL => break,
+            TCPOPT_NOP => 1,
+            TCPOPT_MD5SIG => return Some(true),
+            _ => usize::from(*options.get(1)?).max(2),
+        };
+        options = options.get(len..)?;
+    }
+    Some(false)
+}
+
 /// Set TCP MD5 signature key on a socket for the given peer address (RFC 2385).
 /// An IPv6 socket takes keys for IPv4 peers in v4-mapped form.
 pub fn apply_tcp_md5(fd: RawFd, peer_addr: IpAddr, key: &[u8]) -> io::Result<()> {
@@ -117,7 +177,8 @@ pub fn apply_tcp_md5(fd: RawFd, peer_addr: IpAddr, key: &[u8]) -> io::Result<()>
 mod tests {
     use super::*;
     use crate::net::utils::getsockopt_int;
-    use std::net::Ipv4Addr;
+    use crate::net::{bind_listener_socket, LISTEN_BACKLOG};
+    use std::net::{Ipv4Addr, SocketAddr};
     use std::os::unix::io::AsRawFd;
     use std::ptr::addr_of;
     use tokio::net::TcpSocket;
@@ -199,5 +260,70 @@ mod tests {
             getsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_MINHOPCOUNT),
             254,
         );
+    }
+
+    #[tokio::test]
+    async fn test_syn_has_md5() {
+        // (listen address, connect to)
+        let cases = [
+            ("127.0.0.1:0", "127.0.0.1"),
+            ("[::1]:0", "::1"),
+            ("[::]:0", "127.0.0.1"),
+        ];
+        for (listen, connect_ip) in cases {
+            for key in [None, Some(b"bgp-secret")] {
+                let peer_ip: IpAddr = connect_ip.parse().unwrap();
+                let socket = bind_listener_socket(listen.parse().unwrap()).unwrap();
+                let client = if peer_ip.is_ipv4() {
+                    TcpSocket::new_v4().unwrap()
+                } else {
+                    TcpSocket::new_v6().unwrap()
+                };
+                if let Some(key) = key {
+                    apply_tcp_md5(socket.as_raw_fd(), peer_ip, key).unwrap();
+                    apply_tcp_md5(client.as_raw_fd(), peer_ip, key).unwrap();
+                }
+                let listener = socket.listen(LISTEN_BACKLOG).unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let _client = client
+                    .connect(SocketAddr::new(peer_ip, port))
+                    .await
+                    .unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let fd = stream.as_raw_fd();
+                assert_eq!(syn_has_md5(fd).unwrap(), Some(key.is_some()), "{listen}");
+                assert_eq!(syn_has_md5(fd).unwrap(), None, "{listen}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_has_md5_option() {
+        let segment = |ip_header: &[u8], options: &[u8]| {
+            let mut tcp = [0u8; TCP_MIN_HEADER_LEN];
+            tcp[12] = (((TCP_MIN_HEADER_LEN + options.len()) / 4) as u8) << 4;
+            [ip_header, &tcp, options].concat()
+        };
+        let mut ipv4 = [0u8; 24];
+        ipv4[0] = 0x46;
+        let mut ipv6 = [0u8; IPV6_HEADER_LEN];
+        ipv6[0] = 0x60;
+        let mss_md5 = [&[2, 4, 5, 180, 1, 1, 19, 18][..], &[0; 16]].concat();
+        let cases = [
+            (segment(&ipv4, &mss_md5), Some(true)),
+            (segment(&ipv6, &mss_md5), Some(true)),
+            (segment(&ipv4, &[]), Some(false)),
+            // 19 as the value of another option, then after the end of options
+            (segment(&ipv4, &[2, 4, 19, 19]), Some(false)),
+            (segment(&ipv4, &[0, 19, 18, 0]), Some(false)),
+            // Options that run past the header
+            (segment(&ipv4, &[1, 1, 1, 2]), None),
+            (segment(&ipv4, &[2, 40, 0, 0]), None),
+            (ipv4[..10].to_vec(), None),
+            (vec![], None),
+        ];
+        for (segment, expected) in cases {
+            assert_eq!(has_md5_option(&segment), expected, "{segment:?}");
+        }
     }
 }

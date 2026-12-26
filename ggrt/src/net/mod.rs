@@ -14,9 +14,11 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpSocket, TcpStream};
 
 use std::os::unix::io::AsRawFd;
+#[cfg(target_os = "linux")]
+use tracing::warn;
 
 #[cfg(target_os = "freebsd")]
 mod bsd;
@@ -38,6 +40,8 @@ pub use linux::apply_tcp_md5;
 
 #[cfg(target_os = "freebsd")]
 pub use bsd::remove_tcp_md5;
+#[cfg(target_os = "linux")]
+pub use linux::syn_has_md5;
 
 /// The highest IP TTL. GTSM (RFC 5082) sends with it.
 pub const TTL_MAX: u8 = 255;
@@ -49,6 +53,9 @@ pub use special::is_martian;
 pub use utils::set_outgoing_ttl;
 pub use utils::set_tcp_keepalive;
 use utils::setsockopt;
+
+/// Connections the kernel queues for a listener.
+pub const LISTEN_BACKLOG: u32 = 1024;
 
 /// BGP protocol port number
 pub const BGP_PORT: u16 = 179;
@@ -269,8 +276,9 @@ pub async fn create_and_bind_tcp_socket(
     Ok(stream)
 }
 
-/// TCP listener on `addr`. An IPv6 listener also accepts IPv4 connections.
-pub fn create_tcp_listener(addr: SocketAddr) -> io::Result<TcpListener> {
+/// Socket bound to `addr` that doesn't listen yet. An IPv6 one also accepts
+/// IPv4 connections.
+pub fn bind_listener_socket(addr: SocketAddr) -> io::Result<TcpSocket> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
@@ -284,8 +292,12 @@ pub fn create_tcp_listener(addr: SocketAddr) -> io::Result<TcpListener> {
         socket
     };
     socket.set_reuseaddr(true)?;
+    #[cfg(target_os = "linux")]
+    if let Err(e) = linux::save_syn(socket.as_raw_fd()) {
+        warn!(error = %e, "failed to set TCP_SAVE_SYN on listener");
+    }
     socket.bind(addr)?;
-    socket.listen(1024)
+    Ok(socket)
 }
 
 /// Extract the local IP address from a TcpStream.

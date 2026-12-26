@@ -60,7 +60,9 @@ use crate::net::apply_gtsm;
 use crate::net::apply_tcp_md5;
 #[cfg(target_os = "freebsd")]
 use crate::net::remove_tcp_md5;
-use crate::net::{create_tcp_listener, IpNetwork};
+#[cfg(target_os = "linux")]
+use crate::net::syn_has_md5;
+use crate::net::{bind_listener_socket, IpNetwork, LISTEN_BACKLOG};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
@@ -71,10 +73,11 @@ use restart::RestartManager;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::Hash;
+use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -743,8 +746,7 @@ impl BgpServer {
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn setup_listener_tcp_md5(&mut self, listener: &TcpListener) {
-        let fd = listener.as_raw_fd();
+    fn setup_listener_tcp_md5(&mut self, fd: RawFd) {
         self.listener_fd = Some(fd);
         for peer_cfg in &self.config.peers {
             let Some(addr) = peer_cfg.socket_addr() else {
@@ -787,23 +789,29 @@ impl BgpServer {
     fn bind(&mut self) -> Result<TcpListener, Error> {
         info!(listen_addr = %self.config.listen_addr, "BGP server starting");
 
-        let listener = create_tcp_listener(SocketAddr::new(self.local_addr, self.local_port))
-            .map_err(|e| Error::Bind(self.config.listen_addr.clone(), e.kind()))?;
-        self.local_port = listener
-            .local_addr()
-            .map_err(|e| Error::Internal(format!("listener address: {}", e)))?
-            .port();
+        let listen_addr = self.config.listen_addr.clone();
+        let bind_error = |e: io::Error| Error::Bind(listen_addr.clone(), e.kind());
+        let socket = bind_listener_socket(SocketAddr::new(self.local_addr, self.local_port))
+            .map_err(bind_error)?;
 
         // Set outgoing TTL=255 on the listener so SYN-ACKs are sent with TTL=255.
         // Remote peers that enforce GTSM by setting IP_MINTTL before connect() will
         // otherwise drop our SYN-ACK (which arrives with the OS default TTL of 64).
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if let Err(e) = set_outgoing_ttl(listener.as_raw_fd(), TTL_MAX) {
+        if let Err(e) = set_outgoing_ttl(socket.as_raw_fd(), TTL_MAX) {
             warn!(error = %e, "failed to set TTL=255 on listener");
         }
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        self.setup_listener_tcp_md5(&listener);
+        self.setup_listener_tcp_md5(socket.as_raw_fd());
+
+        // The kernel checks signatures only against keys set before a
+        // connection's handshake, so listen last.
+        let listener = socket.listen(LISTEN_BACKLOG).map_err(bind_error)?;
+        self.local_port = listener
+            .local_addr()
+            .map_err(|e| Error::Internal(format!("listener address: {}", e)))?
+            .port();
         Ok(listener)
     }
 
@@ -1449,6 +1457,28 @@ impl BgpServer {
             error!(%peer_ip, "accept_incoming_connection: PeerInfo missing");
             return;
         };
+
+        // The handshake may have completed before the listener got the key.
+        #[cfg(target_os = "linux")]
+        if self
+            .config
+            .find_peer(peer_ip)
+            .is_some_and(|cfg| cfg.md5_key_file.is_some())
+        {
+            match syn_has_md5(stream.as_raw_fd()) {
+                Ok(Some(true)) => {}
+                Ok(Some(false)) => {
+                    warn!(%peer_ip, "dropping incoming connection without TCP MD5");
+                    return;
+                }
+                Ok(None) => {
+                    warn!(%peer_ip, "no saved SYN to check for TCP MD5 on incoming connection")
+                }
+                Err(e) => {
+                    warn!(%peer_ip, error = %e, "failed to read SYN of incoming connection")
+                }
+            }
+        }
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Some(cfg) = self.config.find_peer(peer_ip) {
