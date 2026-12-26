@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{error, warn};
 
 use super::iface::{InterfaceIndex, InterfaceInfo};
@@ -33,9 +33,9 @@ use crate::net::IpNetwork;
 /// between chunks.
 const WRITE_CHUNK: usize = 1000;
 
-/// Starts the krib task. To install routes, krib first deletes our routes
-/// and next hop groups left in the kernel. Then it reads interfaces and
-/// routes, and follows their changes.
+/// Starts the krib task. To install routes, krib first checks that no other
+/// daemon does, and deletes our routes and next hop groups left in the
+/// kernel. Then it reads interfaces and routes, and follows their changes.
 pub async fn start<B: Kernel>(
     mut kernel: B,
     route_install: RouteInstall,
@@ -44,6 +44,7 @@ pub async fn start<B: Kernel>(
     let mode = match route_install {
         RouteInstall::Off => NextHopMode::Inline,
         RouteInstall::On { .. } => {
+            kernel.claim_routes()?;
             kernel.delete_all_routes().await?;
             nh_mgr.delete_leftover(&mut kernel).await?
         }
@@ -81,27 +82,36 @@ struct KribTask<B: Kernel> {
 }
 
 impl<B: Kernel> KribTask<B> {
-    /// Handles every op in the queue before each write, so a burst costs one
-    /// write.
     async fn run(mut self) {
+        let reply = self.serve().await;
+        self.delete_installed().await;
+        // Gives up the claim on the routes, so krib can start again.
+        drop(self);
+        if let Some(reply) = reply {
+            let _ = reply.send(());
+        }
+    }
+
+    /// Handles ops until a shutdown, whose reply channel it returns, or until
+    /// every client is gone. Handles every op in the queue before each write,
+    /// so a burst costs one write.
+    async fn serve(&mut self) -> Option<oneshot::Sender<()>> {
         self.read_routes().await;
         loop {
             if self.rib.has_work() && self.ops.is_empty() {
                 self.write_next().await;
                 continue;
             }
-            let Some(op) = self.ops.recv().await else {
-                break;
-            };
-            if self.handle_op(op).await {
-                break;
+            let op = self.ops.recv().await?;
+            let reply = self.handle_op(op).await;
+            if reply.is_some() {
+                return reply;
             }
         }
-        self.delete_installed().await;
     }
 
-    /// Handles an op. Returns true after a shutdown.
-    async fn handle_op(&mut self, op: KribOp) -> bool {
+    /// Handles an op. Returns the reply channel of a shutdown.
+    async fn handle_op(&mut self, op: KribOp) -> Option<oneshot::Sender<()>> {
         match op {
             KribOp::InterfaceByName(name, reply) => {
                 let found = self.ifaces.iter().find(|iface| iface.name == name);
@@ -135,18 +145,14 @@ impl<B: Kernel> KribTask<B> {
                 };
                 let _ = reply.send(stats);
             }
-            KribOp::Shutdown(reply) => {
-                self.delete_installed().await;
-                let _ = reply.send(());
-                return true;
-            }
+            KribOp::Shutdown(reply) => return Some(reply),
             // We install nothing, so we keep no routes.
             KribOp::BestRouteChange(_) | KribOp::RemoveProtocol(_)
                 if self.route_install == RouteInstall::Off => {}
             KribOp::BestRouteChange(changes) => self.rib.apply(changes),
             KribOp::RemoveProtocol(protocol) => self.rib.remove_protocol(protocol),
         }
-        false
+        None
     }
 
     async fn handle_kernel_event(&mut self, event: KernelEvent) {
@@ -388,7 +394,6 @@ mod tests {
 
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
-    use tokio::sync::oneshot;
 
     use crate::krib::iface::iface_index;
     use crate::krib::{
@@ -1615,6 +1620,22 @@ mod tests {
 
         let result = start(kernel, RouteInstall::On { metric: 20 }).await;
         assert!(matches!(result, Err(KernelError::Permission)));
+    }
+
+    #[tokio::test]
+    async fn test_second_start_leaves_routes_alone() {
+        let mut kernel = MemoryKernel::new();
+        let route_install = RouteInstall::On { metric: 20 };
+        let krib = start(kernel.clone(), route_install).await.unwrap();
+        let route = installed("10.0.0.0/24", "192.0.2.1");
+        assert_eq!(kernel.add_routes(20, &[route]).await, vec![Ok(())]);
+
+        let second = start(kernel.clone(), route_install).await;
+        assert!(matches!(second, Err(KernelError::InUse)));
+        assert_eq!(kernel.routes().len(), 1);
+
+        krib.shutdown().await;
+        assert!(start(kernel, route_install).await.is_ok());
     }
 
     #[tokio::test]

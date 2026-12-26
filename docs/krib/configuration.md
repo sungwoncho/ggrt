@@ -30,6 +30,10 @@ only for now. IPv4 routes with an IPv6 next hop (RFC 8950) need Linux
 for the routes it can't install and keeps running, unless it finds
 routes left from a crash that it can't delete: then it exits.
 
+The daemon also exits at startup if another of our daemons already
+installs routes on the same host (on Linux, in the same network
+namespace).
+
 We delete our routes when we stop, and any left from a crash when we
 start. When a link goes down, the kernel deletes our routes through it;
 we install them again when it comes back up. If someone else deletes or

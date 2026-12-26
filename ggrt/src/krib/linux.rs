@@ -14,8 +14,11 @@
 
 //! Linux kernel: routes and interface events over rtnetlink.
 
+use std::io;
 use std::iter;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -48,6 +51,10 @@ use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 
 /// Kernel protocol ID of our routes (`proto ggrt`).
 pub const RTPROT_GGRT: u8 = 210;
+
+/// Abstract Unix socket held by the daemon that installs routes. The name is
+/// per network namespace, like the routes, and is freed when the daemon dies.
+const CLAIM_SOCKET: &str = "ggrt-krib";
 
 /// Size of `struct rtmsg`.
 const RTMSG_LEN: usize = 12;
@@ -97,6 +104,8 @@ pub struct LinuxKernel {
     /// drops the events of our own writes.
     port_id: Arc<AtomicU32>,
     recv_buf: Vec<u8>,
+    /// Bound to `CLAIM_SOCKET` while we install routes.
+    claim: Option<UnixDatagram>,
 }
 
 impl LinuxKernel {
@@ -107,6 +116,7 @@ impl LinuxKernel {
             socket,
             port_id,
             recv_buf: vec![0u8; RECV_BUF_LEN],
+            claim: None,
         })
     }
 
@@ -226,7 +236,23 @@ impl LinuxKernel {
     }
 }
 
+/// Binds the abstract Unix socket `name`. `InUse` if it is taken.
+fn bind_claim(name: &str) -> Result<UnixDatagram, KernelError> {
+    let addr = SocketAddr::from_abstract_name(name).map_err(io_error)?;
+    UnixDatagram::bind_addr(&addr).map_err(|err| match err.kind() {
+        io::ErrorKind::AddrInUse => KernelError::InUse,
+        _ => io_error(err),
+    })
+}
+
 impl Kernel for LinuxKernel {
+    fn claim_routes(&mut self) -> Result<(), KernelError> {
+        if self.claim.is_none() {
+            self.claim = Some(bind_claim(CLAIM_SOCKET)?);
+        }
+        Ok(())
+    }
+
     async fn add_routes(
         &mut self,
         metric: u32,
@@ -653,8 +679,18 @@ mod tests {
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::fib_route;
     use libc::RTPROT_STATIC;
+    use std::process;
     use std::slice;
     use FibRouteKind::{Blackhole, Prohibit, Unicast, Unreachable};
+
+    #[test]
+    fn test_claim_held_until_dropped() {
+        let name = format!("ggrt-krib-test-{}", process::id());
+        let claim = bind_claim(&name).unwrap();
+        assert_eq!(bind_claim(&name).unwrap_err(), KernelError::InUse);
+        drop(claim);
+        assert!(bind_claim(&name).is_ok());
+    }
 
     fn net(s: &str) -> IpNetwork {
         s.parse().unwrap()

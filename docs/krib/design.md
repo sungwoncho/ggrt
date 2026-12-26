@@ -137,7 +137,7 @@ struct NextHopGroupId(NonZeroU32);    // the kernel's id of a next hop group
 // Installed has the group our route points to, if any
 enum FibState { NotInstalled, Installed(Option<NextHopGroupId>), Failed(KernelError) }
 
-enum KernelError { Unreachable, Exists, NotFound, Permission, Unsupported, Io(i32) }
+enum KernelError { Unreachable, Exists, NotFound, Permission, InUse, Unsupported, Io(i32) }
 ```
 
 - Per prefix, a protocol gives one route. Its next hops map each next
@@ -295,9 +295,15 @@ deleted.
 
 ### Startup and shutdown
 
-- Startup deletes any routes and next hop objects of ours left from a crash,
+- Startup first claims the routes, before it touches the kernel. Two
+  daemons with krib on one host would delete each other's routes, so the
+  second one exits with an error. On Linux the claim is an abstract Unix
+  socket, `@ggrt-krib`: it is per network namespace, like the routes, and
+  the kernel frees it when the daemon dies.
+- Then it deletes any routes and next hop objects of ours left from a crash,
   at any metric. If we don't have permission to delete them, the daemon exits.
-- Shutdown deletes every route and next hop object we installed.
+- Shutdown deletes every route and next hop object we installed, then gives
+  up the claim.
 
 So after a restart we can't forward traffic until BGP has learned its routes
 again. We tell our peers that with the graceful restart capability (RFC 4724
@@ -708,6 +714,7 @@ The `Kernel` trait hides the OS. Above it krib deals only in
 
 ```rust
 pub trait Kernel: Send + 'static {
+    fn claim_routes(&mut self) -> Result<(), KernelError>; // until dropped, or InUse
     async fn add_routes(&mut self, metric: u32, routes: &[KernelRoute]) -> Vec<Result<(), KernelError>>;
     async fn delete_routes(&mut self, metric: u32, prefixes: &[IpNetwork]) -> Vec<Result<(), KernelError>>;
     async fn delete_all_routes(&mut self) -> Result<(), KernelError>; // ours, any metric
