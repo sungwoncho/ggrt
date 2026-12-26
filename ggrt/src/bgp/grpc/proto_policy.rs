@@ -83,91 +83,88 @@ pub(super) fn proto_to_defined_set_config(
     Ok(config)
 }
 
+/// Match option of a set reference. Empty is the proto default, "any".
+fn parse_match_option(option: &str) -> Result<MatchOptionConfig, String> {
+    match option {
+        "" | "any" => Ok(MatchOptionConfig::Any),
+        "all" => Ok(MatchOptionConfig::All),
+        "invert" => Ok(MatchOptionConfig::Invert),
+        _ => Err(format!(
+            "unknown match option {option:?}, expected any, all or invert"
+        )),
+    }
+}
+
+fn parse_rpki_state(value: i32) -> Result<RpkiValidationConfig, String> {
+    match ProtoRpkiValidation::try_from(value) {
+        Ok(ProtoRpkiValidation::RpkiValid) => Ok(RpkiValidationConfig::Valid),
+        Ok(ProtoRpkiValidation::RpkiInvalid) => Ok(RpkiValidationConfig::Invalid),
+        Ok(ProtoRpkiValidation::RpkiNotFound) => Ok(RpkiValidationConfig::NotFound),
+        Err(_) => Err(format!("unknown RPKI validation state {value}")),
+    }
+}
+
 pub(super) fn proto_to_statement_config(
     proto: super::proto::StatementConfig,
 ) -> Result<StatementConfig, String> {
-    let conditions = proto.conditions.map(|c| {
-        let parse_match_option = |opt: String| match opt.as_str() {
-            "all" => MatchOptionConfig::All,
-            "invert" => MatchOptionConfig::Invert,
-            _ => MatchOptionConfig::Any,
-        };
-
-        ConditionsConfig {
-            match_prefix_set: c.match_prefix_set.map(|m| MatchSetRefConfig {
-                set_name: m.set_name,
-                match_option: parse_match_option(m.match_option),
-            }),
-            match_neighbor_set: c.match_neighbor_set.map(|m| MatchSetRefConfig {
-                set_name: m.set_name,
-                match_option: parse_match_option(m.match_option),
-            }),
-            match_as_path_set: c.match_as_path_set.map(|m| MatchSetRefConfig {
-                set_name: m.set_name,
-                match_option: parse_match_option(m.match_option),
-            }),
-            match_community_set: c.match_community_set.map(|m| MatchSetRefConfig {
-                set_name: m.set_name,
-                match_option: parse_match_option(m.match_option),
-            }),
-            match_ext_community_set: c.match_ext_community_set.map(|m| MatchSetRefConfig {
-                set_name: m.set_name,
-                match_option: parse_match_option(m.match_option),
-            }),
-            match_large_community_set: c.match_large_community_set.map(|m| MatchSetRefConfig {
-                set_name: m.set_name,
-                match_option: parse_match_option(m.match_option),
-            }),
-            prefix: c.prefix,
-            neighbor: c.neighbor,
-            has_asn: None,
-            route_type: None,
-            community: None,
-            rpki_validation: c.rpki_validation.and_then(|v| {
-                match ProtoRpkiValidation::try_from(v) {
-                    Ok(ProtoRpkiValidation::RpkiValid) => Some(RpkiValidationConfig::Valid),
-                    Ok(ProtoRpkiValidation::RpkiInvalid) => Some(RpkiValidationConfig::Invalid),
-                    Ok(ProtoRpkiValidation::RpkiNotFound) => Some(RpkiValidationConfig::NotFound),
-                    Err(_) => None,
-                }
-            }),
-            afi_safi: c.afi_safi,
-            ls_nlri_type: c.ls_nlri_type,
-            ls_protocol_id: c.ls_protocol_id,
-            ls_instance_id: c.ls_instance_id,
-            ls_node_as: c.ls_node_as,
-            ls_node_router_id: c.ls_node_router_id,
-            match_tunnel_encap: None,
-            match_tunnel_type: None,
-            match_tunnel_color: None,
-        }
-    });
-
-    let actions = proto.actions.map(|a| ActionsConfig {
-        local_pref: a.local_pref,
-        med: a.med.map(MedActionConfig::Set),
-        community: [("remove", a.remove_communities), ("add", a.add_communities)]
-            .into_iter()
-            .filter(|(_, communities)| !communities.is_empty())
-            .map(|(operation, communities)| CommunityActionConfig {
-                operation: operation.to_string(),
-                communities,
+    let conditions = proto
+        .conditions
+        .map(|c| -> Result<ConditionsConfig, String> {
+            let set_ref = |m: MatchSetRef| -> Result<MatchSetRefConfig, String> {
+                Ok(MatchSetRefConfig {
+                    match_option: parse_match_option(&m.match_option)?,
+                    set_name: m.set_name,
+                })
+            };
+            Ok(ConditionsConfig {
+                match_prefix_set: c.match_prefix_set.map(set_ref).transpose()?,
+                match_neighbor_set: c.match_neighbor_set.map(set_ref).transpose()?,
+                match_as_path_set: c.match_as_path_set.map(set_ref).transpose()?,
+                match_community_set: c.match_community_set.map(set_ref).transpose()?,
+                match_ext_community_set: c.match_ext_community_set.map(set_ref).transpose()?,
+                match_large_community_set: c.match_large_community_set.map(set_ref).transpose()?,
+                prefix: c.prefix,
+                neighbor: c.neighbor,
+                has_asn: None,
+                route_type: None,
+                community: None,
+                rpki_validation: c.rpki_validation.map(parse_rpki_state).transpose()?,
+                afi_safi: c.afi_safi,
+                ls_nlri_type: c.ls_nlri_type,
+                ls_protocol_id: c.ls_protocol_id,
+                ls_instance_id: c.ls_instance_id,
+                ls_node_as: c.ls_node_as,
+                ls_node_router_id: c.ls_node_router_id,
+                match_tunnel_encap: None,
+                match_tunnel_type: None,
+                match_tunnel_color: None,
             })
-            .collect(),
-        ext_community: Vec::new(),
-        large_community: Vec::new(),
-        tunnel_encap: None,
-        set_rpki_state: a
-            .set_rpki_state
-            .and_then(|v| match ProtoRpkiValidation::try_from(v) {
-                Ok(ProtoRpkiValidation::RpkiValid) => Some(RpkiValidationConfig::Valid),
-                Ok(ProtoRpkiValidation::RpkiInvalid) => Some(RpkiValidationConfig::Invalid),
-                Ok(ProtoRpkiValidation::RpkiNotFound) => Some(RpkiValidationConfig::NotFound),
-                Err(_) => None,
-            }),
-        accept: a.accept,
-        reject: a.reject,
-    });
+        })
+        .transpose()?;
+
+    let actions = proto
+        .actions
+        .map(|a| -> Result<ActionsConfig, String> {
+            Ok(ActionsConfig {
+                local_pref: a.local_pref,
+                med: a.med.map(MedActionConfig::Set),
+                community: [("remove", a.remove_communities), ("add", a.add_communities)]
+                    .into_iter()
+                    .filter(|(_, communities)| !communities.is_empty())
+                    .map(|(operation, communities)| CommunityActionConfig {
+                        operation: operation.to_string(),
+                        communities,
+                    })
+                    .collect(),
+                ext_community: Vec::new(),
+                large_community: Vec::new(),
+                tunnel_encap: None,
+                set_rpki_state: a.set_rpki_state.map(parse_rpki_state).transpose()?,
+                accept: a.accept,
+                reject: a.reject,
+            })
+        })
+        .transpose()?;
 
     Ok(StatementConfig {
         name: None,
