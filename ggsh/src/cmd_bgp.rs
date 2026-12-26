@@ -20,6 +20,7 @@ use ggrt::bgp::grpc::proto::{
     LsProtocolId, Path, RibType, Route, TunnelEncapSubTlv, TunnelEncapTlv,
 };
 use ggrt::bgp::grpc::BgpClient;
+use ggrt::bgp::wire::ext_community::format_color;
 use ggrt::bgp::wire::tunnel_encap::TunnelType;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -573,9 +574,7 @@ fn format_extended_community(ext: &ExtendedCommunity) -> String {
         Some(extended_community::Community::LinkBandwidth(ec)) => {
             format!("lb:{}:{:.0}", ec.asn, ec.bandwidth)
         }
-        Some(extended_community::Community::Color(ec)) => {
-            format!("color:{}", ec.color)
-        }
+        Some(extended_community::Community::Color(ec)) => format_color(ec.flags as u16, ec.color),
         Some(extended_community::Community::Encapsulation(ec)) => {
             match tunnel_type_name(ec.tunnel_type) {
                 Some(name) => format!("encap:{}({})", name, ec.tunnel_type),

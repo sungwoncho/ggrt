@@ -90,7 +90,13 @@ pub(super) fn proto_extcomm_to_u64(proto: &proto::ExtendedCommunity) -> Result<u
         }
 
         proto::extended_community::Community::Color(ec) => {
-            let mut val = from_color(ec.color);
+            if ec.flags > 65535 {
+                return Err(format!(
+                    "Color flags {} exceed 16-bit max (65535)",
+                    ec.flags
+                ));
+            }
+            let mut val = from_color_flags(ec.flags as u16, ec.color);
             // Set non-transitive bit if needed
             if !ec.is_transitive {
                 val |= (TYPE_NON_TRANSITIVE_BIT as u64) << 56;
@@ -242,7 +248,8 @@ pub fn u64_to_proto_extcomm(extcomm: u64) -> proto::ExtendedCommunity {
         TYPE_TRANSITIVE_OPAQUE => {
             // Check for Color extended community (subtype 0x0B)
             if subtype == SUBTYPE_COLOR {
-                // [Type][Subtype][Reserved (2 bytes)][Color (4 bytes)]
+                // [Type][Subtype][Flags (2 bytes)][Color (4 bytes)]
+                let flags = u16::from_be_bytes([value_bytes[0], value_bytes[1]]);
                 let color = u32::from_be_bytes([
                     value_bytes[2],
                     value_bytes[3],
@@ -252,6 +259,7 @@ pub fn u64_to_proto_extcomm(extcomm: u64) -> proto::ExtendedCommunity {
                 proto::extended_community::Community::Color(proto::extended_community::Color {
                     is_transitive,
                     color,
+                    flags: flags as u32,
                 })
             } else if subtype == SUBTYPE_ENCAPSULATION {
                 // [Type][Subtype][Reserved (2 bytes)][Tunnel Type (2 bytes)]
@@ -470,20 +478,23 @@ mod tests {
 
     #[test]
     fn test_color_roundtrip() {
-        let original = from_color(12345);
+        for (flags, color) in [(0, 12345), (0x4000, 100), (0xc001, 7)] {
+            let original = from_color_flags(flags, color);
 
-        // u64 -> proto
-        let proto_ec = u64_to_proto_extcomm(original);
-        if let Some(proto::extended_community::Community::Color(c)) = &proto_ec.community {
-            assert!(c.is_transitive);
-            assert_eq!(c.color, 12345);
-        } else {
-            panic!("Expected Color variant");
+            // u64 -> proto
+            let proto_ec = u64_to_proto_extcomm(original);
+            if let Some(proto::extended_community::Community::Color(c)) = &proto_ec.community {
+                assert!(c.is_transitive);
+                assert_eq!(c.color, color);
+                assert_eq!(c.flags, flags as u32);
+            } else {
+                panic!("Expected Color variant");
+            }
+
+            // proto -> u64
+            let result = proto_extcomm_to_u64(&proto_ec).unwrap();
+            assert_eq!(original, result);
         }
-
-        // proto -> u64
-        let result = proto_extcomm_to_u64(&proto_ec).unwrap();
-        assert_eq!(original, result);
     }
 
     #[test]

@@ -309,6 +309,7 @@ async fn test_export_policy_ext_community_match_and_set() {
                         ext_communities: vec![
                             "rt:65000:100".to_string(),
                             "rt:192.168.1.1:200".to_string(),
+                            "color:01:100".to_string(),
                         ],
                     },
                 )),
@@ -398,6 +399,18 @@ async fn test_export_policy_ext_community_match_and_set() {
             prefix: "10.2.0.0/24".to_string(),
             next_hop: "192.168.1.2".to_string(),
             extended_communities: vec![0x0002FDE8000003E7u64], // rt:65000:999
+            ..Default::default()
+        })),
+    )
+    .await;
+
+    // Announce route with Color 100 and CO bits 01 (should be rejected)
+    announce_route(
+        &server2,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.4.0.0/24".to_string(),
+            next_hop: "192.168.1.4".to_string(),
+            extended_communities: vec![0x030B400000000064u64], // color:01:100
             ..Default::default()
         })),
     )
