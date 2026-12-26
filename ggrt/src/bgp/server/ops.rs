@@ -25,7 +25,8 @@ use crate::bgp::rpki::vrp::{Vrp, VrpTable};
 use crate::bgp::table::Interned;
 use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{
-    filter_and_mark_llgr_stale, ImportDecision, Path, PathAttrs, RouteKey, DEFAULT_LOCAL_PREF,
+    filter_and_mark_llgr_stale, ImportDecision, Path, PathAttrs, RouteKey, Withdrawal,
+    DEFAULT_LOCAL_PREF,
 };
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::community;
@@ -610,8 +611,28 @@ impl BgpServer {
         self.apply_delta(delta).await;
     }
 
-    /// Remove the peer's stale paths of the AFI/SAFIs.
+    /// Remove the peer's stale paths of the AFI/SAFIs. While the session is
+    /// up, also withdraw them at BMP collectors (RFC 7854 Section 5).
     fn sweep_stale_routes(&mut self, peer_ip: IpAddr, afi_safis: &[AfiSafi]) -> RouteDelta {
+        let (delta, withdrawn) = self.remove_stale_routes(peer_ip, afi_safis);
+        let bmp_peer = self
+            .peers
+            .get(&peer_ip)
+            .and_then(|peer| peer.established_conn())
+            .and_then(|conn| conn.asn.zip(conn.bgp_id));
+        if let Some((asn, bgp_id)) = bmp_peer.filter(|_| !withdrawn.is_empty()) {
+            self.send_bmp_route_monitoring(peer_ip, asn, bgp_id, &withdrawn, &[]);
+        }
+        delta
+    }
+
+    /// Remove the peer's stale paths of the AFI/SAFIs. Returns the paths
+    /// removed from its Adj-RIB-In, as withdrawals.
+    fn remove_stale_routes(
+        &mut self,
+        peer_ip: IpAddr,
+        afi_safis: &[AfiSafi],
+    ) -> (RouteDelta, Vec<Withdrawal>) {
         if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
             peer_info
                 .gr_stale_afi_safis
@@ -684,7 +705,8 @@ impl BgpServer {
         self.apply_delta(delta).await;
     }
 
-    /// Sweep stale routes on reconnect (GR + LLGR) and propagate.
+    /// Sweep stale routes on reconnect (GR + LLGR) and propagate. No BMP
+    /// withdrawals: collectors got none of them since the Peer Up.
     async fn sweep_stale(&mut self, peer_ip: IpAddr, capabilities: &PeerCapabilities) {
         let mut delta = self.sweep_gr_stale(peer_ip, capabilities);
         delta.extend(self.sweep_llgr_stale(peer_ip, capabilities));
@@ -699,7 +721,7 @@ impl BgpServer {
             Some(cap) => cap.filter_stale(stale),
             None => stale.into_iter().collect(),
         };
-        self.sweep_stale_routes(peer_ip, &to_clear)
+        self.remove_stale_routes(peer_ip, &to_clear).0
     }
 
     /// RFC 9494 Section 4.2: Abort LLGR timers and sweep stale routes where
@@ -716,7 +738,7 @@ impl BgpServer {
         for afi_safi in &to_clear {
             peer_info.llgr_timers.cancel(afi_safi);
         }
-        self.sweep_stale_routes(peer_ip, &to_clear)
+        self.remove_stale_routes(peer_ip, &to_clear).0
     }
 
     /// Server-initiated session teardown for max-prefix exceeded.

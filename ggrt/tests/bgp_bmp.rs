@@ -723,3 +723,62 @@ async fn test_route_monitoring_large_update_is_split() {
         "withdrawals were never coalesced, test proves nothing"
     );
 }
+
+/// RFC 7854 Section 5: a route that leaves the peer's Adj-RIB-In in an
+/// enhanced route refresh sweep (RFC 7313) is withdrawn at the collector,
+/// which got it in its initial dump.
+#[tokio::test]
+async fn test_route_refresh_sweep_withdrawn_at_collector() {
+    let mut config = test_config(65001, 1);
+    add_passive_peer(&mut config, "127.0.0.2");
+    let mut server = start_test_server(config).await;
+    let mut peer = FakePeer::connect_and_handshake_enhanced_rr(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    apply_permit_all(&server, "127.0.0.2").await;
+    fake_announce_prefix(&server, &mut peer, &[24, 10, 0, 1], "10.0.1.0/24").await;
+    fake_announce_prefix(&server, &mut peer, &[24, 10, 0, 2], "10.0.2.0/24").await;
+
+    let mut bmp_server = FakeBmpServer::new().await;
+    setup_bmp_monitoring(&mut server, &mut bmp_server).await;
+
+    // BoRR, 10.0.1.0/24 again, EoRR: 10.0.2.0/24 is swept as stale.
+    peer.send_raw(&build_raw_route_refresh(1, 1, 1)).await;
+    let update = build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &peer.as_path(),
+            &attr_next_hop(peer.addr.parse().unwrap()),
+            &attr_local_pref(100),
+        ],
+        &[24, 10, 0, 1],
+        None,
+    );
+    peer.send_raw(&update).await;
+    peer.send_raw(&build_raw_route_refresh(1, 2, 1)).await;
+
+    let withdrawn = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let Some((_, update)) = read_route_monitoring_update(&mut bmp_server).await else {
+                continue;
+            };
+            let withdrawn: Vec<IpNetwork> = update
+                .withdrawn_routes()
+                .iter()
+                .map(|nlri| nlri.prefix)
+                .collect();
+            if !withdrawn.is_empty() {
+                return withdrawn;
+            }
+        }
+    })
+    .await
+    .expect("no Route Monitoring withdrawal after the sweep");
+    assert_eq!(withdrawn, vec!["10.0.2.0/24".parse::<IpNetwork>().unwrap()]);
+}

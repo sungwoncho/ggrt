@@ -21,7 +21,7 @@ use crate::bgp::table::rib_out::AdjRibOut;
 use crate::bgp::table::stale::filter_and_mark_llgr_stale;
 use crate::bgp::table::{
     rank_paths, AcceptedPath, Path, PathAttrs, PerFamily, RouteKey, RoutePath, RouteSource,
-    RouteTable, DEFAULT_LOCAL_PREF,
+    RouteTable, Withdrawal, DEFAULT_LOCAL_PREF,
 };
 use crate::bgp::wire::msg_update_types::{NextHopAddr, PathId};
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi};
@@ -712,28 +712,36 @@ impl<A: PathIdAllocator> Rib<A> {
             .collect()
     }
 
-    /// Remove the peer's stale paths of the families.
-    pub fn sweep_stale(&mut self, peer_ip: IpAddr, afi_safis: &[AfiSafi]) -> RouteDelta {
+    /// Remove the peer's stale paths of the families. Also returns the
+    /// paths removed from the peer's Adj-RIB-In, as withdrawals.
+    pub fn sweep_stale(
+        &mut self,
+        peer_ip: IpAddr,
+        afi_safis: &[AfiSafi],
+    ) -> (RouteDelta, Vec<Withdrawal>) {
         self.edit_stale(peer_ip, afi_safis, |_| false)
     }
 
     /// RFC 9494: move the peer's stale paths of the families to the LLGR
     /// phase.
     pub fn apply_llgr(&mut self, peer_ip: IpAddr, afi_safis: &[AfiSafi]) -> RouteDelta {
-        self.edit_stale(peer_ip, afi_safis, |path| {
+        let (delta, _) = self.edit_stale(peer_ip, afi_safis, |path| {
             filter_and_mark_llgr_stale(Arc::make_mut(path))
-        })
+        });
+        delta
     }
 
     /// Keep the peer's stale paths of the families for which `keep` returns
-    /// true, received and accepted alike.
+    /// true, received and accepted alike. Returns the received paths removed,
+    /// as withdrawals.
     fn edit_stale(
         &mut self,
         peer_ip: IpAddr,
         afi_safis: &[AfiSafi],
         keep: impl Fn(&mut Arc<Path>) -> bool,
-    ) -> RouteDelta {
+    ) -> (RouteDelta, Vec<Withdrawal>) {
         let mut delta = RouteDelta::new();
+        let mut withdrawn = Vec::new();
         for afi_safi in afi_safis {
             self.edit_peer(Some(*afi_safi), peer_ip, |dest, path_ids| {
                 let mut stale_ids = Vec::new();
@@ -742,7 +750,11 @@ impl<A: PathIdAllocator> Rib<A> {
                         return true;
                     }
                     stale_ids.push(path.remote_path_id);
-                    keep(path)
+                    if keep(path) {
+                        return true;
+                    }
+                    withdrawn.push((dest.key.clone(), path.remote_path_id));
+                    false
                 });
                 let old_best = dest.best().cloned();
                 let mut visited = false;
@@ -766,7 +778,7 @@ impl<A: PathIdAllocator> Rib<A> {
                 delta.record(dest, old_best.as_ref());
             });
         }
-        delta
+        (delta, withdrawn)
     }
 }
 
@@ -1098,7 +1110,12 @@ mod tests {
                     assert_eq!(rib.mark_stale(test_peer_ip(), v4()), 3);
                     update(rib, vec![announce(1, Some(PathId::from(1)))], true);
                     assert_eq!(rib.stale_afi_safis(test_peer_ip()), HashSet::from([v4()]));
-                    rib.sweep_stale(test_peer_ip(), &[v4()]);
+                    let (_, mut withdrawn) = rib.sweep_stale(test_peer_ip(), &[v4()]);
+                    withdrawn.sort_by_key(|withdrawal| format!("{withdrawal:?}"));
+                    assert_eq!(
+                        withdrawn,
+                        vec![(key(1), Some(PathId::from(2))), (key(2), None)]
+                    );
                     assert!(rib.stale_afi_safis(test_peer_ip()).is_empty());
                 },
                 vec![(key(1), Some(PathId::from(1)))],
