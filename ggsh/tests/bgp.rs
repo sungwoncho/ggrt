@@ -350,6 +350,81 @@ commit
     );
 }
 
+/// Changing the Prometheus listen address keeps the connection limits set
+/// in ggrt.conf, and ggsh can set and unset each limit.
+#[tokio::test]
+async fn configure_prometheus_limits() {
+    let seed = SEED_EMPTY.replace(
+        "}\n",
+        "
+  telemetry {
+    prometheus {
+      listen 127.0.0.1:0
+      max-connections 4
+      idle-timeout 3
+      max-connection-age 8
+    }
+  }
+}
+",
+    );
+    let ggrt = Ggrt::new(&seed).await;
+    let limits = |ggrt: &Ggrt| {
+        let prom = ggrt.read_ggrt_conf().telemetry.unwrap().prometheus.unwrap();
+        (
+            prom.listen,
+            prom.max_connections,
+            prom.idle_timeout,
+            prom.max_connection_age,
+        )
+    };
+
+    let out = ggrt.ggsh(
+        "configure
+service bgp
+telemetry prometheus listen 127.0.0.2:0
+show diff
+commit
+",
+    );
+    assert!(
+        out.contains("- telemetry prometheus listen 127.0.0.1:0")
+            && out.contains("+ telemetry prometheus listen 127.0.0.2:0"),
+        "{}",
+        out
+    );
+    assert!(!out.contains("max-connections"), "{}", out);
+    assert_eq!(limits(&ggrt), ("127.0.0.2:0".to_string(), 4, 3, 8));
+
+    let out = ggrt.ggsh(
+        "configure
+service bgp
+telemetry prometheus max-connections 5
+unset telemetry prometheus idle-timeout
+show diff
+commit
+",
+    );
+    assert!(
+        out.contains("- telemetry prometheus max-connections 4")
+            && out.contains("+ telemetry prometheus max-connections 5")
+            && out.contains("- telemetry prometheus idle-timeout 3"),
+        "{}",
+        out
+    );
+    assert_eq!(limits(&ggrt), ("127.0.0.2:0".to_string(), 5, 10, 8));
+
+    // Unsetting listen leaves the limits alone.
+    ggrt.ggsh(
+        "configure
+service bgp
+unset telemetry prometheus listen
+commit
+",
+    );
+    assert_eq!(limits(&ggrt), ("127.0.0.1:9273".to_string(), 5, 10, 8));
+}
+
 #[tokio::test]
 async fn configure_exit_discards() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;

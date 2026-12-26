@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::iter::once;
+
 use ggrt::conf::language_bgp::{
-    BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, PolicyRuleKey, RpkiCacheKey, TopKey,
-    ValueKind,
+    BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, PolicyRuleKey, PrometheusLimitKey,
+    RpkiCacheKey, TopKey, ValueKind,
 };
 
 use crate::parser::{BgpggCommand, Command, ServiceKind};
@@ -130,6 +132,21 @@ impl SchemaKey for RpkiCacheKey {
     }
     fn value_kind(&self) -> ValueKind {
         RpkiCacheKey::value_kind(self)
+    }
+}
+
+impl SchemaKey for PrometheusLimitKey {
+    fn all() -> &'static [Self] {
+        PrometheusLimitKey::all()
+    }
+    fn as_str(&self) -> &'static str {
+        PrometheusLimitKey::as_str(self)
+    }
+    fn help(&self) -> &'static str {
+        PrometheusLimitKey::help(self)
+    }
+    fn value_kind(&self) -> ValueKind {
+        PrometheusLimitKey::value_kind(self)
     }
 }
 
@@ -449,10 +466,16 @@ fn telemetry_subtree() -> Node {
         ]),
         Node::keyword("prometheus", "Prometheus pull endpoint")
             .cmd(Command::SetTelemetryPrometheus)
-            .children(vec![Node::keyword("listen", "Listen address").children(
-                vec![Node::arg("<addr>", "host:port", ValueKind::AddrPort)
-                    .cmd(Command::SetTelemetryPrometheusListen)],
-            )]),
+            .children(
+                once(Node::keyword("listen", "Listen address").children(vec![
+                    Node::arg("<addr>", "host:port", ValueKind::AddrPort)
+                        .cmd(Command::SetTelemetryPrometheusListen),
+                ]))
+                .chain(setting_leaves::<PrometheusLimitKey>(
+                    Command::SetTelemetryPrometheusLimit,
+                ))
+                .collect(),
+            ),
     ])
 }
 
@@ -571,11 +594,17 @@ fn unset_subtree() -> Vec<Node> {
                     .cmd(Command::UnsetTelemetryCloudwatchEmf),
                 Node::keyword("prometheus", "Remove the prometheus endpoint")
                     .cmd(Command::UnsetTelemetryPrometheus)
-                    .children(vec![Node::keyword(
-                        "listen",
-                        "Reset listen to the default (127.0.0.1:9273)",
-                    )
-                    .cmd(Command::UnsetTelemetryPrometheusListen)]),
+                    .children(
+                        once(
+                            Node::keyword("listen", "Reset listen to the default (127.0.0.1:9273)")
+                                .cmd(Command::UnsetTelemetryPrometheusListen),
+                        )
+                        .chain(PrometheusLimitKey::all().iter().map(|&key| {
+                            Node::keyword(key.as_str(), "Reset the limit to its default")
+                                .cmd(Command::UnsetTelemetryPrometheusLimit(key))
+                        }))
+                        .collect(),
+                    ),
             ]),
     );
 

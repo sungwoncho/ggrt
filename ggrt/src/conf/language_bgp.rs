@@ -1835,6 +1835,18 @@ pub enum PrometheusStmt {
     MaxConnectionAge(u64),
 }
 
+impl PrometheusStmt {
+    /// The limit this statement sets, None for `listen`.
+    pub fn limit_key(&self) -> Option<PrometheusLimitKey> {
+        match self {
+            PrometheusStmt::Listen(_) => None,
+            PrometheusStmt::MaxConnections(_) => Some(PrometheusLimitKey::MaxConnections),
+            PrometheusStmt::IdleTimeout(_) => Some(PrometheusLimitKey::IdleTimeout),
+            PrometheusStmt::MaxConnectionAge(_) => Some(PrometheusLimitKey::MaxConnectionAge),
+        }
+    }
+}
+
 impl PrometheusBlock {
     /// The `listen` of the block.
     pub fn listen(&self) -> Option<&str> {
@@ -4758,6 +4770,47 @@ impl BgpLsKey {
     }
 }
 
+/// Connection limit keyword inside `prometheus { ... }`. `listen` is not one:
+/// it takes an address and has its own command in ggsh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrometheusLimitKey {
+    MaxConnections,
+    IdleTimeout,
+    MaxConnectionAge,
+}
+
+impl PrometheusLimitKey {
+    pub fn all() -> &'static [PrometheusLimitKey] {
+        &[
+            PrometheusLimitKey::MaxConnections,
+            PrometheusLimitKey::IdleTimeout,
+            PrometheusLimitKey::MaxConnectionAge,
+        ]
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PrometheusLimitKey::MaxConnections => "max-connections",
+            PrometheusLimitKey::IdleTimeout => "idle-timeout",
+            PrometheusLimitKey::MaxConnectionAge => "max-connection-age",
+        }
+    }
+
+    pub fn value_kind(&self) -> ValueKind {
+        ValueKind::U64
+    }
+
+    pub fn help(&self) -> &'static str {
+        match self {
+            PrometheusLimitKey::MaxConnections => "Most scrape connections open at once",
+            PrometheusLimitKey::IdleTimeout => "Seconds a connection may sit without a request",
+            PrometheusLimitKey::MaxConnectionAge => {
+                "Seconds before an answered connection is closed"
+            }
+        }
+    }
+}
+
 /// A config with an `originate-ls` block of each type and every keyword.
 #[cfg(test)]
 pub(crate) const ORIGINATE_LS_EXAMPLE: &str = "\
@@ -6318,6 +6371,23 @@ service bgp {
                 .unwrap_or_else(|err| panic!("BgpLsKey::{:?} parse failed: {:?}", key, err));
             let body = root.bgp().unwrap();
             assert!(body.bgp_ls().is_some());
+        }
+    }
+
+    #[test]
+    fn test_prometheus_limit_key_round_trip() {
+        for &key in PrometheusLimitKey::all() {
+            let input = format!(
+                "service bgp {{\n  asn 1\n  router-id 0.0.0.0\n  telemetry {{\n    prometheus {{\n      {} 7\n    }}\n  }}\n}}",
+                key.as_str()
+            );
+            let root = parse(&input).unwrap_or_else(|err| {
+                panic!("PrometheusLimitKey::{:?} parse failed: {:?}", key, err)
+            });
+            let body = root.bgp().unwrap();
+            let prometheus = body.telemetry().unwrap().prometheus().unwrap();
+            let stmt = stmts(&prometheus.items).next().unwrap();
+            assert_eq!(stmt.limit_key(), Some(key));
         }
     }
 

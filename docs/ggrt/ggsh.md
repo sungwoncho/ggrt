@@ -176,6 +176,9 @@ telemetry json                                 # JSON sink (mutually exclusive w
 telemetry cloudwatch-emf namespace <namespace> # CloudWatch EMF sink
 telemetry prometheus                           # Prometheus endpoint, default 127.0.0.1:9273
 telemetry prometheus listen <host:port>        # Prometheus endpoint, explicit address
+telemetry prometheus max-connections <n>       # Most scrape connections at once (default 32)
+telemetry prometheus idle-timeout <seconds>    # Close a connection idle this long (default 10)
+telemetry prometheus max-connection-age <seconds> # Close an answered connection this old (default 60)
 ```
 
 See [Metrics](metrics.md) for the sink formats and metric reference.
@@ -197,6 +200,7 @@ unset bmp-server <addr>
 unset rpki-cache <addr>
 unset bgp-ls
 unset telemetry                       # Remove all telemetry sinks
+unset telemetry prometheus idle-timeout # Reset a Prometheus setting to its default
 ```
 
 ### Inspection

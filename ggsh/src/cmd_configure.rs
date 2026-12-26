@@ -24,8 +24,8 @@ use ggrt::conf::language_bgp::{
     BgpLsBlock, BgpLsKey, BgpLsStmt, BgpServiceBody, BmpServerBlock, BmpServerKey, BmpServerStmt,
     BodyStmt, CloudwatchEmfBlock, CloudwatchEmfStmt, FamilyDirective, FamilyDirectiveKey,
     JsonBlock, OriginateRoute, PeerBlock, PeerKey, PeerStmt, PolicyBlock, PolicyRule,
-    PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusStmt, RpkiCacheBlock,
-    RpkiCacheKey, RpkiCacheStmt, Setting, TelemetryBlock, TelemetryStmt, TopKey,
+    PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusLimitKey, PrometheusStmt,
+    RpkiCacheBlock, RpkiCacheKey, RpkiCacheStmt, Setting, TelemetryBlock, TelemetryStmt, TopKey,
 };
 use tonic::Code;
 
@@ -207,6 +207,9 @@ pub fn apply_edit(shell: &mut Shell, cmd: Command, args: &[String]) -> Result<()
         Command::SetTelemetryPrometheusListen => {
             apply_set_telemetry_prometheus_listen(shell, &args[0])?
         }
+        Command::SetTelemetryPrometheusLimit(key) => {
+            apply_set_telemetry_prometheus_limit(shell, key, &args[0])?
+        }
 
         Command::UnsetTop(key) => apply_unset_top(shell, key)?,
         Command::UnsetTopOriginate => apply_unset_top_originate(shell, &args[0])?,
@@ -234,6 +237,9 @@ pub fn apply_edit(shell: &mut Shell, cmd: Command, args: &[String]) -> Result<()
         Command::UnsetTelemetryCloudwatchEmf => apply_unset_telemetry_cloudwatch_emf(shell)?,
         Command::UnsetTelemetryPrometheus => apply_unset_telemetry_prometheus(shell)?,
         Command::UnsetTelemetryPrometheusListen => apply_unset_telemetry_prometheus_listen(shell)?,
+        Command::UnsetTelemetryPrometheusLimit(key) => {
+            apply_unset_telemetry_prometheus_limit(shell, key)?
+        }
         _ => return Err(format!("{:?} is not a config edit", cmd)),
     }
     Ok(())
@@ -444,8 +450,31 @@ pub fn apply_set_telemetry_prometheus_listen(shell: &mut Shell, addr: &str) -> R
     set_stmt(
         &mut prometheus.items,
         PrometheusStmt::Listen(addr.to_string()),
-        |_| true,
+        |stmt| matches!(stmt, PrometheusStmt::Listen(_)),
     );
+    Ok(())
+}
+
+pub fn apply_set_telemetry_prometheus_limit(
+    shell: &mut Shell,
+    key: PrometheusLimitKey,
+    value: &str,
+) -> Result<(), String> {
+    let stmt = match key {
+        PrometheusLimitKey::MaxConnections => {
+            PrometheusStmt::MaxConnections(parse_value(key.as_str(), value)?)
+        }
+        PrometheusLimitKey::IdleTimeout => {
+            PrometheusStmt::IdleTimeout(parse_value(key.as_str(), value)?)
+        }
+        PrometheusLimitKey::MaxConnectionAge => {
+            PrometheusStmt::MaxConnectionAge(parse_value(key.as_str(), value)?)
+        }
+    };
+    let prometheus = prometheus_mut(bgp_body_mut(shell)?)?;
+    set_stmt(&mut prometheus.items, stmt, |old| {
+        old.limit_key() == Some(key)
+    });
     Ok(())
 }
 
@@ -696,9 +725,30 @@ pub fn apply_unset_telemetry_prometheus_listen(shell: &mut Shell) -> Result<(), 
     let removed = body
         .telemetry_blocks_mut()
         .flat_map(|telemetry| telemetry.prometheus_blocks_mut())
-        .any(|prometheus| remove_stmts(&mut prometheus.items, |_| true));
+        .any(|prometheus| {
+            remove_stmts(&mut prometheus.items, |stmt| {
+                matches!(stmt, PrometheusStmt::Listen(_))
+            })
+        });
     if !removed {
         return Err("telemetry prometheus listen not set".into());
+    }
+    Ok(())
+}
+
+pub fn apply_unset_telemetry_prometheus_limit(
+    shell: &mut Shell,
+    key: PrometheusLimitKey,
+) -> Result<(), String> {
+    let body = bgp_body_mut(shell)?;
+    let removed = body
+        .telemetry_blocks_mut()
+        .flat_map(|telemetry| telemetry.prometheus_blocks_mut())
+        .any(|prometheus| {
+            remove_stmts(&mut prometheus.items, |stmt| stmt.limit_key() == Some(key))
+        });
+    if !removed {
+        return Err(format!("telemetry prometheus {} not set", key.as_str()));
     }
     Ok(())
 }
@@ -959,12 +1009,15 @@ fn flatten(root: &Root) -> Vec<String> {
                                 lines.push(format!("telemetry cloudwatch-emf {}", stmt));
                             }
                         }
-                        TelemetryStmt::Prometheus(prometheus) => match prometheus.listen() {
-                            Some(addr) => {
-                                lines.push(format!("telemetry prometheus listen {}", addr))
+                        TelemetryStmt::Prometheus(prometheus) => {
+                            let start = lines.len();
+                            for stmt in stmts(&prometheus.items) {
+                                lines.push(format!("telemetry prometheus {}", stmt));
                             }
-                            None => lines.push("telemetry prometheus".to_string()),
-                        },
+                            if lines.len() == start {
+                                lines.push("telemetry prometheus".to_string());
+                            }
+                        }
                     }
                 }
             }
