@@ -348,6 +348,13 @@ impl Rib {
         self.kernel_route_changed(route, true)
     }
 
+    /// A route we ignore took the place of one with this prefix and metric.
+    /// Returns false like `kernel_route_added`, if that may be one we know.
+    pub fn kernel_route_replaced_by_ignored(&self, prefix: &IpNetwork, metric: u32) -> bool {
+        let ours = metric == self.metric && self.fib_state(prefix).is_installed();
+        !ours && self.kernel_routes_at(prefix, metric).is_empty()
+    }
+
     fn kernel_route_changed(&mut self, route: FibRoute, replaces: bool) -> bool {
         let mut known_routes = true;
         let prefix = route.prefix;

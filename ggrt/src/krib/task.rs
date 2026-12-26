@@ -259,6 +259,9 @@ impl<B: Kernel> KribTask<B> {
             }
             KernelEvent::RouteAdded(route) => self.rib.kernel_route_added(route),
             KernelEvent::RouteReplaced(route) => self.rib.kernel_route_replaced(route),
+            KernelEvent::RouteReplacedByIgnored { prefix, metric } => {
+                self.rib.kernel_route_replaced_by_ignored(&prefix, metric)
+            }
             KernelEvent::RouteDeleted(route) => self.rib.kernel_route_deleted(&route),
             KernelEvent::RoutesLost => {
                 self.read_routes().await;
@@ -1030,6 +1033,15 @@ mod tests {
             HashMap::from([(prefix, installed("10.0.0.0/24", "192.0.2.1"))])
         );
 
+        kernel.replace_by_ignored_route(prefix, 20);
+        assert!(kernel.routes().is_empty());
+        handle_queued_ops(&mut task).await;
+        write_all(&mut task).await;
+        assert_eq!(
+            kernel.routes(),
+            HashMap::from([(prefix, installed("10.0.0.0/24", "192.0.2.1"))])
+        );
+
         // (name, event, whether we write our route again)
         let ours = |metric: u32, gateway: &str| FibRoute {
             ours: true,
@@ -1184,6 +1196,18 @@ mod tests {
             (
                 "deleted",
                 Box::new(|kernel| kernel.delete_other_route(net("10.0.0.0/8"), 0, true)),
+                "192.0.2.1",
+            ),
+            (
+                "added again",
+                Box::new(|kernel| {
+                    kernel.add_other_route(other_route("10.0.0.0/8", 0, "192.0.2.2"), true)
+                }),
+                "192.0.2.2",
+            ),
+            (
+                "replaced by a route we ignore",
+                Box::new(|kernel| kernel.replace_by_ignored_route(net("10.0.0.0/8"), 0)),
                 "192.0.2.1",
             ),
             (

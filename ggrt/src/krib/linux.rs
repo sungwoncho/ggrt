@@ -382,12 +382,11 @@ fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
             RTM_NEWLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR => ifaces_changed = true,
             RTM_NEWNEXTHOP | RTM_DELNEXTHOP => nh_groups_changed |= is_ours(message.payload),
             RTM_NEWROUTE => {
-                let event = if message.flags & NLM_F_REPLACE as u16 != 0 {
-                    KernelEvent::RouteReplaced
+                if message.flags & NLM_F_REPLACE as u16 != 0 {
+                    events.extend(decode_replace(message.payload));
                 } else {
-                    KernelEvent::RouteAdded
-                };
-                events.extend(decode_route(message.payload).map(event))
+                    events.extend(decode_route(message.payload).map(KernelEvent::RouteAdded));
+                }
             }
             RTM_DELROUTE => {
                 events.extend(decode_route(message.payload).map(KernelEvent::RouteDeleted))
@@ -402,6 +401,16 @@ fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
         events.insert(0, KernelEvent::InterfacesChanged);
     }
     events
+}
+
+/// The event for a route that took the place of another. There is no
+/// `RTM_DELROUTE` for the old one, so a new one we ignore counts too.
+fn decode_replace(payload: &[u8]) -> Option<KernelEvent> {
+    if let Some(route) = decode_route(payload) {
+        return Some(KernelEvent::RouteReplaced(route));
+    }
+    let (prefix, metric) = decode_route_key(payload)?;
+    Some(KernelEvent::RouteReplacedByIgnored { prefix, metric })
 }
 
 /// An add or replace of our route with kernel metric `metric`. It names its
@@ -489,41 +498,27 @@ fn encode_rtmsg(metric: u32, prefix: &IpNetwork, scope: u8, route_type: u8) -> V
     buf
 }
 
-/// A route in the main table, from an `RTM_NEWROUTE` or
-/// `RTM_DELROUTE` payload.
-fn decode_route(payload: &[u8]) -> Option<FibRoute> {
+/// The prefix and metric of a route of any type in the main table, from an
+/// `RTM_NEWROUTE` or `RTM_DELROUTE` payload.
+fn decode_route_key(payload: &[u8]) -> Option<(IpNetwork, u32)> {
     if payload.len() < RTMSG_LEN {
         return None;
     }
     let family = i32::from(payload[0]);
     let prefix_len = payload[1];
     let mut table = u32::from(payload[4]);
-    let protocol = payload[5];
-    let flags = read_u32(&payload[8..]);
     // Cache entries, e.g. from path MTU discovery, aren't routes.
-    if flags & RTM_F_CLONED != 0 {
+    if read_u32(&payload[8..]) & RTM_F_CLONED != 0 {
         return None;
     }
-    let kind = match payload[7] {
-        RTN_UNICAST => FibRouteKind::Unicast,
-        RTN_BLACKHOLE => FibRouteKind::Blackhole,
-        RTN_UNREACHABLE => FibRouteKind::Unreachable,
-        RTN_PROHIBIT => FibRouteKind::Prohibit,
-        _ => return None,
-    };
 
     let mut dst = None;
     let mut metric = 0;
-    let mut multipath = None;
-    let mut nh_id = None;
-    let attrs = &payload[RTMSG_LEN..];
-    for (attr_type, data) in parse_rtattrs(attrs) {
+    for (attr_type, data) in parse_rtattrs(&payload[RTMSG_LEN..]) {
         match attr_type {
             RTA_DST => dst = Some(data),
             RTA_PRIORITY if data.len() >= 4 => metric = read_u32(data),
             RTA_TABLE if data.len() >= 4 => table = read_u32(data),
-            RTA_MULTIPATH => multipath = Some(data),
-            RTA_NH_ID if data.len() >= 4 => nh_id = NextHopGroupId::new(read_u32(data)),
             _ => {}
         }
     }
@@ -542,6 +537,33 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
         }),
         _ => return None,
     };
+    Some((prefix, metric))
+}
+
+/// A route in the main table, from an `RTM_NEWROUTE` or
+/// `RTM_DELROUTE` payload. None if we ignore its type, e.g. `throw`.
+fn decode_route(payload: &[u8]) -> Option<FibRoute> {
+    let (prefix, metric) = decode_route_key(payload)?;
+    let protocol = payload[5];
+    let flags = read_u32(&payload[8..]);
+    let kind = match payload[7] {
+        RTN_UNICAST => FibRouteKind::Unicast,
+        RTN_BLACKHOLE => FibRouteKind::Blackhole,
+        RTN_UNREACHABLE => FibRouteKind::Unreachable,
+        RTN_PROHIBIT => FibRouteKind::Prohibit,
+        _ => return None,
+    };
+
+    let mut multipath = None;
+    let mut nh_id = None;
+    let attrs = &payload[RTMSG_LEN..];
+    for (attr_type, data) in parse_rtattrs(attrs) {
+        match attr_type {
+            RTA_MULTIPATH => multipath = Some(data),
+            RTA_NH_ID if data.len() >= 4 => nh_id = NextHopGroupId::new(read_u32(data)),
+            _ => {}
+        }
+    }
     let nhs = match (kind, multipath) {
         (FibRouteKind::Unicast, Some(data)) => decode_multipath(data),
         (FibRouteKind::Unicast, None) => decode_next_hop(None, flags as u8, Weight::ONE, attrs)
@@ -636,7 +658,7 @@ mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::fib_route;
-    use libc::RTPROT_STATIC;
+    use libc::{RTN_THROW, RTPROT_STATIC};
     use std::slice;
     use FibRouteKind::{Blackhole, Prohibit, Unicast, Unreachable};
 
@@ -966,8 +988,14 @@ mod tests {
         };
         let route = other_route("10.0.0.0/8", RTN_UNICAST, 0, &[]);
         let decoded = decode_route(&route).unwrap();
-        let mut replaced = message(RTM_NEWROUTE, &route);
-        write_header(&mut replaced, RTM_NEWROUTE, NLM_F_REPLACE as u16);
+        let replaced = |payload: &[u8]| {
+            let mut msg = message(RTM_NEWROUTE, payload);
+            write_header(&mut msg, RTM_NEWROUTE, NLM_F_REPLACE as u16);
+            msg
+        };
+        let throw = other_route("10.0.0.0/8", RTN_THROW, 0, &[]);
+        let other_table = (RTA_TABLE, 100u32.to_ne_bytes().to_vec());
+        let throw_in_other_table = other_route("10.0.0.0/8", RTN_THROW, 0, &[other_table]);
         let cases = [
             (
                 "link",
@@ -986,8 +1014,25 @@ mod tests {
             ),
             (
                 "route replaced",
-                vec![replaced],
+                vec![replaced(&route)],
                 vec![KernelEvent::RouteReplaced(decoded.clone())],
+            ),
+            (
+                "route replaced by one we ignore",
+                vec![replaced(&throw)],
+                vec![KernelEvent::RouteReplacedByIgnored {
+                    prefix: net("10.0.0.0/8"),
+                    metric: 100,
+                }],
+            ),
+            (
+                "ignored routes added, deleted, or replaced in another table",
+                vec![
+                    message(RTM_NEWROUTE, &throw),
+                    message(RTM_DELROUTE, &throw),
+                    replaced(&throw_in_other_table),
+                ],
+                vec![],
             ),
             (
                 "our next hops, once",

@@ -41,6 +41,9 @@ pub enum KernelEvent {
     RouteAdded(FibRoute),
     /// It took the place of a route with its prefix and metric.
     RouteReplaced(FibRoute),
+    /// A route we ignore, e.g. a `throw` route, took the place of one with
+    /// this prefix and metric.
+    RouteReplacedByIgnored { prefix: IpNetwork, metric: u32 },
     /// Another process deleted a route in the main table, or the kernel did.
     RouteDeleted(FibRoute),
     /// Route events were lost. Read routes again.

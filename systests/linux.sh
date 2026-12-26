@@ -526,6 +526,10 @@ CONF
     poll_until "route not installed again after someone deleted it" 15 "$installed"
     echo "  installed again after someone deleted it"
 
+    ip netns exec "$NS2" ip route replace throw 10.99.0.0/24 metric "$metric"
+    poll_until "route not installed again after a throw route replaced it" 15 "$installed"
+    echo "  installed again after a throw route replaced it"
+
     # The kernel deletes our route when the link goes down, without a
     # route message. krib installs it again once the link is back.
     ip netns exec "$NS2" ip link set "$VETH2" down
@@ -794,7 +798,11 @@ CONF
     poll_until "route did not move to 10.200.0.4" 15 "$via 10\\.200\\.0\\.4 dev $VETH2 '"
     echo "  follows a more specific IGP route"
 
-    ip netns exec "$NS2" ip route del 10.255.0.1/32
+    ip netns exec "$NS2" ip route replace throw 10.255.0.1/32
+    poll_until "route did not move back to 10.200.0.3" 15 "$via 10\\.200\\.0\\.3 dev $VETH2 '"
+    echo "  leaves an IGP route replaced by a throw route"
+
+    ip netns exec "$NS2" ip route del throw 10.255.0.1/32
     ip netns exec "$NS2" ip route del 10.255.0.0/16
     poll_until "route not deleted" 15 "! $ours | grep -q 10.99.0.0/24"
     poll_until "route still selected" 15 "! $p2_show routes | grep -q 10.99.0.0/24"
