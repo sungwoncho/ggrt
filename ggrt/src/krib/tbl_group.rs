@@ -18,11 +18,13 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use super::kernel::{KernelError, NextHopGroupId};
 use super::resolve::Gateways;
 use super::tbl_route::NextHopGroup;
+use super::tbl_unreachable::UnreachableTable;
 use super::KernelNextHop;
 use crate::net::IpNetwork;
 
@@ -110,6 +112,8 @@ pub struct GroupTable {
     changed: HashSet<Arc<NextHopGroup>>,
     /// Installed groups that nothing uses anymore.
     to_delete: Vec<NextHopGroupId>,
+    /// Groups refused as `Unreachable`, by the gateways refused.
+    unreachable: UnreachableTable<Arc<NextHopGroup>>,
 }
 
 impl GroupTable {
@@ -156,6 +160,7 @@ impl GroupTable {
         self.leave_installed(group);
         self.groups.remove(group);
         self.changed.remove(group);
+        self.unreachable.remove(group);
         true
     }
 
@@ -168,6 +173,12 @@ impl GroupTable {
     /// The group resolves differently: it or its routes have to be written.
     pub fn set_changed(&mut self, group: &Arc<NextHopGroup>) {
         self.changed.insert(Arc::clone(group));
+    }
+
+    /// Groups refused as unreachable with a gateway inside `changed` have to
+    /// be written again.
+    pub fn retry_unreachable(&mut self, changed: &IpNetwork) {
+        self.changed.extend(self.unreachable.inside(changed));
     }
 
     pub fn has_changed(&self) -> bool {
@@ -303,15 +314,23 @@ impl GroupTable {
                 self.sharing(id)
             }
             Err(err) => {
-                let mut failed = match write {
-                    GroupWrite::Create { groups, .. } => groups,
-                    GroupWrite::Replace { id, .. } => self.sharing(id),
+                let (mut failed, resolved) = match write {
+                    GroupWrite::Create { groups, resolved } => (groups, resolved),
+                    GroupWrite::Replace { id, resolved } => (self.sharing(id), resolved),
                 };
+                let gateways: Vec<IpAddr> = resolved.gateways.keys().map(|gw| gw.addr).collect();
+                let refused = failed.clone();
                 // The others' routes failed already.
                 failed.retain(|group| self.error(group) != Some(&err));
                 for group in &failed {
                     self.leave_installed(group);
                     self.set_state(group, GroupState::Refused(err.clone()));
+                }
+                if err == KernelError::Unreachable {
+                    // Also those that failed already: their gateways can be new.
+                    for group in refused {
+                        self.unreachable.insert(group, gateways.clone());
+                    }
                 }
                 failed
             }
@@ -341,7 +360,8 @@ impl GroupTable {
         }
     }
 
-    fn set_state(&mut self, group: &NextHopGroup, state: GroupState) {
+    fn set_state(&mut self, group: &Arc<NextHopGroup>, state: GroupState) {
+        self.unreachable.remove(group);
         if let Some(entry) = self.groups.get_mut(group) {
             entry.state = state;
         }
@@ -352,6 +372,7 @@ impl GroupTable {
         if let (Some(entry), Some(shared)) = (entry, self.installed.get_mut(&id)) {
             entry.state = GroupState::Installed(id);
             shared.groups.insert(Arc::clone(group));
+            self.unreachable.remove(group);
         }
     }
 

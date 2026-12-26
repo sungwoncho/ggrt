@@ -28,6 +28,7 @@ use super::resolve::{split_weights, Gateways, Resolver};
 use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, ResolvedGroup};
 use super::tbl_nh::NextHopTable;
 use super::tbl_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
+use super::tbl_unreachable::UnreachableTable;
 use super::{
     InterfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopUpdate,
     ProtocolRoute, RouteProtocol, Weight,
@@ -74,6 +75,9 @@ pub struct Rib {
     to_resolve: HashSet<IpNetwork>,
     /// Prefixes whose route in the kernel may have to be written or deleted.
     changed_prefixes: HashSet<IpNetwork>,
+    /// Routes that failed as `Unreachable`, by their gateways. With next hop
+    /// groups, only those whose group the kernel accepted.
+    unreachable: UnreachableTable<IpNetwork>,
 }
 
 impl Rib {
@@ -350,7 +354,10 @@ impl Rib {
                 // It is still our route, to replace or delete: stays
                 // installed.
             }
-            None => self.set_fib_state(&prefix, FibState::NotInstalled),
+            None => {
+                self.set_fib_state(&prefix, FibState::NotInstalled);
+                self.retry_unreachable(&prefix);
+            }
         }
         self.changed_prefixes.insert(prefix);
         true
@@ -410,6 +417,16 @@ impl Rib {
             routes.insert(prefix);
         }
         self.to_resolve.insert(prefix);
+        self.retry_unreachable(&prefix);
+    }
+
+    /// The routes and groups that failed as unreachable with a gateway inside
+    /// `changed`, a prefix whose route in the kernel changed, have to be
+    /// written again.
+    pub fn retry_unreachable(&mut self, changed: &IpNetwork) {
+        self.changed_prefixes
+            .extend(self.unreachable.inside(changed));
+        self.groups.retry_unreachable(changed);
     }
 
     /// The kernel's route `addr` goes through, skipping ours: longest match,
@@ -564,6 +581,7 @@ impl Rib {
     }
 
     pub fn set_fib_state(&mut self, prefix: &IpNetwork, state: FibState) {
+        self.index_unreachable(prefix, &state);
         let Some(dest) = self.routes.get_mut(prefix) else {
             return;
         };
@@ -589,6 +607,21 @@ impl Rib {
             let metric = self.metric;
             self.update_kernel_routes(*prefix, |dest| dest.remove_kernel(metric));
         }
+    }
+
+    /// Keeps `unreachable` in line with the new `state` of `prefix`.
+    fn index_unreachable(&mut self, prefix: &IpNetwork, state: &FibState) {
+        self.unreachable.remove(prefix);
+        // Without a route to write, the kernel refused its group: that is
+        // what we try again.
+        if *state != FibState::Failed(KernelError::Unreachable)
+            || self.kernel_route(prefix).is_none()
+        {
+            return;
+        }
+        let nhs = self.route_nhs(prefix).unwrap_or_default();
+        let gateways = nhs.iter().map(|nh| nh.gateway.addr).collect();
+        self.unreachable.insert(*prefix, gateways);
     }
 
     /// What to write to the kernel for `prefix`. None if there is no route,

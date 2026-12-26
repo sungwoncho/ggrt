@@ -71,6 +71,10 @@ impl MemoryKernel {
         kernel
     }
 
+    pub fn has_nh_groups(&self) -> bool {
+        self.lock().nh_objects.is_some()
+    }
+
     /// The next hop groups we wrote.
     pub fn nh_groups(&self) -> HashMap<NextHopGroupId, Vec<KernelNextHop>> {
         let state = self.lock();
