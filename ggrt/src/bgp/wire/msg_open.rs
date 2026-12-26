@@ -213,8 +213,7 @@ impl OpenMessage {
         let bgp_identifier = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
 
         let optional_params_len = bytes[9];
-        let remaining_bytes_len = (bytes.len() - 10) as u8;
-        if optional_params_len != remaining_bytes_len {
+        if optional_params_len as usize != bytes.len() - 10 {
             // Malformed optional parameters - use Unspecific subcode (0)
             return Err(ParserError::BgpError {
                 error: BgpError::OpenMessageError(OpenMessageError::Unknown(0)),
@@ -498,6 +497,18 @@ mod tests {
                 100, 0x02, 0x01, 0x02,
             ],
         ];
+        // Opt Parm Len 4 followed by 260 octets: 260 as u8 == 4.
+        let mut overflow = vec![
+            0x04, // Version
+            0x04, 0xd2, // ASN
+            0x00, 0x0a, // Hold time
+            0x0a, 0x0a, 0x0a, 0x0a, // BGP identififer
+            0x04, // Optional parameters length
+            100, 0x02, 0x01, 0x02, // Optional parameter
+        ];
+        overflow.extend_from_slice(&[0xee; 256]);
+        let mut test_cases = test_cases;
+        test_cases.push(overflow);
 
         for test_case in test_cases.iter() {
             match OpenMessage::from_bytes(test_case.to_vec()) {

@@ -138,3 +138,31 @@ async fn test_open_unrecognized_optional_parameter_type() {
         &BgpError::OpenMessageError(OpenMessageError::UnsupportedOptionalParameter)
     );
 }
+
+/// RFC 4271 Section 4.2: Opt Parm Len is the total length of the Optional
+/// Parameters field. An OPEN whose Optional Parameters run 256 octets past
+/// Opt Parm Len is malformed, even though the two lengths agree mod 256.
+#[tokio::test]
+async fn test_open_opt_param_len_mismatch_mod_256() {
+    let server = setup_server_with_passive_peer().await;
+    let mut peer = FakePeer::connect(None, &server).await;
+    peer.read_open().await;
+
+    let mut body = vec![4u8];
+    body.extend_from_slice(&65002u16.to_be_bytes());
+    body.extend_from_slice(&300u16.to_be_bytes());
+    body.extend_from_slice(&u32::from(Ipv4Addr::new(2, 2, 2, 2)).to_be_bytes());
+    // Capabilities parameter carrying 4-octet AS 65002: 8 octets.
+    let params = [2u8, 6, 65, 4, 0, 0, 0xfd, 0xea];
+    body.push(params.len() as u8);
+    body.extend_from_slice(&params);
+    body.extend_from_slice(&[0xee; 256]);
+    peer.send_raw(&build_raw_message(BGP_MARKER, None, 1, &body))
+        .await;
+
+    let notif = peer.read_notification().await;
+    assert_eq!(
+        notif.error(),
+        &BgpError::OpenMessageError(OpenMessageError::Unknown(0))
+    );
+}
