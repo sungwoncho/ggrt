@@ -307,28 +307,97 @@ async fn test_update_attribute_length_error_no_nlri() {
     }
 }
 
-/// RFC 7606 Section 5.2: UPDATE with withdrawn routes + malformed attr + no reachable NLRI
-/// must escalate to session reset even though withdrawn routes exist.
+/// RFC 7606 Section 5.2: a malformed attribute in an UPDATE with withdrawn
+/// routes but no reachable NLRI resets the session, unless the error is
+/// attribute-discard.
 #[tokio::test]
 async fn test_update_section_5_2_no_reachable_nlri_escalation() {
-    let (_server, mut peer) = setup_server_and_fake_peer().await;
+    let withdrawn = nlri("10.11.12.0/24", None);
+    let unreach = mp_unreach(Afi::Ipv4, Safi::Unicast, &withdrawn);
+    let reach = mp_reach(Afi::Ipv4, Safi::Unicast, &nlri("10.11.13.0/24", None));
 
-    // Malformed ORIGIN (length=2 instead of 1) -> normally treat-as-withdraw
-    let malformed_origin =
-        build_attr_bytes(attr_flags::TRANSITIVE, attr_type_code::ORIGIN, 2, &[0, 0]);
-
-    // UPDATE has withdrawn routes but NO reachable NLRI
-    let withdrawn = &[24, 10, 11, 12]; // 10.11.12.0/24
-    let msg = build_raw_update(withdrawn, &[&malformed_origin], &[], None);
-    peer.send_raw(&msg).await;
-
-    // Section 5.2: path attributes present (not just MP_UNREACH_NLRI),
-    // no reachable NLRI, error is not attribute-discard -> session reset
-    let notif = peer.read_notification().await;
-    assert_eq!(
-        notif.error(),
-        &BgpError::UpdateMessageError(UpdateMessageError::MalformedAttributeList),
+    let short_med = build_attr_bytes(
+        attr_flags::OPTIONAL,
+        attr_type_code::MULTI_EXIT_DISC,
+        3,
+        &[0; 3],
     );
+    let short_origin = build_attr_bytes(attr_flags::TRANSITIVE, attr_type_code::ORIGIN, 2, &[0, 0]);
+    let short_aggregator = build_attr_bytes(
+        attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+        attr_type_code::AGGREGATOR,
+        3,
+        &[0; 3],
+    );
+    // Its length runs over the MP_REACH_NLRI behind it
+    let overrun_communities = build_attr_bytes(
+        attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+        attr_type_code::COMMUNITIES,
+        250,
+        &reach,
+    );
+
+    // (name, withdrawn routes, attributes, expect session reset)
+    let test_cases: Vec<(&str, &[u8], Vec<u8>, bool)> = vec![
+        ("withdrawn_routes", &withdrawn, short_origin, true),
+        (
+            "mp_unreach_first",
+            &[],
+            [&unreach[..], &short_med].concat(),
+            true,
+        ),
+        (
+            "mp_unreach_last",
+            &[],
+            [&short_med[..], &unreach].concat(),
+            true,
+        ),
+        (
+            "mp_unreach_hidden_mp_reach",
+            &[],
+            [&unreach[..], &overrun_communities].concat(),
+            true,
+        ),
+        (
+            "mp_unreach_attribute_discard",
+            &[],
+            [&unreach[..], &short_aggregator].concat(),
+            false,
+        ),
+    ];
+
+    for (name, withdrawn, attrs, expect_reset) in test_cases {
+        let (server, mut peer) = setup_server_and_fake_peer().await;
+
+        let msg = build_raw_update(withdrawn, &[&attrs], &[], None);
+        peer.send_raw(&msg).await;
+
+        if expect_reset {
+            let notif = peer.read_notification().await;
+            assert_eq!(
+                notif.error(),
+                &BgpError::UpdateMessageError(UpdateMessageError::MalformedAttributeList),
+                "Test case: {}",
+                name
+            );
+            continue;
+        }
+
+        poll_peer_stats(
+            &server,
+            &peer.addr,
+            ExpectedStats {
+                update_received: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await,
+            "Test case: {} - peer should stay established",
+            name
+        );
+    }
 }
 
 /// RFC 7606: attribute length error with NLRI -> treat-as-withdraw (session stays up)

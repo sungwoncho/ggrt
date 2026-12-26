@@ -930,7 +930,6 @@ impl UpdateMessage {
             if should_escalate_to_session_reset(
                 &nlri_list,
                 has_mp_reach_nlri,
-                &path_attributes,
                 total_path_attributes_len.into(),
             ) {
                 warn!("treat-as-withdraw with no reachable NLRI, escalating to session reset per RFC 7606 Section 5.2");
@@ -1113,27 +1112,16 @@ impl Message for UpdateMessage {
     }
 }
 
-/// RFC 7606 Section 5.2: when treat-as-withdraw is triggered on an UPDATE
-/// with path attributes beyond MP_UNREACH_NLRI but no reachable NLRI, we
-/// can't be confident the NLRI were successfully parsed. Escalate to session
-/// reset. Uses total_path_attributes_len (wire) because malformed attrs are
+/// RFC 7606 Section 5.2: treat-as-withdraw on an UPDATE with path attributes
+/// but no reachable NLRI is a session reset, since NLRI may have been missed.
+/// Uses the attribute length on the wire because malformed attributes are
 /// stripped during parsing.
 fn should_escalate_to_session_reset(
     nlri_list: &[Nlri],
     has_mp_reach_nlri: bool,
-    path_attributes: &[PathAttribute],
     total_path_attributes_len: usize,
 ) -> bool {
-    if !nlri_list.is_empty() || has_mp_reach_nlri {
-        return false; // has reachable NLRI, treat-as-withdraw is fine
-    }
-    if total_path_attributes_len == 0 {
-        return false; // no path attributes on wire
-    }
-    // Wire had path attributes but no reachable NLRI. The only safe case
-    // is a pure withdraw: exactly one MP_UNREACH_NLRI and nothing else.
-    !(path_attributes.len() == 1
-        && matches!(path_attributes[0].value, PathAttrValue::MpUnreachNlri(_)))
+    nlri_list.is_empty() && !has_mp_reach_nlri && total_path_attributes_len > 0
 }
 
 /// Whether MP_REACH_NLRI carries IPv4 or IPv6 unicast routes.
