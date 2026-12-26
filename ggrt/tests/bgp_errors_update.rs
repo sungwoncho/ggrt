@@ -18,7 +18,8 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
-    route, BgpState, ListRoutesRequest, Origin as ProtoOrigin, SessionConfig,
+    route, ActionsConfig, BgpState, ConditionsConfig, ListRoutesRequest, Origin as ProtoOrigin,
+    SessionConfig, StatementConfig,
 };
 use ggrt::bgp::wire::msg::MessageType;
 use ggrt::bgp::wire::msg::BGP_MARKER;
@@ -2615,4 +2616,124 @@ async fn test_update_unnegotiated_nlri_mixed_with_mp() {
     )
     .await;
     assert!(verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await);
+}
+
+/// RFC 4271 Section 4.3, RFC 4760 Section 5: the trailing bits of a prefix are
+/// irrelevant, to a withdrawal, to other peers' routes and to policies.
+#[tokio::test]
+async fn test_update_prefix_trailing_bits_ignored() {
+    struct Family {
+        afi: Afi,
+        blocked: &'static str,
+        blocked_trailing_bits: &'static str,
+        prefix: &'static str,
+        trailing_bits: [&'static str; 2],
+    }
+    let families = [
+        Family {
+            afi: Afi::Ipv4,
+            blocked: "10.4.0.0/20",
+            blocked_trailing_bits: "10.4.5.0/20",
+            prefix: "10.3.48.0/20",
+            trailing_bits: ["10.3.58.0/20", "10.3.53.0/20"],
+        },
+        Family {
+            afi: Afi::Ipv6,
+            blocked: "2001:db8:440::/44",
+            blocked_trailing_bits: "2001:db8:445::/44",
+            prefix: "2001:db8:330::/44",
+            trailing_bits: ["2001:db8:33a::/44", "2001:db8:335::/44"],
+        },
+    ];
+
+    for family in families {
+        let Family { afi, prefix, .. } = family;
+        let hub = start_test_server(bgp_config(
+            65001,
+            "127.0.0.1:0",
+            Ipv4Addr::new(1, 1, 1, 1),
+            300,
+        ))
+        .await;
+        let mut peer1 = connect_fake_peer(&hub, "127.0.0.2", 65002).await;
+        let mut peer2 = connect_fake_peer(&hub, "127.0.0.3", 65002).await;
+        let statement = |prefix: Option<&str>, actions| StatementConfig {
+            conditions: prefix.map(|prefix| ConditionsConfig {
+                prefix: Some(prefix.to_string()),
+                ..Default::default()
+            }),
+            actions: Some(actions),
+        };
+        hub.client
+            .add_policy(
+                "block".to_string(),
+                vec![
+                    statement(
+                        Some(family.blocked),
+                        ActionsConfig {
+                            reject: Some(true),
+                            ..Default::default()
+                        },
+                    ),
+                    statement(
+                        None,
+                        ActionsConfig {
+                            accept: Some(true),
+                            ..Default::default()
+                        },
+                    ),
+                ],
+            )
+            .await
+            .unwrap();
+        for peer in [&peer1, &peer2] {
+            apply_policy_to_common_families(&hub, &peer.addr, "import", "block").await;
+        }
+
+        let announce_prefix = |prefix: &str| {
+            let attrs = [attr_origin_igp(), attr_as_path_4byte(vec![65002])];
+            let mp_reach = mp_reach(afi, Safi::Unicast, &nlri(prefix, None));
+            build_raw_update(&[], &[&attrs[0], &attrs[1], &mp_reach], &[], None)
+        };
+        let expect_paths = async |paths: usize, step: &str| {
+            poll_until(
+                || async {
+                    hub.client
+                        .list_routes(ListRoutesRequest::default())
+                        .await
+                        .is_ok_and(|routes| match routes.as_slice() {
+                            [] => paths == 0,
+                            [route] => {
+                                route_has_prefix(route, prefix) && route.paths.len() == paths
+                            }
+                            _ => false,
+                        })
+                },
+                &format!("{prefix}: {step}"),
+            )
+            .await;
+        };
+
+        // The rejected route goes first, so it is processed once the next one is in.
+        peer1
+            .send_raw(&announce_prefix(family.blocked_trailing_bits))
+            .await;
+        peer1
+            .send_raw(&announce_prefix(family.trailing_bits[0]))
+            .await;
+        expect_paths(1, "only the accepted route, without trailing bits").await;
+
+        peer2.send_raw(&announce_prefix(prefix)).await;
+        expect_paths(2, "both peers' paths under one route").await;
+
+        peer1
+            .send_raw(&withdraw(afi, Safi::Unicast, family.trailing_bits[1], None))
+            .await;
+        expect_paths(1, "withdrawal with other trailing bits").await;
+
+        peer2
+            .send_raw(&withdraw(afi, Safi::Unicast, family.trailing_bits[0], None))
+            .await;
+        expect_paths(0, "last path withdrawn").await;
+    }
 }
