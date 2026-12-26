@@ -248,6 +248,18 @@ impl BmpTask {
 
         let Ok(stats) = rx.await else { return };
 
+        // The server queued Peer Up for every peer in the stats before it
+        // answered. Send those first (RFC 7854 Section 3.3).
+        while let Ok(op) = self.rx.try_recv() {
+            if let Some(msg) = self.convert_to_bmp(&op) {
+                self.batch.push(msg);
+                if self.batch.len() >= MAX_BATCH_SIZE {
+                    self.flush().await;
+                }
+            }
+        }
+        self.flush().await;
+
         for peer_stat in stats {
             let tlvs = vec![StatisticsTlv::new_counter64(
                 StatType::RoutesInAdjRibIn,
