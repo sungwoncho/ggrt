@@ -23,6 +23,14 @@ write tests is in [Testing](testing.md).
 - Use a newtype for ids, not a bare `u32`, and an enum instead of several fields
   of which only one is set.
 
+## API
+
+For gRPC calls and the internal requests behind them:
+
+- `List` returns many, `Get` returns one: `ListPeers` and `GetPeer`.
+- Use the same name in both places. The gRPC call `ListRoutes` sends krib a
+  `ListRoutes` request, not `GetRoutes` or `Routes`.
+
 ## Code
 
 - Never use `expect` or `unwrap` in production code. The daemon must not
