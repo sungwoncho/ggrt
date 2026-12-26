@@ -22,6 +22,8 @@ mod kernel;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod linux_iface;
+#[cfg(target_os = "linux")]
 mod linux_netlink;
 #[cfg(target_os = "linux")]
 mod linux_nh;

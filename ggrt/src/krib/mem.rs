@@ -35,6 +35,8 @@ struct MemoryState {
     others: HashMap<(IpNetwork, u32), FibRoute>,
     errors: HashMap<IpNetwork, KernelError>,
     ifaces: Vec<InterfaceInfo>,
+    /// How many times the interfaces were read.
+    iface_reads: usize,
     subscribers: Vec<KernelEventSender>,
     /// Our next hops and groups. None if not supported.
     nh_objects: Option<MemoryNextHops>,
@@ -113,6 +115,11 @@ impl MemoryKernel {
     /// How many routes were written since the start.
     pub fn route_writes(&self) -> usize {
         self.lock().route_writes
+    }
+
+    /// How many times the interfaces were read.
+    pub fn iface_reads(&self) -> usize {
+        self.lock().iface_reads
     }
 
     /// Fails every write of a next hop group with `error`, or stops failing
@@ -425,7 +432,9 @@ impl Kernel for MemoryKernel {
     }
 
     async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
-        Ok(self.lock().ifaces.clone())
+        let mut state = self.lock();
+        state.iface_reads += 1;
+        Ok(state.ifaces.clone())
     }
 
     fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError> {
