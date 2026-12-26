@@ -494,7 +494,7 @@ pub struct PeerConfig {
     /// RFC 7911: Whether to accept multiple paths from this peer
     #[serde(default)]
     pub add_path_receive: bool,
-    /// Expected peer ASN. When set, OPEN messages with mismatched ASN are rejected.
+    /// Expected peer ASN. An OPEN with another ASN is rejected. None accepts any ASN.
     #[serde(default)]
     pub asn: Option<u32>,
     /// Path to file containing TCP MD5 key (RFC 2385). File should be chmod 600.

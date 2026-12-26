@@ -1317,6 +1317,10 @@ impl BgpServer {
     ) -> mpsc::UnboundedSender<PeerOp> {
         let (peer_tx, peer_rx) = mpsc::unbounded_channel();
 
+        if config.asn.is_none() {
+            warn!(peer = %config.name, peer_ip = %addr.ip(), "peer has no remote-as, accepting any AS");
+        }
+
         let llgr = get_peer_llgr(&self.config.llgr, &config.llgr);
         let local_config = LocalConfig {
             asn: self.config.asn,
