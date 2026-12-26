@@ -19,8 +19,8 @@ pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
     ActionsConfig, AfiSafi as ProtoAfiSafi, BgpState, ConditionsConfig, GracefulRestartConfig,
-    ListRoutesRequest, LlgrConfig as ProtoLlgrConfig, RibType, RpkiValidation, SessionConfig,
-    StatementConfig,
+    ListRoutesRequest, LlgrConfig as ProtoLlgrConfig, MaxPrefixAction, MaxPrefixSetting, RibType,
+    RpkiValidation, SessionConfig, StatementConfig,
 };
 use ggrt::bgp::rpki::vrp::Vrp;
 use ggrt::conf::bgp::RpkiCacheConfig;
@@ -813,8 +813,12 @@ async fn test_consecutive_restart() {
     }
 }
 
-/// Connect with the LLGR F-bit set, so stale routes are kept, then drop before EoR.
-async fn flap_llgr_peer(server: &TestServer, gr_restart_time: u16, llgr_stale_time: u32) {
+/// Connect with the LLGR F-bit set, so stale routes are kept.
+async fn flap_llgr_peer(
+    server: &TestServer,
+    gr_restart_time: u16,
+    llgr_stale_time: u32,
+) -> FakePeer {
     let mut fake = FakePeer::connect(Some("127.0.0.2"), server).await;
     fake.read_open().await;
     let open = build_raw_open(
@@ -834,6 +838,7 @@ async fn flap_llgr_peer(server: &TestServer, gr_restart_time: u16, llgr_stale_ti
     fake.asn = 65002;
     fake.send_keepalive().await;
     fake.read_keepalive().await;
+    fake
 }
 
 /// RFC 9494 Section 4.2: a running LLST timer is not updated until the peer
@@ -1130,5 +1135,105 @@ async fn test_import_policy_change_applies_to_stale_routes() {
             Duration::from_secs(5),
         )
         .await;
+    }
+}
+
+/// A session that ends with a NOTIFICATION drops the peer's routes, LLGR
+/// stale ones included, so their LLST timer must stop too. Otherwise it
+/// fires during a later restart and deletes that restart's stale routes.
+#[tokio::test]
+async fn test_notification_stops_llgr_timer() {
+    // (how session 2 ends, max-prefix limit)
+    let cases = [("peer Cease", None), ("max-prefix", Some(1))];
+
+    for (name, limit) in cases {
+        let server = start_test_server(test_config(65001, 1)).await;
+        server
+            .client
+            .add_peer(
+                "127.0.0.2".to_string(),
+                Some(SessionConfig {
+                    passive_mode: Some(true),
+                    idle_hold_time_secs: Some(0),
+                    graceful_restart: Some(GracefulRestartConfig {
+                        enabled: Some(true),
+                        restart_time_secs: Some(1),
+                    }),
+                    llgr: llgr_config(1, 600),
+                    max_prefix: limit.map(|limit| MaxPrefixSetting {
+                        limit,
+                        action: MaxPrefixAction::Terminate as i32,
+                    }),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Session 1 ends without NOTIFICATION. The route goes LLGR stale 1s
+        // later with a 4s LLST timer.
+        let mut fake = flap_llgr_peer(&server, 1, 4).await;
+        poll_peer_established(&server, "127.0.0.2").await;
+        apply_import_accept_all(&server, "127.0.0.2").await;
+        announce_default_route(&server, &mut fake, Ipv4Addr::new(127, 0, 0, 2)).await;
+        drop(fake.stream.take());
+        poll_llgr_stale(&server, "10.0.0.0/24").await;
+
+        // Session 2 keeps the stale route (F-bit set), then ends with a
+        // NOTIFICATION, which drops every route.
+        poll_peer_not_established(&server, "127.0.0.2").await;
+        let mut fake = flap_llgr_peer(&server, 1, 4).await;
+        poll_peer_established(&server, "127.0.0.2").await;
+        if limit.is_some() {
+            let update = build_raw_update(
+                &[],
+                &[
+                    &attr_origin_igp(),
+                    &fake.as_path(),
+                    &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+                ],
+                &[24, 10, 0, 1],
+                None,
+            );
+            fake.send_raw(&update).await;
+        } else {
+            fake.send_raw(&build_raw_notification(6, 2, &[], None))
+                .await;
+        }
+        poll_routes_swept(
+            &server,
+            &format!("{name}: routes kept after NOTIFICATION"),
+            Duration::from_secs(5),
+        )
+        .await;
+        drop(fake);
+        poll_peer_not_established(&server, "127.0.0.2").await;
+        if limit.is_some() {
+            server
+                .client
+                .enable_peer("127.0.0.2".to_string())
+                .await
+                .unwrap();
+        }
+
+        // Session 3 drops before EoR. Its route must outlive session 1's
+        // LLST deadline: 3s GR, then a 600s LLGR phase.
+        let mut fake = flap_llgr_peer(&server, 3, 600).await;
+        poll_peer_established(&server, "127.0.0.2").await;
+        announce_default_route(&server, &mut fake, Ipv4Addr::new(127, 0, 0, 2)).await;
+        drop(fake.stream.take());
+        poll_while(
+            || async {
+                server
+                    .client
+                    .list_routes(ListRoutesRequest::default())
+                    .await
+                    .is_ok_and(|routes| routes.iter().any(|r| route_has_prefix(r, "10.0.0.0/24")))
+            },
+            Duration::from_secs(6),
+            &format!("{name}: session 1's LLST timer removed session 3's stale route"),
+        )
+        .await;
+        poll_llgr_stale(&server, "10.0.0.0/24").await;
     }
 }
