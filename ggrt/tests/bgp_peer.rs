@@ -550,6 +550,53 @@ async fn test_idle_hold_time_delay() {
     );
 }
 
+/// EnablePeer in Active is ignored (RFC 4271 8.2.2), so calling it more often
+/// than ConnectRetry must not keep pushing back the next dial.
+#[tokio::test]
+async fn test_enable_peer_in_active_keeps_connect_retry() {
+    let connect_retry_secs = 2;
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 3);
+    config.connect_retry_secs = connect_retry_secs;
+    let server = start_test_server(config).await;
+
+    // Reserve a port with nothing listening, so the first dial gets RST.
+    let port = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    server
+        .client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                port: Some(port as u32),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    poll_peer_state(&server, BgpState::Active).await;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.2", port))
+        .await
+        .unwrap();
+    let mut enable = tokio::time::interval(Duration::from_millis(300));
+    let deadline = tokio::time::sleep(Duration::from_secs(connect_retry_secs + 3));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            result = listener.accept() => {
+                result.unwrap();
+                break;
+            }
+            _ = enable.tick() => {
+                server.client.enable_peer("127.0.0.2".to_string()).await.unwrap();
+            }
+            _ = &mut deadline => panic!("EnablePeer calls in Active kept rogg from redialing"),
+        }
+    }
+}
+
 /// Test that allow_automatic_start=false prevents auto-reconnect
 #[tokio::test]
 async fn test_allow_automatic_start_false() {
