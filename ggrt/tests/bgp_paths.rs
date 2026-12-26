@@ -2587,3 +2587,67 @@ async fn test_route_too_large_to_send_withdraws_previous() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_list_routes_shows_confed_segments() {
+    // RFC 5065 Section 5: confederation segments are stripped only when
+    // sending UPDATEs outside the confederation. ListRoutes must show them.
+    let server = setup_server_with_passive_peer().await;
+    let mut peer =
+        FakePeer::connect_and_handshake(None, &server, 65001, Ipv4Addr::new(2, 2, 2, 2), None)
+            .await;
+
+    // AS_PATH (65002) [65003 65004] 300, 2-byte encoding.
+    let mut value = vec![3, 1];
+    value.extend_from_slice(&65002u16.to_be_bytes());
+    value.extend_from_slice(&[4, 2]);
+    value.extend_from_slice(&65003u16.to_be_bytes());
+    value.extend_from_slice(&65004u16.to_be_bytes());
+    value.extend_from_slice(&[2, 1]);
+    value.extend_from_slice(&300u16.to_be_bytes());
+    let as_path = build_attr_bytes(
+        attr_flags::TRANSITIVE,
+        attr_type_code::AS_PATH,
+        value.len() as u8,
+        &value,
+    );
+    peer.send_raw(&build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &as_path,
+            &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+            &attr_local_pref(100),
+        ],
+        &[24, 10, 82, 3], // 10.82.3.0/24
+        None,
+    ))
+    .await;
+
+    let expected = vec![
+        AsPathSegment {
+            segment_type: proto::AsPathSegmentType::AsConfedSequence.into(),
+            asns: vec![65002],
+        },
+        AsPathSegment {
+            segment_type: proto::AsPathSegmentType::AsConfedSet.into(),
+            asns: vec![65003, 65004],
+        },
+        as_sequence(vec![300]),
+    ];
+    poll_until(
+        || async {
+            server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|routes| {
+                    routes.iter().any(|r| {
+                        route_has_prefix(r, "10.82.3.0/24") && r.paths[0].as_path == expected
+                    })
+                })
+        },
+        "Timeout waiting for 10.82.3.0/24 with confed segments in AS_PATH",
+    )
+    .await;
+}
