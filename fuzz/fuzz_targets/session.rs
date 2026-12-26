@@ -317,6 +317,12 @@ async fn run(harness: &Harness, data: &[u8]) {
     if !handshake(&mut stream, &open(65002, [2, 2, 2, 2], data[0])).await {
         return;
     }
+    // Until the server handles Established it reports the last session's state,
+    // and the wait for the peer to go down would pass at once.
+    wait_for("the fuzzed peer is up", async || {
+        peer_state(server, FUZZED).await == Some(BgpState::Established)
+    })
+    .await;
     let mut rest = &data[1..];
     let mut sent = Vec::new();
     while let Some((&[kind, hi, lo], tail)) = rest.split_first_chunk::<3>() {
@@ -345,13 +351,7 @@ async fn run(harness: &Harness, data: &[u8]) {
         )
     })
     .await;
-    wait_for("the fuzzed peer's routes are gone", async || {
-        let routes = server.routes(Table::Loc, None).await.unwrap_or_default();
-        !routes
-            .iter()
-            .any(|route| route.paths.iter().any(|path| path.is_from_peer(FUZZED)))
-    })
-    .await;
+    // The server removes the routes in the step that ends the session.
     let leaked: Vec<_> = server
         .routes(Table::Loc, None)
         .await
