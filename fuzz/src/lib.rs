@@ -125,6 +125,14 @@ impl Prefix {
         }
     }
 
+    /// An IPv6 prefix within fe80::/10 or ff00::/8, ignored when announced
+    /// (RFC 4271 Section 6.3).
+    pub fn is_ipv6_link_local_or_multicast(&self) -> bool {
+        let link_local = self.len >= 10 && self.addr[0] == 0xfe && self.addr[1] & 0xc0 == 0x80;
+        let multicast = self.len >= 8 && self.addr[0] == 0xff;
+        self.afi == 2 && (link_local || multicast)
+    }
+
     pub fn from_ip(addr: IpAddr, len: u8, path_id: Option<u32>) -> Self {
         let path_id = path_id.map(PathId::from);
         match addr {

@@ -129,7 +129,13 @@ fn update_checks(fmt: MessageFormat, body: &[u8], first: &UpdateMessage, second:
     );
     let withdrawn: HashSet<_> = withdrawn.difference(&expected.foreign).cloned().collect();
     let announced: HashSet<_> = announced.difference(&expected.foreign).cloned().collect();
-    let as_sent = withdrawn == expected.withdrawn && announced == expected.announced;
+    let kept: HashSet<_> = expected
+        .announced
+        .iter()
+        .filter(|prefix| !prefix.is_ipv6_link_local_or_multicast())
+        .cloned()
+        .collect();
+    let as_sent = withdrawn == expected.withdrawn && announced == kept;
     // RFC 7606 treat-as-withdraw: every route in the UPDATE is withdrawn.
     let treat_as_withdraw = announced.is_empty() && withdrawn == unicast;
     check!(

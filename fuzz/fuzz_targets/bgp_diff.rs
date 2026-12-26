@@ -145,6 +145,7 @@ fuzz_target!(|data: &[u8]| {
         // ggrt treated it as withdraw; bgpkit-parser has no such notion.
         return;
     }
+    kit_announced.retain(|prefix| !prefix.is_ipv6_link_local_or_multicast());
     differ("announced", ggrt_announced, kit_announced, body);
     differ("withdrawn", ggrt_withdrawn, kit_withdrawn, body);
 

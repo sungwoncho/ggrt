@@ -954,6 +954,7 @@ impl UpdateMessage {
                 format,
             ))
         } else {
+            remove_invalid_ipv6_prefixes(&mut path_attributes);
             Ok(UpdateMessage {
                 withdrawn_routes_len,
                 withdrawn_routes,
@@ -1169,6 +1170,24 @@ fn remove_invalid_tunnels(path_attributes: &mut [PathAttribute]) {
                     "removed tunnels with a malformed egress endpoint per RFC 9012 Section 13"
                 );
             }
+        }
+    }
+}
+
+/// RFC 4271 Section 6.3: remove link-local and multicast prefixes from
+/// MP_REACH_NLRI. Withdrawals keep theirs: without them, the UPDATE would look
+/// like an End-of-RIB marker (RFC 4724 Section 2).
+fn remove_invalid_ipv6_prefixes(path_attributes: &mut [PathAttribute]) {
+    for attr in path_attributes {
+        if let PathAttrValue::MpReachNlri(mp_reach) = &mut attr.value {
+            mp_reach.nlri.retain(|nlri| {
+                let invalid = matches!(nlri.prefix, IpNetwork::V6(net)
+                    if net.is_link_local() || net.is_multicast());
+                if invalid {
+                    warn!(prefix = %nlri.prefix, "ignoring link-local or multicast prefix per RFC 4271 Section 6.3");
+                }
+                !invalid
+            });
         }
     }
 }
@@ -2920,6 +2939,16 @@ mod tests {
         let msg = UpdateMessage::from_bytes(body, ipv4_only, &[]).unwrap();
         assert!(msg.path_attributes.is_empty());
         assert_eq!(msg.eor_afi_safi(), None);
+    }
+
+    #[test]
+    fn test_withdraw_link_local_is_not_eor() {
+        let body = [
+            0, 0, 0, 15, // no withdrawn routes, 15 bytes of attributes
+            0x80, 15, 12, 0, 2, 1, 64, 0xfe, 0x80, 0, 0, 0, 0, 0, 0, // fe80::/64
+        ];
+        let update = UpdateMessage::from_bytes(body.to_vec(), DEFAULT_FORMAT, &[]).unwrap();
+        assert!(!update.is_eor());
     }
 
     #[test]

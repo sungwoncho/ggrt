@@ -952,6 +952,86 @@ async fn test_update_multicast_nlri_ignored() {
     assert!(routes.is_empty(), "Multicast NLRI should be ignored");
 }
 
+/// RFC 4271 Section 6.3: IPv6 link-local and multicast prefixes are ignored,
+/// the other prefixes of the UPDATE are kept.
+#[tokio::test]
+async fn test_update_ipv6_link_local_and_multicast_nlri_ignored() {
+    let (server, mut peer) = setup_dual_stack_fake_peer().await;
+    let nlri = |prefixes: &[&str]| -> Vec<u8> {
+        prefixes
+            .iter()
+            .flat_map(|prefix| {
+                let (addr, len) = prefix.split_once('/').unwrap();
+                let len: u8 = len.parse().unwrap();
+                let octets = addr.parse::<Ipv6Addr>().unwrap().octets();
+                [&[len], &octets[..usize::from(len).div_ceil(8)]].concat()
+            })
+            .collect()
+    };
+    let next_hop = "2001:db8::2".parse().unwrap();
+    // fe00::/7 and fe80::/9 cover more than the ignored ranges.
+    let mixed = attr_mp_reach_ipv6(
+        next_hop,
+        &nlri(&[
+            "fe80::/10",
+            "fe80::/64",
+            "fe80::1/128",
+            "febf::/16",
+            "ff00::/8",
+            "ff02::/16",
+            "ff02::1/128",
+            "fe00::/7",
+            "fe80::/9",
+            "2001:db8:71::/48",
+        ]),
+    );
+    let link_local = attr_mp_reach_ipv6(next_hop, &nlri(&["fe80::/64"]));
+    let bad_origin = build_attr_bytes(attr_flags::TRANSITIVE, attr_type_code::ORIGIN, 1, &[9]);
+
+    // The last one is treat-as-withdraw, not a session reset (RFC 7606
+    // Section 5.2).
+    for (origin, mp_reach) in [
+        (attr_origin_igp(), &mixed),
+        (attr_origin_igp(), &link_local),
+        (bad_origin, &link_local),
+    ] {
+        let as_path = attr_as_path_4byte(vec![65002]);
+        let msg = build_raw_update(&[], &[&origin, &as_path, mp_reach], &[], None);
+        peer.send_raw(&msg).await;
+    }
+    poll_peer_stats(
+        &server,
+        &peer.addr,
+        ExpectedStats {
+            update_received: Some(3),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let want = ["2001:db8:71::/48", "fe00::/7", "fe80::/9"];
+    let has_want = || async {
+        let mut prefixes: Vec<String> = server
+            .client
+            .list_routes(ListRoutesRequest::default())
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|route| match route.key {
+                Some(route::Key::Prefix(prefix)) => Some(prefix),
+                _ => None,
+            })
+            .collect();
+        prefixes.sort();
+        prefixes == want
+    };
+    poll_until(has_want, "only the prefixes of global scope are installed").await;
+    assert!(
+        verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await,
+        "peer should stay established"
+    );
+}
+
 /// RFC 7606: eBGP peers should have LOCAL_PREF silently stripped by parser
 #[tokio::test]
 async fn test_update_ebgp_local_pref_stripped() {

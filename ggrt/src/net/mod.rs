@@ -142,6 +142,18 @@ pub struct Ipv6Net {
     pub prefix_length: u8,
 }
 
+impl Ipv6Net {
+    /// Returns true if this prefix is within ff00::/8.
+    pub fn is_multicast(&self) -> bool {
+        self.prefix_length >= 8 && self.addr.is_multicast()
+    }
+
+    /// Returns true if this prefix is within fe80::/10.
+    pub fn is_link_local(&self) -> bool {
+        self.prefix_length >= 10 && self.addr.is_unicast_link_local()
+    }
+}
+
 /// Parse CIDR notation string into IpNetwork
 impl std::str::FromStr for IpNetwork {
     type Err = String;
@@ -447,6 +459,30 @@ mod tests {
             prefix_length: 24,
         };
         assert!(!unicast.is_multicast());
+    }
+
+    #[test]
+    fn test_ipv6net_scope() {
+        // (addr, prefix length, multicast, link-local)
+        let cases = [
+            ("ff00::", 8, true, false),
+            ("ff02::1", 128, true, false),
+            ("ff00::", 7, false, false),
+            ("fe80::", 10, false, true),
+            ("febf::1", 128, false, true),
+            ("fe80::", 9, false, false),
+            ("fec0::", 10, false, false),
+            ("2001:db8::", 32, false, false),
+            ("::", 0, false, false),
+        ];
+        for (addr, prefix_length, multicast, link_local) in cases {
+            let net = Ipv6Net {
+                addr: addr.parse().unwrap(),
+                prefix_length,
+            };
+            assert_eq!(net.is_multicast(), multicast, "{addr}/{prefix_length}");
+            assert_eq!(net.is_link_local(), link_local, "{addr}/{prefix_length}");
+        }
     }
 
     #[test]
