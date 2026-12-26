@@ -23,6 +23,7 @@ pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
 pub(crate) mod propagate;
+pub(crate) mod resend;
 
 use crate::bgp::bmp::destination::{BmpDestination, BmpTcpClient};
 use crate::bgp::bmp::task::BmpTask;
@@ -66,8 +67,9 @@ use crate::telemetry::Telemetry;
 use krib::{wait_until, Krib};
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
-use std::collections::{HashMap, HashSet};
-use std::future::Future;
+use resend::Resend;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::{ready, Future};
 use std::hash::Hash;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -81,7 +83,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, Notify};
-use tokio::task::{self, JoinHandle};
+use tokio::task::{self, yield_now, JoinHandle};
 
 /// Parse a CIDR prefix and forwarding next-hop address into runtime types.
 pub(crate) fn parse_prefix_and_nexthop(
@@ -574,6 +576,8 @@ pub struct BgpServer {
     mgmt_rx: mpsc::Receiver<MgmtOp>,
     pub(crate) op_tx: mpsc::UnboundedSender<ServerOp>,
     op_rx: mpsc::UnboundedReceiver<ServerOp>,
+    /// Full resends to run, in order. Only the first is in progress.
+    resends: VecDeque<Resend>,
     pub(crate) bmp_tasks: HashMap<SocketAddr, BmpTaskInfo>,
     /// Channel to send operations to the RtrManager (RPKI).
     pub(crate) rpki_tx: Option<mpsc::UnboundedSender<RpkiOp>>,
@@ -661,6 +665,7 @@ impl BgpServer {
             mgmt_rx,
             op_tx,
             op_rx,
+            resends: VecDeque::new(),
             bmp_tasks: HashMap::new(),
             rpki_tx: None,
             vrp_table: VrpTable::new(),
@@ -858,6 +863,12 @@ impl BgpServer {
                 }
 
                 now = wait_until(pending_nh_deadline) => self.expire_pending_nhs(now).await,
+
+                _ = ready(()), if !self.resends.is_empty() => {
+                    self.step_resend();
+                    // This branch never waits, so let other tasks run
+                    yield_now().await;
+                }
 
                 _ = metrics_interval.tick() => {
                     let snapshot = self.collect_metrics_snapshot();
@@ -1815,6 +1826,9 @@ mod tests {
                 session: 7,
             })
             .await;
+        while !server.resends.is_empty() {
+            server.step_resend();
+        }
         add_local_route(&mut server, "10.2.0.0/24").await;
         server
             .handle_server_op(ServerOp::LocalRibSent { peer_ip, afi_safi })

@@ -13,12 +13,12 @@
 // limitations under the License.
 
 use super::metrics::MetricsSnapshot;
+use super::resend::ResendReason;
 use super::{
     AdminState, BgpServer, BmpOp, BmpPeerIdentity, BmpPeerStats, ConnectionInfo, LastSession,
     LocalNextHops, PeerInfo,
 };
 use crate::bgp::log::{debug, info, warn};
-use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute, SessionType};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rpki::vrp::{Vrp, VrpTable};
@@ -33,13 +33,12 @@ use crate::bgp::wire::ext_community::is_rpki_state_community;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::msg_open_types::StaleFilter;
-use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{AddPathSend, MaxPrefixAction, MaxPrefixSetting, PeerConfig};
 use crate::krib::InterfaceInfo;
 use crate::net::IpNetwork;
-use crate::telemetry::{MetricRecord, Unit};
+use crate::telemetry::MetricRecord;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -207,8 +206,7 @@ impl BgpServer {
                 safi,
                 received_at,
             } => {
-                self.handle_route_refresh(peer_ip, afi, safi, received_at)
-                    .await;
+                self.handle_route_refresh(peer_ip, afi, safi, received_at);
             }
             ServerOp::RouteRefreshBoRR { peer_ip, afi, safi } => {
                 self.handle_route_refresh_borr(peer_ip, afi, safi).await;
@@ -506,13 +504,11 @@ impl BgpServer {
             return;
         };
 
-        // Extract capabilities and peer_tx before propagate_routes.
+        // Extract capabilities before propagate_routes.
         // Capabilities are always present for an established connection.
         let Some(capabilities) = conn.capabilities.clone() else {
             return;
         };
-        let peer_tx = peer.peer_tx.clone();
-        let session = conn.session;
 
         // BMP PeerUp: emit once per session.
         let peer_up = if peer.bmp_session.is_none() {
@@ -558,29 +554,15 @@ impl BgpServer {
             }
         }
 
+        // Nothing is sent on this session yet
+        self.cancel_resends(peer_ip);
+        self.rib.clear_adj_out(peer_ip);
+
         self.sweep_stale(peer_ip, &capabilities).await;
 
-        // Send full loc-rib to the newly established peer
-        let negotiated_afi_safis = capabilities.afi_safis();
-        for afi_safi in &negotiated_afi_safis {
-            let start = Instant::now();
-            self.resend_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
-            self.telemetry.metric(
-                metrics::INITIAL_ADVERTISEMENT_MILLISECONDS,
-                start.elapsed().as_millis() as u64,
-                Unit::Milliseconds,
-                &[("Peer", &peer_ip), ("AfiSafi", afi_safi)],
-                &[&["Peer"], &["AfiSafi"], &["Peer", "AfiSafi"]],
-                &[],
-            );
-        }
-
-        // Signal that loc-rib has been sent for all negotiated AFI/SAFIs
-        for afi_safi in &negotiated_afi_safis {
-            let _ = peer_tx.send(PeerOp::LocalRibSent {
-                session,
-                afi_safi: *afi_safi,
-            });
+        // Send the full loc-rib
+        for afi_safi in capabilities.afi_safis() {
+            self.queue_resend(peer_ip, afi_safi, ResendReason::SessionUp);
         }
     }
 
@@ -760,14 +742,14 @@ impl BgpServer {
         info!(%peer_ip, "max prefix terminate: session torn down");
     }
 
-    async fn handle_route_refresh(
+    fn handle_route_refresh(
         &mut self,
         peer_ip: IpAddr,
         afi: Afi,
         safi: Safi,
         received_at: Instant,
     ) {
-        let Some(peer_info) = self.peers.get_mut(&peer_ip) else {
+        let Some(peer_info) = self.peers.get(&peer_ip) else {
             return;
         };
         // A resend that started after the request was received answers it
@@ -780,54 +762,8 @@ impl BgpServer {
             debug!(%peer_ip, %afi_safi, "ROUTE_REFRESH already answered by a later resend");
             return;
         }
-        let start = Instant::now();
-        peer_info.last_resend.insert(afi_safi, start);
-
-        info!(%peer_ip, ?afi, ?safi, "processing ROUTE_REFRESH");
-
-        let enhanced = self
-            .peers
-            .get(&peer_ip)
-            .and_then(|p| p.established_conn())
-            .is_some_and(|c| c.has_enhanced_route_refresh());
-
-        if enhanced {
-            self.send_enhanced_route_refresh(peer_ip, afi, safi);
-        } else {
-            self.resend_routes_to_peer(peer_ip, afi, safi);
-        }
-
-        self.telemetry.metric(
-            metrics::ROUTE_REFRESH_PROCESSING_MILLISECONDS,
-            start.elapsed().as_millis() as u64,
-            Unit::Milliseconds,
-            &[("Peer", &peer_ip), ("AfiSafi", &AfiSafi::new(afi, safi))],
-            &[&["Peer"], &["AfiSafi"], &["Peer", "AfiSafi"]],
-            &[],
-        );
-    }
-
-    /// RFC 7313: Wrap route resend with BoRR/EoRR demarcation.
-    fn send_enhanced_route_refresh(&mut self, peer_ip: IpAddr, afi: Afi, safi: Safi) {
-        let peer_tx = self
-            .peers
-            .get(&peer_ip)
-            .and_then(|p| p.established_peer_tx())
-            .cloned();
-
-        let Some(peer_tx) = peer_tx else { return };
-
-        let _ = peer_tx.send(PeerOp::SendRouteRefresh {
-            afi,
-            safi,
-            subtype: RouteRefreshSubtype::BoRR,
-        });
-        self.resend_routes_to_peer(peer_ip, afi, safi);
-        let _ = peer_tx.send(PeerOp::SendRouteRefresh {
-            afi,
-            safi,
-            subtype: RouteRefreshSubtype::EoRR,
-        });
+        info!(%peer_ip, %afi_safi, "processing ROUTE_REFRESH");
+        self.queue_resend(peer_ip, afi_safi, ResendReason::RouteRefresh);
     }
 
     /// RFC 7313: Mark all routes from peer as stale for the given AFI/SAFI.

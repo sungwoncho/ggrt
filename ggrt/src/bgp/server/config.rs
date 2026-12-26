@@ -16,6 +16,7 @@
 //! writes `ggrt.conf`, then applies it in memory. Also converts between
 //! `originate` and `originate-ls` config and Loc-RIB routes.
 
+use super::resend::ResendReason;
 use super::Error;
 use super::{rpki_cache_to_transport, BgpServer, SERVICE_KIND};
 use crate::bgp::log::{error, info, warn};
@@ -332,7 +333,7 @@ async fn refresh_peers(server: &mut BgpServer, peer_ips: &[IpAddr]) {
             .map(|caps| caps.afi_safis())
             .unwrap_or_default();
         for family in families {
-            server.resend_routes_to_peer(*peer_ip, family.afi, family.safi);
+            server.queue_resend(*peer_ip, family, ResendReason::SoftOut);
         }
     }
     info!(
