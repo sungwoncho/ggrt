@@ -15,7 +15,7 @@
 //! Token-tree parser. Walks the grammar tree from `grammar::tree()`,
 //! produces a `Command` to execute or a help/error result.
 
-use rustyline::completion::Completer;
+use rustyline::completion::{Completer, Pair};
 use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
@@ -120,16 +120,22 @@ pub struct TabCompleter {
 }
 
 impl Completer for TabCompleter {
-    type Candidate = String;
+    type Candidate = Pair;
 
     fn complete(
         &self,
         line: &str,
         pos: usize,
         _ctx: &rustyline::Context<'_>,
-    ) -> rustyline::Result<(usize, Vec<String>)> {
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
         let input = &line[..pos];
-        let candidates = completions(&self.tree, input);
+        let candidates = completions(&self.tree, input)
+            .into_iter()
+            .map(|node| Pair {
+                display: help_line(node.name, node.help),
+                replacement: node.name.to_string(),
+            })
+            .collect();
         let start = input.rfind(' ').map(|i| i + 1).unwrap_or(0);
         Ok((start, candidates))
     }
@@ -141,6 +147,11 @@ impl Hinter for TabCompleter {
 impl Highlighter for TabCompleter {}
 impl Validator for TabCompleter {}
 impl Helper for TabCompleter {}
+
+/// One line of a help or completion list.
+pub fn help_line(keyword: &str, description: &str) -> String {
+    format!("  {:<20} {}", keyword, description)
+}
 
 pub fn parse(tree: &[Node], tokens: &[&str]) -> ParseResult {
     if tokens.is_empty() {
@@ -218,7 +229,7 @@ pub fn parse(tree: &[Node], tokens: &[&str]) -> ParseResult {
     }
 }
 
-pub fn completions(tree: &[Node], input: &str) -> Vec<String> {
+fn completions<'a>(tree: &'a [Node], input: &str) -> Vec<&'a Node> {
     let tokens: Vec<&str> = input.split_whitespace().collect();
     let completing_next = input.ends_with(' ');
     let mut nodes = tree;
@@ -244,7 +255,6 @@ pub fn completions(tree: &[Node], input: &str) -> Vec<String> {
     nodes
         .iter()
         .filter(|n| !n.is_arg() && n.name.starts_with(prefix))
-        .map(|n| n.name.to_string())
         .collect()
 }
 
@@ -635,9 +645,8 @@ mod tests {
             ("show rpki ", vec!["caches", "roa", "validate"]),
         ];
 
-        for (input, expected) in cases {
-            let mut result = completions(&root, input);
-            let mut expected: Vec<String> = expected.into_iter().map(String::from).collect();
+        for (input, mut expected) in cases {
+            let mut result: Vec<&str> = completions(&root, input).iter().map(|n| n.name).collect();
             result.sort();
             expected.sort();
             assert_eq!(

@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use ggrt::bgp::grpc::BgpClient;
 use ggrt::conf::language::Root;
 use rustyline::error::ReadlineError;
-use rustyline::Editor;
+use rustyline::{CompletionType, Config, Editor};
 
 use crate::cmd_bgp;
 use crate::cmd_configure;
@@ -238,7 +238,10 @@ impl Shell {
     }
 
     async fn run_interactive(mut self) -> Result<(), Box<dyn std::error::Error>> {
-        let mut editor = Editor::new()?;
+        let config = Config::builder()
+            .completion_type(CompletionType::List)
+            .build();
+        let mut editor = Editor::with_config(config)?;
         editor.set_helper(Some(TabCompleter {
             tree: grammar::tree(),
         }));
@@ -272,7 +275,14 @@ impl Shell {
                         break;
                     }
                 }
-                Err(ReadlineError::Interrupted | ReadlineError::Eof) => break,
+                // Ctrl-C drops the typed line.
+                Err(ReadlineError::Interrupted) => continue,
+                // Ctrl-D
+                Err(ReadlineError::Eof) => {
+                    if self.exit_level() == Some(0) {
+                        break;
+                    }
+                }
                 Err(err) => {
                     eprintln!("Error: {}", err);
                     break;
@@ -315,7 +325,7 @@ impl Shell {
                     println!("  No further completions");
                 } else {
                     for entry in entries {
-                        println!("  {:<20} {}", entry.keyword, entry.description);
+                        println!("{}", parser::help_line(&entry.keyword, &entry.description));
                     }
                 }
                 None

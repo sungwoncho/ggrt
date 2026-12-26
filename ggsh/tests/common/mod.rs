@@ -191,7 +191,8 @@ impl Ggrt {
         let stderr = tty;
 
         let mut cmd = self.ggsh_command();
-        cmd.stdin(Stdio::from(stdin))
+        cmd.env("TERM", "xterm")
+            .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr));
         // SAFETY: setsid/TIOCSCTTY are async-signal-safe and required

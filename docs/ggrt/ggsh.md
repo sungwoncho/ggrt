@@ -36,9 +36,9 @@ ggsh has three modes, shown in the prompt:
 | `ggsh(config)>` | Configure (root) | `configure` |
 | `ggsh(config-bgp)>` | Configure / BGP service | `service bgp` (from `(config)`) |
 
-`exit` (or Ctrl-D) pops one level. From `(config)`, `exit` discards the candidate. From operational, it quits ggsh.
+`exit` (or Ctrl-D) pops one level. From `(config)`, `exit` discards the candidate. From operational, it quits ggsh. Ctrl-C drops the line you are typing and stays at the same level.
 
-Tab completion and inline help are available at every level. Hitting Tab on a partial command lists valid continuations with help text.
+Tab completion and inline help are available at every level. Tab completes a partial command. When several continuations match, hit Tab again to list them with help text.
 
 ## Operational Commands
 
