@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::str::FromStr;
 
 use ggrt::bgp::ConfigSnapshot;
@@ -22,10 +23,11 @@ use ggrt::conf::language::{
 };
 use ggrt::conf::language_bgp::{
     BgpLsBlock, BgpLsKey, BgpLsStmt, BgpServiceBody, BmpServerBlock, BmpServerKey, BmpServerStmt,
-    BodyStmt, CloudwatchEmfBlock, CloudwatchEmfStmt, FamilyDirective, FamilyDirectiveKey,
-    JsonBlock, OriginateRoute, PeerBlock, PeerKey, PeerStmt, PolicyBlock, PolicyRule,
-    PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusStmt, RpkiCacheBlock,
-    RpkiCacheKey, RpkiCacheStmt, Setting, TelemetryBlock, TelemetryStmt, TopKey,
+    BodyStmt, CloudwatchEmfBlock, CloudwatchEmfStmt, FamilyBlock, FamilyDirective,
+    FamilyDirectiveKey, JsonBlock, OriginateLsBlock, OriginateRoute, PeerBlock, PeerKey, PeerStmt,
+    PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusStmt,
+    RpkiCacheBlock, RpkiCacheKey, RpkiCacheStmt, Setting, StatementBlock, TelemetryBlock,
+    TelemetryStmt, TopKey, TunnelBlock,
 };
 use tonic::Code;
 
@@ -174,16 +176,79 @@ pub async fn show_diff(shell: &mut Shell) -> Result<(), String> {
         .ok_or_else(|| "no candidate config".to_string())?;
     let running = parse_config(&fetch_config(shell).await?.text)?;
 
-    let candidate_lines: BTreeSet<String> = flatten(&candidate).into_iter().collect();
-    let running_lines: BTreeSet<String> = flatten(&running).into_iter().collect();
-
-    for line in running_lines.difference(&candidate_lines) {
-        println!("- {}", line);
-    }
-    for line in candidate_lines.difference(&running_lines) {
-        println!("+ {}", line);
+    for line in diff(&running, &candidate) {
+        println!("{}", line);
     }
     Ok(())
+}
+
+/// The lines only `running` has (`- `), then the ones only `candidate` has
+/// (`+ `). A policy whose rules changed places is shown whole on both sides,
+/// and so are a family's import or export policies.
+fn diff(running: &Root, candidate: &Root) -> Vec<String> {
+    let old_lines = flatten(running);
+    let new_lines = flatten(candidate);
+    let moved = moved_lines(running, candidate);
+    let only_in = |lines: &[String], other: &[String], sign: &str| -> Vec<String> {
+        let other: HashSet<&String> = other.iter().collect();
+        lines
+            .iter()
+            .filter(|line| !other.contains(line) || moved.contains(*line))
+            .map(|line| format!("{} {}", sign, line))
+            .collect()
+    };
+    let mut out = only_in(&old_lines, &new_lines, "-");
+    out.extend(only_in(&new_lines, &old_lines, "+"));
+    out
+}
+
+/// The lines of the ordered lists whose common lines are in another order.
+fn moved_lines(running: &Root, candidate: &Root) -> HashSet<String> {
+    let mut new_lists = ordered_lists(candidate);
+    let mut moved = HashSet::new();
+    for (key, old) in ordered_lists(running) {
+        let Some(new) = new_lists.remove(&key) else {
+            continue;
+        };
+        let old_set: HashSet<&String> = old.iter().collect();
+        let new_set: HashSet<&String> = new.iter().collect();
+        let old_common = old.iter().filter(|line| new_set.contains(line));
+        let new_common = new.iter().filter(|line| old_set.contains(line));
+        if !old_common.eq(new_common) {
+            moved.extend(old);
+            moved.extend(new);
+        }
+    }
+    moved
+}
+
+/// The lines whose order matters, by list: the rules of each policy, and
+/// the import and the export policies of each family.
+fn ordered_lists(root: &Root) -> HashMap<String, Vec<String>> {
+    let mut lists: HashMap<String, Vec<String>> = HashMap::new();
+    let Some(body) = root.bgp() else {
+        return lists;
+    };
+    for policy in body.policies() {
+        let header = format!("policy {}", policy.name);
+        let rules = policy.rules().map(|rule| rule_line(&header, rule));
+        lists.entry(header.clone()).or_default().extend(rules);
+    }
+    for peer in body.peers() {
+        for family in peer.families() {
+            let header = family_header(peer, family);
+            for directive in family.directives() {
+                let list = match directive {
+                    FamilyDirective::ImportPolicy(_) => format!("{} import", header),
+                    FamilyDirective::ExportPolicy(_) => format!("{} export", header),
+                    FamilyDirective::MaxPrefix { .. } | FamilyDirective::AddPathSend(_) => continue,
+                };
+                let line = format!("{} {}", header, directive);
+                lists.entry(list).or_default().push(line);
+            }
+        }
+    }
+    lists
 }
 
 /// Apply one set/unset command to the candidate.
@@ -878,8 +943,9 @@ where
         .map_err(|e| format!("invalid {} '{}': {}", key, value, e))
 }
 
-/// Flat one-line-per-leaf serialization in the same shape the operator types
-/// at the `(config-bgp)` prompt. Used by `show diff`.
+/// The BGP config as lines like the commands typed at the `(config-bgp)`
+/// prompt, without comments and layout. Each block has a line of its own, so
+/// an empty one shows too. Used by `show diff`.
 fn flatten(root: &Root) -> Vec<String> {
     let mut lines = Vec::new();
     let Some(body) = root.bgp() else {
@@ -888,103 +954,151 @@ fn flatten(root: &Root) -> Vec<String> {
     for stmt in stmts(&body.items) {
         match stmt {
             BodyStmt::Setting(setting) => lines.push(setting.to_string()),
-            BodyStmt::Peer(peer) => {
-                for stmt in stmts(&peer.items) {
-                    match stmt {
-                        PeerStmt::Family(family) => {
-                            for directive in family.directives() {
-                                lines.push(format!(
-                                    "peer {} family {} {} {}",
-                                    peer.name,
-                                    family.afi.as_config_str(),
-                                    family.safi.as_config_str(),
-                                    directive
-                                ));
-                            }
-                        }
-                        PeerStmt::GracefulRestart(block) => {
-                            for stmt in stmts(&block.items) {
-                                lines.push(format!("peer {} graceful-restart {}", peer.name, stmt));
-                            }
-                        }
-                        PeerStmt::Llgr(block) => {
-                            for stmt in stmts(&block.items) {
-                                lines.push(format!("peer {} llgr {}", peer.name, stmt));
-                            }
-                        }
-                        PeerStmt::Setting(_)
-                        | PeerStmt::MaxPrefix { .. }
-                        | PeerStmt::AddPathSend(_) => {
-                            lines.push(format!("peer {} {}", peer.name, stmt))
-                        }
-                    }
-                }
-            }
+            BodyStmt::Peer(peer) => flatten_peer(&mut lines, peer),
             BodyStmt::Policy(policy) => {
-                for rule in policy.rules() {
-                    lines.push(format!("policy {} {}", policy.name, rule));
-                }
+                let header = format!("policy {}", policy.name);
+                lines.push(header.clone());
+                lines.extend(policy.rules().map(|rule| rule_line(&header, rule)));
             }
             BodyStmt::PrefixList(plist) => {
-                for prefix in plist.prefixes() {
-                    lines.push(format!("prefix-list {} {}", plist.name, prefix));
+                push_lines(
+                    &mut lines,
+                    format!("prefix-list {}", plist.name),
+                    &plist.items,
+                );
+            }
+            BodyStmt::NeighborSet(set) => {
+                push_lines(&mut lines, format!("neighbor-set {}", set.name), &set.items);
+            }
+            BodyStmt::AsPathSet(set) => {
+                push_lines(&mut lines, format!("as-path-set {}", set.name), &set.items);
+            }
+            BodyStmt::CommunitySet(set) => {
+                push_lines(
+                    &mut lines,
+                    format!("community-set {}", set.name),
+                    &set.items,
+                );
+            }
+            BodyStmt::ExtCommunitySet(set) => {
+                push_lines(
+                    &mut lines,
+                    format!("ext-community-set {}", set.name),
+                    &set.items,
+                );
+            }
+            BodyStmt::LargeCommunitySet(set) => {
+                push_lines(
+                    &mut lines,
+                    format!("large-community-set {}", set.name),
+                    &set.items,
+                );
+            }
+            BodyStmt::TunnelSet(set) => {
+                let header = format!("tunnel-set {}", set.name);
+                lines.push(header.clone());
+                for tunnel in set.tunnels() {
+                    let tunnel = TunnelBlock {
+                        items: plain(&tunnel.items),
+                        ..tunnel.clone()
+                    };
+                    lines.push(format!("{} {}", header, tunnel));
                 }
             }
             BodyStmt::BmpServer(bmp) => {
-                for stmt in stmts(&bmp.items) {
-                    lines.push(format!("bmp-server {} {}", bmp.addr, stmt));
-                }
+                push_lines(&mut lines, format!("bmp-server {}", bmp.addr), &bmp.items);
             }
             BodyStmt::RpkiCache(rpki) => {
-                for stmt in stmts(&rpki.items) {
-                    lines.push(format!("rpki-cache {} {}", rpki.addr, stmt));
-                }
+                push_lines(&mut lines, format!("rpki-cache {}", rpki.addr), &rpki.items);
             }
             BodyStmt::BgpLs(bgp_ls) => {
-                for stmt in stmts(&bgp_ls.items) {
-                    lines.push(format!("bgp-ls {}", stmt));
-                }
+                push_lines(&mut lines, "bgp-ls".to_string(), &bgp_ls.items);
             }
-            BodyStmt::Llgr(llgr) => {
-                for stmt in stmts(&llgr.items) {
-                    lines.push(format!("llgr {}", stmt));
-                }
-            }
+            BodyStmt::Llgr(llgr) => push_lines(&mut lines, "llgr".to_string(), &llgr.items),
             BodyStmt::Telemetry(telemetry) => {
                 for stmt in stmts(&telemetry.items) {
                     match stmt {
                         TelemetryStmt::Json(_) => lines.push("telemetry json".to_string()),
                         TelemetryStmt::CloudwatchEmf(emf) => {
-                            for stmt in stmts(&emf.items) {
-                                lines.push(format!("telemetry cloudwatch-emf {}", stmt));
-                            }
+                            let header = "telemetry cloudwatch-emf".to_string();
+                            push_lines(&mut lines, header, &emf.items);
                         }
-                        TelemetryStmt::Prometheus(prometheus) => match prometheus.listen() {
-                            Some(addr) => {
-                                lines.push(format!("telemetry prometheus listen {}", addr))
-                            }
-                            None => lines.push("telemetry prometheus".to_string()),
-                        },
+                        TelemetryStmt::Prometheus(prometheus) => {
+                            let header = "telemetry prometheus".to_string();
+                            push_lines(&mut lines, header, &prometheus.items);
+                        }
                     }
                 }
             }
-            BodyStmt::NeighborSet(_)
-            | BodyStmt::AsPathSet(_)
-            | BodyStmt::CommunitySet(_)
-            | BodyStmt::ExtCommunitySet(_)
-            | BodyStmt::LargeCommunitySet(_)
-            | BodyStmt::TunnelSet(_)
-            | BodyStmt::OriginateLs(_) => {}
+            BodyStmt::OriginateLs(block) => {
+                lines.push(OriginateLsBlock::from(&block.route()).to_string());
+            }
         }
     }
     lines
+}
+
+fn flatten_peer(lines: &mut Vec<String>, peer: &PeerBlock) {
+    let header = format!("peer {}", peer.name);
+    lines.push(header.clone());
+    for stmt in stmts(&peer.items) {
+        match stmt {
+            PeerStmt::Family(family) => {
+                push_lines(lines, family_header(peer, family), &family.items);
+            }
+            PeerStmt::GracefulRestart(block) => {
+                push_lines(lines, format!("{} graceful-restart", header), &block.items);
+            }
+            PeerStmt::Llgr(block) => {
+                push_lines(lines, format!("{} llgr", header), &block.items);
+            }
+            PeerStmt::Setting(_) | PeerStmt::MaxPrefix { .. } | PeerStmt::AddPathSend(_) => {
+                lines.push(format!("{} {}", header, stmt));
+            }
+        }
+    }
+}
+
+/// Add a block's `header`, then each of its statements after the header.
+fn push_lines<T: fmt::Display>(lines: &mut Vec<String>, header: String, items: &[Item<T>]) {
+    let stmt_lines: Vec<String> = stmts(items)
+        .map(|stmt| format!("{} {}", header, stmt))
+        .collect();
+    lines.push(header);
+    lines.extend(stmt_lines);
+}
+
+fn family_header(peer: &PeerBlock, family: &FamilyBlock) -> String {
+    format!(
+        "peer {} family {} {}",
+        peer.name,
+        family.afi.as_config_str(),
+        family.safi.as_config_str()
+    )
+}
+
+fn rule_line(header: &str, rule: &PolicyRule) -> String {
+    match rule {
+        PolicyRule::Statement(block) => {
+            let block = StatementBlock {
+                name: block.name.clone(),
+                items: plain(&block.items),
+            };
+            format!("{} {}", header, block)
+        }
+        PolicyRule::Match { .. } | PolicyRule::Default { .. } => format!("{} {}", header, rule),
+    }
+}
+
+/// `items` without comments, each statement on a line of its own.
+fn plain<T: Clone>(items: &[Item<T>]) -> Vec<Item<T>> {
+    lines(stmts(items).cloned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ggrt::conf::bgp::TransportType;
-    use std::collections::HashMap;
 
     fn test_shell() -> Shell {
         Shell::new(HashMap::new(), None)
@@ -1416,7 +1530,7 @@ mod tests {
             lines,
             vec![
                 "telemetry json".to_string(),
-                "telemetry prometheus".to_string()
+                "telemetry prometheus".to_string(),
             ]
         );
 
@@ -1547,10 +1661,104 @@ mod tests {
         lines.sort();
         let expected = vec![
             "asn 65001".to_string(),
+            "peer spine1".to_string(),
             "peer spine1 addr fe80::2%eth0".to_string(),
             "peer spine1 remote-as 65002".to_string(),
             "router-id 1.2.3.4".to_string(),
         ];
         assert_eq!(lines, expected);
+    }
+
+    #[test]
+    fn test_diff() {
+        let service = |body: &str| format!("service bgp {{\n{}\n}}\n", body);
+        let peer = |families: &str| {
+            service(&format!(
+                "peer p {{\n addr 10.0.0.1\n remote-as 65001\n {}\n}}",
+                families
+            ))
+        };
+        let family =
+            |directives: &str| peer(&format!("family ipv6 unicast {{\n{}\n}}", directives));
+        let v6 = "peer p family ipv6 unicast";
+        // (name, running, candidate, expected diff)
+        let cases = [
+            (
+                "empty family removed",
+                family(""),
+                peer(""),
+                vec![format!("- {}", v6)],
+            ),
+            (
+                "policy added to an empty family",
+                family(""),
+                family("export policy a"),
+                vec![format!("+ {} export policy a", v6)],
+            ),
+            (
+                "export policies swapped",
+                family("export policy a\n export policy b\n import policy c"),
+                family("import policy c\n export policy b\n export policy a"),
+                vec![
+                    format!("- {} export policy a", v6),
+                    format!("- {} export policy b", v6),
+                    format!("+ {} export policy b", v6),
+                    format!("+ {} export policy a", v6),
+                ],
+            ),
+            (
+                "empty blocks removed",
+                service("policy a {\n}\nprefix-list b {\n}\nbmp-server 10.0.0.9:1790 {\n}"),
+                service(""),
+                vec![
+                    "- policy a".to_string(),
+                    "- prefix-list b".to_string(),
+                    "- bmp-server 10.0.0.9:1790".to_string(),
+                ],
+            ),
+            (
+                "statement layout and comments",
+                service("policy a {\n statement s {\n\n  # all\n  accept\n\n }\n}"),
+                service("policy a {\n statement s {\n  accept\n }\n}"),
+                vec![],
+            ),
+            (
+                "rules swapped",
+                service("policy a {\n match x accept\n match y reject\n}"),
+                service("policy a {\n match y reject\n match x accept\n}"),
+                vec![
+                    "- policy a match x accept".to_string(),
+                    "- policy a match y reject".to_string(),
+                    "+ policy a match y reject".to_string(),
+                    "+ policy a match x accept".to_string(),
+                ],
+            ),
+            (
+                "rule added in the middle",
+                service("policy a {\n match x accept\n default reject\n}"),
+                service("policy a {\n match x accept\n match y accept\n default reject\n}"),
+                vec!["+ policy a match y accept".to_string()],
+            ),
+            (
+                "peers swapped",
+                service("peer a {\n addr 10.0.0.1\n}\npeer b {\n addr 10.0.0.2\n}"),
+                service("peer b {\n addr 10.0.0.2\n}\npeer a {\n addr 10.0.0.1\n}"),
+                vec![],
+            ),
+            (
+                "set entry changed",
+                service("community-set c {\n 65000:1\n 65000:2\n}"),
+                service("community-set c {\n 65000:1\n 65000:3\n}"),
+                vec![
+                    "- community-set c 65000:2".to_string(),
+                    "+ community-set c 65000:3".to_string(),
+                ],
+            ),
+        ];
+        for (name, running, candidate, expected) in cases {
+            let running = parse_config(&running).unwrap();
+            let candidate = parse_config(&candidate).unwrap();
+            assert_eq!(diff(&running, &candidate), expected, "{}", name);
+        }
     }
 }
