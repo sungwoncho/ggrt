@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 use crate::bgp::metrics;
 use crate::telemetry::{MetricRecord, Unit, Value};
 use collision::PendingConn;
+use send_queue::QueuedMessage;
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot, Semaphore};
@@ -322,16 +323,6 @@ const ROUTE_UPDATE_PERMITS: usize = 4;
 /// timer.
 const ROUTE_FLUSH_WATERMARK: usize = 1000;
 
-/// A serialized message in the outbound queue.
-#[derive(Debug)]
-enum QueuedMessage {
-    Update(Vec<u8>),
-    /// End-of-RIB advertises no destination, so it starts no MRAI window
-    /// (RFC 4271 Section 9.2.1.1).
-    EndOfRib(Vec<u8>),
-    RouteRefresh(Vec<u8>),
-}
-
 /// A pending route announcement or withdrawal awaiting flush to server.
 #[derive(Debug, Clone)]
 pub enum PendingRoute {
@@ -368,6 +359,7 @@ mod collision;
 mod fsm;
 mod incoming;
 mod messages;
+mod send_queue;
 mod state_active;
 mod state_connect;
 mod state_established;
@@ -877,11 +869,11 @@ impl Peer {
     /// Whether the peer should keep using our routes after we stop, until we are
     /// back or its restart timer expires. It does that only if the session ends
     /// without a NOTIFICATION (RFC 4724 Section 4).
-    fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
+    async fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
         *subcode == CeaseSubcode::AdministrativeShutdown
-            && self.krib.retains_fib()
             && self.config.graceful_restart.enabled
             && self.capabilities.graceful_restart.is_some()
+            && self.krib.retains_fib().await == Some(true)
     }
 
     /// Operator stop: no automatic restart, and no GR restart timer, since

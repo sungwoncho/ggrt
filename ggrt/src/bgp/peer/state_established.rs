@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use super::fsm::{BgpState, FsmEvent};
-use super::{Peer, PeerError, PeerOp, QueuedMessage};
+use super::send_queue::QueuedMessage;
+use super::{Peer, PeerError, PeerOp};
 use crate::bgp::log::{debug, error, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::types::PeerDownReason;
@@ -293,7 +294,7 @@ impl Peer {
                         }
                         PeerOp::Shutdown(subcode) => {
                             info!(peer_ip = %peer_ip, "shutdown requested");
-                            let reason = if self.keeps_routes_over_stop(&subcode) {
+                            let reason = if self.keeps_routes_over_stop(&subcode).await {
                                 PeerDownReason::LocalNoNotification(None)
                             } else {
                                 let notif =

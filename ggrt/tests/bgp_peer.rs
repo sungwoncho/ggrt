@@ -922,6 +922,60 @@ async fn test_mrai_rate_limiting() {
     }
 }
 
+/// MRAI sends each prefix once per interval with its latest state
+/// (RFC 4271 Section 9.2.1.1), not every change queued during it.
+#[tokio::test]
+async fn test_mrai_sends_latest_state() {
+    let (server1, server2) = setup_two_peered_servers(PeerConfig {
+        min_route_advertisement_interval_secs: Some(3),
+        ..Default::default()
+    })
+    .await;
+    let announce = |prefix: &'static str| {
+        announce_route(
+            &server1,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                ..Default::default()
+            })),
+        )
+    };
+
+    // 10.0 is sent at once and starts the MRAI window. 10.1 flaps in it.
+    announce("10.0.0.0/24").await;
+    for _ in 0..2 {
+        announce("10.1.0.0/24").await;
+        server1
+            .client
+            .remove_route(RemoveRouteRequest {
+                key: Some(remove_route_request::Key::Prefix("10.1.0.0/24".to_string())),
+            })
+            .await
+            .unwrap();
+    }
+    announce("10.1.0.0/24").await;
+
+    poll_rib(&[(
+        &server2,
+        ["10.0.0.0/24", "10.1.0.0/24"]
+            .iter()
+            .map(|prefix| expected_route(prefix, PathParams::from_peer(&server1)))
+            .collect(),
+    )])
+    .await;
+    // The two route UPDATEs, plus the End-of-RIB
+    poll_peer_stats(
+        &server1,
+        &server2.addr.to_string(),
+        ExpectedStats {
+            update_sent: Some(3),
+            ..Default::default()
+        },
+    )
+    .await;
+}
+
 /// UPDATEs queued by MRAI must not outlive the session (RFC 4271 Section 8.2.2)
 #[tokio::test]
 async fn test_mrai_queue_cleared_on_session_reset() {

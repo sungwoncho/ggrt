@@ -490,6 +490,60 @@ impl UpdateMessage {
         ls_withdrawn
     }
 
+    /// IP routes announced or withdrawn, with their AFI/SAFI. The classic
+    /// fields are IPv4 Unicast (RFC 4760 Section 1).
+    pub fn ip_routes(&self) -> Vec<(AfiSafi, Nlri)> {
+        let ipv4_unicast = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
+        let mut routes: Vec<(AfiSafi, Nlri)> = self
+            .withdrawn_routes
+            .iter()
+            .chain(&self.nlri_list)
+            .map(|nlri| (ipv4_unicast, *nlri))
+            .collect();
+        for attr in &self.path_attributes {
+            match &attr.value {
+                PathAttrValue::MpReachNlri(mp) => {
+                    let afi_safi = AfiSafi::new(mp.afi, mp.safi);
+                    routes.extend(mp.nlri.iter().map(|nlri| (afi_safi, *nlri)));
+                }
+                PathAttrValue::MpUnreachNlri(mp) => {
+                    let afi_safi = AfiSafi::new(mp.afi, mp.safi);
+                    routes.extend(mp.withdrawn_routes.iter().map(|nlri| (afi_safi, *nlri)));
+                }
+                _ => {}
+            }
+        }
+        routes
+    }
+
+    /// Whether the UPDATE carries BGP-LS routes.
+    pub fn has_ls_routes(&self) -> bool {
+        !self.ls_nlri_list().is_empty() || !self.ls_withdrawn_list().is_empty()
+    }
+
+    /// Keep only the IP routes `keep` returns true for. MP_REACH_NLRI and
+    /// MP_UNREACH_NLRI left without routes are removed.
+    pub fn retain_ip_routes(&mut self, mut keep: impl FnMut(AfiSafi, &Nlri) -> bool) {
+        let ipv4_unicast = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
+        self.withdrawn_routes
+            .retain(|nlri| keep(ipv4_unicast, nlri));
+        self.nlri_list.retain(|nlri| keep(ipv4_unicast, nlri));
+        self.path_attributes
+            .retain_mut(|attr| match &mut attr.value {
+                PathAttrValue::MpReachNlri(mp) => {
+                    let afi_safi = AfiSafi::new(mp.afi, mp.safi);
+                    mp.nlri.retain(|nlri| keep(afi_safi, nlri));
+                    !mp.nlri.is_empty() || !mp.ls_nlri.is_empty()
+                }
+                PathAttrValue::MpUnreachNlri(mp) => {
+                    let afi_safi = AfiSafi::new(mp.afi, mp.safi);
+                    mp.withdrawn_routes.retain(|nlri| keep(afi_safi, nlri));
+                    !mp.withdrawn_routes.is_empty() || !mp.ls_withdrawn.is_empty()
+                }
+                _ => true,
+            });
+    }
+
     pub fn origin(&self) -> Option<Origin> {
         self.path_attributes.iter().find_map(|attr| {
             if let PathAttrValue::Origin(origin) = attr.value {
