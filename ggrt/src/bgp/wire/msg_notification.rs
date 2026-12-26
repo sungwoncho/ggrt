@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::str;
+
 use super::msg::{Message, MessageType};
 use super::utils::ParserError;
 
@@ -350,6 +352,24 @@ impl NotificationMessage {
         &self.data
     }
 
+    /// Shutdown Communication text of a Cease Administrative Shutdown or Reset
+    /// (RFC 9003 Section 2). None if absent, truncated or not UTF-8.
+    pub fn shutdown_communication(&self) -> Option<&str> {
+        if !matches!(
+            self.error,
+            BgpError::Cease(CeaseSubcode::AdministrativeShutdown)
+                | BgpError::Cease(CeaseSubcode::AdministrativeReset)
+        ) {
+            return None;
+        }
+        let (&len, rest) = self.data.split_first()?;
+        let text = rest.get(..usize::from(len))?;
+        if text.is_empty() {
+            return None;
+        }
+        str::from_utf8(text).ok()
+    }
+
     /// RFC 4271 Event 24: Check if this is a version error NOTIFICATION
     pub fn is_version_error(&self) -> bool {
         matches!(
@@ -618,5 +638,52 @@ mod tests {
             vec![],
         );
         assert!(!notif.is_version_error());
+    }
+
+    #[test]
+    fn test_shutdown_communication() {
+        let shutdown = BgpError::Cease(CeaseSubcode::AdministrativeShutdown);
+        let reset = BgpError::Cease(CeaseSubcode::AdministrativeReset);
+        let mut text = vec![21];
+        text.extend_from_slice(b"maintenance ticket-42");
+        let cases: Vec<(&str, BgpError, Vec<u8>, Option<&str>)> = vec![
+            (
+                "shutdown",
+                shutdown.clone(),
+                text.clone(),
+                Some("maintenance ticket-42"),
+            ),
+            (
+                "reset",
+                reset.clone(),
+                text.clone(),
+                Some("maintenance ticket-42"),
+            ),
+            (
+                "other cease subcode",
+                BgpError::Cease(CeaseSubcode::PeerDeconfigured),
+                text,
+                None,
+            ),
+            ("no data", shutdown.clone(), vec![], None),
+            ("zero length", shutdown.clone(), vec![0], None),
+            (
+                "length past end",
+                shutdown.clone(),
+                vec![5, b'a', b'b'],
+                None,
+            ),
+            ("invalid utf-8", reset, vec![2, 0xc3, 0x28], None),
+            (
+                "multibyte utf-8",
+                shutdown,
+                vec![2, 0xc3, 0xa9],
+                Some("\u{e9}"),
+            ),
+        ];
+        for (name, error, data, expected) in cases {
+            let notif = NotificationMessage::new(error, data);
+            assert_eq!(notif.shutdown_communication(), expected, "{}", name);
+        }
     }
 }

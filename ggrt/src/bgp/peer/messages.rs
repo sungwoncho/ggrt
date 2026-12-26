@@ -567,7 +567,14 @@ impl Peer {
             }
             BgpMessage::Notification(notif) => {
                 self.statistics.notification_received += 1;
-                warn!(peer_ip = %self.addr, notification = ?notif, "received NOTIFICATION");
+                match notif.shutdown_communication() {
+                    Some(text) => {
+                        warn!(peer_ip = %self.addr, notification = ?notif, shutdown_communication = text, "received NOTIFICATION")
+                    }
+                    None => {
+                        warn!(peer_ip = %self.addr, notification = ?notif, "received NOTIFICATION")
+                    }
+                }
                 self.metric(
                     metrics::NOTIFICATION_RECEIVED_COUNT,
                     1,
