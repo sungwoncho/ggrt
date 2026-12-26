@@ -672,6 +672,17 @@ fn parse_root(tokens: &[Token], pos: &mut usize) -> Result<Root, ParseError> {
             Some(TokenKind::Word(_)) => expect_word(tokens, pos)?.0,
             _ => return Err(parse_err(line, "service requires a name")),
         };
+        let duplicate = match name.as_str() {
+            "bgp" => root.bgp().is_some(),
+            "krib" => root.krib().is_some(),
+            _ => false,
+        };
+        if duplicate {
+            return Err(parse_err(
+                line,
+                format!("duplicate 'service {}' block", name),
+            ));
+        }
         skip_newlines(tokens, pos);
         expect_open_brace(tokens, pos)?;
         match name.as_str() {
@@ -864,6 +875,10 @@ service bgp {
             ("{", "unexpected '{'"),
             ("service {", "service requires a name"),
             ("hostname router01", "unknown top-level block 'hostname'"),
+            (
+                "service krib {\n}\nservice krib {\n}",
+                "duplicate 'service krib' block",
+            ),
         ];
 
         for (input, expected_msg) in cases {

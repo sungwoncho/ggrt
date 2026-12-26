@@ -412,6 +412,11 @@ impl BgpServer {
         }
         let invalid = |e: String| Error::InvalidArgument(format!("failed to parse config: {}", e));
         let root = parse(&text).map_err(|e| invalid(e.to_string()))?;
+        if root.krib().is_some() {
+            return Err(Error::InvalidArgument(
+                "'service krib' can't be applied, only 'service bgp'".to_string(),
+            ));
+        }
         let body = root
             .bgp()
             .cloned()

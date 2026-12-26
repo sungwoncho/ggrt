@@ -1834,6 +1834,20 @@ async fn test_commit_validation_failure_changes_nothing() {
     asn_change.asn = 65099;
     let result = server.apply_config(asn_change.to_conf_str().unwrap()).await;
     assert!(result.is_err(), "commit with changed asn must fail");
+
+    // Only the bgp block is ours to replace.
+    let mut other_block = before.clone();
+    other_block.bmp_servers.clear();
+    let text = format!(
+        "{}\nservice krib {{\n  metric 30\n}}\n",
+        other_block.to_conf_str().unwrap()
+    );
+    let status = server
+        .apply_config(text)
+        .await
+        .expect_err("commit with a krib block must fail");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert!(status.message().contains("service krib"), "{status}");
     assert_metric(&server, "ConfigReloadFailureCount", &[], &[]).await;
 
     // ggrt.conf and ggrt.conf.prev unchanged.

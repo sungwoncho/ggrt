@@ -19,7 +19,7 @@ use ggrt::bgp::grpc::BgpGrpcService;
 use ggrt::bgp::server::BgpServer;
 use ggrt::bgp::Server as Bgp;
 use ggrt::conf::fs as conf_fs;
-use ggrt::conf::language::parse;
+use ggrt::conf::language::{parse, Root};
 use ggrt::conf::language_krib::KribServiceBody;
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 use ggrt::krib::BsdKernel;
@@ -68,11 +68,9 @@ const KRIB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Runs krib with `service krib` and BGP with `service bgp` until SIGTERM
 /// or SIGINT. With `need_bgp`, a config without `service bgp` is an error.
 pub fn run(config: PathBuf, grpc_socket: PathBuf, need_bgp: bool) -> Result<(), Box<dyn Error>> {
-    let krib_body = read_krib_config(&config)?;
-    let has_bgp = need_bgp
-        || conf_fs::read_service_block(&config, "bgp")
-            .map_err(|e| format!("{}: {}", config.display(), e))?
-            .is_some();
+    let root = read_config(&config)?;
+    let krib_body = root.krib().cloned();
+    let has_bgp = need_bgp || root.bgp().is_some();
     let server = has_bgp.then(|| {
         BgpServer::new(config.clone()).unwrap_or_else(|err| {
             eprintln!(
@@ -270,15 +268,14 @@ async fn wait_for_signal(sigterm: &mut Signal, sigint: &mut Signal) {
     }
 }
 
-/// The `service krib` block of ggrt.conf, if any.
-fn read_krib_config(path: &Path) -> Result<Option<KribServiceBody>, String> {
-    let text = conf_fs::read_service_block(path, "krib")
-        .map_err(|e| format!("{}: {}", path.display(), e))?;
-    let Some(text) = text else {
-        return Ok(None);
+/// The whole ggrt.conf at `path`, empty if the file doesn't exist.
+fn read_config(path: &Path) -> Result<Root, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Root::default()),
+        Err(e) => return Err(format!("{}: {}", path.display(), e)),
     };
-    let root = parse(&text).map_err(|e| format!("{}: {}", path.display(), e))?;
-    Ok(root.krib().cloned())
+    parse(&text).map_err(|e| format!("{}: {}", path.display(), e))
 }
 
 #[cfg(target_os = "linux")]
