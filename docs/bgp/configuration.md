@@ -123,6 +123,8 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 
 `llgr { ... }` sets Long-Lived Graceful Restart (RFC 9494): `enabled` (default `true`), `stale-time` in seconds, and one `family <afi> <safi>` line per family. LLGR needs Graceful Restart. An `llgr` block in `service bgp` applies to every peer without its own.
 
+On Linux, the listening socket holds the `md5-key-file` key of every MD5 peer, and the kernel caps the memory one socket's keys may use with `net.core.optmem_max`: about 150 keys at the 20 KB default before Linux 6.8, about 960 at 128 KB from 6.8. A peer whose key doesn't fit can't connect to us, and we log an error naming the limit. With many passive MD5 peers, raise `net.core.optmem_max`, or leave `passive` off for those peers so we dial them: our own connections carry their key.
+
 Some changes to a peer reset its session, see [Commit Constraints](../ggrt/ggsh.md#commit-constraints).
 
 A peer cannot be both `rr-client` and `rs-client`. `rs-client` is also incompatible with receiving multiple paths (route servers use send-only ADD-PATH per RFC 7947).
