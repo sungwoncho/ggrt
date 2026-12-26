@@ -136,8 +136,10 @@ only compared between paths from the same neighbor AS, so paths are ranked
 within each neighbor AS first, then merged.
 
 One of the rules prefers the path whose next hop is closest, by IGP metric.
-krib tells BGP that metric. Without `service krib` we don't know it, so the
-rule is skipped.
+krib tells BGP that metric, taken from the kernel's route to the next hop.
+Some IGP daemons don't write their cost there, see
+[krib configuration](../krib/configuration.md). Without `service krib` we
+don't know the metric, so the rule is skipped.
 
 ### ADD-PATH (RFC 7911)
 

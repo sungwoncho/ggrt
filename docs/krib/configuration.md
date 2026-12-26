@@ -82,6 +82,14 @@ and both come from iBGP or both from eBGP, BGP prefers the one whose next
 hop has the lower metric. A next hop on a connected subnet counts as
 metric 0.
 
+This metric is often not the IGP's cost. FRR writes all its routes to the
+kernel with metric 20, and BIRD writes 32 unless configured otherwise. BGP
+then sees equal metrics, goes on to the next rule, and may pick an exit
+that is further away. If other routers in the AS know the real cost, as FRR
+does, they may pick a different exit, and traffic can loop between them and
+us. To avoid this, make all routers prefer the same exit: have each exit
+announce its routes over iBGP with a different local preference.
+
 - If the kernel's route to a next hop is a `blackhole` route, BGP uses
   and advertises the route but we don't install it. This lets a router
   pass blackhole routes on to its peers.
