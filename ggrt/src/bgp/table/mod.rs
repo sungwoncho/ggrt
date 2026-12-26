@@ -30,6 +30,7 @@ mod stale;
 mod types;
 
 use crate::bgp::wire::bgpls_nlri::LsNlri;
+use crate::bgp::wire::evpn_nlri::EvpnNlri;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::net::prefix::PrefixMap;
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
@@ -41,7 +42,7 @@ pub use path::{rank_paths, AcceptedPath, Path, PathAttrs, DEFAULT_LOCAL_PREF};
 pub use rib::{Destination, ImportDecision, Rib, RouteDelta};
 pub use rib_out::AdjRibOut;
 pub(crate) use stale::filter_and_mark_llgr_stale;
-pub use types::{split_withdrawals, Route, RouteKey, RoutePath, RouteSource, Withdrawal};
+pub use types::{withdrawal_updates, Route, RouteKey, RoutePath, RouteSource, Withdrawal};
 
 /// Destinations by route key, one map per family. IPv4 and IPv6 keep a
 /// prefix trie for subtree lookups.
@@ -50,6 +51,7 @@ pub struct RouteTable {
     ipv4_unicast: PrefixMap<Ipv4Net, Destination>,
     ipv6_unicast: PrefixMap<Ipv6Net, Destination>,
     link_state: HashMap<LsNlri, Destination>,
+    evpn: HashMap<EvpnNlri, Destination>,
 }
 
 /// One value for each family we hold routes for.
@@ -59,6 +61,7 @@ pub struct PerFamily<T> {
     pub ipv6_unicast: T,
     /// BGP-LS and BGP-LS-VPN.
     pub link_state: T,
+    pub l2vpn_evpn: T,
 }
 
 impl<T> PerFamily<T> {
@@ -68,6 +71,7 @@ impl<T> PerFamily<T> {
             (Afi::Ipv4, Safi::Unicast) => Some(&self.ipv4_unicast),
             (Afi::Ipv6, Safi::Unicast) => Some(&self.ipv6_unicast),
             (Afi::LinkState, Safi::LinkState | Safi::LinkStateVpn) => Some(&self.link_state),
+            (Afi::L2vpn, Safi::Evpn) => Some(&self.l2vpn_evpn),
             _ => None,
         }
     }
@@ -78,6 +82,7 @@ impl<T> PerFamily<T> {
             RouteKey::Prefix(IpNetwork::V4(_)) => &self.ipv4_unicast,
             RouteKey::Prefix(IpNetwork::V6(_)) => &self.ipv6_unicast,
             RouteKey::LinkState(_) => &self.link_state,
+            RouteKey::Evpn(_) => &self.l2vpn_evpn,
         }
     }
 
@@ -86,13 +91,19 @@ impl<T> PerFamily<T> {
             RouteKey::Prefix(IpNetwork::V4(_)) => &mut self.ipv4_unicast,
             RouteKey::Prefix(IpNetwork::V6(_)) => &mut self.ipv6_unicast,
             RouteKey::LinkState(_) => &mut self.link_state,
+            RouteKey::Evpn(_) => &mut self.l2vpn_evpn,
         }
     }
 
     /// The values of one family, or all.
     fn select(&self, family: Option<AfiSafi>) -> Vec<&T> {
         match family {
-            None => vec![&self.ipv4_unicast, &self.ipv6_unicast, &self.link_state],
+            None => vec![
+                &self.ipv4_unicast,
+                &self.ipv6_unicast,
+                &self.link_state,
+                &self.l2vpn_evpn,
+            ],
             Some(afi_safi) => self.get(&afi_safi).into_iter().collect(),
         }
     }
@@ -106,6 +117,7 @@ impl PerFamily<bool> {
                 ipv4_unicast: true,
                 ipv6_unicast: true,
                 link_state: true,
+                l2vpn_evpn: true,
             };
         };
         let pair = (afi_safi.afi, afi_safi.safi);
@@ -113,13 +125,14 @@ impl PerFamily<bool> {
             ipv4_unicast: pair == (Afi::Ipv4, Safi::Unicast),
             ipv6_unicast: pair == (Afi::Ipv6, Safi::Unicast),
             link_state: matches!(pair, (Afi::LinkState, Safi::LinkState | Safi::LinkStateVpn)),
+            l2vpn_evpn: pair == (Afi::L2vpn, Safi::Evpn),
         }
     }
 }
 
 impl PerFamily<usize> {
     pub fn total(&self) -> usize {
-        self.ipv4_unicast + self.ipv6_unicast + self.link_state
+        self.ipv4_unicast + self.ipv6_unicast + self.link_state + self.l2vpn_evpn
     }
 }
 
@@ -133,6 +146,7 @@ impl RouteTable {
             RouteKey::Prefix(IpNetwork::V4(net)) => self.ipv4_unicast.get(net),
             RouteKey::Prefix(IpNetwork::V6(net)) => self.ipv6_unicast.get(net),
             RouteKey::LinkState(nlri) => self.link_state.get(nlri),
+            RouteKey::Evpn(nlri) => self.evpn.get(nlri),
         }
     }
 
@@ -141,6 +155,7 @@ impl RouteTable {
             RouteKey::Prefix(IpNetwork::V4(net)) => self.ipv4_unicast.get_mut(net),
             RouteKey::Prefix(IpNetwork::V6(net)) => self.ipv6_unicast.get_mut(net),
             RouteKey::LinkState(nlri) => self.link_state.get_mut(nlri),
+            RouteKey::Evpn(nlri) => self.evpn.get_mut(nlri),
         }
     }
 
@@ -156,6 +171,7 @@ impl RouteTable {
             RouteKey::LinkState(nlri) => {
                 self.link_state.entry((**nlri).clone()).or_insert_with(new)
             }
+            RouteKey::Evpn(nlri) => self.evpn.entry((**nlri).clone()).or_insert_with(new),
         }
     }
 
@@ -164,6 +180,7 @@ impl RouteTable {
             RouteKey::Prefix(IpNetwork::V4(net)) => self.ipv4_unicast.remove(net),
             RouteKey::Prefix(IpNetwork::V6(net)) => self.ipv6_unicast.remove(net),
             RouteKey::LinkState(nlri) => self.link_state.remove(nlri),
+            RouteKey::Evpn(nlri) => self.evpn.remove(nlri),
         }
     }
 
@@ -182,6 +199,7 @@ impl RouteTable {
             ipv4_unicast: self.ipv4_unicast.len(),
             ipv6_unicast: self.ipv6_unicast.len(),
             link_state: self.link_state.len(),
+            l2vpn_evpn: self.evpn.len(),
         }
     }
 
@@ -191,14 +209,17 @@ impl RouteTable {
             ipv4_unicast: ipv4,
             ipv6_unicast: ipv6,
             link_state,
+            l2vpn_evpn,
         } = PerFamily::matching(family);
         let ipv4_entries = self.ipv4_unicast.iter().filter(move |_| ipv4);
         let ipv6_entries = self.ipv6_unicast.iter().filter(move |_| ipv6);
         let link_state_entries = self.link_state.iter().filter(move |_| link_state);
+        let evpn_entries = self.evpn.iter().filter(move |_| l2vpn_evpn);
         ipv4_entries
             .map(|(_, entry)| entry)
             .chain(ipv6_entries.map(|(_, entry)| entry))
             .chain(link_state_entries.map(|(_, entry)| entry))
+            .chain(evpn_entries.map(|(_, entry)| entry))
     }
 
     /// Keep only the entries of one family, or all, for which `keep`
@@ -213,6 +234,9 @@ impl RouteTable {
         }
         if matching.link_state {
             self.link_state.retain(|_, entry| keep(entry));
+        }
+        if matching.l2vpn_evpn {
+            self.evpn.retain(|_, entry| keep(entry));
         }
     }
 

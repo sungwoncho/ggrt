@@ -37,6 +37,7 @@ fn labeled(counts: PerFamily<usize>) -> Vec<(AfiSafi, usize)> {
             AfiSafi::new(Afi::LinkState, Safi::LinkState),
             counts.link_state,
         ),
+        (AfiSafi::new(Afi::L2vpn, Safi::Evpn), counts.l2vpn_evpn),
     ]
 }
 

@@ -61,6 +61,7 @@ impl AfiSafiMask {
             (Afi::Ipv6, Safi::MplsLabel) => 1 << 5,
             (Afi::LinkState, Safi::LinkState) => 1 << 6,
             (Afi::LinkState, Safi::LinkStateVpn) => 1 << 7,
+            (Afi::L2vpn, Safi::Evpn) => 1 << 8,
             _ => 0,
         }
     }

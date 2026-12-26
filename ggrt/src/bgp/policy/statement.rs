@@ -618,7 +618,7 @@ impl Condition {
         match self {
             Condition::Prefix(p) => match route_key {
                 RouteKey::Prefix(prefix) => prefix == p,
-                RouteKey::LinkState(_) => false,
+                RouteKey::LinkState(_) | RouteKey::Evpn(_) => false,
             },
             Condition::PrefixSet(set, match_opt) => match route_key {
                 RouteKey::Prefix(prefix) => match match_opt {
@@ -626,7 +626,7 @@ impl Condition {
                     MatchOptionConfig::All => set.prefixes.iter().all(|pm| pm.contains(prefix)),
                     MatchOptionConfig::Invert => !set.prefixes.iter().any(|pm| pm.contains(prefix)),
                 },
-                RouteKey::LinkState(_) => false,
+                RouteKey::LinkState(_) | RouteKey::Evpn(_) => false,
             },
             Condition::Neighbor(neighbor) => path
                 .source()
@@ -1174,7 +1174,7 @@ mod tests {
     };
     use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP, MPLS_IN_UDP};
     use crate::conf::bgp::{PolicyDefinitionConfig, TunnelConfig, TunnelSetConfig};
-    use crate::conf::language_bgp::{TunnelEndpointConfig, TunnelTypeConfig};
+    use crate::conf::lang_bgp::{TunnelEndpointConfig, TunnelTypeConfig};
     use crate::net::Ipv4Net;
     use std::net::{IpAddr, Ipv4Addr};
     use thin_vec::thin_vec;

@@ -18,8 +18,7 @@ use crate::bgp::log::{info, warn};
 use crate::bgp::peer::outgoing::{
     batch_announcements, propagate_routes_to_peer, PeerExportContext,
 };
-use crate::bgp::table::{split_withdrawals, Path, RouteDelta, RouteKey, RoutePath, Withdrawal};
-use crate::bgp::wire::msg_update::UpdateMessage;
+use crate::bgp::table::{withdrawal_updates, Path, RouteDelta, RouteKey, RoutePath, Withdrawal};
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{is_supported_family, PeerConfig};
 use crate::krib::{InterfaceIndex, KribChange, ProtocolRoute, RouteProtocol, Weight};
@@ -246,20 +245,8 @@ impl BgpServer {
         // Mirror the actual BGP session encoding
         let format = bmp_route_format(self.peers.get(&peer_ip));
 
-        // Send withdrawals: IP, LS, and LS-VPN in separate UPDATEs, each split
-        // to fit MAX_MESSAGE_SIZE like on the BGP session
-        let (ip_withdrawn, ls_withdrawn, ls_vpn_withdrawn) = split_withdrawals(withdrawn);
-        let ls = AfiSafi::new(Afi::LinkState, Safi::LinkState);
-        let ls_vpn = AfiSafi::new(Afi::LinkState, Safi::LinkStateVpn);
-        let updates = UpdateMessage::new_withdraws(ip_withdrawn, format)
-            .into_iter()
-            .chain(UpdateMessage::new_ls_withdraws(ls_withdrawn, ls, format))
-            .chain(UpdateMessage::new_ls_withdraws(
-                ls_vpn_withdrawn,
-                ls_vpn,
-                format,
-            ));
-        for update in updates {
+        // Send withdrawals like on the BGP session
+        for update in withdrawal_updates(withdrawn, format) {
             self.broadcast_bmp(BmpOp::RouteMonitoring {
                 peer_ip,
                 peer_as,

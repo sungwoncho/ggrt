@@ -22,10 +22,11 @@ use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::table::rib_loc::LocRib;
 use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{
-    split_withdrawals, AdjRibOut, Path, PathAttrs, RouteKey, RoutePath, RouteSource, Withdrawal,
+    withdrawal_updates, AdjRibOut, Path, PathAttrs, RouteKey, RoutePath, RouteSource, Withdrawal,
 };
 use crate::bgp::wire::bgpls_nlri::LsNlri;
 use crate::bgp::wire::community;
+use crate::bgp::wire::evpn_nlri::EvpnNlri;
 use crate::bgp::wire::ext_community::{
     from_rpki_state_community, is_encapsulation, is_rpki_state_community, is_transitive,
 };
@@ -72,6 +73,18 @@ impl AnnouncementBatch {
                     })
                     .collect();
                 UpdateMessage::new_announces(&self.path, prefixes, format)
+            }
+            Afi::L2vpn => {
+                let route_attrs = self.path.attrs.evpn.as_deref().cloned().unwrap_or_default();
+                let evpn_nlri: Vec<EvpnNlri> = self
+                    .keys
+                    .iter()
+                    .filter_map(|k| match k {
+                        RouteKey::Evpn(nlri) => Some(nlri.with_attrs(&route_attrs)),
+                        _ => None,
+                    })
+                    .collect();
+                UpdateMessage::new_evpn_announces(&self.path, evpn_nlri, format)
             }
             Afi::LinkState => {
                 let ls_nlri: Vec<LsNlri> = self
@@ -373,22 +386,10 @@ fn build_export_unknown_attrs(path: &Path, ctx: &PeerExportContext) -> ThinVec<P
         .collect()
 }
 
-/// Send withdrawal messages to a peer: IP, LS, and LS-VPN in separate UPDATEs,
-/// each split to fit MAX_MESSAGE_SIZE.
+/// Send withdrawal messages to a peer, one or more UPDATEs per family.
 fn send_withdrawals(ctx: &PeerExportContext, withdrawn: Vec<Withdrawal>, format: MessageFormat) {
     let count = withdrawn.len();
-    let (ip_withdrawn, ls_withdrawn, ls_vpn_withdrawn) = split_withdrawals(&withdrawn);
-    let ls = AfiSafi::new(Afi::LinkState, Safi::LinkState);
-    let ls_vpn = AfiSafi::new(Afi::LinkState, Safi::LinkStateVpn);
-
-    let updates = UpdateMessage::new_withdraws(ip_withdrawn, format)
-        .into_iter()
-        .chain(UpdateMessage::new_ls_withdraws(ls_withdrawn, ls, format))
-        .chain(UpdateMessage::new_ls_withdraws(
-            ls_vpn_withdrawn,
-            ls_vpn,
-            format,
-        ));
+    let updates = withdrawal_updates(&withdrawn, format);
     let mut sent = 0;
     for update in updates {
         if let Err(e) = ctx.peer_tx.send(PeerOp::SendUpdate {
@@ -545,8 +546,9 @@ fn build_export_next_hop(
 ) -> Option<NextHopAddr> {
     // RFC 9552 Section 5.5: next hop usually set to local endpoint by producers.
     // As propagator, follow standard BGP rules: eBGP/next-hop-self rewrite,
-    // iBGP/RS preserve (next-hop used for tiebreak per Section 5.5).
-    if matches!(route_key, RouteKey::LinkState(_)) {
+    // iBGP/RS preserve (next-hop used for tiebreak per Section 5.5). EVPN
+    // routes follow the same rules.
+    if matches!(route_key, RouteKey::LinkState(_) | RouteKey::Evpn(_)) {
         if ctx.rs_client {
             return Some(*path.next_hop());
         }
@@ -558,7 +560,7 @@ fn build_export_next_hop(
 
     let prefix = match route_key {
         RouteKey::Prefix(p) => p,
-        RouteKey::LinkState(_) => return Some(*path.next_hop()),
+        RouteKey::LinkState(_) | RouteKey::Evpn(_) => return Some(*path.next_hop()),
     };
 
     let ipv6_for_ipv4 = ctx
@@ -625,6 +627,7 @@ fn build_export_attrs(
             .tunnel_encap
             .clone()
             .filter(|_| ctx.tunnel_encap_send),
+        evpn: path.attrs.evpn.clone(),
         partial_attrs: path.attrs.partial_attrs.clone(),
     })
 }
@@ -979,6 +982,7 @@ mod tests {
             cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
+            evpn: None,
             partial_attrs: ThinVec::new(),
         })
     }
@@ -1975,6 +1979,7 @@ mod tests {
             cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
+            evpn: None,
             partial_attrs: ThinVec::new(),
         });
 
@@ -2149,6 +2154,7 @@ mod tests {
                 cluster_list: ThinVec::new(),
                 ls_attr: None,
                 tunnel_encap: None,
+                evpn: None,
                 partial_attrs: ThinVec::new(),
             });
 
@@ -2436,6 +2442,7 @@ mod tests {
                 cluster_list: ThinVec::new(),
                 ls_attr: None,
                 tunnel_encap: None,
+                evpn: None,
                 partial_attrs: ThinVec::new(),
             })
             .with_rpki_state(test_case.rpki_state);
@@ -2733,6 +2740,7 @@ mod tests {
                 cluster_list: ThinVec::new(),
                 ls_attr: None,
                 tunnel_encap: None,
+                evpn: None,
                 partial_attrs: ThinVec::new(),
             })
         };

@@ -15,9 +15,12 @@
 use crate::bgp::peer::SessionType;
 use crate::bgp::table::path::Path;
 use crate::bgp::wire::bgpls_nlri::LsNlri;
+use crate::bgp::wire::evpn_nlri::EvpnNlri;
+use crate::bgp::wire::msg::MessageFormat;
+use crate::bgp::wire::msg_update::UpdateMessage;
 use crate::bgp::wire::msg_update_types::Nlri;
 use crate::bgp::wire::msg_update_types::PathId;
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi};
+use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::net::IpNetwork;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -27,6 +30,9 @@ use std::sync::Arc;
 pub enum RouteKey {
     Prefix(IpNetwork),
     LinkState(Box<LsNlri>),
+    /// An EVPN route key: the fields other than those in
+    /// `EvpnRouteAttrs` (RFC 7432 Section 7, RFC 9136 Section 3.1).
+    Evpn(Box<EvpnNlri>),
 }
 
 impl RouteKey {
@@ -34,6 +40,7 @@ impl RouteKey {
         match self {
             RouteKey::Prefix(prefix) => prefix.afi_safi(),
             RouteKey::LinkState(nlri) => AfiSafi::new(Afi::LinkState, nlri.safi()),
+            RouteKey::Evpn(_) => AfiSafi::new(Afi::L2vpn, Safi::Evpn),
         }
     }
 }
@@ -41,30 +48,35 @@ impl RouteKey {
 /// (route_key, remote_path_id) -- None means remove all paths from peer (non-ADD-PATH)
 pub type Withdrawal = (RouteKey, Option<PathId>);
 
-/// Split withdrawals into IP (as Nlri), LS (SAFI 71), and LS-VPN (SAFI 72)
-/// for separate UPDATE encoding.
-pub fn split_withdrawals(withdrawn: &[Withdrawal]) -> (Vec<Nlri>, Vec<LsNlri>, Vec<LsNlri>) {
-    let mut ip_withdrawn = Vec::new();
-    let mut ls_withdrawn = Vec::new();
-    let mut ls_vpn_withdrawn = Vec::new();
+/// UPDATEs withdrawing `withdrawn`, one or more per family, each of at
+/// most MAX_MESSAGE_SIZE octets.
+pub fn withdrawal_updates(withdrawn: &[Withdrawal], format: MessageFormat) -> Vec<UpdateMessage> {
+    let mut ip = Vec::new();
+    let mut ls = Vec::new();
+    let mut ls_vpn = Vec::new();
+    let mut evpn = Vec::new();
     for (key, path_id) in withdrawn {
         match key {
-            RouteKey::Prefix(prefix) => {
-                ip_withdrawn.push(Nlri {
-                    prefix: *prefix,
-                    path_id: *path_id,
-                });
-            }
-            RouteKey::LinkState(nlri) => {
-                if nlri.is_vpn() {
-                    ls_vpn_withdrawn.push((**nlri).clone());
-                } else {
-                    ls_withdrawn.push((**nlri).clone());
-                }
-            }
+            RouteKey::Prefix(prefix) => ip.push(Nlri {
+                prefix: *prefix,
+                path_id: *path_id,
+            }),
+            RouteKey::LinkState(nlri) if nlri.is_vpn() => ls_vpn.push((**nlri).clone()),
+            RouteKey::LinkState(nlri) => ls.push((**nlri).clone()),
+            RouteKey::Evpn(nlri) => evpn.push((**nlri).clone()),
         }
     }
-    (ip_withdrawn, ls_withdrawn, ls_vpn_withdrawn)
+    let ls_family = AfiSafi::new(Afi::LinkState, Safi::LinkState);
+    let ls_vpn_family = AfiSafi::new(Afi::LinkState, Safi::LinkStateVpn);
+    let mut updates = UpdateMessage::new_withdraws(ip, format);
+    updates.extend(UpdateMessage::new_ls_withdraws(ls, ls_family, format));
+    updates.extend(UpdateMessage::new_ls_withdraws(
+        ls_vpn,
+        ls_vpn_family,
+        format,
+    ));
+    updates.extend(UpdateMessage::new_evpn_withdraws(evpn, format));
+    updates
 }
 
 /// A single route with a single path, used for propagation and wire encoding.

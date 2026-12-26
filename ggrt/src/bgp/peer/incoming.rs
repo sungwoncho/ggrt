@@ -47,7 +47,7 @@ impl Peer {
         (announced, withdrawn)
     }
 
-    /// Extract withdrawn routes from an UPDATE message (IP + BGP-LS).
+    /// Extract withdrawn routes from an UPDATE message.
     fn process_withdrawals(&self, update_msg: &UpdateMessage) -> Vec<Withdrawal> {
         let mut withdrawn = Vec::new();
         for entry in update_msg.withdrawn_routes() {
@@ -57,6 +57,11 @@ impl Peer {
         for ls_nlri in update_msg.ls_withdrawn_list() {
             info!(nlri_type = ls_nlri.nlri_type, peer_ip = %self.addr, "withdrawing LS route");
             withdrawn.push((RouteKey::LinkState(Box::new(ls_nlri)), None));
+        }
+        for nlri in update_msg.evpn_withdrawn_list() {
+            info!(route = %nlri, peer_ip = %self.addr, "withdrawing EVPN route");
+            let (key, _) = nlri.split();
+            withdrawn.push((RouteKey::Evpn(Box::new(key)), None));
         }
         withdrawn
     }
@@ -89,11 +94,15 @@ impl Peer {
         field: NlriField,
         source: RouteSource,
     ) -> Vec<RoutePath> {
-        let (nlri, ls_nlri) = match field {
-            NlriField::Classic => (update_msg.classic_nlri().to_vec(), vec![]),
-            NlriField::MpReach => (update_msg.mp_reach_nlri(), update_msg.ls_nlri_list()),
+        let (nlri, ls_nlri, evpn_nlri) = match field {
+            NlriField::Classic => (update_msg.classic_nlri().to_vec(), vec![], vec![]),
+            NlriField::MpReach => (
+                update_msg.mp_reach_nlri(),
+                update_msg.ls_nlri_list(),
+                update_msg.evpn_nlri_list(),
+            ),
         };
-        if nlri.is_empty() && ls_nlri.is_empty() {
+        if nlri.is_empty() && ls_nlri.is_empty() && evpn_nlri.is_empty() {
             return vec![];
         }
         let peer_supports_4byte_asn = self.capabilities.four_octet_asn.is_some();
@@ -119,6 +128,16 @@ impl Peer {
             announced.push(RoutePath {
                 key: RouteKey::LinkState(Box::new(ls_nlri)),
                 path: Arc::new(path.clone()),
+            });
+        }
+        for nlri in evpn_nlri {
+            info!(route = %nlri, peer_ip = %self.addr, "announcing EVPN route");
+            let (key, route_attrs) = nlri.split();
+            let mut evpn_path = path.clone();
+            evpn_path.update_attrs(|attrs| attrs.evpn = Some(Box::new(route_attrs)));
+            announced.push(RoutePath {
+                key: RouteKey::Evpn(Box::new(key)),
+                path: Arc::new(evpn_path),
             });
         }
         announced

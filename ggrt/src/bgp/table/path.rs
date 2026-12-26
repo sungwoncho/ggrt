@@ -17,6 +17,7 @@ use crate::bgp::table::types::RouteSource;
 use crate::bgp::table::{Intern, InternTable, Interned};
 use crate::bgp::wire::bgpls_attr::LsAttr;
 use crate::bgp::wire::community::LLGR_STALE;
+use crate::bgp::wire::evpn_nlri::EvpnRouteAttrs;
 use crate::bgp::wire::merge_as_paths;
 use crate::bgp::wire::msg::AfiSafiMask;
 use crate::bgp::wire::msg_update::{
@@ -60,6 +61,8 @@ pub struct PathAttrs {
     pub ls_attr: Option<Box<LsAttr>>,
     /// RFC 9012: Tunnel Encapsulation attribute (type 23)
     pub tunnel_encap: Option<Arc<TunnelEncap>>,
+    /// The fields of an EVPN route that aren't part of its key.
+    pub evpn: Option<Box<EvpnRouteAttrs>>,
     /// RFC 4271 Section 5: type codes of recognized optional transitive
     /// attributes received with Partial set.
     pub partial_attrs: ThinVec<u8>,
@@ -93,6 +96,7 @@ impl PathAttrs {
             cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
+            evpn: None,
             partial_attrs: ThinVec::new(),
         }
     }
@@ -266,6 +270,7 @@ impl Path {
             cluster_list: update_msg.cluster_list().unwrap_or_default().into(),
             ls_attr: update_msg.ls_attr().map(Box::new),
             tunnel_encap: update_msg.tunnel_encap().map(Arc::new),
+            evpn: None,
             partial_attrs: update_msg.partial_attrs().into(),
         }))
     }
@@ -610,6 +615,7 @@ mod tests {
             cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
+            evpn: None,
             partial_attrs: ThinVec::new(),
         })
     }
@@ -951,6 +957,7 @@ mod tests {
             cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
+            evpn: None,
             partial_attrs: ThinVec::new(),
         });
         let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();

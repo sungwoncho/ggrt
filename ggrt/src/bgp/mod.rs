@@ -39,8 +39,8 @@ pub use rpki::manager::RpkiCacheState;
 pub use rpki::vrp::{RpkiValidation, Vrp};
 pub use server::ops_mgmt::PolicyInfoResponse;
 pub use server::{
-    AdminState, ConfigSnapshot, Error, GetPeerResponse, GetPeersResponse, PolicyDirection,
-    ResetType, Server, ServerInfo, Table,
+    AdminState, ConfigChange, ConfigSnapshot, Error, GetPeerResponse, GetPeersResponse,
+    PolicyDirection, ResetType, Server, ServerInfo, Table,
 };
 pub use table::{rank_paths, AcceptedPath, Path, PathAttrs, Route, RouteKey, RouteSource};
 pub use wire::bgpls_attr::LsAttr;
@@ -133,6 +133,7 @@ pub(crate) mod test_helpers {
             cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
+            evpn: None,
             partial_attrs: ThinVec::new(),
         }))
     }
@@ -162,6 +163,7 @@ pub(crate) mod test_helpers {
             cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
+            evpn: None,
             partial_attrs: ThinVec::new(),
         });
         f(&mut path);

@@ -19,6 +19,7 @@ use super::route_distinguisher::RouteDistinguisher;
 use crate::bgp::log::warn;
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::fmt;
+use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// EVPN route type codes.
@@ -131,6 +132,16 @@ impl EvpnRoute {
             EvpnRoute::IpPrefix { .. } => route_type::IP_PREFIX,
         }
     }
+}
+
+/// The fields of an EVPN route that aren't part of its route key, kept with
+/// each path (RFC 7432 Sections 7.1 and 7.2, RFC 9136 Section 3.1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct EvpnRouteAttrs {
+    pub esi: Esi,
+    pub label: LabelField,
+    pub label2: Option<LabelField>,
+    pub gateway: Option<IpAddr>,
 }
 
 /// Why an EVPN NLRI of a known type can't be read.
@@ -340,7 +351,85 @@ fn ip_bits(addr: &IpAddr) -> u8 {
     }
 }
 
+/// Encode EVPN NLRI for MP_REACH_NLRI or MP_UNREACH_NLRI.
+pub fn write_evpn_nlri_list(nlri: &[EvpnNlri]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for route in nlri {
+        route.write(&mut buf);
+    }
+    buf
+}
+
 impl EvpnNlri {
+    /// The route key, with the other fields cleared, and those fields.
+    pub fn split(mut self) -> (EvpnNlri, EvpnRouteAttrs) {
+        let mut attrs = EvpnRouteAttrs::default();
+        match &mut self.route {
+            EvpnRoute::EthernetAd { label, .. } => {
+                attrs.label = mem::take(label);
+            }
+            EvpnRoute::MacIp {
+                esi,
+                label1,
+                label2,
+                ..
+            } => {
+                attrs.esi = mem::take(esi);
+                attrs.label = mem::take(label1);
+                attrs.label2 = label2.take();
+            }
+            EvpnRoute::InclusiveMulticast { .. } | EvpnRoute::EthernetSegment { .. } => {}
+            EvpnRoute::IpPrefix {
+                esi,
+                prefix,
+                gateway,
+                label,
+                ..
+            } => {
+                attrs.esi = mem::take(esi);
+                attrs.label = mem::take(label);
+                let unspecified = match prefix {
+                    IpNetwork::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    IpNetwork::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                };
+                attrs.gateway = Some(mem::replace(gateway, unspecified));
+            }
+        }
+        (self, attrs)
+    }
+
+    /// The route with `attrs` put back into a key from `split`.
+    pub fn with_attrs(&self, attrs: &EvpnRouteAttrs) -> EvpnNlri {
+        let mut nlri = self.clone();
+        match &mut nlri.route {
+            EvpnRoute::EthernetAd { label, .. } => *label = attrs.label,
+            EvpnRoute::MacIp {
+                esi,
+                label1,
+                label2,
+                ..
+            } => {
+                *esi = attrs.esi;
+                *label1 = attrs.label;
+                *label2 = attrs.label2;
+            }
+            EvpnRoute::InclusiveMulticast { .. } | EvpnRoute::EthernetSegment { .. } => {}
+            EvpnRoute::IpPrefix {
+                esi,
+                gateway,
+                label,
+                ..
+            } => {
+                *esi = attrs.esi;
+                *label = attrs.label;
+                if let Some(addr) = attrs.gateway {
+                    *gateway = addr;
+                }
+            }
+        }
+        nlri
+    }
+
     /// Append Route Type, Length and the route's fields.
     pub fn write(&self, buf: &mut Vec<u8>) {
         let mut body = self.rd.0.to_vec();
@@ -625,6 +714,78 @@ mod tests {
             let mut out = Vec::new();
             want.write(&mut out);
             assert_eq!(out, bytes, "{name}");
+            let (key, attrs) = want.clone().split();
+            assert_eq!(key.with_attrs(&attrs), want, "{name}");
+            assert_eq!(key.clone().split().0, key, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_evpn_route_key() {
+        let mac_ip = |esi: [u8; 10], label: u32, label2: Option<LabelField>| {
+            nlri(EvpnRoute::MacIp {
+                esi: Esi(esi),
+                ethernet_tag: 100,
+                mac: MacAddr(MAC),
+                ip: None,
+                label1: LabelField(label),
+                label2,
+            })
+        };
+        let ip_prefix = |gateway: IpAddr, label: u32| {
+            nlri(EvpnRoute::IpPrefix {
+                esi: Esi(ESI),
+                ethernet_tag: 100,
+                prefix: "10.1.2.0/24".parse().unwrap(),
+                gateway,
+                label: LabelField(label),
+            })
+        };
+        let ethernet_ad = |label: u32| {
+            nlri(EvpnRoute::EthernetAd {
+                esi: Esi(ESI),
+                ethernet_tag: 100,
+                label: LabelField(label),
+            })
+        };
+        let gateway = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        // (name, a, b, same key)
+        let cases = vec![
+            ("type 1 label", ethernet_ad(10), ethernet_ad(20), true),
+            (
+                "type 1 ESI",
+                ethernet_ad(10),
+                nlri(EvpnRoute::EthernetAd {
+                    esi: Esi::default(),
+                    ethernet_tag: 100,
+                    label: LabelField(10),
+                }),
+                false,
+            ),
+            (
+                "type 2 ESI and labels",
+                mac_ip(ESI, 10, Some(LabelField(20))),
+                mac_ip([0; 10], 30, None),
+                true,
+            ),
+            (
+                "type 5 gateway and label",
+                ip_prefix(gateway, 10),
+                ip_prefix(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 20),
+                true,
+            ),
+            (
+                "type 2 RD",
+                mac_ip(ESI, 10, None),
+                EvpnNlri {
+                    rd: RouteDistinguisher([0, 0, 0xfd, 0xe8, 0, 0, 0, 2]),
+                    ..mac_ip(ESI, 10, None)
+                },
+                false,
+            ),
+        ];
+        for (name, a, b, same) in cases {
+            assert_eq!(a.split().0 == b.split().0, same, "{name}");
         }
     }
 

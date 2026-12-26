@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use crate::conf::fs::read_service_block;
-use crate::conf::language::{self, lines, stmts, Item, Root, Service};
-use crate::conf::language_bgp::{
+use crate::conf::lang::{self, lines, stmts, Item, Root, Service};
+use crate::conf::lang_bgp::{
     is_printable_word, AddPathSendMode as LangAddPathSendMode, AsPathSetBlock, BgpLsBlock,
-    BgpLsStmt, BgpServiceBody, BmpServerBlock, BmpServerStmt, BodyStmt, CloudwatchEmfBlock,
+    BgpLsStmt, BgpServiceBody, BgpStmt, BmpServerBlock, BmpServerStmt, CloudwatchEmfBlock,
     CloudwatchEmfStmt, CommunityOp, CommunityOpKind, CommunitySetBlock, Disposition,
     ExtCommunitySetBlock, FamilyBlock, FamilyDirective, GracefulRestartBlock, GracefulRestartStmt,
     JsonBlock, LabelRange, LargeCommunitySetBlock, LlgrBlock, LlgrStmt, MacAddr, MasklengthRange,
@@ -60,6 +60,7 @@ impl std::error::Error for AfiSafiError {}
 pub enum Afi {
     Ipv4 = 1,
     Ipv6 = 2,
+    L2vpn = 25,
     LinkState = 16388,
 }
 
@@ -81,6 +82,7 @@ impl fmt::Display for Afi {
         match self {
             Afi::Ipv4 => write!(f, "IPv4"),
             Afi::Ipv6 => write!(f, "IPv6"),
+            Afi::L2vpn => write!(f, "L2VPN"),
             Afi::LinkState => write!(f, "LinkState"),
         }
     }
@@ -93,6 +95,7 @@ impl TryFrom<u16> for Afi {
         match value {
             1 => Ok(Afi::Ipv4),
             2 => Ok(Afi::Ipv6),
+            25 => Ok(Afi::L2vpn),
             16388 => Ok(Afi::LinkState),
             _ => Err(AfiSafiError {
                 kind: "AFI",
@@ -109,8 +112,9 @@ impl FromStr for Afi {
         match s {
             "ipv4" => Ok(Afi::Ipv4),
             "ipv6" => Ok(Afi::Ipv6),
+            "l2vpn" => Ok(Afi::L2vpn),
             "ls" => Ok(Afi::LinkState),
-            _ => Err(format!("expected ipv4|ipv6|ls, got '{}'", s)),
+            _ => Err(format!("expected ipv4|ipv6|l2vpn|ls, got '{}'", s)),
         }
     }
 }
@@ -121,6 +125,7 @@ impl Afi {
         match self {
             Afi::Ipv4 => "ipv4",
             Afi::Ipv6 => "ipv6",
+            Afi::L2vpn => "l2vpn",
             Afi::LinkState => "ls",
         }
     }
@@ -133,6 +138,7 @@ pub enum Safi {
     Unicast = 1,
     Multicast = 2,
     MplsLabel = 4,
+    Evpn = 70,
     LinkState = 71,
     LinkStateVpn = 72,
 }
@@ -163,6 +169,7 @@ impl fmt::Display for Safi {
             Safi::Unicast => write!(f, "Unicast"),
             Safi::Multicast => write!(f, "Multicast"),
             Safi::MplsLabel => write!(f, "MPLS-labeled"),
+            Safi::Evpn => write!(f, "EVPN"),
             Safi::LinkState => write!(f, "LinkState"),
             Safi::LinkStateVpn => write!(f, "LinkState-VPN"),
         }
@@ -177,10 +184,11 @@ impl FromStr for Safi {
             "unicast" => Ok(Safi::Unicast),
             "multicast" => Ok(Safi::Multicast),
             "mpls-label" => Ok(Safi::MplsLabel),
+            "evpn" => Ok(Safi::Evpn),
             "link-state" => Ok(Safi::LinkState),
             "link-state-vpn" => Ok(Safi::LinkStateVpn),
             _ => Err(format!(
-                "expected unicast|multicast|mpls-label|link-state|link-state-vpn, got '{}'",
+                "expected unicast|multicast|mpls-label|evpn|link-state|link-state-vpn, got '{}'",
                 s
             )),
         }
@@ -194,6 +202,7 @@ impl Safi {
             Safi::Unicast => "unicast",
             Safi::Multicast => "multicast",
             Safi::MplsLabel => "mpls-label",
+            Safi::Evpn => "evpn",
             Safi::LinkState => "link-state",
             Safi::LinkStateVpn => "link-state-vpn",
         }
@@ -208,6 +217,7 @@ impl TryFrom<u8> for Safi {
             1 => Ok(Safi::Unicast),
             2 => Ok(Safi::Multicast),
             4 => Ok(Safi::MplsLabel),
+            70 => Ok(Safi::Evpn),
             71 => Ok(Safi::LinkState),
             72 => Ok(Safi::LinkStateVpn),
             _ => Err(AfiSafiError {
@@ -393,6 +403,7 @@ pub fn is_supported_family(afi: Afi, safi: Safi) -> bool {
     matches!(
         (afi, safi),
         (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast)
+            | (Afi::L2vpn, Safi::Evpn)
             | (Afi::LinkState, Safi::LinkState | Safi::LinkStateVpn)
     )
 }
@@ -1045,29 +1056,29 @@ impl DefinedSetConfig {
     }
 
     /// The set's block in `service bgp`.
-    pub fn block(&self) -> Result<BodyStmt, String> {
+    pub fn block(&self) -> Result<BgpStmt, String> {
         Ok(match self {
-            DefinedSetConfig::PrefixSet(set) => BodyStmt::PrefixList(prefix_set_to_block(set)?),
-            DefinedSetConfig::NeighborSet(set) => BodyStmt::NeighborSet(NeighborSetBlock {
+            DefinedSetConfig::PrefixSet(set) => BgpStmt::PrefixList(prefix_set_to_block(set)?),
+            DefinedSetConfig::NeighborSet(set) => BgpStmt::NeighborSet(NeighborSetBlock {
                 name: set.name.clone(),
                 items: lines(set.neighbors.iter().cloned()),
             }),
-            DefinedSetConfig::AsPathSet(set) => BodyStmt::AsPathSet(AsPathSetBlock {
+            DefinedSetConfig::AsPathSet(set) => BgpStmt::AsPathSet(AsPathSetBlock {
                 name: set.name.clone(),
                 items: lines(set.patterns.iter().cloned()),
             }),
-            DefinedSetConfig::CommunitySet(set) => BodyStmt::CommunitySet(CommunitySetBlock {
+            DefinedSetConfig::CommunitySet(set) => BgpStmt::CommunitySet(CommunitySetBlock {
                 name: set.name.clone(),
                 items: lines(set.communities.iter().cloned()),
             }),
             DefinedSetConfig::ExtCommunitySet(set) => {
-                BodyStmt::ExtCommunitySet(ExtCommunitySetBlock {
+                BgpStmt::ExtCommunitySet(ExtCommunitySetBlock {
                     name: set.name.clone(),
                     items: lines(set.ext_communities.iter().cloned()),
                 })
             }
             DefinedSetConfig::LargeCommunitySet(set) => {
-                BodyStmt::LargeCommunitySet(LargeCommunitySetBlock {
+                BgpStmt::LargeCommunitySet(LargeCommunitySetBlock {
                     name: set.name.clone(),
                     items: lines(set.large_communities.iter().cloned()),
                 })
@@ -1573,7 +1584,7 @@ impl BgpConfig {
 
     /// Parse a ggrt.conf string into a BgpConfig.
     pub fn from_conf_str(input: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let root = language::parse(input)?;
+        let root = lang::parse(input)?;
         let bgp = root.bgp().ok_or("missing 'service bgp' block")?;
         Ok(BgpConfig::from_body(bgp)?)
     }
@@ -1781,24 +1792,24 @@ impl BgpConfig {
             settings.push(Setting::Originate(Box::new(route.clone())));
         }
 
-        let mut blocks: Vec<BodyStmt> = Vec::new();
+        let mut blocks: Vec<BgpStmt> = Vec::new();
         blocks.extend(
             self.peers
                 .iter()
-                .map(|peer| BodyStmt::Peer(peer_block_from_config(peer))),
+                .map(|peer| BgpStmt::Peer(peer_block_from_config(peer))),
         );
         blocks.extend(
             self.bmp_servers
                 .iter()
-                .map(|bmp| BodyStmt::BmpServer(bmp_block_from_config(bmp))),
+                .map(|bmp| BgpStmt::BmpServer(bmp_block_from_config(bmp))),
         );
         blocks.extend(
             self.rpki_caches
                 .iter()
-                .map(|rpki| BodyStmt::RpkiCache(rpki_block_from_config(rpki))),
+                .map(|rpki| BgpStmt::RpkiCache(rpki_block_from_config(rpki))),
         );
         for policy in &self.policy_definitions {
-            blocks.push(BodyStmt::Policy(policy_definition_to_block(policy)?));
+            blocks.push(BgpStmt::Policy(policy_definition_to_block(policy)?));
         }
         let sets = &self.defined_sets;
         let defined_sets = sets
@@ -1842,7 +1853,7 @@ impl BgpConfig {
         blocks.extend(
             sets.tunnel_sets
                 .iter()
-                .map(|set| BodyStmt::TunnelSet(tunnel_set_to_block(set))),
+                .map(|set| BgpStmt::TunnelSet(tunnel_set_to_block(set))),
         );
         let bgp_ls = [
             (self.bgp_ls.instance_id != 0)
@@ -1851,32 +1862,32 @@ impl BgpConfig {
                 .then_some(BgpLsStmt::MaxLsEntries(self.bgp_ls.max_ls_entries)),
         ];
         if bgp_ls.iter().any(Option::is_some) {
-            blocks.push(BodyStmt::BgpLs(BgpLsBlock {
+            blocks.push(BgpStmt::BgpLs(BgpLsBlock {
                 items: lines(bgp_ls.into_iter().flatten()),
             }));
         }
         blocks.extend(
             self.originate_ls
                 .iter()
-                .map(|route| BodyStmt::OriginateLs(OriginateLsBlock::from(route))),
+                .map(|route| BgpStmt::OriginateLs(OriginateLsBlock::from(route))),
         );
         if let Some(telemetry) = &self.telemetry {
-            blocks.push(BodyStmt::Telemetry(telemetry_block_from_config(telemetry)));
+            blocks.push(BgpStmt::Telemetry(telemetry_block_from_config(telemetry)));
         }
         if self.selection_deferral_secs != default_selection_deferral_time() {
             let secs = self.selection_deferral_secs;
-            blocks.push(BodyStmt::GracefulRestart(ServerGracefulRestartBlock {
+            blocks.push(BgpStmt::GracefulRestart(ServerGracefulRestartBlock {
                 items: lines([ServerGracefulRestartStmt::SelectionDeferralTime(secs)]),
             }));
         }
         if let Some(llgr) = &self.llgr {
-            blocks.push(BodyStmt::Llgr(llgr_block(llgr)));
+            blocks.push(BgpStmt::Llgr(llgr_block(llgr)));
         }
 
         // Settings first, then each block after a blank line.
-        let mut items = lines(settings.into_iter().map(BodyStmt::Setting));
+        let mut items = lines(settings.into_iter().map(BgpStmt::Setting));
         for block in blocks {
-            language::push_block(&mut items, block);
+            lang::push_block(&mut items, block);
         }
         Ok(BgpServiceBody { items })
     }
@@ -1899,13 +1910,13 @@ pub fn peer_block_from_config(peer: &PeerConfig) -> PeerBlock {
     }
     let mut items = lines(stmts);
     if let Some(block) = graceful_restart_block(&peer.graceful_restart) {
-        language::push_block(&mut items, PeerStmt::GracefulRestart(block));
+        lang::push_block(&mut items, PeerStmt::GracefulRestart(block));
     }
     if let Some(llgr) = &peer.llgr {
-        language::push_block(&mut items, PeerStmt::Llgr(llgr_block(llgr)));
+        lang::push_block(&mut items, PeerStmt::Llgr(llgr_block(llgr)));
     }
     for family in families_from_peer_config(peer) {
-        language::push_block(&mut items, PeerStmt::Family(family));
+        lang::push_block(&mut items, PeerStmt::Family(family));
     }
     PeerBlock {
         name: peer.name.clone(),
@@ -3004,7 +3015,7 @@ fn families_from_peer_config(peer: &PeerConfig) -> Vec<FamilyBlock> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conf::language_bgp::{AsSegment, AsSegmentType, RouteOrigin};
+    use crate::conf::lang_bgp::{AsSegment, AsSegmentType, RouteOrigin};
     use std::env;
     use std::fs::{self, File};
     use std::io::Write;
