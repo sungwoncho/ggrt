@@ -73,6 +73,10 @@ const MAX_BATCH_REQUESTS: usize = 128;
 /// Most bytes sent at once, unless one request is larger.
 const MAX_BATCH_LEN: usize = 16 * 1024;
 
+/// Body of a request to read routes, a `struct rtmsg`: every family
+/// (`AF_UNSPEC`), only the main table.
+const GET_MAIN_ROUTES: [u8; RTMSG_LEN] = [0, 0, 0, 0, RT_TABLE_MAIN, 0, 0, 0, 0, 0, 0, 0];
+
 const RECV_BUF_LEN: usize = 64 * 1024;
 
 /// Kernel receive buffer of the write socket, so the replies fit if every
@@ -190,20 +194,21 @@ impl LinuxKernel {
 
     /// Every route in the main table, IPv4 and IPv6.
     async fn dump_routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
-        self.dump(RTM_GETROUTE, RTMSG_LEN, RTM_NEWROUTE, decode_route)
+        self.dump(RTM_GETROUTE, &GET_MAIN_ROUTES, RTM_NEWROUTE, decode_route)
             .await
     }
 
-    /// Sends a dump request with a zeroed body of `body_len` bytes: AF_UNSPEC,
-    /// every family. Returns the replies of type `reply_type` that decode.
+    /// Sends a dump request with `body`. Returns the replies of type
+    /// `reply_type` that decode.
     async fn dump<T>(
         &mut self,
         request_type: u16,
-        body_len: usize,
+        body: &[u8],
         reply_type: u16,
         decode: fn(&[u8]) -> Option<T>,
     ) -> Result<Vec<T>, KernelError> {
-        let mut message = vec![0u8; NLMSG_HDRLEN + body_len];
+        let mut message = vec![0u8; NLMSG_HDRLEN];
+        message.extend_from_slice(body);
         write_header(
             &mut message,
             request_type,
@@ -251,7 +256,9 @@ impl Kernel for LinuxKernel {
 
     /// Linux has next hops and groups since 5.3. Before that, this fails.
     async fn nh_objects(&mut self) -> Result<Vec<NextHopObject>, KernelError> {
-        self.dump(RTM_GETNEXTHOP, NHMSG_LEN, RTM_NEWNEXTHOP, decode_nh)
+        // All zeros: every next hop.
+        let body = [0u8; NHMSG_LEN];
+        self.dump(RTM_GETNEXTHOP, &body, RTM_NEWNEXTHOP, decode_nh)
             .await
     }
 
@@ -298,6 +305,7 @@ impl Kernel for LinuxKernel {
 fn open_write_socket() -> Result<NetlinkSocket, KernelError> {
     let socket = NetlinkSocket::open(0)?;
     socket.set_receive_buffer(WRITE_SOCKET_BUF_LEN);
+    socket.filter_dumps();
     Ok(socket)
 }
 
@@ -665,6 +673,23 @@ mod tests {
                     .collect(),
             ),
         }
+    }
+
+    /// The local table has routes on any host with lo up.
+    #[tokio::test]
+    async fn test_kernel_sends_only_main_table() {
+        let mut kernel = LinuxKernel::new().unwrap();
+        let tables = kernel
+            .dump(RTM_GETROUTE, &GET_MAIN_ROUTES, RTM_NEWROUTE, |payload| {
+                Some(payload[4])
+            })
+            .await
+            .unwrap();
+        let others: Vec<u8> = tables
+            .into_iter()
+            .filter(|table| *table != RT_TABLE_MAIN)
+            .collect();
+        assert_eq!(others, Vec::<u8>::new());
     }
 
     #[test]
