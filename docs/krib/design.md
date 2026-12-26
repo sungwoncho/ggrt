@@ -231,6 +231,8 @@ krib follows every route in the main table, connected subnets included.
   whether the kernel has it.
 - Each route is unicast with next hops, or blackhole, unreachable or
   prohibit. Other tables and cached routes are left out.
+- We ask the kernel for the main table only, so a big VRF or policy table
+  doesn't slow krib down. Linux before 4.20 sends every table anyway.
 
 **Updates** come as kernel events. krib reads every route again when
 interfaces change, after lost events, and when an event doesn't tell which of
