@@ -37,6 +37,8 @@ service bgp {
 
 `asn`, `router-id` and `listen-addr` can't change while the daemon runs, since they affect every session. To change them, stop the daemon, edit `ggrt.conf` and start it again. Everything else can change at runtime.
 
+If `asn` is above 65535, a peer that only supports 2-byte AS numbers sees AS 23456 (RFC 6793), so set that as the remote AS on its side.
+
 ## Peer Block
 
 ```

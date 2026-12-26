@@ -14,6 +14,7 @@
 
 mod cmd_bgp;
 mod cmd_configure;
+mod cmd_krib;
 mod cmd_rpki;
 mod cmd_show;
 mod grammar;
@@ -79,6 +80,8 @@ fn parse_args() -> (HashMap<Service, String>, Option<Vec<String>>) {
     });
 
     let mut grpc_addrs = HashMap::new();
+    // One daemon serves both.
+    grpc_addrs.insert(Service::Krib, bgp_addr.clone());
     grpc_addrs.insert(Service::Bgpgg, bgp_addr);
 
     let command = if command.is_empty() {
