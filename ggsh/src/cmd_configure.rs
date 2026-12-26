@@ -23,13 +23,13 @@ use ggrt::conf::language::{
 use ggrt::conf::language_bgp::{
     BgpLsBlock, BgpLsKey, BgpLsStmt, BgpServiceBody, BmpServerBlock, BmpServerKey, BmpServerStmt,
     BodyStmt, CloudwatchEmfBlock, CloudwatchEmfStmt, FamilyDirective, FamilyDirectiveKey,
-    JsonBlock, OriginateRoute, PeerBlock, PeerKey, PeerStmt, PolicyBlock, PolicyRule,
-    PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusStmt, RpkiCacheBlock,
+    JsonBlock, MasklengthRange, OriginateRoute, PeerBlock, PeerKey, PeerStmt, PolicyBlock,
+    PolicyRule, PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusStmt, RpkiCacheBlock,
     RpkiCacheKey, RpkiCacheStmt, Setting, TelemetryBlock, TelemetryStmt, TopKey,
 };
 use tonic::Code;
 
-use crate::parser::Command;
+use crate::parser::{Command, EntryRange};
 use crate::shell::{Candidate, Shell, ShellLevel};
 
 pub async fn enter_configure(shell: &mut Shell) -> Result<(), String> {
@@ -197,7 +197,9 @@ pub fn apply_edit(shell: &mut Shell, cmd: Command, args: &[String]) -> Result<()
         }
         Command::SetPolicyMatch => apply_set_policy_match(shell, &args[0], &args[1], &args[2])?,
         Command::SetPolicyDefault => apply_set_policy_default(shell, &args[0], &args[1])?,
-        Command::SetPrefixListEntry => apply_set_prefix_list_entry(shell, &args[0], &args[1])?,
+        Command::SetPrefixListEntry(range) => {
+            apply_set_prefix_list_entry(shell, &args[0], prefix_list_entry(range, &args[1..])?)?
+        }
         Command::SetBmpServer(key) => apply_set_bmp_server(shell, key, &args[0], &args[1])?,
         Command::SetRpkiCache(key) => apply_set_rpki_cache(shell, key, &args[0], &args[1])?,
         Command::SetBgpLs(key) => apply_set_bgp_ls(shell, key, &args[0])?,
@@ -218,7 +220,9 @@ pub fn apply_edit(shell: &mut Shell, cmd: Command, args: &[String]) -> Result<()
         }
         Command::UnsetPolicy => apply_unset_policy(shell, &args[0])?,
         Command::UnsetPrefixList => apply_unset_prefix_list(shell, &args[0])?,
-        Command::UnsetPrefixListEntry => apply_unset_prefix_list_entry(shell, &args[0], &args[1])?,
+        Command::UnsetPrefixListEntry(range) => {
+            apply_unset_prefix_list_entry(shell, &args[0], &prefix_list_entry(range, &args[1..])?)?
+        }
         Command::UnsetBmpServer => apply_unset_bmp_server(shell, &args[0])?,
         Command::UnsetBmpServerSetting(key) => {
             apply_unset_bmp_server_setting(shell, key, &args[0])?
@@ -335,15 +339,11 @@ pub fn apply_set_policy_default(shell: &mut Shell, name: &str, action: &str) -> 
 pub fn apply_set_prefix_list_entry(
     shell: &mut Shell,
     name: &str,
-    prefix: &str,
+    entry: PrefixListEntry,
 ) -> Result<(), String> {
     let body = bgp_body_mut(shell)?;
     let plist = prefix_list_mut(body, name)?;
-    if !plist.prefixes().any(|entry| entry.prefix == prefix) {
-        let entry = PrefixListEntry {
-            prefix: prefix.to_string(),
-            range: None,
-        };
+    if !plist.prefixes().any(|have| *have == entry) {
         push_stmt(&mut plist.items, entry);
     }
     Ok(())
@@ -573,17 +573,26 @@ pub fn apply_unset_prefix_list(shell: &mut Shell, name: &str) -> Result<(), Stri
 pub fn apply_unset_prefix_list_entry(
     shell: &mut Shell,
     name: &str,
-    prefix: &str,
+    entry: &PrefixListEntry,
 ) -> Result<(), String> {
     let body = bgp_body_mut(shell)?;
     let plist = body
         .prefix_lists_mut()
         .find(|plist| plist.name == name)
         .ok_or_else(|| format!("prefix-list {} not found", name))?;
-    if !remove_stmts(&mut plist.items, |entry| entry.prefix == prefix) {
-        return Err(format!("prefix {} not in prefix-list {}", prefix, name));
+    if remove_stmts(&mut plist.items, |have| have == entry) {
+        return Ok(());
     }
-    Ok(())
+    let mut message = format!("prefix {} not in prefix-list {}", entry, name);
+    let same_prefix: Vec<String> = plist
+        .prefixes()
+        .filter(|have| have.prefix == entry.prefix)
+        .map(|have| have.to_string())
+        .collect();
+    if !same_prefix.is_empty() {
+        message.push_str(&format!(", it has: {}", same_prefix.join(", ")));
+    }
+    Err(message)
 }
 
 pub fn apply_unset_bmp_server(shell: &mut Shell, addr: &str) -> Result<(), String> {
@@ -779,6 +788,30 @@ fn policy_mut<'a>(body: &'a mut BgpServiceBody, name: &str) -> Result<&'a mut Po
     body.policies_mut()
         .find(|policy| policy.name == name)
         .ok_or_else(|| format!("policy {} not found", name))
+}
+
+/// The prefix-list entry for `args`: the prefix, then the masklengths of `range`.
+fn prefix_list_entry(range: EntryRange, args: &[String]) -> Result<PrefixListEntry, String> {
+    let range = match range {
+        EntryRange::Plain => None,
+        EntryRange::Exact => Some(MasklengthRange::Exact),
+        EntryRange::Ge => Some(MasklengthRange::Range {
+            ge: Some(parse_value("ge", &args[1])?),
+            le: None,
+        }),
+        EntryRange::Le => Some(MasklengthRange::Range {
+            ge: None,
+            le: Some(parse_value("le", &args[1])?),
+        }),
+        EntryRange::GeLe => Some(MasklengthRange::Range {
+            ge: Some(parse_value("ge", &args[1])?),
+            le: Some(parse_value("le", &args[2])?),
+        }),
+    };
+    Ok(PrefixListEntry {
+        prefix: args[0].clone(),
+        range,
+    })
 }
 
 /// The `prefix-list` block named `name`, added if there is none.
@@ -1004,6 +1037,13 @@ mod tests {
         shell.enter_level(ShellLevel::Configure).unwrap();
         shell.enter_level(ShellLevel::BgpService).unwrap();
         shell
+    }
+
+    fn plain_entry(prefix: &str) -> PrefixListEntry {
+        PrefixListEntry {
+            prefix: prefix.to_string(),
+            range: None,
+        }
     }
 
     /// Apply `cmd` and record it, as the shell does for a typed command.
@@ -1243,9 +1283,9 @@ mod tests {
     fn test_apply_set_prefix_list_appends_dedups() {
         let mut shell = setup_bgp();
 
-        apply_set_prefix_list_entry(&mut shell, "p", "10.0.0.0/24").unwrap();
-        apply_set_prefix_list_entry(&mut shell, "p", "10.0.1.0/24").unwrap();
-        apply_set_prefix_list_entry(&mut shell, "p", "10.0.0.0/24").unwrap();
+        apply_set_prefix_list_entry(&mut shell, "p", plain_entry("10.0.0.0/24")).unwrap();
+        apply_set_prefix_list_entry(&mut shell, "p", plain_entry("10.0.1.0/24")).unwrap();
+        apply_set_prefix_list_entry(&mut shell, "p", plain_entry("10.0.0.0/24")).unwrap();
 
         let body = bgp_body_mut(&mut shell).unwrap();
         let prefixes: Vec<&str> = body
@@ -1479,10 +1519,10 @@ mod tests {
     #[test]
     fn test_apply_unset_prefix_list_entry() {
         let mut shell = setup_bgp();
-        apply_set_prefix_list_entry(&mut shell, "p", "10.0.0.0/24").unwrap();
-        apply_set_prefix_list_entry(&mut shell, "p", "10.0.1.0/24").unwrap();
+        apply_set_prefix_list_entry(&mut shell, "p", plain_entry("10.0.0.0/24")).unwrap();
+        apply_set_prefix_list_entry(&mut shell, "p", plain_entry("10.0.1.0/24")).unwrap();
 
-        apply_unset_prefix_list_entry(&mut shell, "p", "10.0.0.0/24").unwrap();
+        apply_unset_prefix_list_entry(&mut shell, "p", &plain_entry("10.0.0.0/24")).unwrap();
         let body = bgp_body_mut(&mut shell).unwrap();
         let prefixes: Vec<&str> = body
             .prefix_lists()
@@ -1492,6 +1532,13 @@ mod tests {
             .map(|e| e.prefix.as_str())
             .collect();
         assert_eq!(prefixes, vec!["10.0.1.0/24"]);
+
+        let args = ["10.0.1.0/24", "26"].map(String::from);
+        let ranged = prefix_list_entry(EntryRange::Ge, &args).unwrap();
+        assert_eq!(
+            apply_unset_prefix_list_entry(&mut shell, "p", &ranged),
+            Err("prefix 10.0.1.0/24 ge 26 not in prefix-list p, it has: 10.0.1.0/24".to_string())
+        );
     }
 
     #[test]
