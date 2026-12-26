@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package ggrt.bgp;
 
+import "config.proto";
+
 // ============================================================================
 // BGP Service
 // ============================================================================
@@ -41,8 +43,8 @@ service BgpService {
     rpc SetPeerGracefulShutdown(SetPeerGracefulShutdownRequest) returns (SetPeerGracefulShutdownResponse);
 
     // Config-mode management (ggsh configure/commit flow)
-    rpc GetConfig(GetConfigRequest) returns (stream ConfigChunk);
-    rpc ApplyConfig(stream ApplyConfigRequest) returns (ApplyConfigResponse);
+    rpc GetConfig(ggrt.config.GetConfigRequest) returns (stream ggrt.config.ConfigChunk);
+    rpc ApplyConfig(stream ggrt.config.ApplyConfigRequest) returns (ggrt.config.ApplyConfigResponse);
 }
 
 message GetServerInfoRequest {}
@@ -52,27 +54,6 @@ message GetServerInfoResponse {
     uint32 listen_port = 2;
     uint64 num_routes = 3;  // Total number of routes in RIB
     uint64 num_paths = 4;   // Total number of paths in RIB
-}
-
-message GetConfigRequest {}
-
-// The running `service bgp { ... }` text, in chunks so a large config has no
-// message size limit. The first chunk carries the hash.
-message ConfigChunk {
-    string hash = 1;
-    string text = 2;
-}
-
-// Replace the whole config. With `expected_hash` (from GetConfig) in the
-// first message, the apply fails with ABORTED unless the running config
-// still has that hash. The text may be split across messages.
-message ApplyConfigRequest {
-    optional string expected_hash = 1;
-    string text = 2;
-}
-
-message ApplyConfigResponse {
-    string hash = 1;
 }
 
 // Action when max prefix limit is reached
@@ -597,7 +578,7 @@ message ExtendedCommunity {
 
   message Opaque {
     bool is_transitive = 1;
-    bytes value = 2;            // 6 bytes of opaque data (validate length)
+    bytes value = 2;            // 6 bytes of opaque data (validate length), sub-type 0x00
   }
 
   message Unknown {

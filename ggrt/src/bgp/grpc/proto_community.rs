@@ -262,12 +262,14 @@ pub fn u64_to_proto_extcomm(extcomm: u64) -> proto::ExtendedCommunity {
                         tunnel_type: tunnel_type as u32,
                     },
                 )
-            } else {
-                // Generic opaque community
+            } else if subtype == 0 {
+                // Opaque carries no sub-type and encodes it back as 0
                 proto::extended_community::Community::Opaque(proto::extended_community::Opaque {
                     is_transitive,
                     value: value_bytes.to_vec(),
                 })
+            } else {
+                unknown_extcomm(typ, subtype, &value_bytes)
             }
         }
 
@@ -282,28 +284,32 @@ pub fn u64_to_proto_extcomm(extcomm: u64) -> proto::ExtendedCommunity {
                     },
                 )
             } else {
-                // Unknown EVPN subtype, return as opaque
-                proto::extended_community::Community::Opaque(proto::extended_community::Opaque {
-                    is_transitive,
-                    value: value_bytes.to_vec(),
-                })
+                // Other EVPN sub-types (RFC 7432 Section 7) keep type and sub-type
+                unknown_extcomm(typ, subtype, &value_bytes)
             }
         }
 
-        _ => {
-            // Unknown type - preserve all 7 bytes (subtype + value)
-            let mut value = vec![subtype];
-            value.extend_from_slice(&value_bytes);
-            proto::extended_community::Community::Unknown(proto::extended_community::Unknown {
-                type_code: typ as u32,
-                value,
-            })
-        }
+        _ => unknown_extcomm(typ, subtype, &value_bytes),
     };
 
     proto::ExtendedCommunity {
         community: Some(community),
     }
+}
+
+/// An extended community with no message of its own, kept whole: the full
+/// type octet, then the sub-type and the 6-byte value.
+fn unknown_extcomm(
+    typ: u8,
+    subtype: u8,
+    value_bytes: &[u8],
+) -> proto::extended_community::Community {
+    let mut value = vec![subtype];
+    value.extend_from_slice(value_bytes);
+    proto::extended_community::Community::Unknown(proto::extended_community::Unknown {
+        type_code: typ as u32,
+        value,
+    })
 }
 
 /// Convert proto LargeCommunity to internal LargeCommunity struct
@@ -431,6 +437,30 @@ mod tests {
 
         let result = proto_extcomm_to_u64(&proto_ec).unwrap();
         assert_eq!(val, result);
+    }
+
+    #[test]
+    fn test_unmodelled_subtype_keeps_type_and_subtype() {
+        // EVPN MAC Mobility, ESI Label and ES-Import Route Target (RFC 7432
+        // Section 7), and opaque sub-types with no message of their own.
+        let cases: [u64; 5] = [
+            0x0600_0100_0000_0007,
+            0x0601_0000_0000_3e80,
+            0x0602_aabb_ccdd_eeff,
+            0x0306_0000_0000_0001,
+            0x4301_0000_0000_0002,
+        ];
+        for val in cases {
+            let proto_ec = u64_to_proto_extcomm(val);
+            let Some(proto::extended_community::Community::Unknown(unknown)) = &proto_ec.community
+            else {
+                panic!("expected Unknown for {val:#018x}, got {proto_ec:?}");
+            };
+            let bytes = val.to_be_bytes();
+            assert_eq!(unknown.type_code, bytes[0] as u32);
+            assert_eq!(unknown.value, bytes[1..].to_vec());
+            assert_eq!(proto_extcomm_to_u64(&proto_ec).unwrap(), val);
+        }
     }
 
     #[test]
