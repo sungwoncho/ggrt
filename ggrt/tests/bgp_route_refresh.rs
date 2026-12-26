@@ -591,6 +591,58 @@ async fn test_eorr_before_eor_keeps_gr_stale_routes() {
     }
 }
 
+/// A GR peer comes back without GR and sends End-of-RIB inside a refresh:
+///
+///   session 1:  GR, 10.0.1.0/24, 10.0.2.0/24
+///   session 2:  no GR, both routes, BoRR -> 10.0.1.0/24 -> End-of-RIB -> EoRR
+///
+/// Only EoRR ends the refresh (RFC 7313 Section 4).
+#[tokio::test]
+async fn test_eor_keeps_refresh_stale_routes_without_gr() {
+    let server = start_gr_server().await;
+    let mut fake = connect_enhanced_rr_gr(&server, build_gr_capability(120, true)).await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    apply_permit_all(&server, "127.0.0.2").await;
+    fake_announce_prefix(&server, &mut fake, &[24, 10, 0, 1], "10.0.1.0/24").await;
+    fake_announce_prefix(&server, &mut fake, &[24, 10, 0, 2], "10.0.2.0/24").await;
+    drop(fake.stream.take());
+    poll_peer_not_established(&server, "127.0.0.2").await;
+
+    let mut fake = FakePeer::connect_and_handshake_enhanced_rr(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    poll_until(
+        || async { !has_route(&server, "10.0.2.0/24").await },
+        "Timeout waiting for the GR-stale routes to be deleted",
+    )
+    .await;
+    fake_announce_prefix(&server, &mut fake, &[24, 10, 0, 1], "10.0.1.0/24").await;
+    fake_announce_prefix(&server, &mut fake, &[24, 10, 0, 2], "10.0.2.0/24").await;
+
+    fake.send_raw(&build_raw_route_refresh(1, 1, 1)).await; // BoRR
+    fake_announce_prefix(&server, &mut fake, &[24, 10, 0, 1], "10.0.1.0/24").await;
+    fake.send_raw(&build_raw_update(&[], &[], &[], None)).await; // End-of-RIB
+    poll_while(
+        || has_route(&server, "10.0.2.0/24"),
+        Duration::from_secs(2),
+        "End-of-RIB deleted 10.0.2.0/24 before EoRR",
+    )
+    .await;
+
+    fake.send_raw(&build_raw_route_refresh(1, 2, 1)).await; // EoRR
+    poll_until(
+        || async { !has_route(&server, "10.0.2.0/24").await },
+        "Timeout waiting for EoRR to delete 10.0.2.0/24",
+    )
+    .await;
+    assert!(has_route(&server, "10.0.1.0/24").await);
+}
+
 /// RFC 7313 Section 4: with GR, a refresh before End-of-RIB is ignored and
 /// one after it is honored, on a first session and after a restart.
 #[tokio::test]
