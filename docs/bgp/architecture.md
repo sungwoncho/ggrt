@@ -257,7 +257,11 @@ stateDiagram-v2
   and redial on the retry timer. This differs from RFC 4271.
 - With damping on, the idle hold time doubles on each consecutive failure,
   up to 120 seconds (RFC 4271 Section 8.1.1). Failures from collisions
-  don't count.
+  don't count, and neither do drops that keep routes for Graceful
+  Restart.
+- While a peer's Graceful Restart timer runs, we redial it after at most
+  half its Restart Time, so a passive peer gets its session back before
+  its stale routes are removed.
 - A passive peer never dials. It waits for the peer to connect.
 
 ### Collisions (RFC 4271 Section 6.8)
