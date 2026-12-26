@@ -63,7 +63,7 @@ pub enum Command {
     ShowCandidate,
 
     SetTop(TopKey),                    // args: [value]
-    SetTopOriginate,                   // args: [prefix, nexthop]
+    SetTopOriginate,                   // args: [prefix, nexthop, tunnel-set?]
     SetPeer(PeerKey),                  // args: [addr, value]
     SetPeerFamily(FamilyDirectiveKey), // args: [addr, afi, safi, name]
     SetPolicyMatch,                    // args: [name, set, action]
@@ -396,6 +396,11 @@ mod tests {
             args,
             vec!["10.0.0.0/24".to_string(), "192.168.1.1".to_string()]
         );
+
+        let (cmd, args) =
+            parse_cfg_bgp("originate 10.0.0.0/24 nexthop 192.168.1.1 tunnel-encap edge");
+        assert_eq!(cmd, Command::SetTopOriginate);
+        assert_eq!(args, vec!["10.0.0.0/24", "192.168.1.1", "edge"]);
     }
 
     #[test]

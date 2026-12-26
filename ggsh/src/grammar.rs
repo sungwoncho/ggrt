@@ -225,7 +225,17 @@ pub fn tree_config_bgp() -> Vec<Node> {
                 "Next-hop IP address",
                 ValueKind::IpAddr,
             )
-            .cmd(Command::SetTopOriginate)])])]),
+            .cmd(Command::SetTopOriginate)
+            .children(vec![Node::keyword(
+                "tunnel-encap",
+                "Tunnels from a tunnel-set",
+            )
+            .children(vec![Node::arg(
+                "<tunnel-set>",
+                "Tunnel-set name",
+                ValueKind::String,
+            )
+            .cmd(Command::SetTopOriginate)])])])])]),
     );
     nodes.push(peer_subtree());
     nodes.push(policy_subtree());
