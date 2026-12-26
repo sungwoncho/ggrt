@@ -246,6 +246,11 @@ pub async fn show_peer(client: &BgpClient, peer: &str) -> Result<(), Box<dyn std
                         "filter out"
                     }
                 );
+                match config.tunnel_endpoint_check.as_deref() {
+                    None | Some("false") => {}
+                    Some("true") => println!("  Endpoint Check: origin AS"),
+                    Some(asns) => println!("  Endpoint Check: AS {}", asns),
+                }
                 if !config.afi_safis.is_empty() {
                     let families: Vec<String> = config
                         .afi_safis

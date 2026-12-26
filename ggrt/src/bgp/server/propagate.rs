@@ -36,8 +36,13 @@ impl BgpServer {
         }
     }
 
-    /// Installs best route changes and propagates them to peers.
-    pub(crate) async fn apply_delta(&mut self, delta: RouteDelta) {
+    /// Installs best route changes, with the changes they make to tunnel
+    /// endpoint checks, and propagates them to peers.
+    pub(crate) async fn apply_delta(&mut self, mut delta: RouteDelta) {
+        if delta.has_changes() {
+            let rechecked = self.recheck_tunnel_endpoints(&delta);
+            delta.extend(rechecked);
+        }
         self.install_best_routes(&delta.best_changed);
         self.propagate_routes(delta).await;
     }

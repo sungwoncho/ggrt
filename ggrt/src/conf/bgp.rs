@@ -264,6 +264,49 @@ pub enum MaxPrefixAction {
     Discard,
 }
 
+/// Check of tunnel egress endpoints against the AS that originated the
+/// route (RFC 9012 Section 3.1.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TunnelEndpointCheck {
+    #[default]
+    Off,
+    /// The endpoint's origin AS must be the route's.
+    OriginAs,
+    /// The endpoint's origin AS must be one of these.
+    PermittedAs(Vec<u32>),
+}
+
+impl FromStr for TunnelEndpointCheck {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "false" => Ok(TunnelEndpointCheck::Off),
+            "true" => Ok(TunnelEndpointCheck::OriginAs),
+            _ => value
+                .split(',')
+                .map(|asn| asn.parse::<u32>().ok())
+                .collect::<Option<Vec<u32>>>()
+                .map(TunnelEndpointCheck::PermittedAs)
+                .ok_or_else(|| "expected true, false or a comma-separated AS list".to_string()),
+        }
+    }
+}
+
+impl fmt::Display for TunnelEndpointCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TunnelEndpointCheck::Off => write!(f, "false"),
+            TunnelEndpointCheck::OriginAs => write!(f, "true"),
+            TunnelEndpointCheck::PermittedAs(asns) => {
+                let asns: Vec<String> = asns.iter().map(u32::to_string).collect();
+                write!(f, "{}", asns.join(","))
+            }
+        }
+    }
+}
+
 /// Max prefix limit configuration
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MaxPrefixSetting {
@@ -535,6 +578,9 @@ pub struct PeerConfig {
     /// Whether the peer may be several hops away. None: by session type.
     #[serde(default)]
     pub multihop: Option<bool>,
+    /// RFC 9012 Section 3.1.1 check on received tunnels.
+    #[serde(default)]
+    pub tunnel_endpoint_check: TunnelEndpointCheck,
     /// Additional AFI/SAFIs beyond default IPv4/IPv6 unicast (e.g. BGP-LS).
     /// Each entry can optionally override peer-level settings for that family.
     #[serde(default)]
@@ -804,6 +850,7 @@ impl Default for PeerConfig {
             tunnel_encap_accept: false,
             tunnel_encap_send: false,
             multihop: None,
+            tunnel_endpoint_check: TunnelEndpointCheck::Off,
             afi_safis: Vec::new(),
             admin_down: false,
         }
@@ -1988,6 +2035,11 @@ fn peer_settings_from_config(peer: &PeerConfig) -> Vec<Setting> {
     if let Some(multihop) = peer.multihop {
         out.push(Setting::Multihop(multihop));
     }
+    if peer.tunnel_endpoint_check != TunnelEndpointCheck::Off {
+        out.push(Setting::TunnelEndpointCheck(
+            peer.tunnel_endpoint_check.clone(),
+        ));
+    }
     if peer.admin_down {
         out.push(Setting::AdminDown(true));
     }
@@ -2246,6 +2298,7 @@ fn peer_config_from_block(peer: &PeerBlock) -> Result<PeerConfig, String> {
             Setting::TunnelEncapAccept(val) => config.tunnel_encap_accept = *val,
             Setting::TunnelEncapSend(val) => config.tunnel_encap_send = *val,
             Setting::Multihop(val) => config.multihop = Some(*val),
+            Setting::TunnelEndpointCheck(val) => config.tunnel_endpoint_check = val.clone(),
             Setting::AdminDown(val) => config.admin_down = *val,
             Setting::AddPathReceive(val) => config.add_path_receive = *val,
             _ => {}
@@ -3165,6 +3218,29 @@ service bgp {
     }
 
     #[test]
+    fn test_tunnel_endpoint_check_parse() {
+        let cases = [
+            ("false", Some(TunnelEndpointCheck::Off)),
+            ("true", Some(TunnelEndpointCheck::OriginAs)),
+            ("65001", Some(TunnelEndpointCheck::PermittedAs(vec![65001]))),
+            (
+                "65001,4200000000",
+                Some(TunnelEndpointCheck::PermittedAs(vec![65001, 4200000000])),
+            ),
+            ("", None),
+            ("65001,", None),
+            ("yes", None),
+        ];
+        for (value, want) in cases {
+            let parsed = value.parse::<TunnelEndpointCheck>().ok();
+            assert_eq!(parsed, want, "{value}");
+            if let Some(check) = parsed {
+                assert_eq!(check.to_string(), value);
+            }
+        }
+    }
+
+    #[test]
     fn test_optional_settings_round_trip() {
         // Populate every optional scalar setting on BgpConfig and PeerConfig
         // (the ones the basic round-trip test doesn't exercise) and verify
@@ -3193,6 +3269,7 @@ service bgp {
                 tunnel_encap_accept: true,
                 tunnel_encap_send: true,
                 multihop: Some(true),
+                tunnel_endpoint_check: TunnelEndpointCheck::PermittedAs(vec![65001, 65002]),
                 ..Default::default()
             })
             .unwrap();
@@ -3234,6 +3311,7 @@ service bgp {
         assert_eq!(parsed.tunnel_encap_accept, original.tunnel_encap_accept);
         assert_eq!(parsed.tunnel_encap_send, original.tunnel_encap_send);
         assert_eq!(parsed.multihop, original.multihop);
+        assert_eq!(parsed.tunnel_endpoint_check, original.tunnel_endpoint_check);
     }
 
     #[test]

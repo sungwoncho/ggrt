@@ -34,6 +34,7 @@ use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::net::prefix::PrefixMap;
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 // Re-exports
 pub use interned::{Intern, InternTable, Interned};
@@ -213,6 +214,34 @@ impl RouteTable {
         }
         if matching.link_state {
             self.link_state.retain(|_, entry| keep(entry));
+        }
+    }
+
+    /// Destinations whose prefix contains `addr`, shortest prefix first.
+    pub fn covering(&self, addr: IpAddr) -> Vec<&Destination> {
+        match addr {
+            IpAddr::V4(addr) => {
+                let host = Ipv4Net {
+                    addr,
+                    prefix_length: 32,
+                };
+                self.ipv4_unicast
+                    .covering(&host)
+                    .into_iter()
+                    .map(|(_, dest)| dest)
+                    .collect()
+            }
+            IpAddr::V6(addr) => {
+                let host = Ipv6Net {
+                    addr,
+                    prefix_length: 128,
+                };
+                self.ipv6_unicast
+                    .covering(&host)
+                    .into_iter()
+                    .map(|(_, dest)| dest)
+                    .collect()
+            }
         }
     }
 

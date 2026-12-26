@@ -24,6 +24,7 @@ pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
 pub(crate) mod propagate;
+mod tunnel_endpoint;
 
 use crate::bgp::bmp::destination::{BmpDestination, BmpTcpClient};
 use crate::bgp::bmp::task::BmpTask;
@@ -581,6 +582,9 @@ pub struct BgpServer {
     pub(crate) rpki_tx: Option<mpsc::UnboundedSender<RpkiOp>>,
     /// RPKI VRP table for origin validation (RFC 6811).
     pub(crate) vrp_table: VrpTable,
+    /// Routes by tunnel endpoint, for peers that check endpoints (RFC 9012
+    /// Section 3.1.1). May name routes that no longer have the endpoint.
+    pub(crate) tunnel_endpoints: HashMap<IpAddr, HashSet<RouteKey>>,
     /// Raw fd of the listener socket, stored for TCP MD5 setup on new peers
     pub(crate) listener_fd: Option<i32>,
     /// Path to ggrt.conf. Config changes write the `service bgp` block
@@ -667,6 +671,7 @@ impl BgpServer {
             bmp_tasks: HashMap::new(),
             rpki_tx: None,
             vrp_table: VrpTable::new(),
+            tunnel_endpoints: HashMap::new(),
             listener_fd: None,
             config_path: None,
             telemetry,

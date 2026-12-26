@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::metrics::MetricsSnapshot;
+use super::tunnel_endpoint::EndpointCheck;
 use super::{
     AdminState, BgpServer, BmpOp, BmpPeerIdentity, BmpPeerStats, ConnectionInfo, LastSession,
     LocalNextHops, PeerInfo,
@@ -25,7 +26,8 @@ use crate::bgp::rpki::vrp::{Vrp, VrpTable};
 use crate::bgp::table::Interned;
 use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{
-    filter_and_mark_llgr_stale, ImportDecision, Path, PathAttrs, RouteKey, DEFAULT_LOCAL_PREF,
+    filter_and_mark_llgr_stale, ImportDecision, Path, PathAttrs, RouteKey, RoutePath,
+    DEFAULT_LOCAL_PREF,
 };
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::community;
@@ -998,6 +1000,7 @@ impl BgpServer {
             .map(|(family, setting)| (*family, setting.limit as usize))
             .collect();
         self.track_announced(peer_ip, routes);
+        let endpoint_check = self.endpoint_check(peer_ip, announced(routes));
         let Some(peer) = self.peers.get(&peer_ip) else {
             return (RouteDelta::new(), HashSet::new());
         };
@@ -1011,7 +1014,14 @@ impl BgpServer {
             &limits,
             |routes| checks.scrub(routes),
             |route_key, path| {
-                if !apply_import(vrp_table, local_asn, &peer.import_policies, route_key, path) {
+                if !apply_import(
+                    vrp_table,
+                    local_asn,
+                    &peer.import_policies,
+                    endpoint_check.as_ref(),
+                    route_key,
+                    path,
+                ) {
                     return ImportDecision::Reject;
                 }
                 krib.import_decision(iface, route_key, path)
@@ -1061,15 +1071,21 @@ impl BgpServer {
         peer_ip: IpAddr,
         keys: Option<&[RouteKey]>,
     ) -> RouteDelta {
+        // No session yet, so no routes.
+        let Some(checks) = self.ingress_checks(peer_ip) else {
+            return RouteDelta::new();
+        };
+        let received = if self.checks_tunnel_endpoints(peer_ip) {
+            self.rib.received(peer_ip, keys)
+        } else {
+            Vec::new()
+        };
+        let endpoint_check = self.endpoint_check(peer_ip, received.iter());
         let local_asn = self.config.asn;
         let vrp_table = &self.vrp_table;
         let krib = &self.krib;
         let iface = self.session_iface(peer_ip);
         let Some(peer) = self.peers.get(&peer_ip) else {
-            return RouteDelta::new();
-        };
-        // No session yet, so no routes.
-        let Some(checks) = self.ingress_checks(peer_ip) else {
             return RouteDelta::new();
         };
         let import_policies = &peer.import_policies;
@@ -1083,7 +1099,14 @@ impl BgpServer {
                 checks.scrub(routes);
             },
             |route_key, path| {
-                if !apply_import(vrp_table, local_asn, import_policies, route_key, path) {
+                if !apply_import(
+                    vrp_table,
+                    local_asn,
+                    import_policies,
+                    endpoint_check.as_ref(),
+                    route_key,
+                    path,
+                ) {
                     return ImportDecision::Reject;
                 }
                 let in_llgr = path.stale && llgr_families.contains(&route_key.afi_safi());
@@ -1283,15 +1306,28 @@ fn has_route_reflector_loop(path: &Path, local_bgp_id: Ipv4Addr, cluster_id: Ipv
     path.cluster_list().contains(&cluster_id)
 }
 
-/// Shared import policy evaluation: stamp RPKI validation state, run the
-/// import policies for the route's AFI/SAFI, then set default LOCAL_PREF.
+/// The announcements among `routes`.
+fn announced(routes: &[PendingRoute]) -> impl Iterator<Item = &RoutePath> {
+    routes.iter().filter_map(|route| match route {
+        PendingRoute::Announce(route_path) => Some(route_path),
+        PendingRoute::Withdraw(_) => None,
+    })
+}
+
+/// Shared import policy evaluation: check tunnel endpoints, stamp RPKI
+/// validation state, run the import policies for the route's AFI/SAFI, then
+/// set default LOCAL_PREF.
 fn apply_import(
     vrp_table: &VrpTable,
     local_asn: u32,
     import_policies: &AfiSafiPolicies,
+    endpoint_check: Option<&EndpointCheck>,
     route_key: &RouteKey,
     path: &mut Path,
 ) -> bool {
+    if endpoint_check.is_some_and(|check| !check.apply(route_key, path)) {
+        return false;
+    }
     if let RouteKey::Prefix(prefix) = route_key {
         let origin = path.origin_as().unwrap_or(local_asn);
         path.rpki_state = vrp_table.validate(*prefix, origin);
