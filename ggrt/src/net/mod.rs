@@ -15,6 +15,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tracing::warn;
 
 use std::os::unix::io::AsRawFd;
 
@@ -43,12 +44,14 @@ pub use bsd::remove_tcp_md5;
 pub const TTL_MAX: u8 = 255;
 /// A TTL that reaches only the next hop.
 pub const TTL_ONE_HOP: u8 = 1;
+/// TOS / traffic class byte for DSCP CS6 (network control).
+const TRAFFIC_CLASS_CS6: u8 = 0xc0;
 
 pub use special::is_martian;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use utils::set_outgoing_ttl;
 pub use utils::set_tcp_keepalive;
-use utils::setsockopt;
+use utils::{set_traffic_class, setsockopt};
 
 /// BGP protocol port number
 pub const BGP_PORT: u16 = 179;
@@ -202,6 +205,15 @@ pub fn ipv6_from_sockaddr(addr: SocketAddr) -> Option<Ipv6Addr> {
     }
 }
 
+/// Marks what a BGP socket sends as network control (RFC 4271 Appendix E).
+/// Set it before connect or listen, so the SYN or SYN-ACK has it too. A
+/// failure is only logged: BGP works without the mark.
+fn mark_network_control(socket: &TcpSocket) {
+    if let Err(e) = set_traffic_class(socket.as_raw_fd(), TRAFFIC_CLASS_CS6) {
+        warn!(error = %e, "failed to set DSCP CS6 on BGP socket");
+    }
+}
+
 /// Create and bind a TCP socket for outgoing BGP connections
 ///
 /// This helper creates an appropriate socket (IPv4 or IPv6) based on the remote address,
@@ -254,6 +266,8 @@ pub async fn create_and_bind_tcp_socket(
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     set_outgoing_ttl(socket.as_raw_fd(), ttl)?;
 
+    mark_network_control(&socket);
+
     // Connect to remote peer
     let stream = socket.connect(remote_addr).await?;
 
@@ -283,6 +297,7 @@ pub fn create_tcp_listener(addr: SocketAddr) -> io::Result<TcpListener> {
         )?;
         socket
     };
+    mark_network_control(&socket);
     socket.set_reuseaddr(true)?;
     socket.bind(addr)?;
     socket.listen(1024)
@@ -431,6 +446,38 @@ mod tests {
                 listen,
                 ttl
             );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[tokio::test]
+    async fn test_connections_are_marked_cs6() {
+        use utils::getsockopt_int;
+        let tos = (libc::IPPROTO_IP, libc::IP_TOS);
+        let traffic_class = (libc::IPPROTO_IPV6, libc::IPV6_TCLASS);
+        // (listen address, address to dial, socket option that holds the mark)
+        let cases = [
+            ("127.0.0.1:0", "127.0.0.1", tos),
+            ("[::]:0", "::1", traffic_class),
+            // FreeBSD can't mark IPv4 packets of an IPv6 socket.
+            #[cfg(target_os = "linux")]
+            ("[::]:0", "127.0.0.1", tos),
+        ];
+        for (listen, dial, (level, opt)) in cases {
+            let listener = create_tcp_listener(listen.parse().unwrap()).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let addr = SocketAddr::new(dial.parse().unwrap(), port);
+            let dialed = create_and_bind_tcp_socket(None, addr, None, TTL_MAX, None, None)
+                .await
+                .unwrap();
+            let (accepted, _) = listener.accept().await.unwrap();
+            for (side, stream) in [("dialed", &dialed), ("accepted", &accepted)] {
+                assert_eq!(
+                    getsockopt_int(stream.as_raw_fd(), level, opt),
+                    0xc0,
+                    "{side}: {dial} -> {listen}"
+                );
+            }
         }
     }
 

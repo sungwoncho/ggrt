@@ -35,6 +35,8 @@ service bgp {
 
 `listen-addr` is only where we accept connections. A `listen-addr` of `[::]` accepts both IPv4 and IPv6 peers. To set the source IP of the connections we open, use `local-addr` on the peer.
 
+BGP packets are sent with DSCP CS6 (network control), so routers that prioritize it keep sessions up on a congested link. The exception is FreeBSD with an IPv6 `listen-addr`: IPv4 peers that connect to it get unmarked packets.
+
 `asn`, `router-id` and `listen-addr` can't change while the daemon runs, since they affect every session. To change them, stop the daemon, edit `ggrt.conf` and start it again. Everything else can change at runtime.
 
 ## Peer Block
