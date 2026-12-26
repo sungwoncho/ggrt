@@ -224,38 +224,56 @@ fn index_nhs(
     }
 }
 
-/// The keys a peer sent paths for, per family.
-pub(super) type PeerKeys = PerFamily<HashSet<RouteKey>>;
+/// The keys a peer sent paths for, and how many paths, per family.
+#[derive(Default)]
+pub(super) struct PeerKeys {
+    keys: PerFamily<HashSet<RouteKey>>,
+    paths: PerFamily<usize>,
+}
 
 impl PeerKeys {
     /// Keys of one family, or all.
     pub(super) fn keys(&self, family: Option<AfiSafi>) -> impl Iterator<Item = &RouteKey> {
-        self.select(family).into_iter().flatten()
+        self.keys.select(family).into_iter().flatten()
     }
 
+    /// Key count per family.
     pub(super) fn counts(&self) -> PerFamily<usize> {
         PerFamily {
-            ipv4_unicast: self.ipv4_unicast.len(),
-            ipv6_unicast: self.ipv6_unicast.len(),
-            link_state: self.link_state.len(),
+            ipv4_unicast: self.keys.ipv4_unicast.len(),
+            ipv6_unicast: self.keys.ipv6_unicast.len(),
+            link_state: self.keys.link_state.len(),
         }
+    }
+
+    /// Path count per family.
+    pub(super) fn path_counts(&self) -> PerFamily<usize> {
+        self.paths
     }
 }
 
-/// Keep `key` in the peer's index exactly when the peer has a path there.
+/// Keep `key` in the peer's index exactly when the peer has a path there,
+/// and its path count as `before` paths at `key` became `after`.
 fn index_key(
     peer_keys: &mut HashMap<IpAddr, PeerKeys>,
     peer_ip: IpAddr,
     key: &RouteKey,
-    sent: bool,
+    before: usize,
+    after: usize,
 ) {
-    if sent {
-        let keys = peer_keys.entry(peer_ip).or_default().of_key_mut(key);
+    if after > 0 {
+        let keys = peer_keys.entry(peer_ip).or_default().keys.of_key_mut(key);
         if !keys.contains(key) {
             keys.insert(key.clone());
         }
-    } else if let Some(keys) = peer_keys.get_mut(&peer_ip) {
-        keys.of_key_mut(key).remove(key);
+    }
+    let Some(index) = peer_keys.get_mut(&peer_ip) else {
+        return;
+    };
+    let paths = index.paths.of_key_mut(key);
+    *paths = (*paths + after).saturating_sub(before);
+    if after == 0 {
+        index.keys.of_key_mut(key).remove(key);
     }
 }
 
@@ -365,6 +383,7 @@ impl<A: PathIdAllocator> Rib<A> {
         let nhs_before = peer_ip
             .filter(|_| self.track_nhs)
             .map(|peer_ip| received_nhs(dest, peer_ip));
+        let before = peer_ip.map_or(0, |peer_ip| dest.received_from(peer_ip).count());
         let result = edit(dest, &mut self.path_ids);
         if let Some((peer_ip, before)) = peer_ip.zip(nhs_before) {
             let after = received_nhs(dest, peer_ip);
@@ -372,8 +391,8 @@ impl<A: PathIdAllocator> Rib<A> {
         }
         let empty = dest.is_empty();
         if let Some(peer_ip) = peer_ip {
-            let sent = dest.received_from(peer_ip).next().is_some();
-            index_key(&mut self.peer_keys, peer_ip, key, sent);
+            let after = dest.received_from(peer_ip).count();
+            index_key(&mut self.peer_keys, peer_ip, key, before, after);
         }
         if empty {
             self.routes.remove(key);
@@ -454,18 +473,19 @@ impl<A: PathIdAllocator> Rib<A> {
         delta
     }
 
-    /// True if a new prefix from the peer would take its family over
-    /// `limit`. Replacing a prefix the peer already sent never does.
-    fn exceeds_limit(&self, peer_ip: IpAddr, key: &RouteKey, limit: usize) -> bool {
-        let sent = self
-            .routes
-            .get(key)
-            .is_some_and(|dest| dest.received_from(peer_ip).next().is_some());
-        !sent && self.adj_in(peer_ip).family_count(&key.afi_safi()) >= limit
+    /// True if a new path from the peer would take its family over
+    /// `limit`. Replacing a path the peer already sent, with the same path
+    /// ID, never does.
+    fn exceeds_limit(&self, peer_ip: IpAddr, route_path: &RoutePath, limit: usize) -> bool {
+        let sent = self.routes.get(&route_path.key).is_some_and(|dest| {
+            dest.received_from(peer_ip)
+                .any(|path| path.remote_path_id == route_path.path.remote_path_id)
+        });
+        !sent && self.adj_in(peer_ip).path_count(&route_path.key.afi_safi()) >= limit
     }
 
     /// Store the routes of an UPDATE as received, in arrival order, then
-    /// apply them to the Loc-RIB through `import`. A new prefix that would
+    /// apply them to the Loc-RIB through `import`. A new path that would
     /// take its family over `limits` is dropped. `check` edits the routes in
     /// between, e.g. treat-as-withdraw. Returns the delta and the families
     /// that hit their limit.
@@ -489,7 +509,7 @@ impl<A: PathIdAllocator> Rib<A> {
                 let family = route_path.key.afi_safi();
                 let over = limits
                     .get(&family)
-                    .is_some_and(|limit| self.exceeds_limit(peer_ip, &route_path.key, *limit));
+                    .is_some_and(|limit| self.exceeds_limit(peer_ip, route_path, *limit));
                 if over {
                     over_limit.insert(family);
                     return false;
@@ -842,7 +862,7 @@ mod tests {
     }
 
     fn update(rib: &mut Rib, mut routes: Vec<PendingRoute>, accept: bool) -> HashSet<AfiSafi> {
-        let limits = HashMap::from([(v4(), 2)]);
+        let limits = HashMap::from([(v4(), 3)]);
         let (_, over_limit) = rib.apply_update(
             test_peer_ip(),
             &mut routes,
@@ -1147,6 +1167,11 @@ mod tests {
                 "{name}: received count"
             );
             assert_eq!(
+                rib.adj_in(test_peer_ip()).path_count(&v4()),
+                want_received.len(),
+                "{name}: received path count"
+            );
+            assert_eq!(
                 rib.routes.len(),
                 keys(&want_received),
                 "{name}: destinations"
@@ -1234,26 +1259,87 @@ mod tests {
             addr: "2001:db8::".parse().unwrap(),
             prefix_length: 32,
         }));
+        let id = |id: u32| Some(PathId::from(id));
+        let route = |key: RouteKey, remote_path_id: Option<PathId>| RoutePath {
+            key,
+            path: create_test_path_with(test_peer_ip(), Ipv4Addr::new(192, 0, 2, 1), |p| {
+                p.remote_path_id = remote_path_id;
+            }),
+        };
         let mut rib = Rib::default();
         update(&mut rib, vec![announce(0, None), announce(1, None)], false);
+        let mut add_path = Rib::default();
+        update(
+            &mut add_path,
+            vec![announce(0, id(1)), announce(0, id(2))],
+            false,
+        );
 
-        // (name, key, limit, expected)
+        // (name, rib, route, limit, expected)
         let cases = vec![
-            ("new prefix at limit", key(2), 2, true),
-            ("new prefix under limit", key(2), 3, false),
-            ("stored prefix at limit", key(0), 2, false),
-            ("other family at limit", ipv6, 2, false),
-            ("new prefix with zero limit", key(2), 0, true),
+            ("new prefix at limit", &rib, route(key(2), None), 2, true),
+            (
+                "new prefix under limit",
+                &rib,
+                route(key(2), None),
+                3,
+                false,
+            ),
+            (
+                "stored prefix at limit",
+                &rib,
+                route(key(0), None),
+                2,
+                false,
+            ),
+            ("other family at limit", &rib, route(ipv6, None), 2, false),
+            (
+                "new prefix with zero limit",
+                &rib,
+                route(key(2), None),
+                0,
+                true,
+            ),
+            (
+                "new path id at limit",
+                &add_path,
+                route(key(0), id(3)),
+                2,
+                true,
+            ),
+            (
+                "new path id under limit",
+                &add_path,
+                route(key(0), id(3)),
+                3,
+                false,
+            ),
+            (
+                "stored path id at limit",
+                &add_path,
+                route(key(0), id(2)),
+                2,
+                false,
+            ),
         ];
-        for (name, key, limit, expected) in cases {
+        for (name, rib, route, limit, expected) in cases {
             assert_eq!(
-                rib.exceeds_limit(test_peer_ip(), &key, limit),
+                rib.exceeds_limit(test_peer_ip(), &route, limit),
                 expected,
                 "{name}"
             );
         }
         let other_peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
-        assert!(!rib.exceeds_limit(other_peer, &key(2), 2));
+        assert!(!rib.exceeds_limit(other_peer, &route(key(2), None), 2));
+
+        // Withdrawing a path frees its place.
+        update(
+            &mut add_path,
+            vec![PendingRoute::Withdraw((key(0), id(1)))],
+            false,
+        );
+        assert!(!add_path.exceeds_limit(test_peer_ip(), &route(key(0), id(3)), 2));
+        assert_eq!(add_path.adj_in(test_peer_ip()).path_count(&v4()), 1);
     }
 
     #[test]
