@@ -657,10 +657,10 @@ impl Peer {
 
     /// Handle received ROUTE_REFRESH message
     async fn handle_route_refresh(&mut self, afi: Afi, safi: Safi, subtype: RouteRefreshSubtype) {
-        // RFC 2918: ROUTE_REFRESH capability must be negotiated
-        if !self.capabilities.route_refresh {
+        // RFC 2918 Section 4: the peer may send it if we advertised the capability
+        if !self.advertised_route_refresh() {
             warn!(peer_ip = %self.addr,
-                  "ROUTE_REFRESH received but capability not negotiated");
+                  "ROUTE_REFRESH received but capability not advertised");
             return;
         }
 
@@ -726,6 +726,15 @@ impl Peer {
                 debug!(peer_ip = %self.addr, subtype = val, "ignoring ROUTE_REFRESH with unknown subtype");
             }
         }
+    }
+
+    /// Our OPEN on this session carried the Route Refresh capability.
+    fn advertised_route_refresh(&self) -> bool {
+        self.sent_open
+            .iter()
+            .flat_map(|open| &open.optional_params)
+            .flat_map(|param| param.capabilities())
+            .any(|cap| matches!(cap.code, BgpCapabiltyCode::RouteRefresh))
     }
 
     /// GR is negotiated and End-of-RIB for the AFI/SAFI has not arrived in
