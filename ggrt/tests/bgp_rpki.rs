@@ -19,7 +19,7 @@ use ggrt::bgp::grpc::proto::{
     extended_community::{Community, Opaque},
     ExtendedCommunity, ListRoutesRequest, Route, RpkiValidation, SessionConfig,
 };
-use ggrt::bgp::rpki::rtr::ErrorCode;
+use ggrt::bgp::rpki::rtr::{ErrorCode, Message};
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
 use ggrt::bgp::wire::ext_community::from_rpki_state_community;
 use ggrt::conf::bgp::{
@@ -29,6 +29,7 @@ use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::future::pending;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::timeout;
 use utils::rtr::{FakeCache, FakeSshCache, FakeTcpCache};
 
 fn vrp4(a: u8, b: u8, c: u8, d: u8, prefix_length: u8, max_length: u8, origin_as: u32) -> Vrp {
@@ -1165,9 +1166,22 @@ async fn test_rpki_fatal_error_resets_session() {
         WrongSessionId,
         ErrorReport,
         Malformed,
+        // Prefix or max length out of range (RFC 8210 Section 5.6)
+        BadVrp(Vrp),
     }
 
-    for reply in [Reply::WrongSessionId, Reply::ErrorReport, Reply::Malformed] {
+    let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0x70, 0, 0, 0, 0, 0);
+    for reply in [
+        Reply::WrongSessionId,
+        Reply::ErrorReport,
+        Reply::Malformed,
+        Reply::BadVrp(vrp4(10, 70, 0, 0, 16, 40, 65002)),
+        Reply::BadVrp(vrp4(10, 70, 0, 0, 16, 8, 65002)),
+        Reply::BadVrp(vrp4(10, 70, 0, 0, 33, 33, 65002)),
+        Reply::BadVrp(vrp6(v6, 40, 129, 65002)),
+        Reply::BadVrp(vrp6(v6, 40, 32, 65002)),
+        Reply::BadVrp(vrp6(v6, 129, 129, 65002)),
+    ] {
         let mut cache = FakeTcpCache::listen().await;
         let (server1, server2) = setup_rpki_peer(
             vec![RpkiCacheConfig {
@@ -1192,6 +1206,19 @@ async fn test_rpki_fatal_error_resets_session() {
             Reply::ErrorReport => cache.send_error(ErrorCode::CorruptData).await,
             // Cache Response with length 12 instead of 8
             Reply::Malformed => cache.send_raw(&[1, 3, 0, 1, 0, 0, 0, 12, 0, 0, 0, 0]).await,
+            Reply::BadVrp(vrp) => {
+                cache.send_vrps(&[vrp]).await;
+                let msg = timeout(Duration::from_secs(10), cache.read_message())
+                    .await
+                    .expect("no Error Report for bad VRP");
+                assert!(
+                    matches!(
+                        &msg,
+                        Message::ErrorReport(report) if report.error_code == ErrorCode::CorruptData
+                    ),
+                    "expected Corrupt Data, got {msg:?}"
+                );
+            }
         }
 
         cache.accept().await;

@@ -455,22 +455,22 @@ impl CacheSession {
             Message::SerialNotify(notify) => self.handle_msg_serial_notify(notify, writer).await,
             Message::CacheResponse(resp) => self.handle_msg_cache_response(resp, writer).await,
             Message::Ipv4Prefix(pfx) => {
-                let vrp =
-                    make_ip_network(IpAddr::V4(pfx.prefix), pfx.prefix_length).map(|prefix| Vrp {
-                        prefix,
-                        max_length: pfx.max_length,
-                        origin_as: pfx.asn,
-                    });
+                let vrp = make_vrp(
+                    IpAddr::V4(pfx.prefix),
+                    pfx.prefix_length,
+                    pfx.max_length,
+                    pfx.asn,
+                );
                 self.handle_msg_prefix(writer, pfx.is_announcement(), vrp)
                     .await
             }
             Message::Ipv6Prefix(pfx) => {
-                let vrp =
-                    make_ip_network(IpAddr::V6(pfx.prefix), pfx.prefix_length).map(|prefix| Vrp {
-                        prefix,
-                        max_length: pfx.max_length,
-                        origin_as: pfx.asn,
-                    });
+                let vrp = make_vrp(
+                    IpAddr::V6(pfx.prefix),
+                    pfx.prefix_length,
+                    pfx.max_length,
+                    pfx.asn,
+                );
                 self.handle_msg_prefix(writer, pfx.is_announcement(), vrp)
                     .await
             }
@@ -569,8 +569,14 @@ impl CacheSession {
         let vrp = match vrp {
             Some(vrp) => vrp,
             None => {
-                warn!(%addr, "invalid prefix in PDU");
-                return None;
+                error!(%addr, "invalid prefix length or max length in prefix PDU");
+                return self
+                    .protocol_error(
+                        writer,
+                        ErrorCode::CorruptData,
+                        "invalid prefix length or max length",
+                    )
+                    .await;
             }
         };
 
@@ -799,24 +805,25 @@ async fn expire_sleep(deadline: Option<Instant>) {
     }
 }
 
-/// Create an IpNetwork from an IP address and prefix length.
-fn make_ip_network(addr: IpAddr, prefix_len: u8) -> Option<IpNetwork> {
-    match addr {
-        IpAddr::V4(v4) => {
-            if prefix_len > 32 {
-                return None;
-            }
-            let net = format!("{}/{}", v4, prefix_len);
-            net.parse::<IpNetwork>().ok()
-        }
-        IpAddr::V6(v6) => {
-            if prefix_len > 128 {
-                return None;
-            }
-            let net = format!("{}/{}", v6, prefix_len);
-            net.parse::<IpNetwork>().ok()
-        }
+/// Build a VRP from a prefix PDU. None if the prefix length exceeds the
+/// address length, or the max length is outside prefix length..=address
+/// length (RFC 8210 Section 5.6).
+fn make_vrp(addr: IpAddr, prefix_length: u8, max_length: u8, origin_as: u32) -> Option<Vrp> {
+    let addr_bits = match addr {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    if prefix_length > max_length || max_length > addr_bits {
+        return None;
     }
+    let prefix = format!("{}/{}", addr, prefix_length)
+        .parse::<IpNetwork>()
+        .ok()?;
+    Some(Vrp {
+        prefix,
+        max_length,
+        origin_as,
+    })
 }
 
 /// Read and write halves of the rpki-rtr channel, plus the SSH handle that
@@ -882,20 +889,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_make_ip_network() {
-        // Valid IPv4
-        let net = make_ip_network(IpAddr::V4("10.0.0.0".parse().unwrap()), 8);
-        assert!(net.is_some());
-
-        // Valid IPv6
-        let net = make_ip_network(IpAddr::V6("2001:db8::".parse().unwrap()), 32);
-        assert!(net.is_some());
-
-        // Invalid prefix length
-        let net = make_ip_network(IpAddr::V4("10.0.0.0".parse().unwrap()), 33);
-        assert!(net.is_none());
-
-        let net = make_ip_network(IpAddr::V6("2001:db8::".parse().unwrap()), 129);
-        assert!(net.is_none());
+    fn test_make_vrp() {
+        let v4 = IpAddr::V4("10.0.0.0".parse().unwrap());
+        let v6 = IpAddr::V6("2001:db8::".parse().unwrap());
+        // (addr, prefix_length, max_length, valid)
+        let cases = [
+            (v4, 8, 8, true),
+            (v4, 8, 24, true),
+            (v4, 0, 32, true),
+            (v4, 16, 8, false),
+            (v4, 16, 33, false),
+            (v4, 33, 33, false),
+            (v6, 32, 48, true),
+            (v6, 32, 128, true),
+            (v6, 40, 32, false),
+            (v6, 40, 129, false),
+            (v6, 129, 129, false),
+        ];
+        for (addr, prefix_length, max_length, valid) in cases {
+            let vrp = make_vrp(addr, prefix_length, max_length, 65001);
+            assert_eq!(
+                vrp.is_some(),
+                valid,
+                "{addr}/{prefix_length} max {max_length}"
+            );
+        }
     }
 }
