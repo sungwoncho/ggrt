@@ -57,8 +57,8 @@ use tokio::time::Instant;
 pub use bsd::BsdKernel;
 pub use iface::{IfaceIndex, IfaceInfo, IfaceName};
 pub use kernel::{
-    AddrChange, FibSnapshot, Gateway, IfaceChange, Kernel, KernelError, KernelEvent, LinkChange,
-    NhGroupId, NhId, NhObject, NhObjectId, ObservedNh, ObservedNhState, ObservedRoute,
+    AddrChange, FibSnapshot, Gateway, IfaceChange, IfaceSnapshot, Kernel, KernelError, KernelEvent,
+    LinkChange, NhGroupId, NhId, NhObject, NhObjectId, ObservedNh, ObservedNhState, ObservedRoute,
     ObservedRouteKind, RouteOutcome, Via,
 };
 #[cfg(target_os = "linux")]

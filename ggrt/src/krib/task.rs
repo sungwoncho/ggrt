@@ -151,7 +151,7 @@ impl<B: Kernel> KribTask<B> {
     }
 
     async fn init_mgrs(&mut self) -> Result<(), KernelError> {
-        let ifaces = self.kernel.ifaces().await?;
+        let ifaces = self.kernel.iface_snapshot().await?.ifaces;
         let nh_mode = self.detect_nh_mode().await;
         self.init_nhg_mgr(nh_mode).await?;
         self.init_route_mgr(nh_mode, ifaces);
@@ -499,9 +499,15 @@ impl<B: Kernel> KribTask<B> {
         }
     }
 
-    /// Reads the kernel's interfaces again. On failure, keeps the old ones.
+    /// Reads the kernel's interfaces again. On failure, keeps the old ones. An
+    /// incomplete read removes none: the event of the change that disturbed it makes
+    /// us read them again.
     async fn read_ifaces(&mut self) -> Result<(), KernelError> {
-        let ifaces = IfaceTable::from(self.kernel.ifaces().await?);
+        let snapshot = self.kernel.iface_snapshot().await?;
+        let mut ifaces = IfaceTable::from(snapshot.ifaces);
+        if !snapshot.complete {
+            ifaces.add_missing(self.route_mgr.ifaces());
+        }
         if *self.route_mgr.ifaces() != ifaces {
             self.replace_ifaces(ifaces);
         }
@@ -3909,6 +3915,21 @@ mod tests {
         assert_eq!(
             krib.iface("eth0").await,
             Some(iface(3, "eth0", &["10.0.0.2"]))
+        );
+
+        // A read that changes disturb skips 10.0.0.2, which eth0 still has.
+        kernel.skip_addrs_in_reads(Some(vec!["10.0.0.2".parse().unwrap()]));
+        kernel.set_ifaces(vec![iface(3, "eth0", &["10.0.0.3", "10.0.0.2"])]);
+        assert_eq!(
+            krib.iface("eth0").await,
+            Some(iface(3, "eth0", &["10.0.0.3", "10.0.0.2"]))
+        );
+        // The next complete read removes what is gone.
+        kernel.skip_addrs_in_reads(None);
+        kernel.set_ifaces(vec![iface(3, "eth0", &["10.0.0.3"])]);
+        assert_eq!(
+            krib.iface("eth0").await,
+            Some(iface(3, "eth0", &["10.0.0.3"]))
         );
 
         let disconnected = KribClient::disconnected();

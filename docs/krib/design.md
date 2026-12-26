@@ -67,7 +67,7 @@ flowchart TD
   bgp["BGP (OSPF, static later)"] -->|"KribOp: best routes, next hops to track"| krib
   krib -->|"KribEvent: next hop states, interfaces"| bgp
   monitor["kernel monitor"] -->|"what the event socket received"| krib
-  krib <-->|"write socket: writes, full reads of routes"| kernel["kernel"]
+  krib <-->|"write socket: writes, full reads of routes and interfaces"| kernel["kernel"]
   kernel -->|"event socket: changes by others"| monitor
 ```
 
@@ -82,7 +82,7 @@ flowchart TD
 - All but the replies are unbounded, so sending never waits. Only a question waits,
   for its reply.
 - The sockets are netlink on Linux. FreeBSD has only the event socket, which is a
-  routing socket. On both, krib reads interfaces with `getifaddrs`.
+  routing socket, and reads interfaces with `getifaddrs`.
 - On Linux, the krib task turns the messages into `KernelEvent`s. It also follows
   which interfaces are down or have no carrier, and sets the state of each next hop
   from that. Say eth1's cable is unplugged while krib reads all routes: krib handles
@@ -155,8 +155,15 @@ How our routes look in the kernel.
 
 ## Interfaces
 
-- krib keeps links and addresses, read again on every link or address
-  event. They change rarely.
+- krib keeps links and addresses, read again after link or address events. A burst
+  of events costs one read or a few, not one each: some hosts add thousands of
+  addresses at once.
+- On Linux, each read is one pass, also while addresses keep changing. Then it can
+  skip some that didn't change, like a read of the
+  [routes](#incomplete-reads). So if an interface or address changed
+  during the read, it is incomplete: we use what it has, and keep the interfaces and
+  addresses that we know and it lacks. Otherwise we could reset a session whose
+  address is still there. The event of that change makes us read again.
 - A link is up when it is admin up and has carrier.
 - If the event socket drops messages (`ENOBUFS`), krib reads them again too.
 
@@ -1189,7 +1196,7 @@ pub trait Kernel: Send + 'static {
     async fn delete_nh(&mut self, id: NhId) -> Result<(), KernelError>;
     async fn delete_nh_group(&mut self, id: NhGroupId) -> Result<(), KernelError>;
     fn route_outcome(iface_change: IfaceChange, prefix: &IpNetwork, nh_id: Option<NhObjectId>) -> RouteOutcome;
-    async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError>;
+    async fn iface_snapshot(&mut self) -> Result<IfaceSnapshot, KernelError>;
     async fn wait_for_events(&mut self);
     async fn take_events(&mut self) -> Vec<KernelEvent>;
 }
@@ -1197,6 +1204,11 @@ pub trait Kernel: Send + 'static {
 pub struct FibSnapshot {
     pub routes: Vec<ObservedRoute>,
     pub complete: bool,     // if not, routes in the kernel may be missing
+}
+
+pub struct IfaceSnapshot {
+    pub ifaces: Vec<IfaceInfo>,
+    pub complete: bool,     // if not, interfaces or addresses may be missing
 }
 
 pub enum KernelEvent {

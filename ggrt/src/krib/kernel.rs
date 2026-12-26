@@ -356,6 +356,15 @@ pub struct FibSnapshot {
     pub complete: bool,
 }
 
+/// Every interface when we read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IfaceSnapshot {
+    pub ifaces: Vec<IfaceInfo>,
+    /// No interface changed during the read. If not, interfaces and addresses that
+    /// the kernel has may be missing from it, and an event follows.
+    pub complete: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum KernelError {
     /// Gateway not on a connected subnet (ENETUNREACH).
@@ -496,7 +505,8 @@ pub trait Kernel: Send + 'static {
     ) -> RouteOutcome;
 
     /// Every interface and its addresses.
-    fn ifaces(&mut self) -> impl Future<Output = Result<Vec<IfaceInfo>, KernelError>> + Send;
+    fn iface_snapshot(&mut self)
+        -> impl Future<Output = Result<IfaceSnapshot, KernelError>> + Send;
 
     /// Waits until there may be events to take. None is lost if this is cancelled.
     fn wait_for_events(&mut self) -> impl Future<Output = ()> + Send;

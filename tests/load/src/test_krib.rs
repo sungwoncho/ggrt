@@ -16,10 +16,10 @@
 //! next hops.
 
 use ggrt::krib::{
-    self, FibSnapshot, Gateway, IfaceChange, IfaceIndex, IfaceInfo, IntendedRoute, Kernel,
-    KernelError, KernelEvent, KribChange, Nh, NhGroupId, NhId, NhObject, NhObjectId, ObservedNh,
-    ObservedRoute, ObservedRouteKind, ProtocolRoute, RouteInstall, RouteOutcome, RouteProtocol,
-    Via, Weight,
+    self, FibSnapshot, Gateway, IfaceChange, IfaceIndex, IfaceInfo, IfaceSnapshot, IntendedRoute,
+    Kernel, KernelError, KernelEvent, KribChange, Nh, NhGroupId, NhId, NhObject, NhObjectId,
+    ObservedNh, ObservedRoute, ObservedRouteKind, ProtocolRoute, RouteInstall, RouteOutcome,
+    RouteProtocol, Via, Weight,
 };
 use ggrt::net::{IpNetwork, Ipv4Net};
 use ggrt::telemetry::Telemetry;
@@ -132,13 +132,16 @@ impl Kernel for CountingKernel {
         RouteOutcome::None
     }
 
-    async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError> {
-        Ok(vec![IfaceInfo {
-            index: eth0_index(),
-            name: "eth0".to_string(),
-            addrs: vec!["192.0.2.10".parse().unwrap()],
-            up: true,
-        }])
+    async fn iface_snapshot(&mut self) -> Result<IfaceSnapshot, KernelError> {
+        Ok(IfaceSnapshot {
+            ifaces: vec![IfaceInfo {
+                index: eth0_index(),
+                name: "eth0".to_string(),
+                addrs: vec!["192.0.2.10".parse().unwrap()],
+                up: true,
+            }],
+            complete: true,
+        })
     }
 
     async fn wait_for_events(&mut self) {
