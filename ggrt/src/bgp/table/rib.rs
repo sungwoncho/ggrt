@@ -27,6 +27,7 @@ use crate::bgp::wire::msg_update_types::{NextHopAddr, PathId};
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi};
 use crate::net::IpNetwork;
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -191,11 +192,14 @@ pub enum ImportDecision {
     Wait,
 }
 
+/// A next hop as a peer sent it, and the source it came from.
+pub type ReceivedNextHop = (RouteSource, NextHopAddr);
+
 /// The routes received with each next hop, per source. Only prefixes.
-pub type RoutesByNextHop = HashMap<(RouteSource, NextHopAddr), HashSet<RouteKey>>;
+pub type RoutesByNextHop = HashMap<ReceivedNextHop, HashSet<RouteKey>>;
 
 /// The sources and next hops of the paths `peer_ip` sent at `dest`.
-fn received_nhs(dest: &Destination, peer_ip: IpAddr) -> HashSet<(RouteSource, NextHopAddr)> {
+fn received_nhs(dest: &Destination, peer_ip: IpAddr) -> HashSet<ReceivedNextHop> {
     if !matches!(dest.key, RouteKey::Prefix(_)) {
         return HashSet::new();
     }
@@ -205,11 +209,13 @@ fn received_nhs(dest: &Destination, peer_ip: IpAddr) -> HashSet<(RouteSource, Ne
 }
 
 /// Move `key` from the next hops it had `before` to those it has `after`.
+/// Those that have no routes left go to `unused_nhs`.
 fn index_nhs(
     routes_by_nh: &mut RoutesByNextHop,
+    unused_nhs: &mut Vec<ReceivedNextHop>,
     key: &RouteKey,
-    before: &HashSet<(RouteSource, NextHopAddr)>,
-    after: &HashSet<(RouteSource, NextHopAddr)>,
+    before: &HashSet<ReceivedNextHop>,
+    after: &HashSet<ReceivedNextHop>,
 ) {
     for nh in after.difference(before) {
         routes_by_nh.entry(*nh).or_default().insert(key.clone());
@@ -219,6 +225,7 @@ fn index_nhs(
             keys.remove(key);
             if keys.is_empty() {
                 routes_by_nh.remove(nh);
+                unused_nhs.push(*nh);
             }
         }
     }
@@ -272,6 +279,8 @@ pub struct Rib<A: PathIdAllocator = BitmapPathIdAllocator> {
     /// Whether to keep `routes_by_nh`.
     track_nhs: bool,
     routes_by_nh: RoutesByNextHop,
+    /// Next hops that lost their last route since they were last taken.
+    unused_nhs: Vec<ReceivedNextHop>,
     adj_rib_out: HashMap<IpAddr, AdjRibOut>,
 }
 
@@ -296,6 +305,7 @@ impl<A: PathIdAllocator> Rib<A> {
             peer_keys: HashMap::new(),
             track_nhs: false,
             routes_by_nh: HashMap::new(),
+            unused_nhs: Vec::new(),
             adj_rib_out: HashMap::new(),
         }
     }
@@ -308,6 +318,12 @@ impl<A: PathIdAllocator> Rib<A> {
     /// Empty unless next hops are tracked.
     pub fn routes_by_nh(&self) -> &RoutesByNextHop {
         &self.routes_by_nh
+    }
+
+    /// Takes the next hops that lost their last route. They may have new
+    /// ones by now.
+    pub fn take_unused_nhs(&mut self) -> Vec<ReceivedNextHop> {
+        mem::take(&mut self.unused_nhs)
     }
 
     pub fn loc(&self) -> LocRib<'_> {
@@ -368,7 +384,13 @@ impl<A: PathIdAllocator> Rib<A> {
         let result = edit(dest, &mut self.path_ids);
         if let Some((peer_ip, before)) = peer_ip.zip(nhs_before) {
             let after = received_nhs(dest, peer_ip);
-            index_nhs(&mut self.routes_by_nh, key, &before, &after);
+            index_nhs(
+                &mut self.routes_by_nh,
+                &mut self.unused_nhs,
+                key,
+                &before,
+                &after,
+            );
         }
         let empty = dest.is_empty();
         if let Some(peer_ip) = peer_ip {
@@ -681,8 +703,10 @@ impl<A: PathIdAllocator> Rib<A> {
             !dest.is_empty()
         });
         self.peer_keys.remove(&peer_ip);
-        self.routes_by_nh
-            .retain(|(source, _), _| source.peer_ip() != Some(peer_ip));
+        let unused = self
+            .routes_by_nh
+            .extract_if(|(source, _), _| source.peer_ip() == Some(peer_ip));
+        self.unused_nhs.extend(unused.map(|(nh, _)| nh));
         delta
     }
 
@@ -974,7 +998,8 @@ mod tests {
 
         let mut rib = Rib::default();
         rib.set_track_nhs(true);
-        // (name, routes, prefixes per next hop)
+        // (name, routes, prefixes per next hop, next hops that lost their last
+        // route)
         let steps = [
             (
                 "two paths of a prefix with one next hop, and a rejected one",
@@ -984,21 +1009,25 @@ mod tests {
                     via_global(2, 1, 2),
                 ],
                 vec![(ipv4(1), vec![key(1)]), (ipv4(2), vec![key(2)])],
+                vec![],
             ),
             (
                 "one of the two goes",
                 vec![withdraw(1, 2)],
                 vec![(ipv4(1), vec![key(1)]), (ipv4(2), vec![key(2)])],
+                vec![],
             ),
             (
                 "the other moves",
                 vec![via_global(1, 1, 2)],
                 vec![(ipv4(2), vec![key(1), key(2)])],
+                vec![ipv4(1)],
             ),
             (
                 "one is withdrawn",
                 vec![withdraw(1, 1)],
                 vec![(ipv4(2), vec![key(2)])],
+                vec![],
             ),
             (
                 "link-local",
@@ -1007,14 +1036,21 @@ mod tests {
                     (ipv4(2), vec![key(2)]),
                     (NextHopAddr::Ipv6(link_local), vec![key(3)]),
                 ],
+                vec![],
             ),
         ];
-        for (name, routes, expected) in steps {
+        let source = ebgp_source(peer_ip, bgp_id);
+        for (name, routes, expected, unused) in steps {
             update(&mut rib, routes, false);
             check(&rib, name, expected);
+            let unused: Vec<ReceivedNextHop> = unused.into_iter().map(|nh| (source, nh)).collect();
+            assert_eq!(rib.take_unused_nhs(), unused, "{}", name);
         }
         rib.remove_peer(peer_ip);
         check(&rib, "peer removed", vec![]);
+        let unused: HashSet<ReceivedNextHop> = rib.take_unused_nhs().into_iter().collect();
+        let both = [ipv4(2), NextHopAddr::Ipv6(link_local)].map(|nh| (source, nh));
+        assert_eq!(unused, HashSet::from(both));
     }
 
     #[test]

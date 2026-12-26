@@ -19,7 +19,9 @@
 use super::BgpServer;
 use crate::bgp::log::{info, warn};
 use crate::bgp::peer::PendingRoute;
-use crate::bgp::table::{ImportDecision, Path, RouteDelta, RouteKey, RouteSource};
+use crate::bgp::table::{
+    ImportDecision, Path, ReceivedNextHop, RouteDelta, RouteKey, RouteSource, RoutesByNextHop,
+};
 use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::krib::{
     InterfaceIndex, InterfaceInfo, KribClient, KribEvent, NextHop, NextHopState, NextHopUpdate,
@@ -28,6 +30,7 @@ use crate::krib::{
 use crate::net::IpNetwork;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::pending;
+use std::mem;
 use std::net::IpAddr;
 use std::ops::Deref;
 use std::time::Duration;
@@ -52,10 +55,53 @@ pub(super) enum TrackedNextHop {
     Resolved(NextHopState),
 }
 
+/// The received next hops that each tracked one stands for. Two peers can send
+/// the same one, or one peer the same link-local address with several global
+/// ones.
+#[derive(Default)]
+struct ReceivedNextHops {
+    tracked_as: HashMap<ReceivedNextHop, NextHop>,
+    by_nh: HashMap<NextHop, HashSet<ReceivedNextHop>>,
+    /// Added since the last check. Their routes may not have been stored.
+    unchecked: Vec<ReceivedNextHop>,
+}
+
+impl ReceivedNextHops {
+    /// Returns the tracked next hop that it stood for before, if that has no
+    /// others left.
+    fn add(&mut self, received: ReceivedNextHop, nh: NextHop) -> Option<NextHop> {
+        if self.tracked_as.get(&received) == Some(&nh) {
+            return None;
+        }
+        let unused = self.remove(&received);
+        self.tracked_as.insert(received, nh);
+        self.by_nh.entry(nh).or_default().insert(received);
+        self.unchecked.push(received);
+        unused
+    }
+
+    /// Returns the tracked next hop if that has no others left.
+    fn remove(&mut self, received: &ReceivedNextHop) -> Option<NextHop> {
+        let nh = self.tracked_as.remove(received)?;
+        let same_nh = self.by_nh.get_mut(&nh)?;
+        same_nh.remove(received);
+        if !same_nh.is_empty() {
+            return None;
+        }
+        self.by_nh.remove(&nh);
+        Some(nh)
+    }
+
+    fn of(&self, nh: &NextHop) -> impl Iterator<Item = &ReceivedNextHop> {
+        self.by_nh.get(nh).into_iter().flatten()
+    }
+}
+
 /// The client, and what krib sent us.
 pub(super) struct Krib {
     pub client: KribClient,
     pub nhs: HashMap<NextHop, TrackedNextHop>,
+    received_nhs: ReceivedNextHops,
     /// Next hops by deadline, earliest first. They may be resolved already.
     deadlines: VecDeque<(Instant, NextHop)>,
     pub events_rx: mpsc::UnboundedReceiver<KribEvent>,
@@ -67,6 +113,7 @@ impl Krib {
         Krib {
             client: KribClient::disconnected(),
             nhs: HashMap::new(),
+            received_nhs: ReceivedNextHops::default(),
             deadlines: VecDeque::new(),
             // Closed until next hops are tracked.
             events_rx: mpsc::unbounded_channel().1,
@@ -77,6 +124,44 @@ impl Krib {
     fn set_nh_state(&mut self, nh: NextHop, state: NextHopState) {
         log_state(&nh, &state);
         self.nhs.insert(nh, TrackedNextHop::Resolved(state));
+    }
+
+    /// Subscribes to the next hops in `announced` that aren't tracked yet, and
+    /// unsubscribes from those that no route in `routes` has anymore. `unused`
+    /// lost their last route since the last call.
+    fn track(
+        &mut self,
+        announced: HashMap<ReceivedNextHop, NextHop>,
+        unused: Vec<ReceivedNextHop>,
+        routes: &RoutesByNextHop,
+    ) {
+        let mut unused_nhs = HashSet::new();
+        for received in unused
+            .into_iter()
+            .chain(mem::take(&mut self.received_nhs.unchecked))
+        {
+            if !routes.contains_key(&received) {
+                unused_nhs.extend(self.received_nhs.remove(&received));
+            }
+        }
+        let mut new = HashSet::new();
+        for (received, nh) in announced {
+            unused_nhs.extend(self.received_nhs.add(received, nh));
+            if !self.nhs.contains_key(&nh) {
+                new.insert(nh);
+            }
+        }
+        // Some may be announced again.
+        unused_nhs.retain(|nh| !self.received_nhs.by_nh.contains_key(nh));
+        for nh in &unused_nhs {
+            self.nhs.remove(nh);
+        }
+        if !unused_nhs.is_empty() {
+            self.client.untrack_nhs(unused_nhs.into_iter().collect());
+        }
+        if !new.is_empty() {
+            self.track_new(new.into_iter().collect());
+        }
     }
 
     /// Subscribes to new next hops.
@@ -249,7 +334,7 @@ impl BgpServer {
             return;
         }
         let iface = self.session_iface(peer_ip);
-        let mut nhs = HashSet::new();
+        let mut announced = HashMap::new();
         for route in routes {
             let PendingRoute::Announce(route_path) = route else {
                 continue;
@@ -260,7 +345,7 @@ impl BgpServer {
             let path = &route_path.path;
             match forwarding_nh(path.source(), *path.next_hop(), iface) {
                 Some(nh) => {
-                    nhs.insert(nh);
+                    announced.insert((path.source(), *path.next_hop()), nh);
                 }
                 None => {
                     warn!(%peer_ip, route = ?route_path.key,
@@ -268,52 +353,14 @@ impl BgpServer {
                 }
             }
         }
-        self.track_nhs(nhs);
+        self.track_nhs(announced);
     }
 
-    /// Subscribes to the next hops that aren't tracked yet, and unsubscribes
-    /// from those that no received path has anymore.
-    fn track_nhs(&mut self, nhs: impl IntoIterator<Item = NextHop>) {
-        // First, as one of `nhs` may be tracked but unused.
-        self.untrack_unused_nhs();
-        let new: Vec<NextHop> = nhs
-            .into_iter()
-            .filter(|nh| !self.krib.nhs.contains_key(nh))
-            .collect();
-        if !new.is_empty() {
-            self.krib.track_new(new);
-        }
-    }
-
-    /// Untracks the next hops that no received path has anymore.
-    fn untrack_unused_nhs(&mut self) {
-        if !self.krib.installs_routes() {
-            return;
-        }
-        // Each entry has at most one next hop, so more tracked ones than
-        // entries means that some are unused.
-        let routes = self.rib.routes_by_nh();
-        if self.krib.nhs.len() <= routes.len() {
-            return;
-        }
-        let used: HashSet<NextHop> = routes
-            .keys()
-            .filter_map(|(source, next_hop)| {
-                let iface = self.session_iface(source.peer_ip()?);
-                forwarding_nh(*source, *next_hop, iface)
-            })
-            .collect();
-        let unused: Vec<NextHop> = self
-            .krib
-            .nhs
-            .keys()
-            .filter(|nh| !used.contains(nh))
-            .copied()
-            .collect();
-        for nh in &unused {
-            self.krib.nhs.remove(nh);
-        }
-        self.krib.untrack_nhs(unused);
+    /// Tracks the next hops in `announced`, and stops tracking those that no
+    /// received path has anymore.
+    fn track_nhs(&mut self, announced: HashMap<ReceivedNextHop, NextHop>) {
+        let unused = self.rib.take_unused_nhs();
+        self.krib.track(announced, unused, self.rib.routes_by_nh());
     }
 
     /// Handles the event and all others that are waiting, so that a burst
@@ -402,12 +449,9 @@ impl BgpServer {
             return delta;
         }
         let mut routes: HashMap<IpAddr, HashSet<RouteKey>> = HashMap::new();
-        for ((source, next_hop), keys) in self.rib.routes_by_nh() {
-            let Some(peer_ip) = source.peer_ip() else {
-                continue;
-            };
-            let nh = forwarding_nh(*source, *next_hop, self.session_iface(peer_ip));
-            if nh.is_some_and(|nh| nhs.contains(&nh)) {
+        for received in nhs.iter().flat_map(|nh| self.krib.received_nhs.of(nh)) {
+            let keys = self.rib.routes_by_nh().get(received);
+            if let Some((peer_ip, keys)) = received.0.peer_ip().zip(keys) {
                 routes
                     .entry(peer_ip)
                     .or_default()
@@ -459,7 +503,7 @@ impl BgpServer {
         if before == Some(iface) || !self.krib.installs_routes() {
             return;
         }
-        let mut nhs = HashSet::new();
+        let mut moved = HashMap::new();
         let mut keys = HashSet::new();
         for ((source, next_hop), nh_keys) in self.rib.routes_by_nh() {
             if source.peer_ip() != Some(peer_ip) {
@@ -467,7 +511,7 @@ impl BgpServer {
             }
             let nh = forwarding_nh(*source, *next_hop, Some(iface));
             if nh != forwarding_nh(*source, *next_hop, before) {
-                nhs.extend(nh);
+                moved.extend(nh.map(|nh| ((*source, *next_hop), nh)));
                 keys.extend(nh_keys.iter().cloned());
             }
         }
@@ -476,7 +520,7 @@ impl BgpServer {
         }
         let keys: Vec<RouteKey> = keys.into_iter().collect();
         info!(%peer_ip, ?iface, "session moved to another interface");
-        self.track_nhs(nhs);
+        self.track_nhs(moved);
         let delta = self.reapply_import_policy(peer_ip, Some(&keys));
         self.apply_delta(delta).await;
         // The paths are the same, but krib has them on the old interface.
@@ -489,12 +533,14 @@ mod tests {
     use super::*;
     use crate::bgp::table::RoutePath;
     use crate::bgp::test_helpers::create_test_path_with;
+    use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
     use crate::conf::bgp::BgpConfig;
     use crate::krib::{start as start_krib, MemoryKernel, RouteInstall};
     use std::net::Ipv4Addr;
     use std::sync::Arc;
 
     const PEER_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+    const OTHER_PEER_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
 
     fn key(prefix: &str) -> RouteKey {
         RouteKey::Prefix(prefix.parse().unwrap())
@@ -505,13 +551,13 @@ mod tests {
     }
 
     /// A path from a multihop peer.
-    fn path_via(next_hop: &str) -> Arc<Path> {
+    fn path_via(peer_ip: IpAddr, next_hop: &str) -> Arc<Path> {
         let bgp_id = Ipv4Addr::new(192, 0, 2, 9);
-        create_test_path_with(PEER_IP, bgp_id, |path| {
+        create_test_path_with(peer_ip, bgp_id, |path| {
             path.update_attrs(|attrs| {
                 attrs.next_hop = NextHopAddr::Ipv4(next_hop.parse().unwrap());
                 attrs.source = RouteSource::Ebgp {
-                    peer_ip: PEER_IP,
+                    peer_ip,
                     bgp_id,
                     multihop: true,
                 };
@@ -639,7 +685,8 @@ mod tests {
             krib.client = krib_client(route_install).await;
             krib.nhs
                 .extend(tracked.map(|tracked| (nh("10.255.0.1"), tracked)));
-            let decision = krib.import_decision(None, &key(prefix), &path_via("10.255.0.1"));
+            let decision =
+                krib.import_decision(None, &key(prefix), &path_via(PEER_IP, "10.255.0.1"));
             assert_eq!(decision, expected, "{}", name);
         }
     }
@@ -658,18 +705,21 @@ mod tests {
         );
         server.start_nh_tracking();
 
-        let announce = |prefix, next_hop| {
+        let announce_from = |peer_ip, prefix, next_hop| {
             PendingRoute::Announce(RoutePath {
                 key: key(prefix),
-                path: path_via(next_hop),
+                path: path_via(peer_ip, next_hop),
             })
         };
+        let announce = |prefix, next_hop| announce_from(PEER_IP, prefix, next_hop);
         let withdraw = |prefix| PendingRoute::Withdraw((key(prefix), None));
+        let limits = HashMap::from([(AfiSafi::new(Afi::Ipv4, Safi::Unicast), 3)]);
         // An unused next hop stays tracked until the next UPDATE.
-        // (name, routes, tracked next hops)
+        // (name, peer, routes, tracked next hops)
         let steps = [
             (
                 "two next hops",
+                PEER_IP,
                 vec![
                     announce("10.0.1.0/24", "10.255.0.1"),
                     announce("10.0.2.0/24", "10.255.0.1"),
@@ -679,31 +729,70 @@ mod tests {
             ),
             (
                 "no route has the first one anymore",
+                PEER_IP,
                 vec![withdraw("10.0.1.0/24"), withdraw("10.0.2.0/24")],
                 vec![nh("10.255.0.1"), nh("10.255.0.2")],
             ),
             (
                 "it comes back",
+                PEER_IP,
                 vec![announce("10.0.1.0/24", "10.255.0.1")],
                 vec![nh("10.255.0.1"), nh("10.255.0.2")],
             ),
             (
                 "the second one is replaced",
+                PEER_IP,
                 vec![announce("10.0.3.0/24", "10.255.0.3")],
                 vec![nh("10.255.0.1"), nh("10.255.0.2"), nh("10.255.0.3")],
             ),
             (
                 "next UPDATE",
+                PEER_IP,
+                vec![withdraw("10.0.9.0/24")],
+                vec![nh("10.255.0.1"), nh("10.255.0.3")],
+            ),
+            (
+                "another peer has the first one too",
+                OTHER_PEER_IP,
+                vec![announce_from(OTHER_PEER_IP, "10.0.1.0/24", "10.255.0.1")],
+                vec![nh("10.255.0.1"), nh("10.255.0.3")],
+            ),
+            (
+                "all routes have the first one",
+                PEER_IP,
+                vec![announce("10.0.3.0/24", "10.255.0.1")],
+                vec![nh("10.255.0.1"), nh("10.255.0.3")],
+            ),
+            (
+                "next UPDATE, two peers with one next hop",
+                PEER_IP,
+                vec![withdraw("10.0.1.0/24"), withdraw("10.0.3.0/24")],
+                vec![nh("10.255.0.1")],
+            ),
+            (
+                "the other peer still has it, the last route is over the limit",
+                PEER_IP,
+                vec![
+                    announce("10.0.1.0/24", "10.255.0.3"),
+                    announce("10.0.2.0/24", "10.255.0.3"),
+                    announce("10.0.3.0/24", "10.255.0.3"),
+                    announce("10.0.4.0/24", "10.255.0.4"),
+                ],
+                vec![nh("10.255.0.1"), nh("10.255.0.3"), nh("10.255.0.4")],
+            ),
+            (
+                "next UPDATE, no route was stored with the last one",
+                PEER_IP,
                 vec![withdraw("10.0.9.0/24")],
                 vec![nh("10.255.0.1"), nh("10.255.0.3")],
             ),
         ];
-        for (name, mut routes, expected) in steps {
-            server.track_announced(PEER_IP, &routes);
+        for (name, peer_ip, mut routes, expected) in steps {
+            server.track_announced(peer_ip, &routes);
             server.rib.apply_update(
-                PEER_IP,
+                peer_ip,
                 &mut routes,
-                &HashMap::new(),
+                &limits,
                 |_| {},
                 |_, _| ImportDecision::Accept { igp_metric: 0 },
             );
