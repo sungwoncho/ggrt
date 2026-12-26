@@ -283,6 +283,9 @@ link-local and multicast addresses:
   hop, and a `next-hop-self` peer isn't sent the route.
 - A dual-stack listener reports IPv4 sessions as `::ffff:a.b.c.d`. We store
   them as plain IPv4.
+- When an interface's addresses change, we pick our addresses again, the
+  link-local next hop included, and resend our routes to each peer whose
+  addresses changed.
 
 ## BMP (RFC 7854)
 

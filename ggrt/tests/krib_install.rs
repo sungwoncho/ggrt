@@ -18,6 +18,7 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{ListRoutesRequest, RibType, Route, SessionConfig};
+use ggrt::bgp::wire::msg_update::NextHopAddr;
 use ggrt::krib::{
     self, FibNextHop, FibRoute, FibRouteKind, Gateway, InterfaceIndex, InterfaceInfo,
     KernelNextHop, KernelNextHops, KernelRoute, KribChange, MemoryKernel, NextHop, ProtocolRoute,
@@ -701,4 +702,67 @@ async fn test_routes_that_need_each_other_settle() {
         "the working route is used",
     )
     .await;
+}
+
+#[tokio::test]
+async fn test_next_hop_follows_interface_address_change() {
+    for route_install in [RouteInstall::On { metric: 20 }, RouteInstall::Off] {
+        check_next_hop_follows_interface_address(route_install).await;
+    }
+}
+
+async fn check_next_hop_follows_interface_address(route_install: RouteInstall) {
+    let lo = |v6: &str| iface(1, "lo", &["127.0.0.1", v6]);
+    let kernel = MemoryKernel::new();
+    kernel.set_ifaces(vec![lo("2001:db8::1")]);
+    let config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    let server = start_test_server_with_route_install(config, kernel.clone(), route_install).await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    apply_permit_all(&server, "127.0.0.2").await;
+    let mut peer = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            build_multiprotocol_capability_ipv6_unicast(),
+            build_capability_4byte_asn(65002),
+        ]),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+
+    announce_route(
+        &server,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "2001:db9::/32".to_string(),
+            next_hop: "2001:db8::99".to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+
+    // IPv6 route over an IPv4 session: the next hop is lo's IPv6 address,
+    // and follows it when it changes.
+    for v6 in ["2001:db8::1", "2001:db8::2"] {
+        kernel.set_ifaces(vec![lo(v6)]);
+        let update = peer.read_update().await;
+        assert_eq!(
+            update.next_hop(),
+            Some(NextHopAddr::Ipv6(v6.parse().unwrap())),
+            "{:?} {}",
+            route_install,
+            v6
+        );
+    }
 }

@@ -566,13 +566,22 @@ pub async fn start_test_server_in_memory(config: BgpConfig) -> TestServer {
 /// Like `start_test_server`, with krib, which installs BGP's best routes in
 /// `kernel` with kernel metric 20.
 pub async fn start_test_server_with_krib(config: BgpConfig, kernel: MemoryKernel) -> TestServer {
-    start_test_server_with(config, true, Some(kernel)).await
+    start_test_server_with_route_install(config, kernel, RouteInstall::On { metric: 20 }).await
+}
+
+/// Like `start_test_server_with_krib`, with this `route_install`.
+pub async fn start_test_server_with_route_install(
+    config: BgpConfig,
+    kernel: MemoryKernel,
+    route_install: RouteInstall,
+) -> TestServer {
+    start_test_server_with(config, true, Some((kernel, route_install))).await
 }
 
 async fn start_test_server_with(
     mut config: BgpConfig,
     with_file: bool,
-    krib: Option<MemoryKernel>,
+    krib: Option<(MemoryKernel, RouteInstall)>,
 ) -> TestServer {
     init_test_logging();
 
@@ -636,8 +645,8 @@ async fn start_test_server_with(
 
     // Spawn BGP server, with krib on the same runtime
     runtime.spawn(async move {
-        if let Some(kernel) = krib {
-            let krib = krib::start(kernel, RouteInstall::On { metric: 20 })
+        if let Some((kernel, route_install)) = krib {
+            let krib = krib::start(kernel, route_install)
                 .await
                 .expect("start krib");
             server.set_krib(krib);
