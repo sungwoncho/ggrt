@@ -22,9 +22,13 @@ use std::sync::Arc;
 
 use super::kernel::{KernelError, NextHopGroupId};
 use super::resolve::Gateways;
-use super::tbl_route::NextHopGroup;
+use super::tbl_route::{NextHopGroup, RouteCount};
 use super::KernelNextHop;
 use crate::net::IpNetwork;
+
+/// Each time a group is replaced, Linux walks its whole route table. That takes
+/// about as long as writing 1 in this many of the table's routes.
+const ROUTES_PER_WRITE: usize = 128;
 
 /// How we write a route's next hops, depending on the kernel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -93,7 +97,19 @@ struct InstalledGroup {
     /// it.
     groups: HashSet<Arc<NextHopGroup>>,
     /// How many of our routes in the kernel use it.
-    installed_routes: usize,
+    installed_routes: RouteCount,
+}
+
+impl InstalledGroup {
+    /// Whether to write its routes again, to another group, rather than replace
+    /// it. `table` is how many routes there are in total.
+    fn is_small(&self, table: RouteCount) -> bool {
+        let routes = self.installed_routes;
+        // Linux walks only the tables of the families that use the group.
+        let walked_ipv4 = if routes.ipv4 > 0 { table.ipv4 } else { 0 };
+        let walked_ipv6 = if routes.ipv6 > 0 { table.ipv6 } else { 0 };
+        routes.total().saturating_mul(ROUTES_PER_WRITE) < walked_ipv4 + walked_ipv6
+    }
 }
 
 /// Every group in use. If the kernel supports groups, each is also installed
@@ -104,7 +120,8 @@ pub struct GroupTable {
     mode: NextHopMode,
     installed: HashMap<NextHopGroupId, InstalledGroup>,
     /// The installed groups in use, by what they resolve to. Several can
-    /// have the same: we don't merge them, as that would rewrite routes.
+    /// have the same: we don't merge large ones, as that would rewrite many
+    /// routes.
     by_resolved: HashMap<ResolvedGroup, Vec<NextHopGroupId>>,
     /// Groups that are new or resolve differently.
     changed: HashSet<Arc<NextHopGroup>>,
@@ -185,12 +202,14 @@ impl GroupTable {
     /// another installed one: their routes have to be written.
     ///
     /// If all groups that share one move, we replace it: one write moves all
-    /// routes. If some stay, the others leave it.
+    /// routes. If some stay, or it has few of the routes in `table`, those that
+    /// move leave it.
     ///
     /// Inline, there are no groups to write, only the routes of all that changed.
     pub fn take_changed(
         &mut self,
         max: usize,
+        table: RouteCount,
         resolve: impl Fn(&NextHopGroup) -> Option<ResolvedGroup>,
     ) -> (Vec<GroupWrite>, Vec<Arc<NextHopGroup>>) {
         if self.mode == NextHopMode::Inline {
@@ -215,6 +234,7 @@ impl GroupTable {
                 continue;
             };
             let current = shared.resolved.clone();
+            let is_small = shared.is_small(table);
             let members: Vec<_> = shared
                 .groups
                 .iter()
@@ -224,10 +244,10 @@ impl GroupTable {
                 self.changed.remove(member);
             }
             let mut kept = current.clone();
-            if !members
+            let some_stay = members
                 .iter()
-                .any(|(resolved, _)| resolved.as_ref() == Some(&current))
-            {
+                .any(|(resolved, _)| resolved.as_ref() == Some(&current));
+            if !some_stay && !is_small {
                 if let Some(new) = self.most_routes(&members) {
                     kept = new.clone();
                     self.set_resolved(id, new.clone());
@@ -292,7 +312,7 @@ impl GroupTable {
                         entry.insert(InstalledGroup {
                             resolved: resolved.clone(),
                             groups: HashSet::new(),
-                            installed_routes: 0,
+                            installed_routes: RouteCount::default(),
                         });
                         self.by_resolved.entry(resolved).or_default().push(id);
                     }
@@ -390,18 +410,19 @@ impl GroupTable {
         }
     }
 
-    /// A route in the kernel uses this group now.
-    pub fn inc_routes(&mut self, id: NextHopGroupId) {
+    /// Our route for `prefix` in the kernel uses this group now.
+    pub fn inc_routes(&mut self, id: NextHopGroupId, prefix: &IpNetwork) {
         if let Some(shared) = self.installed.get_mut(&id) {
-            shared.installed_routes += 1;
+            *shared.installed_routes.of_family(prefix) += 1;
         }
     }
 
-    /// A route in the kernel no longer uses this group. After the last one, the
-    /// group is deleted, unless it is still in use.
-    pub fn dec_routes(&mut self, id: NextHopGroupId) {
+    /// Our route for `prefix` in the kernel no longer uses this group. After the
+    /// last one, the group is deleted, unless it is still in use.
+    pub fn dec_routes(&mut self, id: NextHopGroupId, prefix: &IpNetwork) {
         if let Some(shared) = self.installed.get_mut(&id) {
-            shared.installed_routes = shared.installed_routes.saturating_sub(1);
+            let routes = shared.installed_routes.of_family(prefix);
+            *routes = routes.saturating_sub(1);
             self.delete_if_unused(id);
         }
     }
@@ -410,7 +431,7 @@ impl GroupTable {
         let unused = self
             .installed
             .get(&id)
-            .is_some_and(|shared| shared.groups.is_empty() && shared.installed_routes == 0);
+            .is_some_and(|shared| shared.groups.is_empty() && shared.installed_routes.total() == 0);
         if unused {
             self.installed.remove(&id);
             self.to_delete.push(id);

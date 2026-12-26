@@ -402,8 +402,8 @@ A route always points to a group, even if there is only one gateway.
 
 **Sharing groups.** BGP next hops with the same gateways and weights share one
 group. If 1000 BGP next hops are all reached through `192.0.2.1`, one write moves
-all their routes. This matters for IPv4, as the kernel walks its whole route
-table each time a group changes.
+all their routes. This matters because the kernel walks its whole IPv4 or IPv6
+route table each time a group with such routes is replaced.
 
 - If only some of those 1000 move, they get another group, and we rewrite their
   routes. The others keep theirs.
@@ -411,8 +411,12 @@ table each time a group changes.
   `192.0.2.1`, and `10.255.0.2` through `192.0.2.9`, so each has its own group.
   Then `192.0.2.1` fails, and OSPF moves `10.255.0.1` to `192.0.2.9` too. We
   change its group, which is one write, and now both groups have `192.0.2.9`.
-  The kernel allows that. We don't merge them, as every route of one would have
-  to be rewritten to point to the other.
+  The kernel allows that. We don't merge large groups, as every route of one
+  would have to be rewritten to point to the other.
+- With hundreds of small groups, those walks take longer than writing the routes
+  again. So if a group has fewer than 1/128 of the routes in the table, we don't
+  replace it. Its routes move to a group that has the new gateways already, or to
+  a new one. This also merges small groups that end up the same.
 
 **Writing them.**
 

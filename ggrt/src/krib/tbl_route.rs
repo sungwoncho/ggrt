@@ -219,6 +219,26 @@ impl Destination {
     }
 }
 
+/// How many routes there are of each family.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteCount {
+    pub ipv4: usize,
+    pub ipv6: usize,
+}
+
+impl RouteCount {
+    pub fn total(&self) -> usize {
+        self.ipv4 + self.ipv6
+    }
+
+    pub fn of_family(&mut self, prefix: &IpNetwork) -> &mut usize {
+        match prefix {
+            IpNetwork::V4(_) => &mut self.ipv4,
+            IpNetwork::V6(_) => &mut self.ipv6,
+        }
+    }
+}
+
 /// Every route, ours and the kernel's, by prefix.
 #[derive(Default)]
 pub struct RouteTable {
@@ -245,6 +265,14 @@ impl RouteTable {
         match prefix {
             IpNetwork::V4(net) => self.ipv4.get_or_insert_with(net, Destination::default),
             IpNetwork::V6(net) => self.ipv6.get_or_insert_with(net, Destination::default),
+        }
+    }
+
+    /// How many prefixes there are.
+    pub fn count(&self) -> RouteCount {
+        RouteCount {
+            ipv4: self.ipv4.len(),
+            ipv6: self.ipv6.len(),
         }
     }
 
