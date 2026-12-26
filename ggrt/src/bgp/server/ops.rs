@@ -375,7 +375,7 @@ impl BgpServer {
             peer.conn.capabilities = Some(negotiated_capabilities);
         }
         if let Some(iface) = iface {
-            self.set_session_iface(peer_ip, iface.index).await;
+            self.set_session_iface(peer_ip, Some(iface.index)).await;
         }
     }
 

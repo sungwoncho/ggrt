@@ -762,6 +762,7 @@ pub trait Kernel: Send + 'static {
 
 pub enum KernelEvent {
     InterfacesChanged,
+    InterfaceDeleted(InterfaceIndex), // its index may be another link's by now
     RouteAdded(FibRoute),   // by another process
     RouteReplaced(FibRoute), // took the place of one with its prefix and metric
     RouteDeleted(FibRoute),
@@ -830,8 +831,16 @@ session's.
 The interface can change while the session stays up: someone moves our address
 from eth0 to eth1, or deletes eth0 and creates it again, which gives it a new
 index. When a link or address changes, krib sends BGP all interfaces. BGP finds
-the one of each session again, and moves the peer's link-local next hops to the new one. While
-no interface matches, BGP keeps the old one.
+the one of each session again, and moves the peer's link-local next hops to the
+new one.
+
+If no interface matches:
+
+- The old one still exists, for example with our address removed: BGP keeps it.
+- The old one was deleted or moved to another network namespace: the session has
+  no interface until one matches again. Linux can give the old index to an
+  unrelated link, where `fe80::2` is another router. This also applies to the
+  stale routes of a peer that is restarting.
 
 ### Next hop tracking
 
@@ -995,6 +1004,9 @@ We log a warning when we don't use a route for this reason.
 ### Config
 
 - `service krib { }` turns installs and next hop tracking on.
-- `metric <n>`: default 20, not 0. Takes effect at restart.
+- `metric <n>`: default 20, not 0. Can't change while the daemon runs.
+- `retain-fib <bool>`: default true. Can change while the daemon runs. When BGP
+  stops, it asks krib for the value in use.
+- krib has its own `GetConfig` and `ApplyConfig` calls for its block.
 
 What comes next: [krib future work](future-work.md).

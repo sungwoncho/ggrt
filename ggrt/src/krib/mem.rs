@@ -219,6 +219,17 @@ impl MemoryKernel {
         state.notify(KernelEvent::InterfacesChanged);
     }
 
+    /// Deletes the interface with the index of `iface`, and gives the index
+    /// to `iface` before subscribers can read the interfaces.
+    pub fn replace_iface(&self, iface: InterfaceInfo) {
+        let mut state = self.lock();
+        let index = iface.index;
+        state.ifaces.retain(|old| old.index != index);
+        state.ifaces.push(iface);
+        state.notify(KernelEvent::InterfaceDeleted(index));
+        state.notify(KernelEvent::InterfacesChanged);
+    }
+
     fn lock(&self) -> MutexGuard<'_, MemoryState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
