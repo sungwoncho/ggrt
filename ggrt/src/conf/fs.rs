@@ -77,6 +77,33 @@ pub fn read_service_block(path: &Path, kind: &str) -> io::Result<Option<String>>
     Ok(range.map(|range| text[range].to_string()))
 }
 
+/// A config text and its hash.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigSnapshot {
+    pub hash: String,
+    pub text: String,
+}
+
+impl ConfigSnapshot {
+    pub fn new(text: String) -> Self {
+        ConfigSnapshot {
+            hash: config_hash(&text),
+            text,
+        }
+    }
+}
+
+/// A new `service` block to apply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigChange {
+    /// Empty for no block.
+    pub text: String,
+    /// Fail unless the running config has this hash.
+    pub expected_hash: Option<String>,
+    /// Change nothing, only check it.
+    pub check_only: bool,
+}
+
 /// 64-bit FNV-1a hash of a config text.
 pub fn config_hash(text: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;

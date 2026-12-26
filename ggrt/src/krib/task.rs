@@ -47,7 +47,10 @@ pub async fn start<B: Kernel>(
     let mut task = KribTask::new(kernel, route_install, ops);
     task.init(events_tx).await?;
     tokio::spawn(task.run());
-    Ok(KribClient { tx, route_install })
+    Ok(KribClient {
+        tx,
+        metric: route_install.metric(),
+    })
 }
 
 struct KribTask<B: Kernel> {
@@ -66,7 +69,7 @@ struct KribTask<B: Kernel> {
 impl<B: Kernel> KribTask<B> {
     fn new(kernel: B, route_install: RouteInstall, ops: mpsc::UnboundedReceiver<KribOp>) -> Self {
         KribTask {
-            rib: Rib::new(route_install.metric(), NextHopMode::Inline),
+            rib: Rib::new(route_install.metric().unwrap_or(0), NextHopMode::Inline),
             kernel,
             nh_mgr: NextHopManager::new(),
             route_install,
@@ -191,6 +194,14 @@ impl<B: Kernel> KribTask<B> {
             }
             KribOp::ListNextHops(reply) => {
                 let _ = reply.send(self.rib.nh_infos());
+            }
+            KribOp::GetRetainFib(reply) => {
+                let _ = reply.send(self.route_install.retain_fib());
+            }
+            KribOp::SetRetainFib(new) => {
+                if let RouteInstall::On { retain_fib, .. } = &mut self.route_install {
+                    *retain_fib = new;
+                }
             }
             KribOp::Stats(reply) => {
                 let stats = match self.route_install {
@@ -594,7 +605,7 @@ mod tests {
         task.read_routes().await;
         let krib = KribClient {
             tx,
-            route_install: INSTALL,
+            metric: INSTALL.metric(),
         };
         (task, krib)
     }
@@ -1914,8 +1925,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_retain_fib() {
-        // (retain the FIB, stopped by an op or because every client is gone)
-        for (retain_fib, by_op) in [(true, true), (true, false), (false, true), (false, false)] {
+        // (retain the FIB at start, changed to, stopped by an op or because
+        // every client is gone)
+        let cases = [
+            (true, None, true),
+            (true, None, false),
+            (false, None, true),
+            (false, None, false),
+            (true, Some(false), true),
+            (false, Some(true), true),
+        ];
+        for (retain_fib, change, by_op) in cases {
             let kernel = connect(MemoryKernel::with_nh_groups());
             let (tx, ops) = mpsc::unbounded_channel();
             let events_tx = KernelEventSender::new(tx.downgrade());
@@ -1931,18 +1951,22 @@ mod tests {
             write_all(&mut task).await;
             assert_eq!((kernel.routes().len(), kernel.nh_groups().len()), (1, 1));
 
+            if let Some(change) = change {
+                tx.send(KribOp::SetRetainFib(change)).unwrap();
+            }
             if by_op {
                 let (reply_tx, _reply_rx) = oneshot::channel();
                 tx.send(KribOp::Shutdown(reply_tx)).unwrap();
             }
             drop(tx);
             task.run().await;
-            let left = usize::from(retain_fib);
+            let left = usize::from(change.unwrap_or(retain_fib));
             assert_eq!(
                 (kernel.routes().len(), kernel.nh_groups().len()),
                 (left, left),
-                "retain {}, op {}",
+                "retain {}, change {:?}, op {}",
                 retain_fib,
+                change,
                 by_op
             );
         }

@@ -83,6 +83,14 @@ impl Root {
             _ => None,
         })
     }
+
+    /// The `service krib` block, to change in place.
+    pub fn krib_mut(&mut self) -> Option<&mut KribServiceBody> {
+        stmts_mut(&mut self.items).find_map(|service| match service {
+            Service::Krib(body) => Some(body),
+            _ => None,
+        })
+    }
 }
 
 impl fmt::Display for Service {

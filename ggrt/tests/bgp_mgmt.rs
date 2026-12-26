@@ -38,7 +38,7 @@ use ggrt::conf::bgp::{
     AddPathSend, Afi, AfiSafi, AfiSafiConfig, BgpConfig, BmpConfig, LlgrConfig, MaxPrefixAction,
     MaxPrefixSetting, PeerAddr, PeerConfig as ConfPeerConfig, PrefixMatchConfig, Safi,
 };
-use ggrt::conf::fs::prev_path_for;
+use ggrt::conf::fs::{prev_path_for, ConfigChange};
 use ggrt::conf::lang::{lines, Root, Service};
 use ggrt::conf::lang_bgp::{
     BgpServiceBody, BodyStmt, FamilyBlock, FamilyDirective, LsLinkBlock, LsNlriKind, LsNodeBlock,
@@ -1792,20 +1792,38 @@ async fn test_apply_config_expected_hash() {
 
     let mut candidate = server.read_conf();
     candidate.bmp_servers.clear();
+    let mut change = ConfigChange {
+        text: candidate.to_conf_str().unwrap(),
+        expected_hash: Some(start.hash),
+        check_only: false,
+    };
     let err = server
         .client
-        .apply_config(candidate.to_conf_str().unwrap(), Some(start.hash))
+        .apply_config(change.clone())
         .await
         .expect_err("stale expected hash");
     assert_eq!(err.code(), Code::Aborted, "{}", err.message());
     assert_eq!(server.client.get_config().await.unwrap(), current);
     assert_eq!(server.read_conf().bmp_servers.len(), 1);
 
-    let hash = server
-        .client
-        .apply_config(candidate.to_conf_str().unwrap(), Some(current.hash))
-        .await
-        .unwrap();
+    // Only checked: nothing changes, and a bad config is refused.
+    change.expected_hash = Some(current.hash.clone());
+    change.check_only = true;
+    let hash = server.client.apply_config(change.clone()).await.unwrap();
+    assert_eq!(hash, current.hash);
+    let mut asn_change = candidate.clone();
+    asn_change.asn = 65099;
+    let bad = ConfigChange {
+        text: asn_change.to_conf_str().unwrap(),
+        ..change.clone()
+    };
+    let err = server.client.apply_config(bad).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{}", err.message());
+    assert_eq!(server.client.get_config().await.unwrap(), current);
+    assert_eq!(server.read_conf().bmp_servers.len(), 1);
+
+    change.check_only = false;
+    let hash = server.client.apply_config(change).await.unwrap();
     let after = server.client.get_config().await.unwrap();
     assert_eq!(after.hash, hash);
     assert!(server.read_conf().bmp_servers.is_empty());

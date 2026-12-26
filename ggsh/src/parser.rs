@@ -25,6 +25,7 @@ use ggrt::conf::lang_bgp::{
     BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, RpkiCacheKey, ServerGracefulRestartKey,
     TopKey,
 };
+use ggrt::conf::lang_krib::KribKey;
 use ggrt::krib::grpc::proto::RouteState;
 
 use crate::grammar::Node;
@@ -57,6 +58,7 @@ pub enum KribCommand {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ServiceKind {
     Bgp,
+    Krib,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -89,6 +91,7 @@ pub enum Command {
     SetTelemetryPrometheusListen,      // args: [addr]
     /// args: [value]
     SetGracefulRestart(ServerGracefulRestartKey),
+    SetKrib(KribKey), // args: [value]
 
     UnsetTop(TopKey),                             // args: []
     UnsetTopOriginate,                            // args: [prefix]
@@ -113,6 +116,7 @@ pub enum Command {
     UnsetGracefulRestart,                         // args: []
     /// args: []
     UnsetGracefulRestartSetting(ServerGracefulRestartKey),
+    UnsetKrib(KribKey), // args: []
 }
 
 pub struct HelpEntry {
@@ -389,6 +393,7 @@ mod tests {
     fn test_parse_config_root_commands() {
         for (input, expected) in [
             ("service bgp", Command::EnterService(ServiceKind::Bgp)),
+            ("service krib", Command::EnterService(ServiceKind::Krib)),
             ("commit", Command::Commit),
             ("exit", Command::Exit),
             ("show diff", Command::ShowDiff),

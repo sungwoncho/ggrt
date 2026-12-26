@@ -37,7 +37,8 @@ crates:
 - `ggsh` - the "gg shell" CLI that talks to `ggbgpd` over gRPC. `tests/`
   spawn a real `ggbgpd` subprocess.
 - `proto/` - the gRPC APIs, one file per service (`bgp.proto`, `krib.proto`),
-  compiled by `ggrt/build.rs`.
+  and the config messages they share (`config.proto`). Compiled by
+  `ggrt/build.rs`.
 - `docker/` - Dockerfile and compose file.
 - `docs/` - user and developer docs, plain Markdown.
 - `systests/` - shell system tests against release binaries (`linux.sh`

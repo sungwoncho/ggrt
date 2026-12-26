@@ -16,6 +16,7 @@ use ggrt::conf::lang_bgp::{
     BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, PolicyRuleKey, RpkiCacheKey,
     ServerGracefulRestartKey, TopKey, ValueKind,
 };
+use ggrt::conf::lang_krib::KribKey;
 use ggrt::krib::grpc::proto::RouteState;
 
 use crate::cmd_krib::route_state_name;
@@ -165,6 +166,21 @@ impl SchemaKey for ServerGracefulRestartKey {
     }
 }
 
+impl SchemaKey for KribKey {
+    fn all() -> &'static [Self] {
+        KribKey::all()
+    }
+    fn as_str(&self) -> &'static str {
+        KribKey::as_str(self)
+    }
+    fn help(&self) -> &'static str {
+        KribKey::help(self)
+    }
+    fn value_kind(&self) -> ValueKind {
+        KribKey::value_kind(self)
+    }
+}
+
 /// Generates `<key> <value>` leaves for every variant of `K`, with `make_cmd`
 /// turning the key into the command attached at the value node.
 fn setting_leaves<K: SchemaKey>(make_cmd: impl Fn(K) -> Command) -> Vec<Node> {
@@ -193,11 +209,12 @@ pub fn tree() -> Vec<Node> {
 /// `(config)>` grammar — session verbs only.
 pub fn tree_config() -> Vec<Node> {
     vec![
-        Node::keyword("service", "Enter a service block").children(vec![Node::keyword(
-            "bgp",
-            "Enter the BGP service",
-        )
-        .cmd(Command::EnterService(ServiceKind::Bgp))]),
+        Node::keyword("service", "Enter a service block").children(vec![
+            Node::keyword("bgp", "Enter the BGP service")
+                .cmd(Command::EnterService(ServiceKind::Bgp)),
+            Node::keyword("krib", "Enter the krib service")
+                .cmd(Command::EnterService(ServiceKind::Krib)),
+        ]),
         Node::keyword("commit", "Apply candidate, persist, return to operational")
             .cmd(Command::Commit),
         Node::keyword("exit", "Discard candidate and return to operational").cmd(Command::Exit),
@@ -205,15 +222,32 @@ pub fn tree_config() -> Vec<Node> {
     ]
 }
 
-/// `(config-bgp)>` grammar — full BGP service editing.
-pub fn tree_config_bgp() -> Vec<Node> {
-    let mut nodes = vec![
+/// Verbs of every service's config level.
+fn tree_config_service() -> Vec<Node> {
+    vec![
         Node::keyword("commit", "Apply candidate, persist, return to operational")
             .cmd(Command::Commit),
         Node::keyword("exit", "Return to (config)").cmd(Command::Exit),
-        Node::keyword("show", "Show information").children(tree_show_cfg_bgp()),
-        Node::keyword("unset", "Remove a setting, peer, or block").children(unset_subtree()),
-    ];
+        Node::keyword("show", "Show information").children(tree_show_cfg_service()),
+    ]
+}
+
+/// `(config-krib)>` grammar.
+pub fn tree_config_krib() -> Vec<Node> {
+    let mut nodes = tree_config_service();
+    let unset = KribKey::all()
+        .iter()
+        .map(|&key| Node::keyword(key.as_str(), key.help()).cmd(Command::UnsetKrib(key)));
+    nodes.push(Node::keyword("unset", "Remove a setting").children(unset.collect()));
+    nodes.extend(setting_leaves::<KribKey>(Command::SetKrib));
+    nodes
+}
+
+/// `(config-bgp)>` grammar — full BGP service editing.
+pub fn tree_config_bgp() -> Vec<Node> {
+    let mut nodes = tree_config_service();
+    nodes
+        .push(Node::keyword("unset", "Remove a setting, peer, or block").children(unset_subtree()));
     nodes.extend(setting_leaves::<TopKey>(Command::SetTop));
     nodes.push(
         Node::keyword("originate", "Originate a prefix").children(vec![Node::arg(
@@ -258,9 +292,8 @@ fn tree_show_cfg() -> Vec<Node> {
     ]
 }
 
-/// `show` subtree available in `(config-bgp)`. Adds bare `show` for the
-/// candidate.
-fn tree_show_cfg_bgp() -> Vec<Node> {
+/// `show` subtree available in a service's config level. Adds the candidate.
+fn tree_show_cfg_service() -> Vec<Node> {
     vec![
         Node::keyword("diff", "Candidate vs running config").cmd(Command::ShowDiff),
         Node::keyword("running-config", "Currently running config").cmd(Command::ShowRunningConfig),

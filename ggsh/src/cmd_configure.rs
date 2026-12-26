@@ -15,8 +15,10 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
-use ggrt::bgp::ConfigSnapshot;
 use ggrt::conf::bgp::{Afi, Safi};
+use ggrt::conf::fs::{ConfigChange, ConfigSnapshot};
+use ggrt::conf::grpc::proto::GetConfigRequest;
+use ggrt::conf::grpc::{change_to_stream, config_from_stream};
 use ggrt::conf::lang::{
     lines, parse, push_block, push_stmt, remove_stmts, set_stmt, stmts, Item, Root, Service,
 };
@@ -28,10 +30,11 @@ use ggrt::conf::lang_bgp::{
     RpkiCacheKey, RpkiCacheStmt, ServerGracefulRestartBlock, ServerGracefulRestartKey,
     ServerGracefulRestartStmt, Setting, TelemetryBlock, TelemetryStmt, TopKey,
 };
-use tonic::Code;
+use ggrt::conf::lang_krib::{KribKey, KribServiceBody, KribStmt};
+use tonic::{Code, Status};
 
 use crate::parser::Command;
-use crate::shell::{Candidate, Shell, ShellLevel};
+use crate::shell::{Candidate, RunningConfig, Shell, ShellLevel};
 
 pub async fn enter_configure(shell: &mut Shell) -> Result<(), String> {
     if shell.levels.last() != Some(&ShellLevel::Root) {
@@ -43,28 +46,38 @@ pub async fn enter_configure(shell: &mut Shell) -> Result<(), String> {
 }
 
 /// Start a candidate from the daemon's config.
-pub fn start_candidate(shell: &mut Shell, config: ConfigSnapshot) -> Result<(), String> {
+pub fn start_candidate(shell: &mut Shell, running: RunningConfig) -> Result<(), String> {
     shell.candidate = Some(Candidate {
-        config: parse_config(&config.text)?,
-        running_config_hash: config.hash,
+        config: parse_config(&running)?,
+        running,
         edits: Vec::new(),
     });
     Ok(())
 }
 
-async fn fetch_config(shell: &mut Shell) -> Result<ConfigSnapshot, String> {
-    let client = shell.bgp().await?;
-    client
-        .get_config()
-        .await
-        .map_err(|status| format!("failed to fetch config: {}", status.message()))
+async fn fetch_config(shell: &mut Shell) -> Result<RunningConfig, String> {
+    let failed = |status: Status| format!("failed to fetch config: {}", status.message());
+    let bgp = match shell.bgp().await?.get_config().await {
+        Ok(config) => Some(config),
+        Err(status) if status.code() == Code::Unimplemented => None,
+        Err(status) => return Err(failed(status)),
+    };
+    let krib = shell.krib().await?.get_config(GetConfigRequest {}).await;
+    let krib = config_from_stream(krib.map_err(failed)?.into_inner()).await;
+    let krib = krib.map_err(failed)?;
+    Ok(RunningConfig { bgp, krib })
 }
 
-fn parse_config(text: &str) -> Result<Root, String> {
-    if text.trim().is_empty() {
-        return Ok(Root::default());
-    }
-    parse(text).map_err(|e| format!("failed to parse config: {}", e))
+/// The blocks as in `ggrt.conf`, with a blank line between them.
+fn config_text(running: &RunningConfig) -> String {
+    let bgp = running.bgp.as_ref().map_or("", |config| &config.text);
+    let blocks = [bgp, &running.krib.text];
+    let blocks: Vec<&str> = blocks.into_iter().filter(|text| !text.is_empty()).collect();
+    blocks.join("\n")
+}
+
+fn parse_config(running: &RunningConfig) -> Result<Root, String> {
+    parse(&config_text(running)).map_err(|e| format!("failed to parse config: {}", e))
 }
 
 /// Apply the candidate with ApplyConfig. If the config changed since
@@ -73,24 +86,12 @@ fn parse_config(text: &str) -> Result<Root, String> {
 pub async fn commit_configure(shell: &mut Shell) -> Result<(), String> {
     if !matches!(
         shell.levels.last(),
-        Some(ShellLevel::Configure | ShellLevel::BgpService)
+        Some(ShellLevel::Configure | ShellLevel::BgpService | ShellLevel::KribService)
     ) {
         return Err("not in configure mode".into());
     }
-    let candidate = shell
-        .candidate
-        .as_ref()
-        .ok_or_else(|| "no candidate config".to_string())?;
-    let text = candidate.config.to_string();
-    let expected_hash = candidate.running_config_hash.clone();
-
-    let result = {
-        let client = shell.bgp().await?;
-        client.apply_config(text, Some(expected_hash)).await
-    };
-
-    match result {
-        Ok(_) => {
+    match apply_candidate(shell).await {
+        Ok(()) => {
             // Pop everything above Root and drop the candidate.
             while !matches!(shell.levels.last(), Some(ShellLevel::Root) | None) {
                 shell.levels.pop();
@@ -98,7 +99,7 @@ pub async fn commit_configure(shell: &mut Shell) -> Result<(), String> {
             shell.exit_configure_mode();
             Ok(())
         }
-        Err(status) if status.code() == Code::Aborted => {
+        Err(CommitError::Conflict) => {
             rebase_candidate(shell).await?;
             show_diff(shell).await?;
             Err(
@@ -107,8 +108,81 @@ pub async fn commit_configure(shell: &mut Shell) -> Result<(), String> {
                     .into(),
             )
         }
-        Err(status) => Err(format!("commit failed: {}", status.message())),
+        Err(CommitError::Failed(reason)) => Err(format!("commit failed: {}", reason)),
     }
+}
+
+/// Why a commit failed.
+enum CommitError {
+    /// The running config changed since `configure`.
+    Conflict,
+    Failed(String),
+}
+
+impl From<Status> for CommitError {
+    fn from(status: Status) -> Self {
+        match status.code() {
+            Code::Aborted => CommitError::Conflict,
+            _ => CommitError::Failed(status.message().to_string()),
+        }
+    }
+}
+
+/// Send the blocks that changed. krib's is checked before BGP's is applied, so
+/// that a change that krib refuses leaves BGP alone too.
+async fn apply_candidate(shell: &mut Shell) -> Result<(), CommitError> {
+    let candidate = shell
+        .candidate
+        .as_ref()
+        .ok_or_else(|| CommitError::Failed("no candidate config".to_string()))?;
+    let running = candidate.running.clone();
+    let config = &candidate.config;
+    let bgp = config.bgp().map(|body| format!("{}\n", body));
+    let bgp = bgp.filter(|text| running.bgp.as_ref().map(|config| &config.text) != Some(text));
+    let krib = config.krib().map(|body| format!("{}\n", body));
+    let krib = krib.filter(|text| *text != running.krib.text);
+
+    if let (Some(_), Some(krib)) = (&bgp, &krib) {
+        apply_krib(shell, krib, &running.krib.hash, true).await?;
+    }
+    if let Some(text) = bgp {
+        let Some(running) = running.bgp else {
+            return Err(CommitError::Failed(
+                "adding 'service bgp' requires daemon restart".to_string(),
+            ));
+        };
+        let client = shell.bgp().await.map_err(CommitError::Failed)?;
+        let change = ConfigChange {
+            text: text.clone(),
+            expected_hash: Some(running.hash),
+            check_only: false,
+        };
+        let hash = client.apply_config(change).await?;
+        // If krib's fails after this, the next commit sends only krib's.
+        if let Some(candidate) = shell.candidate.as_mut() {
+            candidate.running.bgp = Some(ConfigSnapshot { hash, text });
+        }
+    }
+    if let Some(krib) = krib {
+        apply_krib(shell, &krib, &running.krib.hash, false).await?;
+    }
+    Ok(())
+}
+
+async fn apply_krib(
+    shell: &mut Shell,
+    text: &str,
+    expected_hash: &str,
+    check_only: bool,
+) -> Result<(), CommitError> {
+    let change = ConfigChange {
+        text: text.to_string(),
+        expected_hash: Some(expected_hash.to_string()),
+        check_only,
+    };
+    let client = shell.krib().await.map_err(CommitError::Failed)?;
+    client.apply_config(change_to_stream(change)).await?;
+    Ok(())
 }
 
 /// Fetch the current config and replay the typed commands on it.
@@ -119,7 +193,7 @@ async fn rebase_candidate(shell: &mut Shell) -> Result<(), String> {
 
 /// Replay the typed commands on `config`. If a command fails, the
 /// candidate stays as it was.
-fn rebase_onto(shell: &mut Shell, config: ConfigSnapshot) -> Result<(), String> {
+fn rebase_onto(shell: &mut Shell, config: RunningConfig) -> Result<(), String> {
     let old = shell.candidate.take();
     let edits = old
         .as_ref()
@@ -134,7 +208,7 @@ fn rebase_onto(shell: &mut Shell, config: ConfigSnapshot) -> Result<(), String> 
 
 fn replay_edits(
     shell: &mut Shell,
-    config: ConfigSnapshot,
+    config: RunningConfig,
     edits: Vec<(Command, Vec<String>)>,
 ) -> Result<(), String> {
     start_candidate(shell, config)?;
@@ -154,7 +228,7 @@ fn replay_edits(
 
 pub async fn show_running_config(shell: &mut Shell) -> Result<(), String> {
     let config = fetch_config(shell).await?;
-    print!("{}", config.text);
+    print!("{}", config_text(&config));
     Ok(())
 }
 
@@ -173,7 +247,7 @@ pub async fn show_diff(shell: &mut Shell) -> Result<(), String> {
         .as_ref()
         .map(|candidate| candidate.config.clone())
         .ok_or_else(|| "no candidate config".to_string())?;
-    let running = parse_config(&fetch_config(shell).await?.text)?;
+    let running = parse_config(&fetch_config(shell).await?)?;
 
     let candidate_lines: BTreeSet<String> = flatten(&candidate).into_iter().collect();
     let running_lines: BTreeSet<String> = flatten(&running).into_iter().collect();
@@ -209,6 +283,7 @@ pub fn apply_edit(shell: &mut Shell, cmd: Command, args: &[String]) -> Result<()
         Command::SetTelemetryPrometheusListen => {
             apply_set_telemetry_prometheus_listen(shell, &args[0])?
         }
+        Command::SetKrib(key) => apply_set_krib(shell, key, &args[0])?,
 
         Command::UnsetTop(key) => apply_unset_top(shell, key)?,
         Command::UnsetTopOriginate => apply_unset_top_originate(shell, &args[0])?,
@@ -240,6 +315,7 @@ pub fn apply_edit(shell: &mut Shell, cmd: Command, args: &[String]) -> Result<()
         Command::UnsetTelemetryCloudwatchEmf => apply_unset_telemetry_cloudwatch_emf(shell)?,
         Command::UnsetTelemetryPrometheus => apply_unset_telemetry_prometheus(shell)?,
         Command::UnsetTelemetryPrometheusListen => apply_unset_telemetry_prometheus_listen(shell)?,
+        Command::UnsetKrib(key) => apply_unset_krib(shell, key)?,
         _ => return Err(format!("{:?} is not a config edit", cmd)),
     }
     Ok(())
@@ -476,6 +552,28 @@ pub fn apply_set_telemetry_prometheus_listen(shell: &mut Shell, addr: &str) -> R
         PrometheusStmt::Listen(addr.to_string()),
         |_| true,
     );
+    Ok(())
+}
+
+pub fn apply_set_krib(shell: &mut Shell, key: KribKey, value: &str) -> Result<(), String> {
+    let stmt = KribStmt::parse(key, value)?;
+    let body = krib_body_mut(shell)?;
+    set_stmt(&mut body.items, stmt, |old| old.key() == key);
+    Ok(())
+}
+
+pub fn apply_unset_krib(shell: &mut Shell, key: KribKey) -> Result<(), String> {
+    let candidate = shell
+        .candidate
+        .as_mut()
+        .ok_or_else(|| "no candidate config".to_string())?;
+    let removed = candidate
+        .config
+        .krib_mut()
+        .is_some_and(|body| remove_stmts(&mut body.items, |stmt| stmt.key() == key));
+    if !removed {
+        return Err(format!("{} not set", key.as_str()));
+    }
     Ok(())
 }
 
@@ -780,17 +878,34 @@ fn bgp_body_mut(shell: &mut Shell) -> Result<&mut BgpServiceBody, String> {
         .ok_or_else(|| "no candidate config".to_string())?
         .config;
     if candidate.bgp().is_none() {
-        if !matches!(candidate.items.last(), None | Some(Item::Newline)) {
-            candidate.items.push(Item::Newline);
-        }
-        candidate
-            .items
-            .push(Item::Stmt(Service::Bgp(BgpServiceBody::default())));
-        candidate.items.push(Item::Newline);
+        push_service(candidate, Service::Bgp(BgpServiceBody::default()));
     }
     candidate
         .bgp_mut()
         .ok_or_else(|| "no service bgp block".to_string())
+}
+
+fn krib_body_mut(shell: &mut Shell) -> Result<&mut KribServiceBody, String> {
+    let candidate = &mut shell
+        .candidate
+        .as_mut()
+        .ok_or_else(|| "no candidate config".to_string())?
+        .config;
+    if candidate.krib().is_none() {
+        push_service(candidate, Service::Krib(KribServiceBody::default()));
+    }
+    candidate
+        .krib_mut()
+        .ok_or_else(|| "no service krib block".to_string())
+}
+
+/// Add a service block on a line of its own.
+fn push_service(config: &mut Root, service: Service) {
+    if !matches!(config.items.last(), None | Some(Item::Newline)) {
+        config.items.push(Item::Newline);
+    }
+    config.items.push(Item::Stmt(service));
+    config.items.push(Item::Newline);
 }
 
 fn is_originate(stmt: &BodyStmt, prefix: &str) -> bool {
@@ -932,10 +1047,15 @@ where
         .map_err(|e| format!("invalid {} '{}': {}", key, value, e))
 }
 
-/// Flat one-line-per-leaf serialization in the same shape the operator types
-/// at the `(config-bgp)` prompt. Used by `show diff`.
+/// Flat one-line-per-leaf serialization, for `show diff`. BGP's lines are in
+/// the shape the operator types at the `(config-bgp)` prompt, krib's start with
+/// `service krib`.
 fn flatten(root: &Root) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(body) = root.krib() {
+        lines.push("service krib".to_string());
+        lines.extend(stmts(&body.items).map(|stmt| format!("service krib {}", stmt)));
+    }
     let Some(body) = root.bgp() else {
         return lines;
     };
@@ -1049,17 +1169,20 @@ mod tests {
         Shell::new(HashMap::new(), None)
     }
 
+    fn running_bgp(hash: &str, text: &str) -> RunningConfig {
+        RunningConfig {
+            bgp: Some(ConfigSnapshot {
+                hash: hash.to_string(),
+                text: text.to_string(),
+            }),
+            krib: ConfigSnapshot::default(),
+        }
+    }
+
     /// A shell in `(config-bgp)` with an empty candidate.
     fn setup_bgp() -> Shell {
         let mut shell = test_shell();
-        start_candidate(
-            &mut shell,
-            ConfigSnapshot {
-                hash: "v1".into(),
-                text: String::new(),
-            },
-        )
-        .unwrap();
+        start_candidate(&mut shell, RunningConfig::default()).unwrap();
         shell.enter_level(ShellLevel::Configure).unwrap();
         shell.enter_level(ShellLevel::BgpService).unwrap();
         shell
@@ -1115,14 +1238,11 @@ mod tests {
         // A fresh config with a peer someone else added.
         rebase_onto(
             &mut shell,
-            ConfigSnapshot {
-                hash: "v2".into(),
-                text: "service bgp {\n  asn 1\n  router-id 1.1.1.1\n  peer edge9 {\n    addr 10.0.0.9\n    remote-as 9\n  }\n}\n".into(),
-            },
+            running_bgp("v2", "service bgp {\n  asn 1\n  router-id 1.1.1.1\n  peer edge9 {\n    addr 10.0.0.9\n    remote-as 9\n  }\n}\n"),
         )
         .unwrap();
         let candidate = shell.candidate.as_ref().unwrap();
-        assert_eq!(candidate.running_config_hash, "v2");
+        assert_eq!(candidate.running.bgp.as_ref().unwrap().hash, "v2");
         assert_eq!(candidate.edits.len(), 3);
         let text = candidate.config.to_string();
         for want in ["asn 65001", "peer edge9", "peer edge1", "remote-as 65002"] {
@@ -1135,15 +1255,12 @@ mod tests {
         let before = shell.candidate.as_ref().unwrap().config.to_string();
         let err = rebase_onto(
             &mut shell,
-            ConfigSnapshot {
-                hash: "v3".into(),
-                text: "service bgp {\n  asn 1\n  router-id 1.1.1.1\n}\n".into(),
-            },
+            running_bgp("v3", "service bgp {\n  asn 1\n  router-id 1.1.1.1\n}\n"),
         )
         .unwrap_err();
         assert!(err.contains("config changed"), "got: {}", err);
         let candidate = shell.candidate.as_ref().unwrap();
-        assert_eq!(candidate.running_config_hash, "v2");
+        assert_eq!(candidate.running.bgp.as_ref().unwrap().hash, "v2");
         assert_eq!(candidate.edits.len(), 4);
         assert_eq!(candidate.config.to_string(), before);
     }

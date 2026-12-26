@@ -73,7 +73,8 @@ Changing a peer resets its session only when it has to. `admin-down`,
 session.
 
 `asn`, `router-id` and `listen-addr` can't change at runtime, since they
-affect every session. To change them, stop the daemon, edit `ggrt.conf` and
+affect every session. Neither can krib's `metric`, or whether there is a
+`service krib` block. To change them, stop the daemon, edit `ggrt.conf` and
 start it again.
 
 gRPC is served only on a local socket, so its file permissions decide who

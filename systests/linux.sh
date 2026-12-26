@@ -587,11 +587,16 @@ CONF
     fi
     echo "  kept after shutdown"
 
-    sed -i 's/^service krib {/&\n  retain-fib false\n/' "$TMPDIR/peer2.conf"
     ip netns exec "$NS2" "$daemon" --config "$TMPDIR/peer2.conf" --grpc-socket "$TMPDIR/peer2.sock" &
     PEER2_PID=$!
     poll_until "daemon not started again" 15 \
         "ip netns exec $NS2 curl -s http://127.0.0.1:9273/metrics | grep -qx 'bgpgg_krib_routes_installed 1'"
+    ip netns exec "$NS2" "$GGSH" --bgp-addr "unix:$TMPDIR/peer2.sock" <<'GGSH_COMMANDS'
+configure
+service krib
+retain-fib false
+commit
+GGSH_COMMANDS
     kill "$PEER2_PID"
     wait "$PEER2_PID" 2>/dev/null || true
     PEER2_PID=

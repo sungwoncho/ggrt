@@ -17,6 +17,7 @@
 
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 mod bsd;
+pub mod config;
 #[cfg(feature = "grpc")]
 pub mod grpc;
 mod iface;
@@ -249,11 +250,11 @@ pub enum RouteInstall {
 }
 
 impl RouteInstall {
-    /// Kernel metric of our routes. 0 if we install none.
-    fn metric(self) -> u32 {
+    /// Kernel metric of our routes. None if we install none.
+    fn metric(self) -> Option<u32> {
         match self {
-            RouteInstall::Off => 0,
-            RouteInstall::On { metric, .. } => metric,
+            RouteInstall::Off => None,
+            RouteInstall::On { metric, .. } => Some(metric),
         }
     }
 
@@ -298,6 +299,9 @@ pub enum KribOp {
     ListRoutes(Vec<IpNetwork>, oneshot::Sender<Vec<RouteInfo>>),
     /// Every next hop in use.
     ListNextHops(oneshot::Sender<Vec<NextHopInfo>>),
+    /// Whether our routes stay in the kernel when krib stops.
+    GetRetainFib(oneshot::Sender<bool>),
+    SetRetainFib(bool),
     /// Counts for metrics. None without installs.
     Stats(oneshot::Sender<Option<KribStats>>),
     /// Stops krib. Deletes every installed route, unless it retains the FIB.
@@ -373,17 +377,15 @@ pub struct RouteFamilies {
 #[derive(Clone, Debug)]
 pub struct KribClient {
     tx: mpsc::UnboundedSender<KribOp>,
-    route_install: RouteInstall,
+    /// Kernel metric of our routes. None if krib installs none.
+    metric: Option<u32>,
 }
 
 impl KribClient {
     /// A client with no krib behind it: it finds no interfaces.
     pub fn disconnected() -> Self {
         let (tx, _) = mpsc::unbounded_channel();
-        KribClient {
-            tx,
-            route_install: RouteInstall::Off,
-        }
+        KribClient { tx, metric: None }
     }
 
     /// Applies changes to protocols' best routes. Does nothing if krib has stopped.
@@ -410,9 +412,18 @@ impl KribClient {
         reply_rx.await.ok()
     }
 
-    /// Whether our routes stay in the kernel when krib stops.
-    pub fn retains_fib(&self) -> bool {
-        self.route_install.retain_fib()
+    /// Whether our routes stay in the kernel when krib stops. None if krib has
+    /// stopped.
+    pub async fn retains_fib(&self) -> Option<bool> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx.send(KribOp::GetRetainFib(reply_tx)).ok()?;
+        reply_rx.await.ok()
+    }
+
+    /// Sets whether our routes stay in the kernel when krib stops. Does nothing
+    /// without installs or if krib has stopped.
+    pub fn set_retain_fib(&self, retain_fib: bool) {
+        let _ = self.tx.send(KribOp::SetRetainFib(retain_fib));
     }
 
     pub fn is_connected(&self) -> bool {
@@ -449,12 +460,12 @@ impl KribClient {
 
     /// Whether krib installs routes. If not, it doesn't resolve next hops.
     pub fn installs_routes(&self) -> bool {
-        self.route_install != RouteInstall::Off
+        self.metric.is_some()
     }
 
     /// Kernel metric of the routes krib installs. 0 if it installs none.
     pub fn metric(&self) -> u32 {
-        self.route_install.metric()
+        self.metric.unwrap_or(0)
     }
 
     /// Tracks next hops. Their states come as an event, also of those that

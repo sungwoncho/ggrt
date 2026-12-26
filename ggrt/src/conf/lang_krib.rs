@@ -20,6 +20,7 @@ use crate::conf::lang::{
     expect_word, finish_statement, parse_err, parse_items, stmts, write_block, Item, ParseError,
     Token,
 };
+use crate::conf::lang_bgp::ValueKind;
 
 /// Kernel metric of our routes when `metric` isn't set.
 pub const DEFAULT_METRIC: u32 = 20;
@@ -74,43 +75,85 @@ impl fmt::Display for KribStmt {
     }
 }
 
+/// Settings inside `service krib { ... }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KribKey {
+    Metric,
+    RetainFib,
+}
+
+impl KribKey {
+    pub fn all() -> &'static [KribKey] {
+        &[KribKey::Metric, KribKey::RetainFib]
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            KribKey::Metric => "metric",
+            KribKey::RetainFib => "retain-fib",
+        }
+    }
+
+    pub fn help(&self) -> &'static str {
+        match self {
+            KribKey::Metric => "Kernel metric of our routes",
+            KribKey::RetainFib => "Keep our routes in the kernel when we stop",
+        }
+    }
+
+    pub fn value_kind(&self) -> ValueKind {
+        match self {
+            KribKey::Metric => ValueKind::U32,
+            KribKey::RetainFib => ValueKind::Bool,
+        }
+    }
+}
+
+impl KribStmt {
+    pub fn key(&self) -> KribKey {
+        match self {
+            KribStmt::Metric(_) => KribKey::Metric,
+            KribStmt::RetainFib(_) => KribKey::RetainFib,
+        }
+    }
+
+    pub fn parse(key: KribKey, value: &str) -> Result<KribStmt, String> {
+        let stmt = match key {
+            // 0 is what `ip route add` uses, so it isn't ours alone.
+            KribKey::Metric => value
+                .parse()
+                .ok()
+                .filter(|metric| *metric != 0)
+                .map(KribStmt::Metric),
+            KribKey::RetainFib => value.parse().ok().map(KribStmt::RetainFib),
+        };
+        stmt.ok_or_else(|| format!("invalid {} '{}'", key.as_str(), value))
+    }
+}
+
 pub(crate) fn parse_krib_body(
     tokens: &[Token],
     pos: &mut usize,
 ) -> Result<KribServiceBody, ParseError> {
-    let mut seen_metric = false;
-    let mut seen_retain_fib = false;
-    let items = parse_items(tokens, pos, "service krib", |key, line, tokens, pos| {
-        let stmt = match key {
-            "metric" => {
-                if seen_metric {
-                    return Err(parse_err(line, "duplicate 'metric'"));
-                }
-                seen_metric = true;
-                let (value, _) = expect_word(tokens, pos)
-                    .map_err(|_| parse_err(line, "metric requires a number"))?;
-                // 0 is what `ip route add` uses, so it isn't ours alone.
-                let metric = value
-                    .parse()
-                    .ok()
-                    .filter(|metric| *metric != 0)
-                    .ok_or_else(|| parse_err(line, format!("invalid metric '{}'", value)))?;
-                KribStmt::Metric(metric)
-            }
-            "retain-fib" => {
-                if seen_retain_fib {
-                    return Err(parse_err(line, "duplicate 'retain-fib'"));
-                }
-                seen_retain_fib = true;
-                let (value, _) = expect_word(tokens, pos)
-                    .map_err(|_| parse_err(line, "retain-fib requires true or false"))?;
-                let retain = value
-                    .parse()
-                    .map_err(|_| parse_err(line, format!("invalid retain-fib '{}'", value)))?;
-                KribStmt::RetainFib(retain)
-            }
-            other => return Err(parse_err(line, format!("unknown krib setting '{}'", other))),
-        };
+    let mut seen = Vec::new();
+    let items = parse_items(tokens, pos, "service krib", |word, line, tokens, pos| {
+        let key = KribKey::all()
+            .iter()
+            .copied()
+            .find(|key| key.as_str() == word)
+            .ok_or_else(|| parse_err(line, format!("unknown krib setting '{}'", word)))?;
+        if seen.contains(&key) {
+            return Err(parse_err(line, format!("duplicate '{}'", word)));
+        }
+        seen.push(key);
+        let (value, _) = expect_word(tokens, pos).map_err(|_| {
+            let expected = match key {
+                KribKey::Metric => "a number",
+                KribKey::RetainFib => "true or false",
+            };
+            parse_err(line, format!("{} requires {}", word, expected))
+        })?;
+        let stmt = KribStmt::parse(key, &value).map_err(|err| parse_err(line, err))?;
         finish_statement(tokens, pos)?;
         Ok(stmt)
     })?;

@@ -15,11 +15,14 @@ service krib {
 
 - `metric`: the kernel metric for all our routes. Default `20`. Set
   another if a different routing daemon on the host uses 20. It can't be
-  0, the metric of routes added by hand. A change
-  takes effect when the daemon restarts.
+  0, the metric of routes added by hand.
 - `retain-fib`: whether our routes stay in the kernel when we stop. Default
   `true`, so that traffic keeps flowing while we restart, for example for an
   upgrade. With `false` we delete them.
+
+`retain-fib` can be changed while the daemon runs, with ggsh's
+[configure mode](../ggrt/ggsh.md#krib). To change `metric`, or to add or remove
+`service krib`, stop the daemon, edit `ggrt.conf` and start it again.
 
 Our routes use kernel protocol 210 and the main table. `ip route show
 proto 210` lists them. On Linux 5.3 and later they point to next hop
@@ -44,7 +47,7 @@ delete those that no peer sent again. We don't wait for peers without
 graceful restart.
 
 If you stop the daemon for good, or remove `service krib`, nobody updates or
-deletes the routes anymore. Set `retain-fib false` before the last start, or
+deletes the routes anymore. Set `retain-fib false` before you stop it, or
 delete them by hand:
 
 ```

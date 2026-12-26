@@ -14,6 +14,8 @@
 
 pub mod bgp;
 pub mod fs;
+#[cfg(feature = "grpc")]
+pub mod grpc;
 pub mod lang;
 pub mod lang_bgp;
 pub mod lang_krib;

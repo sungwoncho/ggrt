@@ -24,6 +24,7 @@ use ggrt::bgp::grpc::proto::{
     add_route_request, extended_community, AddIpRouteRequest, AddRouteRequest, ExtendedCommunity,
     LargeCommunity, Origin, SessionConfig,
 };
+use ggrt::conf::fs::ConfigChange;
 use tonic::Code;
 
 /// Seed for read-only/show tests: includes a configured peer so
@@ -475,6 +476,11 @@ commit
 async fn apply_config_hashes() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;
     let start = ggrt.client.get_config().await.unwrap();
+    let change = |text: &str, expected_hash: Option<&str>| ConfigChange {
+        text: text.to_string(),
+        expected_hash: expected_hash.map(str::to_string),
+        check_only: false,
+    };
 
     let trunk = SEED_EMPTY.trim_end_matches("}\n");
     let text_a = format!(
@@ -483,7 +489,7 @@ async fn apply_config_hashes() {
     );
     let hash_a = ggrt
         .client
-        .apply_config(text_a, Some(start.hash.clone()))
+        .apply_config(change(&text_a, Some(&start.hash)))
         .await
         .unwrap();
     assert_ne!(hash_a, start.hash);
@@ -495,7 +501,7 @@ async fn apply_config_hashes() {
     );
     let err = ggrt
         .client
-        .apply_config(text_b, Some(start.hash))
+        .apply_config(change(&text_b, Some(&start.hash)))
         .await
         .expect_err("stale expected hash");
     assert_eq!(err.code(), Code::Aborted, "{}", err.message());
@@ -514,7 +520,7 @@ async fn apply_config_hashes() {
     }
     let big = format!("{}  prefix-list big {{\n{}  }}\n}}\n", trunk, entries);
     assert!(big.len() > 4 * 1024 * 1024);
-    ggrt.client.apply_config(big.clone(), None).await.unwrap();
+    ggrt.client.apply_config(change(&big, None)).await.unwrap();
     let got = ggrt.client.get_config().await.unwrap();
     assert_eq!(got.text.matches("/32").count(), 260_000);
 }
@@ -576,4 +582,78 @@ show candidate
         .collect();
     addrs.sort();
     assert_eq!(addrs, vec!["192.0.2.60", "192.0.2.70"]);
+}
+
+/// Changes to `service krib` and what a commit does with them.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn configure_krib() {
+    const KRIB: &str = "service krib {\n}\n";
+    const NO_RETAIN: &str = "service krib {\n  retain-fib false\n}\n";
+    const EDGE1: &str =
+        "service bgp\npeer edge1 addr 192.0.2.1\npeer edge1 remote-as 65043\nexit\n";
+
+    // (krib's block, commands, expected output, krib's block after, whether
+    // edge1 is added)
+    let cases = [
+        (
+            KRIB,
+            "service krib\nretain-fib false\nshow diff\nshow candidate\ncommit\n".to_string(),
+            "+ service krib retain-fib false",
+            NO_RETAIN,
+            false,
+        ),
+        (
+            NO_RETAIN,
+            "service krib\nunset retain-fib\nshow diff\ncommit\n".to_string(),
+            "- service krib retain-fib false",
+            KRIB,
+            false,
+        ),
+        (
+            KRIB,
+            format!("{}service krib\nretain-fib false\ncommit\n", EDGE1),
+            "",
+            NO_RETAIN,
+            true,
+        ),
+        (
+            KRIB,
+            "service krib\nunset metric\ncommit\n".to_string(),
+            "metric not set",
+            KRIB,
+            false,
+        ),
+        // Refused, and BGP's part isn't applied either.
+        (
+            KRIB,
+            format!("{}service krib\nmetric 30\ncommit\n", EDGE1),
+            "commit failed: changing 'metric' requires daemon restart",
+            KRIB,
+            false,
+        ),
+        (
+            "",
+            format!("{}service krib\nretain-fib false\ncommit\n", EDGE1),
+            "commit failed: adding 'service krib' requires daemon restart",
+            "",
+            false,
+        ),
+    ];
+    for (before, commands, output, after, adds_edge1) in cases {
+        let ggrt = Ggrt::new(&format!("{}{}", before, SEED_EMPTY)).await;
+        let shown = ggrt.ggsh(&format!("configure\n{}", commands));
+        assert!(shown.contains(output), "{:?}: {}", commands, shown);
+
+        let file = fs::read_to_string(ggrt.config_path()).unwrap();
+        let bgp = file.strip_prefix(after);
+        let bgp = bgp.unwrap_or_else(|| panic!("{:?}: {}", commands, file));
+        assert_eq!(bgp != SEED_EMPTY, adds_edge1, "{:?}: {}", commands, file);
+        assert_eq!(bgp.contains("edge1"), adds_edge1, "{:?}", commands);
+        let peers = ggrt.client.get_peers().await.unwrap();
+        assert_eq!(peers.len(), usize::from(adds_edge1), "{:?}", commands);
+
+        let running = ggrt.ggsh("configure\nshow running-config\n");
+        assert!(running.contains(after), "{:?}: {}", commands, running);
+    }
 }

@@ -4322,6 +4322,7 @@ pub enum ValueKind {
     Bool,
     U8,
     U16,
+    U32,
     U64,
     Transport,
     PolicyName,
@@ -4348,6 +4349,7 @@ impl ValueKind {
             ValueKind::Bool => matches!(token, "true" | "false"),
             ValueKind::U8 => token.parse::<u8>().is_ok(),
             ValueKind::U16 => token.parse::<u16>().is_ok(),
+            ValueKind::U32 => token.parse::<u32>().is_ok(),
             ValueKind::U64 => token.parse::<u64>().is_ok(),
             ValueKind::Transport => matches!(token, "tcp" | "ssh"),
         }
@@ -6290,6 +6292,7 @@ service bgp {
             ValueKind::Safi => "unicast",
             ValueKind::U8 => "100",
             ValueKind::U16 => "1179",
+            ValueKind::U32 => "4096",
             ValueKind::U64 => "90",
             ValueKind::Bool => "true",
             ValueKind::Transport => "tcp",

@@ -99,11 +99,19 @@ pub(crate) async fn change_config(
 /// Validate, write and apply a `service bgp` block. A failed validation or
 /// write changes nothing.
 async fn apply_body(server: &mut BgpServer, body: BgpServiceBody) -> Result<(), Error> {
-    let new_config = BgpConfig::from_body(&body).map_err(Error::InvalidArgument)?;
-    let validated = validate_config(&server.config, new_config)?;
+    let validated = check_body(server, &body)?;
     write_config(server, &block_text(&body))?;
     apply_config(server, validated, body).await;
     Ok(())
+}
+
+/// Check a new `service bgp` block against the running config.
+pub(crate) fn check_body(
+    server: &BgpServer,
+    body: &BgpServiceBody,
+) -> Result<ValidatedConfig, Error> {
+    let new_config = BgpConfig::from_body(body).map_err(Error::InvalidArgument)?;
+    validate_config(&server.config, new_config)
 }
 
 /// The text of the `service bgp` block `body`, as written to `ggrt.conf`.

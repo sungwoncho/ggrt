@@ -2,12 +2,19 @@ syntax = "proto3";
 
 package ggrt.krib;
 
+import "config.proto";
+
 service KribService {
     // Routes by prefix, IPv4 first. Per prefix: ours, our stale one, then the
     // kernel's by metric.
     rpc ListRoutes(ListRoutesRequest) returns (stream Route);
     // Every next hop in use.
     rpc ListNextHops(ListNextHopsRequest) returns (stream NextHopStatus);
+    // The running `service krib` block.
+    rpc GetConfig(ggrt.config.GetConfigRequest) returns (stream ggrt.config.ConfigChunk);
+    // Replace the `service krib` block. Fails with INVALID_ARGUMENT if
+    // anything but `retain-fib` changes.
+    rpc ApplyConfig(stream ggrt.config.ApplyConfigRequest) returns (ggrt.config.ApplyConfigResponse);
 }
 
 message ListRoutesRequest {

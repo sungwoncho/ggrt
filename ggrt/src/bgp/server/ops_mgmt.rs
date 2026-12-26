@@ -13,13 +13,14 @@
 // limitations under the License.
 
 use super::config::{
-    block_text, canonical_ls_nlri, change_config, commit_config, remove_originate, save_originates,
+    block_text, canonical_ls_nlri, change_config, check_body, commit_config, remove_originate,
+    save_originates,
 };
 use super::metrics::STATS_TIMEOUT;
 use super::Error;
 use super::{
-    bmp_route_format, AdminState, BgpServer, BmpOp, BmpPeerStats, ConfigSnapshot, GetPeerResponse,
-    GetPeersResponse, PeerInfo, PolicyDirection, ResetType, Table,
+    bmp_route_format, AdminState, BgpServer, BmpOp, BmpPeerStats, ConfigChange, ConfigSnapshot,
+    GetPeerResponse, GetPeersResponse, PeerInfo, PolicyDirection, ResetType, Table,
 };
 use crate::bgp::log::info;
 use crate::bgp::peer::{PeerOp, PeerStatistics};
@@ -193,12 +194,11 @@ pub enum MgmtOp {
     GetConfig {
         response: oneshot::Sender<Result<ConfigSnapshot, Error>>,
     },
-    /// Replace the whole config. Rejected with `Error::Conflict` if
-    /// `expected_hash` is set and the running config doesn't have it. Replies with
-    /// the new hash.
+    /// Replace the whole config. Rejected with `Error::Conflict` if the running
+    /// config doesn't have the expected hash. Replies with the running config's
+    /// hash.
     ApplyConfig {
-        text: String,
-        expected_hash: Option<String>,
+        change: ConfigChange,
         response: oneshot::Sender<Result<String, Error>>,
     },
     /// Stop the server. Replies once peers got Cease and tasks stopped.
@@ -373,18 +373,10 @@ impl BgpServer {
                 self.handle_get_rpki_validation(prefix, origin_as, response);
             }
             MgmtOp::GetConfig { response } => {
-                let text = block_text(&self.config_body);
-                let _ = response.send(Ok(ConfigSnapshot {
-                    hash: config_hash(&text),
-                    text,
-                }));
+                let _ = response.send(Ok(ConfigSnapshot::new(block_text(&self.config_body))));
             }
-            MgmtOp::ApplyConfig {
-                text,
-                expected_hash,
-                response,
-            } => {
-                let result = self.handle_apply_config(text, expected_hash).await;
+            MgmtOp::ApplyConfig { change, response } => {
+                let result = self.handle_apply_config(change).await;
                 let _ = response.send(result);
             }
             // Handled by the server loop, which exits after it.
@@ -394,15 +386,11 @@ impl BgpServer {
         }
     }
 
-    /// Replace the whole config with `text` if the running config still
-    /// has `expected_hash`. Returns the new hash.
-    async fn handle_apply_config(
-        &mut self,
-        text: String,
-        expected_hash: Option<String>,
-    ) -> Result<String, Error> {
+    /// Replace the whole config if the running config still has the expected
+    /// hash. Returns the running config's hash.
+    async fn handle_apply_config(&mut self, change: ConfigChange) -> Result<String, Error> {
         let current = config_hash(&block_text(&self.config_body));
-        if let Some(expected) = expected_hash {
+        if let Some(expected) = change.expected_hash {
             if expected != current {
                 return Err(Error::Conflict(format!(
                     "expected hash {}, running config has {}",
@@ -411,11 +399,15 @@ impl BgpServer {
             }
         }
         let invalid = |e: String| Error::InvalidArgument(format!("failed to parse config: {}", e));
-        let root = parse(&text).map_err(|e| invalid(e.to_string()))?;
+        let root = parse(&change.text).map_err(|e| invalid(e.to_string()))?;
         let body = root
             .bgp()
             .cloned()
             .ok_or_else(|| invalid("missing 'service bgp' block".to_string()))?;
+        if change.check_only {
+            check_body(self, &body)?;
+            return Ok(current);
+        }
         commit_config(self, body).await?;
         Ok(config_hash(&block_text(&self.config_body)))
     }
