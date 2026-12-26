@@ -182,7 +182,8 @@ routes while it sends them again, then remove the ones it didn't resend.
 
 - **Graceful restart** marks when the session drops and sweeps when the
   peer sends End-of-RIB or the restart timer expires. If the session drops
-  again first, routes still stale from the last restart are removed. The
+  again first, routes still stale from the last restart are removed. A
+  reconnect that fails before Established leaves them and the timer alone. The
   server remembers which families a restart marked, so routes stale only
   from a route refresh are kept.
 - **LLGR** keeps stale routes longer at low preference. When it starts,

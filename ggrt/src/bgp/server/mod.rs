@@ -17,9 +17,10 @@ mod handle;
 mod krib;
 pub(crate) mod metrics;
 mod restart;
+pub use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
-pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
+pub use handle::{Error, Server, ServerInfo};
 pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
@@ -48,8 +49,8 @@ use crate::conf::bgp::{
     TransportType,
 };
 use crate::conf::fs::read_service_block;
-use crate::conf::language::parse;
-use crate::conf::language_bgp::BgpServiceBody;
+use crate::conf::lang::parse;
+use crate::conf::lang_bgp::BgpServiceBody;
 use crate::krib::{
     start as start_krib, InterfaceIndex, KernelError, KribClient, RouteInstall, RouteProtocol,
     SystemKernel,
@@ -889,7 +890,8 @@ impl BgpServer {
     /// RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
-        if !self.krib.retains_fib() {
+        let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
+        if retains_fib != Ok(Some(true)) {
             self.krib.remove_protocol(RouteProtocol::Bgp);
         }
         let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
@@ -1551,7 +1553,10 @@ impl Drop for ServerThread {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::peer::PendingRoute;
     use crate::bgp::policy::{Policy, DEFAULT_DENY_ALL, DEFAULT_PERMIT_ALL};
+    use crate::bgp::table::RoutePath;
+    use crate::bgp::test_helpers::create_test_path_with;
     use crate::bgp::wire::multiprotocol::{Afi, Safi};
     use crate::conf::bgp::PeerAddr;
     use crate::conf::testutil::TempDir;
@@ -1849,6 +1854,42 @@ mod tests {
                 ("loc-rib sent", 7)
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_failed_connection_keeps_routes_unless_stopped() {
+        let peer_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let route = PendingRoute::Announce(RoutePath {
+            key: RouteKey::Prefix(IpNetwork::from_str("10.1.0.0/24").unwrap()),
+            path: create_test_path_with(peer_ip, Ipv4Addr::new(10, 0, 0, 1), |_| {}),
+        });
+        let afi_safi = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
+
+        for (admin_state, kept) in [(AdminState::Up, true), (AdminState::Down, false)] {
+            let (mut server, _dir) = make_server();
+            let mut peer = peer_info();
+            peer.admin_state = admin_state;
+            server.peers.insert(peer_ip, peer);
+            server.rib.apply_update(
+                peer_ip,
+                &mut vec![route.clone()],
+                &HashMap::new(),
+                |_| {},
+                |_, _| true,
+            );
+            server.rib.mark_stale(peer_ip, afi_safi);
+
+            server
+                .handle_server_op(ServerOp::PeerDisconnected {
+                    peer_ip,
+                    reason: PeerDownReason::RemoteNoNotification,
+                    was_established: false,
+                    gr_afi_safis: vec![],
+                })
+                .await;
+            let stale = server.rib.stale_afi_safis(peer_ip);
+            assert_eq!(stale.contains(&afi_safi), kept, "{admin_state:?}");
+        }
     }
 
     #[test]

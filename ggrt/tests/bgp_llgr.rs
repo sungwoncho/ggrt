@@ -19,7 +19,7 @@ pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
     ActionsConfig, AfiSafi as ProtoAfiSafi, BgpState, ConditionsConfig, GracefulRestartConfig,
-    ListRoutesRequest, LlgrConfig as ProtoLlgrConfig, RibType, RpkiValidation, SessionConfig,
+    ListRoutesRequest, LlgrConfig as ProtoLlgrConfig, RpkiValidation, SessionConfig,
     StatementConfig,
 };
 use ggrt::bgp::rpki::vrp::Vrp;
@@ -888,54 +888,100 @@ async fn test_disable_peer_flushes_stale_routes() {
     }
 }
 
-/// RFC 4724 Section 4.2: a reconnect that fails before Established is a
-/// consecutive restart, so the routes kept from the first restart are
-/// deleted from Adj-RIB-In and Loc-RIB.
+/// A reconnect that fails before Established leaves the stale routes and
+/// their timers alone (RFC 4724 Section 4.2, RFC 9494 Section 4.2).
 #[tokio::test]
-async fn test_failed_reconnect_drops_gr_stale_routes() {
-    let server = setup_llgr_server(120, None, "127.0.0.2").await;
-    let caps = || {
-        Some(vec![
-            build_multiprotocol_capability_ipv4_unicast(),
-            vec![2, 0],
-            build_capability_4byte_asn(65002),
-            build_gr_capability(120, false),
-        ])
-    };
+async fn test_failed_reconnect_keeps_stale_routes() {
+    #[derive(Debug, Clone, Copy)]
+    enum Failure {
+        CloseInOpenSent,
+        CloseInOpenConfirm,
+        Cease,
+    }
+    // (failed reconnect, gr_restart_time, llgr_stale_time, timer runs out)
+    let cases = [
+        (Failure::CloseInOpenSent, 120, 0, false),
+        (Failure::CloseInOpenConfirm, 120, 0, false),
+        (Failure::Cease, 120, 0, false),
+        (Failure::CloseInOpenSent, 1, 600, false),
+        (Failure::CloseInOpenSent, 5, 0, true),
+        (Failure::CloseInOpenSent, 1, 5, true),
+    ];
     let router_id = Ipv4Addr::new(2, 2, 2, 2);
-    let mut fake =
-        FakePeer::connect_and_handshake(Some("127.0.0.2"), &server, 65002, router_id, caps()).await;
-    poll_peer_established(&server, "127.0.0.2").await;
-    apply_import_accept_all(&server, "127.0.0.2").await;
-    announce_default_route(&server, &mut fake, Ipv4Addr::new(127, 0, 0, 2)).await;
-    drop(fake);
-    // An Idle peer refuses connections. Wait until it listens again.
-    poll_peer_state(&server, BgpState::Active).await;
 
-    let mut failed = FakePeer::connect(Some("127.0.0.2"), &server).await;
-    failed.read_open().await;
-    drop(failed);
-    poll_routes_swept(
-        &server,
-        "failed reconnect kept the GR stale route",
-        Duration::from_secs(10),
-    )
-    .await;
+    for case in cases {
+        let (failure, gr_restart_time, llgr_stale_time, expires) = case;
+        let (server, mut fake) = setup_llgr(gr_restart_time, llgr_stale_time).await;
+        announce_default_route(&server, &mut fake, Ipv4Addr::new(127, 0, 0, 2)).await;
+        drop(fake);
+        if llgr_stale_time > 0 {
+            poll_llgr_stale(&server, "10.0.0.0/24").await;
+        }
+        // An Idle peer refuses connections. Wait until it listens again.
+        poll_peer_state(&server, BgpState::Active).await;
 
-    poll_peer_state(&server, BgpState::Active).await;
-    let _fake =
-        FakePeer::connect_and_handshake(Some("127.0.0.2"), &server, 65002, router_id, caps()).await;
-    poll_peer_established(&server, "127.0.0.2").await;
-    let adj_in = server
-        .client
-        .list_routes(ListRoutesRequest {
-            rib_type: Some(RibType::AdjIn as i32),
-            peer_addr: Some("127.0.0.2".to_string()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert!(adj_in.is_empty());
+        let mut failed = FakePeer::connect(Some("127.0.0.2"), &server).await;
+        failed.read_open().await;
+        match failure {
+            Failure::CloseInOpenSent => {}
+            Failure::CloseInOpenConfirm => {
+                failed
+                    .send_open_with_llgr(65002, router_id, 90, gr_restart_time, llgr_stale_time)
+                    .await;
+                failed.read_keepalive().await;
+            }
+            Failure::Cease => {
+                // Cease/Connection Rejected
+                failed
+                    .send_raw(&build_raw_notification(6, 5, &[], None))
+                    .await;
+            }
+        }
+        drop(failed);
+
+        if expires {
+            poll_routes_swept(
+                &server,
+                &format!("{case:?}: stale route kept after its timer"),
+                Duration::from_secs(20),
+            )
+            .await;
+            continue;
+        }
+        poll_while(
+            || async {
+                server
+                    .client
+                    .list_routes(ListRoutesRequest::default())
+                    .await
+                    .is_ok_and(|routes| {
+                        routes
+                            .iter()
+                            .any(|route| route_has_prefix(route, "10.0.0.0/24"))
+                    })
+            },
+            Duration::from_secs(2),
+            &format!("{case:?}: failed reconnect removed the stale route"),
+        )
+        .await;
+
+        // The next session without the F-bit removes the stale route.
+        poll_peer_state(&server, BgpState::Active).await;
+        let _fake = FakePeer::connect_and_handshake(
+            Some("127.0.0.2"),
+            &server,
+            65002,
+            router_id,
+            Some(vec![build_multiprotocol_capability_ipv4_unicast()]),
+        )
+        .await;
+        poll_routes_swept(
+            &server,
+            &format!("{case:?}: stale route kept by the new session"),
+            Duration::from_secs(5),
+        )
+        .await;
+    }
 }
 
 /// RFC 9494 Section 4.2: an RPKI update during the LLGR phase keeps stale
