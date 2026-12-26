@@ -39,9 +39,9 @@ use crate::bgp::wire::msg_update_types::{Aggregator, AsPathSegment, AsPathSegmen
 use crate::bgp::wire::multiprotocol::{Afi, Safi};
 use crate::conf::bgp::{AfiSafiConfig, BgpConfig, PeerConfig, TelemetrySink, TunnelSetConfig};
 use crate::conf::fs::{write_service_block, WRITE_LOCK_TIMEOUT};
-use crate::conf::language::{remove_stmts, set_stmt};
-use crate::conf::language_bgp::{
-    is_printable_word, AsSegment, AsSegmentType, BgpServiceBody, BodyStmt, LsAttrItem, LsLinkBlock,
+use crate::conf::lang::{remove_stmts, set_stmt};
+use crate::conf::lang_bgp::{
+    is_printable_word, AsSegment, AsSegmentType, BgpServiceBody, BgpStmt, LsAttrItem, LsLinkBlock,
     LsNlriKind, LsNodeBlock, LsPrefixBlock, LsTlvEntry, OriginateLsBlock, OriginateLsRoute,
     OriginateRoute, RouteOrigin, Setting,
 };
@@ -99,11 +99,19 @@ pub(crate) async fn change_config(
 /// Validate, write and apply a `service bgp` block. A failed validation or
 /// write changes nothing.
 async fn apply_body(server: &mut BgpServer, body: BgpServiceBody) -> Result<(), Error> {
-    let new_config = BgpConfig::from_body(&body).map_err(Error::InvalidArgument)?;
-    let validated = validate_config(&server.config, new_config)?;
+    let validated = check_body(server, &body)?;
     write_config(server, &block_text(&body))?;
     apply_config(server, validated, body).await;
     Ok(())
+}
+
+/// Check a new `service bgp` block against the running config.
+pub(crate) fn check_body(
+    server: &BgpServer,
+    body: &BgpServiceBody,
+) -> Result<ValidatedConfig, Error> {
+    let new_config = BgpConfig::from_body(body).map_err(Error::InvalidArgument)?;
+    validate_config(&server.config, new_config)
 }
 
 /// The text of the `service bgp` block `body`, as written to `ggrt.conf`.
@@ -386,13 +394,13 @@ pub(crate) async fn save_originates(
     );
     let edit = |body: &mut BgpServiceBody| {
         for (prefix, entry) in ip_entries {
-            let stmt = BodyStmt::Setting(Setting::Originate(Box::new(entry)));
+            let stmt = BgpStmt::Setting(Setting::Originate(Box::new(entry)));
             set_stmt(&mut body.items, stmt, |stmt| {
                 ip_stmt_key(stmt).as_ref() == Some(&prefix)
             });
         }
         for (nlri, entry) in ls_entries {
-            let stmt = BodyStmt::OriginateLs(OriginateLsBlock::from(&entry));
+            let stmt = BgpStmt::OriginateLs(OriginateLsBlock::from(&entry));
             set_stmt(&mut body.items, stmt, |stmt| {
                 ls_stmt_key(stmt, identifier).as_ref() == Some(&nlri)
             });
@@ -430,17 +438,17 @@ fn ls_key(entry: &OriginateLsRoute, identifier: u64) -> Option<LsNlri> {
 }
 
 /// The prefix of an `originate` statement.
-fn ip_stmt_key(stmt: &BodyStmt) -> Option<IpNetwork> {
+fn ip_stmt_key(stmt: &BgpStmt) -> Option<IpNetwork> {
     match stmt {
-        BodyStmt::Setting(Setting::Originate(entry)) => ip_key(entry),
+        BgpStmt::Setting(Setting::Originate(entry)) => ip_key(entry),
         _ => None,
     }
 }
 
 /// The NLRI of an `originate-ls` block.
-fn ls_stmt_key(stmt: &BodyStmt, identifier: u64) -> Option<LsNlri> {
+fn ls_stmt_key(stmt: &BgpStmt, identifier: u64) -> Option<LsNlri> {
     match stmt {
-        BodyStmt::OriginateLs(block) => ls_key(&block.route(), identifier),
+        BgpStmt::OriginateLs(block) => ls_key(&block.route(), identifier),
         _ => None,
     }
 }
@@ -971,7 +979,7 @@ mod tests {
     use crate::bgp::wire::ext_community::from_encapsulation;
     use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP};
     use crate::conf::bgp::TelemetryConfig;
-    use crate::conf::language_bgp::ORIGINATE_LS_EXAMPLE;
+    use crate::conf::lang_bgp::ORIGINATE_LS_EXAMPLE;
     use std::net::Ipv4Addr;
     use thin_vec::thin_vec;
     use AsPathSegmentType::{AsSequence, AsSet};
@@ -1301,14 +1309,17 @@ mod tests {
             assert!(OriginateLsRoute::from_route(nlri, attrs).is_err());
         }
 
-        // A known TLV with a bad length doesn't make a valid attribute.
-        let bad = OriginateLsRoute {
-            attribute: Some(vec![LsAttrItem::Tlv(LsTlvEntry {
-                tlv_type: LsAttrTlvType::IgpMetric as u16,
-                value: vec![0; 4],
-            })]),
+        // A known TLV with an unexpected length is sent as given, raw.
+        let odd = LsTlvEntry {
+            tlv_type: LsAttrTlvType::IgpMetric as u16,
+            value: vec![0; 4],
+        };
+        let entry = OriginateLsRoute {
+            attribute: Some(vec![LsAttrItem::Tlv(odd.clone())]),
             ..config.originate_ls[1].clone()
         };
-        assert!(bad.to_route(0).is_err());
+        let attrs = entry.to_route(0).unwrap().1;
+        let entry = OriginateLsRoute::from_route(&link_nlri, &attrs).unwrap();
+        assert_eq!(entry.attribute, Some(vec![LsAttrItem::Tlv(odd)]));
     }
 }

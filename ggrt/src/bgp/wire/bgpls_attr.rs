@@ -15,7 +15,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::bgpls::{LsAttrTlvType, LsTlv};
-use crate::bgp::log::warn;
+use crate::bgp::log::{debug, warn};
 
 const TLV_HEADER_LEN: usize = 4; // Type(2) + Length(2)
 
@@ -82,8 +82,10 @@ pub enum PrefixAttrTlv {
 
 /// Parse a BGP-LS Attribute from raw path attribute value bytes.
 ///
-/// Returns None if the TLV structure is malformed (triggers Attribute Discard
-/// per RFC 9552 Section 8.2). Unknown TLVs are preserved for propagation.
+/// Returns None if the TLV framing is malformed (triggers Attribute Discard
+/// per RFC 9552 Section 8.2). Unknown TLVs, and known TLVs whose length or
+/// content doesn't fit their type, are preserved as raw TLVs for propagation
+/// (RFC 9552 Section 8.2.2).
 /// TLV ordering is not validated -- RFC 9552 says SHOULD be ascending but
 /// unordered is not malformed for the attribute.
 pub fn parse_ls_attr(data: &[u8]) -> Option<LsAttr> {
@@ -219,7 +221,7 @@ fn write_prefix_tlv(buf: &mut Vec<u8>, tlv: &PrefixAttrTlv) {
 }
 
 /// Parse a raw TLV into a typed LsAttrTlv variant.
-/// Returns None if a known TLV has an invalid length (malformed attribute).
+/// Returns None if a known TLV has an unexpected length or content.
 fn parse_attr_tlv(tlv_type: u16, value: &[u8]) -> Option<LsAttrTlv> {
     let known = match LsAttrTlvType::from_u16(tlv_type) {
         Some(known) => known,
@@ -314,10 +316,10 @@ fn parse_attr_tlv(tlv_type: u16, value: &[u8]) -> Option<LsAttrTlv> {
         }
         LsAttrTlvType::IgpMetric => {
             if value.is_empty() || value.len() > 3 {
-                warn!(
+                debug!(
                     ?known,
                     len = value.len(),
-                    "BGP-LS attribute TLV invalid length (expected 1-3)"
+                    "BGP-LS attribute TLV unexpected length (expected 1-3)"
                 );
                 return None;
             }
@@ -382,10 +384,10 @@ fn parse_attr_tlv(tlv_type: u16, value: &[u8]) -> Option<LsAttrTlv> {
                     IpAddr::V6(Ipv6Addr::from(octets))
                 }
                 _ => {
-                    warn!(
+                    debug!(
                         ?known,
                         len = value.len(),
-                        "BGP-LS attribute TLV invalid length (expected 4 or 16)"
+                        "BGP-LS attribute TLV unexpected length (expected 4 or 16)"
                     );
                     return None;
                 }
@@ -400,11 +402,11 @@ fn parse_attr_tlv(tlv_type: u16, value: &[u8]) -> Option<LsAttrTlv> {
 
 fn check_len(tlv_type: LsAttrTlvType, value: &[u8], expected: usize) -> Option<()> {
     if value.len() != expected {
-        warn!(
+        debug!(
             ?tlv_type,
             actual = value.len(),
             expected,
-            "BGP-LS attribute TLV invalid length"
+            "BGP-LS attribute TLV unexpected length"
         );
         return None;
     }
@@ -413,11 +415,11 @@ fn check_len(tlv_type: LsAttrTlvType, value: &[u8], expected: usize) -> Option<(
 
 fn check_multiple(tlv_type: LsAttrTlvType, value: &[u8], multiple: usize) -> Option<()> {
     if !value.len().is_multiple_of(multiple) {
-        warn!(
+        debug!(
             ?tlv_type,
             actual = value.len(),
             multiple,
-            "BGP-LS attribute TLV invalid length"
+            "BGP-LS attribute TLV unexpected length"
         );
         return None;
     }
@@ -455,7 +457,15 @@ fn parse_attr_tlv_list(bytes: &[u8]) -> Option<Vec<LsAttrTlv>> {
         }
 
         let value = &bytes[cursor..cursor + tlv_len];
-        tlvs.push(parse_attr_tlv(tlv_type, value)?);
+        // RFC 9552 Section 8.2.2: a known TLV that doesn't fit its type is a
+        // semantic error, so keep it raw instead of discarding the attribute.
+        let tlv = parse_attr_tlv(tlv_type, value).unwrap_or_else(|| {
+            LsAttrTlv::Unknown(LsTlv {
+                tlv_type,
+                value: value.to_vec(),
+            })
+        });
+        tlvs.push(tlv);
         cursor += tlv_len;
     }
 
@@ -634,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn test_malformed_known_tlv_wrong_length() {
+    fn test_known_tlv_wrong_length_kept_raw() {
         let cases: Vec<(&str, u16, Vec<u8>)> = vec![
             (
                 "node flags long",
@@ -728,19 +738,22 @@ mod tests {
             ),
         ];
 
+        // RFC 9552 Section 8.2.2: semantic errors, so the TLV is kept raw and
+        // the TLVs around it are kept too.
         for (name, tlv_type, value) in cases {
-            let data = make_tlv_bytes(tlv_type, &value);
-            assert!(parse_ls_attr(&data).is_none(), "{name}: should fail");
+            let mut data = make_tlv_bytes(LsAttrTlvType::NodeName as u16, b"ok");
+            data.extend_from_slice(&make_tlv_bytes(tlv_type, &value));
+            let attr = parse_ls_attr(&data).unwrap_or_else(|| panic!("{name}: discarded"));
+            assert_eq!(attr.raw, data, "{name}");
+            assert_eq!(
+                attr.tlvs,
+                vec![
+                    LsAttrTlv::Node(NodeAttrTlv::Name("ok".to_string())),
+                    LsAttrTlv::Unknown(LsTlv { tlv_type, value }),
+                ],
+                "{name}"
+            );
         }
-    }
-
-    #[test]
-    fn test_malformed_tlv_discards_attribute() {
-        // Valid TLV followed by malformed TLV -> attribute discard (RFC 9552 Section 8.2)
-        let mut data = Vec::new();
-        data.extend_from_slice(&make_tlv_bytes(LsAttrTlvType::NodeName as u16, b"ok"));
-        data.extend_from_slice(&make_tlv_bytes(LsAttrTlvType::NodeFlagBits as u16, &[0, 0]));
-        assert!(parse_ls_attr(&data).is_none());
     }
 
     #[test]
@@ -752,6 +765,13 @@ mod tests {
                 data.extend_from_slice(&1024u16.to_be_bytes());
                 data.extend_from_slice(&100u16.to_be_bytes());
                 data.extend_from_slice(&[0x01, 0x02]);
+                data
+            }),
+            ("valid TLV then overflow", {
+                let mut data = make_tlv_bytes(LsAttrTlvType::NodeName as u16, b"ok");
+                data.extend_from_slice(&1024u16.to_be_bytes());
+                data.extend_from_slice(&2u16.to_be_bytes());
+                data.push(0);
                 data
             }),
             ("trailing bytes", {

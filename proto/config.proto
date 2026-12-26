@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package ggrt.config;
+
+// The config messages of every service. Each service has the two calls:
+//
+//   rpc GetConfig(ggrt.config.GetConfigRequest) returns (stream ggrt.config.ConfigChunk);
+//   rpc ApplyConfig(stream ggrt.config.ApplyConfigRequest) returns (ggrt.config.ApplyConfigResponse);
+
+message GetConfigRequest {}
+
+// The service's running block of ggrt.conf, in chunks so a large config has no
+// message size limit. Empty if it has none. The first chunk carries the hash.
+message ConfigChunk {
+    string hash = 1;
+    string text = 2;
+}
+
+// Replace the service's block. With `expected_hash` (from GetConfig), the
+// apply fails with ABORTED unless the running config still has that hash. The
+// text may be split across messages. The first carries the other fields.
+message ApplyConfigRequest {
+    optional string expected_hash = 1;
+    string text = 2;
+    bool check_only = 3;  // Change nothing, only check it
+}
+
+message ApplyConfigResponse {
+    string hash = 1;  // Of the running config
+}

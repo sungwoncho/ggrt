@@ -474,10 +474,9 @@ async fn test_ls_nlri_without_attribute_propagates() {
     .await;
 }
 
-/// RFC 9552 Section 5.3: the BGP-LS Attribute is optional non-transitive.
-#[tokio::test]
-async fn test_ls_attribute_non_transitive_accepted() {
-    // Node NLRI: AS 65002, IGP router ID 2.2.2.2
+/// Start a server with a passive BGP-LS FakePeer and send it a Node NLRI
+/// (AS 65002, IGP router ID 2.2.2.2) with `ls_attr`, a raw attribute.
+async fn send_ls_node_with_attr(ls_attr: &[u8]) -> (TestServer, FakePeer) {
     let node_nlri = [
         0, 1, 0, 29, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 16, 2, 0, 0, 4, 0, 0, 0xfd, 0xea, 2, 3, 0,
         4, 2, 2, 2, 2,
@@ -485,6 +484,53 @@ async fn test_ls_attribute_non_transitive_accepted() {
     let mut mp_reach = vec![0x40, 0x04, 71, 4, 127, 0, 0, 2, 0];
     mp_reach.extend_from_slice(&node_nlri);
 
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        300,
+    ))
+    .await;
+    let config = SessionConfig {
+        passive_mode: Some(true),
+        ..ls_session_config()
+    };
+    server
+        .client
+        .add_peer("127.0.0.1".to_string(), Some(config))
+        .await
+        .unwrap();
+    let mut peer = FakePeer::connect_and_handshake(
+        None,
+        &server,
+        65001,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            vec![1, 4, 0x40, 0x04, 0, 71],
+            build_capability_4byte_asn(65001),
+        ]),
+    )
+    .await;
+
+    peer.send_raw(&build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_empty(),
+            &build_attr_bytes(0x80, 14, mp_reach.len() as u8, &mp_reach),
+            ls_attr,
+        ],
+        &[],
+        None,
+    ))
+    .await;
+
+    (server, peer)
+}
+
+/// RFC 9552 Section 5.3: the BGP-LS Attribute is optional non-transitive.
+#[tokio::test]
+async fn test_ls_attribute_non_transitive_accepted() {
     // (name, attribute flags, extended length, value)
     let cases: [(&str, u8, bool, &[u8]); 3] = [
         ("empty", 0x80, false, &[]),
@@ -493,34 +539,6 @@ async fn test_ls_attribute_non_transitive_accepted() {
     ];
 
     for (name, flags, extended, value) in cases {
-        let server = start_test_server(bgp_config(
-            65001,
-            "127.0.0.1:0",
-            Ipv4Addr::new(1, 1, 1, 1),
-            300,
-        ))
-        .await;
-        let config = SessionConfig {
-            passive_mode: Some(true),
-            ..ls_session_config()
-        };
-        server
-            .client
-            .add_peer("127.0.0.1".to_string(), Some(config))
-            .await
-            .unwrap();
-        let mut peer = FakePeer::connect_and_handshake(
-            None,
-            &server,
-            65001,
-            Ipv4Addr::new(2, 2, 2, 2),
-            Some(vec![
-                vec![1, 4, 0x40, 0x04, 0, 71],
-                build_capability_4byte_asn(65001),
-            ]),
-        )
-        .await;
-
         let mut ls_attr = vec![flags, 29];
         if extended {
             ls_attr.push(0);
@@ -528,23 +546,61 @@ async fn test_ls_attribute_non_transitive_accepted() {
         ls_attr.push(value.len() as u8);
         ls_attr.extend_from_slice(value);
 
-        peer.send_raw(&build_raw_update(
-            &[],
-            &[
-                &attr_origin_igp(),
-                &attr_as_path_empty(),
-                &build_attr_bytes(0x80, 14, mp_reach.len() as u8, &mp_reach),
-                &ls_attr,
-            ],
-            &[],
-            None,
-        ))
-        .await;
+        let (server, _peer) = send_ls_node_with_attr(&ls_attr).await;
 
         poll_until(
             || async { get_ls_routes(&server).await.len() == 1 },
             &format!("{name}: LS route not installed"),
         )
         .await;
+    }
+}
+
+/// RFC 9552 Section 8.2.2: a known TLV with an unexpected length or content
+/// is a semantic error, not a malformed attribute. The TLV is kept as raw
+/// bytes and the rest of the attribute stays.
+#[tokio::test]
+async fn test_ls_attribute_odd_known_tlv_kept() {
+    // (name, odd TLV type, odd TLV value)
+    let cases: [(&str, u16, &[u8]); 4] = [
+        ("node flag bits 2 bytes", 1024, &[0x80, 0x01]),
+        ("igp metric 4 bytes", 1095, &[0, 0, 0, 10]),
+        ("ospf fwd addr 8 bytes", 1156, &[0; 8]),
+        ("link name not utf-8", 1098, &[0xff, 0xfe]),
+    ];
+
+    for (name, tlv_type, tlv_value) in cases {
+        let mut value = Vec::new();
+        value.extend_from_slice(&tlv_type.to_be_bytes());
+        value.extend_from_slice(&(tlv_value.len() as u16).to_be_bytes());
+        value.extend_from_slice(tlv_value);
+        value.extend_from_slice(&[4, 2, 0, 4, b'n', b'o', b'd', b'e']);
+        let mut ls_attr = vec![0x80, 29, value.len() as u8];
+        ls_attr.extend_from_slice(&value);
+
+        let (server, _peer) = send_ls_node_with_attr(&ls_attr).await;
+
+        poll_until(
+            || async { get_ls_routes(&server).await.len() == 1 },
+            &format!("{name}: LS route not installed"),
+        )
+        .await;
+        let routes = get_ls_routes(&server).await;
+        let attr = routes[0].paths[0].ls_attribute.clone();
+        assert_eq!(
+            attr,
+            Some(LsAttribute {
+                tlvs: vec![LsTlv {
+                    r#type: tlv_type as u32,
+                    value: tlv_value.to_vec(),
+                }],
+                node: Some(LsNodeAttribute {
+                    name: Some("node".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            "{name}"
+        );
     }
 }
