@@ -25,7 +25,7 @@ use crate::bgp::wire::msg_open_types::{
 };
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::msg_update::UpdateMessage;
-use crate::bgp::wire::msg_update_types::attr_type_code;
+use crate::bgp::wire::msg_update_types::{attr_type_code, PathId};
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::utils::ParserError;
 use crate::conf::bgp::{LlgrConfig, PeerConfig};
@@ -347,16 +347,33 @@ impl PendingRoute {
         }
     }
 
-    /// Split a slice into separate announced and withdrawn lists.
+    /// (route key, remote path id) a change applies to.
+    fn change_key(&self) -> (RouteKey, Option<PathId>) {
+        match self {
+            PendingRoute::Announce(route_path) => {
+                (route_path.key.clone(), route_path.path.remote_path_id)
+            }
+            PendingRoute::Withdraw((key, path_id)) => (key.clone(), *path_id),
+        }
+    }
+
+    /// Split a slice into announced and withdrawn lists, keeping only the
+    /// last change to each route (RFC 7854 Section 5).
     pub fn split(routes: &[PendingRoute]) -> (Vec<RoutePath>, Vec<Withdrawal>) {
+        let mut seen = HashSet::new();
         let mut announced = Vec::new();
         let mut withdrawn = Vec::new();
-        for route in routes {
+        for route in routes.iter().rev() {
+            if !seen.insert(route.change_key()) {
+                continue;
+            }
             match route {
                 PendingRoute::Announce(route_path) => announced.push(route_path.clone()),
                 PendingRoute::Withdraw(withdrawal) => withdrawn.push(withdrawal.clone()),
             }
         }
+        announced.reverse();
+        withdrawn.reverse();
         (announced, withdrawn)
     }
 }
@@ -1325,6 +1342,8 @@ pub mod test_helpers {
 mod tests {
     use super::test_helpers::*;
     use super::*;
+    use crate::bgp::test_helpers::create_test_path_with;
+    use std::net::Ipv4Addr;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
@@ -1380,6 +1399,68 @@ mod tests {
                 asn,
                 ttl_min
             );
+        }
+    }
+
+    #[test]
+    fn test_split_keeps_last_change() {
+        let key = RouteKey::Prefix("10.0.0.0/24".parse().unwrap());
+        let announce = |path_id: Option<u32>, med: u32| {
+            let path = create_test_path_with(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                Ipv4Addr::new(2, 2, 2, 2),
+                |path| {
+                    path.update_attrs(|attrs| attrs.med = Some(med));
+                    path.remote_path_id = path_id.map(PathId::from);
+                },
+            );
+            PendingRoute::Announce(RoutePath {
+                key: key.clone(),
+                path,
+            })
+        };
+        let withdraw =
+            |path_id: Option<u32>| PendingRoute::Withdraw((key.clone(), path_id.map(PathId::from)));
+
+        // (changes in order, expected announced (path id, MED), expected withdrawn path ids)
+        let cases = [
+            (vec![announce(None, 10), withdraw(None)], vec![], vec![None]),
+            (
+                vec![withdraw(None), announce(None, 10)],
+                vec![(None, 10)],
+                vec![],
+            ),
+            (
+                vec![announce(None, 10), announce(None, 20)],
+                vec![(None, 20)],
+                vec![],
+            ),
+            // ADD-PATH: each path ID is its own route
+            (
+                vec![
+                    announce(Some(1), 10),
+                    withdraw(Some(2)),
+                    announce(Some(1), 20),
+                ],
+                vec![(Some(1), 20)],
+                vec![Some(2)],
+            ),
+        ];
+        for (routes, want_announced, want_withdrawn) in cases {
+            let (announced, withdrawn) = PendingRoute::split(&routes);
+            let announced: Vec<(Option<u32>, u32)> = announced
+                .iter()
+                .map(|route| {
+                    (
+                        route.path.remote_path_id.map(u32::from),
+                        route.path.med().unwrap(),
+                    )
+                })
+                .collect();
+            let withdrawn: Vec<Option<u32>> =
+                withdrawn.iter().map(|(_, id)| id.map(u32::from)).collect();
+            assert_eq!(announced, want_announced, "{routes:?}");
+            assert_eq!(withdrawn, want_withdrawn, "{routes:?}");
         }
     }
 

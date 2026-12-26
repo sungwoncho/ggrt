@@ -23,14 +23,17 @@ use ggrt::bgp::bmp::msg::MessageType as BmpMessageType;
 use ggrt::bgp::bmp::msg_termination::TerminationReason;
 use ggrt::bgp::bmp::utils::PEER_HEADER_SIZE;
 use ggrt::bgp::grpc::proto::{
-    remove_route_request, BgpState, ListRoutesRequest, RemoveRouteRequest, SessionConfig,
+    remove_route_request, route, BgpState, ListRoutesRequest, RemoveRouteRequest, Route,
+    SessionConfig,
 };
 use ggrt::bgp::wire::msg::{AfiSafiMask, MessageFormat, BGP_HEADER_SIZE_BYTES, MAX_MESSAGE_SIZE};
 use ggrt::bgp::wire::msg_update::UpdateMessage;
 use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code};
 use ggrt::conf::bgp::BmpConfig;
 use ggrt::net::{IpNetwork, Ipv4Net};
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use tokio::time::timeout;
 
 #[tokio::test]
 async fn test_add_bmp_server_sends_initiation() {
@@ -722,4 +725,152 @@ async fn test_route_monitoring_large_update_is_split() {
         coalesced > 0,
         "withdrawals were never coalesced, test proves nothing"
     );
+}
+
+/// One prefix change in a raw UPDATE: announce with this MED, or withdraw.
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Announce(u32),
+    Withdraw,
+}
+
+/// One raw UPDATE making `change` to every prefix in `nlri`.
+fn change_update(nlri: &[u8], change: Change) -> Vec<u8> {
+    match change {
+        Change::Announce(med) => {
+            let attrs = [
+                attr_origin_igp(),
+                attr_as_path_4byte(vec![65002]),
+                attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+                build_attr_bytes(
+                    attr_flags::OPTIONAL,
+                    attr_type_code::MULTI_EXIT_DISC,
+                    4,
+                    &med.to_be_bytes(),
+                ),
+            ];
+            let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
+            build_raw_update(&[], &attrs, nlri, None)
+        }
+        Change::Withdraw => build_raw_update(nlri, &[], &[], None),
+    }
+}
+
+/// RFC 7854 Section 5: the collector ends with the peer's last state, even
+/// when back-to-back UPDATEs change a prefix twice in one batch.
+#[tokio::test]
+async fn test_route_monitoring_keeps_last_change() {
+    let mut bmp_server = FakeBmpServer::new().await;
+    let mut server = setup_server_with_passive_peer().await;
+    let mut peer = FakePeer::connect_and_handshake(
+        None,
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![build_capability_4byte_asn(65002)]),
+    )
+    .await;
+    setup_bmp_monitoring(&mut server, &mut bmp_server).await;
+    let _peer_up = bmp_server.read_peer_up().await;
+
+    let count = 50u8;
+    let nlri: Vec<u8> = (0..count).flat_map(|i| [24, 10, 10, i]).collect();
+    let is_ours = |prefix: &IpNetwork| prefix.to_string().starts_with("10.10.");
+    // Server has every prefix with this MED, or none of them
+    let all = |med: Option<u32>| {
+        move |routes: &[Route]| {
+            let meds: Vec<Option<u32>> = routes
+                .iter()
+                .filter(|route| match &route.key {
+                    Some(route::Key::Prefix(prefix)) => prefix.starts_with("10.10."),
+                    _ => false,
+                })
+                .map(|route| route.paths[0].med)
+                .collect();
+            match med {
+                Some(med) => meds.len() == count as usize && meds.iter().all(|m| *m == Some(med)),
+                None => meds.is_empty(),
+            }
+        }
+    };
+    // Collector's view of our prefixes: prefix -> MED
+    let mut collector: HashMap<IpNetwork, Option<u32>> = HashMap::new();
+
+    let cases = [
+        // (changes in one write, MED the peer ends with)
+        (vec![Change::Announce(10), Change::Withdraw], None),
+        (vec![Change::Announce(10), Change::Announce(20)], Some(20)),
+        (vec![Change::Withdraw, Change::Announce(30)], Some(30)),
+    ];
+    for (round, (changes, expected)) in cases.into_iter().enumerate() {
+        // Start each round from MED 5 on every prefix, then make the changes
+        for (step, (bytes, med)) in [
+            (change_update(&nlri, Change::Announce(5)), Some(5)),
+            (
+                changes
+                    .iter()
+                    .flat_map(|change| change_update(&nlri, *change))
+                    .collect(),
+                expected,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            peer.send_raw(&bytes).await;
+            let check = all(med);
+            poll_until(
+                || async {
+                    server
+                        .client
+                        .list_routes(ListRoutesRequest::default())
+                        .await
+                        .is_ok_and(|routes| check(&routes))
+                },
+                "Timeout waiting for routes",
+            )
+            .await;
+
+            // A later UPDATE in its own batch marks the end of the BMP messages
+            let sentinel = [24, 10, 99, (round * 2 + step) as u8];
+            peer.send_raw(&change_update(&sentinel, Change::Announce(1)))
+                .await;
+            let sentinel = IpNetwork::V4(Ipv4Net {
+                addr: Ipv4Addr::new(10, 99, (round * 2 + step) as u8, 0),
+                prefix_length: 24,
+            });
+            loop {
+                let read = read_route_monitoring_update(&mut bmp_server);
+                let Some((_, update)) = timeout(Duration::from_secs(10), read)
+                    .await
+                    .expect("timeout waiting for the sentinel route")
+                else {
+                    continue;
+                };
+                for nlri in update.withdrawn_routes() {
+                    collector.remove(&nlri.prefix);
+                }
+                let prefixes = update.nlri_prefixes();
+                for prefix in &prefixes {
+                    if is_ours(prefix) {
+                        collector.insert(*prefix, update.med());
+                    }
+                }
+                if prefixes.contains(&sentinel) {
+                    break;
+                }
+            }
+            let meds: Vec<Option<u32>> = collector.values().copied().collect();
+            match med {
+                Some(med) => assert!(
+                    meds.len() == count as usize && meds.iter().all(|m| *m == Some(med)),
+                    "{changes:?}: collector has {collector:?}, want MED {med}"
+                ),
+                None => assert!(
+                    collector.is_empty(),
+                    "{changes:?}: collector has {collector:?}, want none"
+                ),
+            }
+        }
+    }
 }
