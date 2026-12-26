@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::fsm::{BgpState, FsmEvent};
-use super::{Peer, PeerError, PeerOp};
+use super::{CeaseGuard, Peer, PeerError, PeerOp};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
 use crate::bgp::types::PeerDownReason;
@@ -44,14 +44,14 @@ impl Peer {
                 op = self.peer_rx.recv() => {
                     match op {
                         Some(PeerOp::SetConfig(config)) => self.config = *config,
-                        Some(PeerOp::ManualStop) => {
-                            self.try_process_event(&FsmEvent::ManualStop).await;
+                        Some(PeerOp::ManualStop(guard)) => {
+                            self.manual_stop(guard).await;
                         }
                         Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                             self.on_conn_accepted(tcp_tx, tcp_rx).await;
                         }
-                        Some(PeerOp::Shutdown(subcode)) => {
-                            return self.shutdown_before_open(subcode).await;
+                        Some(PeerOp::Shutdown(subcode, guard)) => {
+                            return self.shutdown_before_open(subcode, guard).await;
                         }
                         None => return true,
                         _ => {}
@@ -89,14 +89,14 @@ impl Peer {
             op = self.peer_rx.recv() => {
                 match op {
                     Some(PeerOp::SetConfig(config)) => self.config = *config,
-                    Some(PeerOp::ManualStop) => {
-                        self.try_process_event(&FsmEvent::ManualStop).await;
+                    Some(PeerOp::ManualStop(guard)) => {
+                        self.manual_stop(guard).await;
                     }
                     Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                         self.on_conn_accepted(tcp_tx, tcp_rx).await;
                     }
-                    Some(PeerOp::Shutdown(subcode)) => {
-                        return self.shutdown_before_open(subcode).await;
+                    Some(PeerOp::Shutdown(subcode, guard)) => {
+                        return self.shutdown_before_open(subcode, guard).await;
                     }
                     None => return true,
                     _ => {}
@@ -107,7 +107,12 @@ impl Peer {
     }
 
     /// Handle PeerOp::Shutdown before an OPEN was exchanged. Returns true.
-    pub(super) async fn shutdown_before_open(&mut self, subcode: CeaseSubcode) -> bool {
+    pub(super) async fn shutdown_before_open(
+        &mut self,
+        subcode: CeaseSubcode,
+        guard: Option<CeaseGuard>,
+    ) -> bool {
+        self.cease_guard = guard;
         info!(peer_ip = %self.addr, "shutdown requested");
         if self.conn.is_some()
             && self.fsm.timers.delay_open_timer_running()

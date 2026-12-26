@@ -38,6 +38,11 @@ Each TCP connection has its own read and write tasks. A NOTIFICATION drops
 the messages still waiting and goes out next. We keep trying to send it for
 10 seconds, even after the session is closed.
 
+A commit that removes, restarts or shuts down several peers sends every
+Cease before it removes any of their routes, since a session may run over
+routes learned from another of these peers. A peer that isn't reading holds
+the commit up for at most 1 second.
+
 ## Routes
 
 ### Terms

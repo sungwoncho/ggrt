@@ -46,11 +46,11 @@ impl Peer {
                         return false;
                     }
                     PeerOp::SetConfig(config) => self.config = *config,
-                    PeerOp::ManualStop => {
-                        self.try_process_event(&FsmEvent::ManualStop).await;
+                    PeerOp::ManualStop(guard) => {
+                        self.manual_stop(guard).await;
                         return false;
                     }
-                    PeerOp::Shutdown(_) => return true,
+                    PeerOp::Shutdown(..) => return true,
                     _ => {}
                 }
             }
@@ -107,8 +107,8 @@ impl Peer {
                     }
                     op = self.peer_rx.recv() => match op {
                         Some(PeerOp::SetConfig(config)) => self.config = *config,
-                        Some(PeerOp::ManualStop) => {
-                            self.try_process_event(&FsmEvent::ManualStop).await;
+                        Some(PeerOp::ManualStop(guard)) => {
+                            self.manual_stop(guard).await;
                             return false;
                         }
                         // RFC 4271 Section 6.8: keep dialing. The peer may already
@@ -118,8 +118,8 @@ impl Peer {
                         {
                             self.hold_collision(tcp_tx, tcp_rx);
                         }
-                        Some(PeerOp::Shutdown(subcode)) => {
-                            return self.shutdown_before_open(subcode).await;
+                        Some(PeerOp::Shutdown(subcode, guard)) => {
+                            return self.shutdown_before_open(subcode, guard).await;
                         }
                         None => return true,
                         _ => {}
@@ -161,14 +161,14 @@ impl Peer {
             op = self.peer_rx.recv() => {
                 match op {
                     Some(PeerOp::SetConfig(config)) => self.config = *config,
-                    Some(PeerOp::ManualStop) => {
-                        self.try_process_event(&FsmEvent::ManualStop).await;
+                    Some(PeerOp::ManualStop(guard)) => {
+                        self.manual_stop(guard).await;
                     }
                     Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                         self.on_conn_accepted(tcp_tx, tcp_rx).await;
                     }
-                    Some(PeerOp::Shutdown(subcode)) => {
-                        return self.shutdown_before_open(subcode).await;
+                    Some(PeerOp::Shutdown(subcode, guard)) => {
+                        return self.shutdown_before_open(subcode, guard).await;
                     }
                     None => return true,
                     _ => {}
