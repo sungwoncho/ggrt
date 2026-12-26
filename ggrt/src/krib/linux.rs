@@ -20,12 +20,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use libc::{
-    AF_INET, AF_INET6, AF_UNSPEC, NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
-    NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, RTA_CACHEINFO, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH,
-    RTA_OIF, RTA_PRIORITY, RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR,
-    RTMGRP_IPV6_ROUTE, RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED,
-    RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST,
-    RTN_UNREACHABLE, RTPROT_KERNEL, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
+    AF_INET, AF_INET6, AF_UNSPEC, IFF_RUNNING, IFF_UP, NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK,
+    NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, RTA_CACHEINFO, RTA_DST,
+    RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY, RTA_TABLE, RTMGRP_IPV4_IFADDR,
+    RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE, RTMGRP_LINK, RTM_DELADDR,
+    RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE,
+    RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE, RTPROT_KERNEL, RT_SCOPE_NOWHERE,
+    RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
 use tokio::sync::mpsc;
 use tokio::time::sleep;
@@ -33,8 +34,8 @@ use tracing::warn;
 
 use super::iface::{read_ifaces, InterfaceIndex, InterfaceInfo};
 use super::kernel::{
-    FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent, NextHopGroupId,
-    NextHopId, NextHopObject, Via, WATCH_RETRY,
+    FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent, LinkState,
+    NextHopGroupId, NextHopId, NextHopObject, Via, WATCH_RETRY,
 };
 use super::linux_netlink::{
     align, encode_batch, io_error, nlmsgerr_result, parse_nlmsgs, parse_rtattrs, push_attr,
@@ -55,6 +56,10 @@ const RTPROT_RA: u8 = 9;
 
 /// Size of `struct rtmsg`.
 const RTMSG_LEN: usize = 12;
+/// Size of `struct ifinfomsg`.
+const IFINFOMSG_LEN: usize = 16;
+/// Size of `struct ifaddrmsg`.
+const IFADDRMSG_LEN: usize = 8;
 /// Size of `struct rtnexthop`.
 const RTNH_LEN: usize = 8;
 
@@ -384,9 +389,9 @@ async fn watch(
 }
 
 /// The events in a datagram: an `InterfaceDeleted` for each deleted link, one
-/// `InterfacesChanged` for any link or address messages, one
-/// `NextHopGroupsChanged` for any about our next hops, and a route event for
-/// each route message.
+/// `InterfacesChanged` for any link or address messages, then link states,
+/// address changes and route changes in order, and one
+/// `NextHopGroupsChanged` for any about our next hops.
 fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
     let mut events = Vec::new();
     let mut iface_events = Vec::new();
@@ -395,11 +400,22 @@ fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
     for message in parse_nlmsgs(buf) {
         match message.msg_type {
             RTM_DELLINK => {
-                let deleted = decode_deleted_link(message.payload);
+                let deleted = decode_ifindex(message.payload);
                 iface_events.extend(deleted.map(KernelEvent::InterfaceDeleted));
                 ifaces_changed = true;
             }
-            RTM_NEWLINK | RTM_NEWADDR | RTM_DELADDR => ifaces_changed = true,
+            RTM_NEWLINK => {
+                events.extend(decode_link_state(message.payload));
+                ifaces_changed = true;
+            }
+            RTM_NEWADDR => {
+                events.extend(decode_addr_added(message.payload));
+                ifaces_changed = true;
+            }
+            RTM_DELADDR => {
+                events.extend(decode_addr_deleted(message.payload));
+                ifaces_changed = true;
+            }
             RTM_NEWNEXTHOP | RTM_DELNEXTHOP => nh_groups_changed |= is_ours(message.payload),
             RTM_NEWROUTE => {
                 let event = if message.flags & NLM_F_REPLACE as u16 != 0 {
@@ -425,14 +441,51 @@ fn decode_events(buf: &[u8]) -> Vec<KernelEvent> {
     iface_events
 }
 
-/// The interface an `RTM_DELLINK` payload (`struct ifinfomsg`) deletes. None
-/// if it only left a bridge: the family is then `AF_BRIDGE`.
-fn decode_deleted_link(payload: &[u8]) -> Option<InterfaceIndex> {
-    if i32::from(*payload.first()?) != AF_UNSPEC {
+/// The interface of an `RTM_NEWLINK` or `RTM_DELLINK` payload (`struct
+/// ifinfomsg`). None for a message about a bridge port, with family
+/// `AF_BRIDGE`: a port that leaves its bridge isn't deleted.
+fn decode_ifindex(payload: &[u8]) -> Option<InterfaceIndex> {
+    if payload.len() < IFINFOMSG_LEN || i32::from(payload[0]) != AF_UNSPEC {
         return None;
     }
-    let index = payload.get(4..8)?.try_into().ok()?;
-    InterfaceIndex::new(u32::from_ne_bytes(index))
+    InterfaceIndex::new(read_u32(&payload[4..]))
+}
+
+/// The link's state in an `RTM_NEWLINK` payload.
+fn decode_link_state(payload: &[u8]) -> Option<KernelEvent> {
+    let ifindex = decode_ifindex(payload)?;
+    let flags = read_u32(&payload[8..]);
+    let state = if flags & IFF_UP as u32 == 0 {
+        LinkState::Down
+    } else if flags & IFF_RUNNING as u32 == 0 {
+        LinkState::NoCarrier
+    } else {
+        LinkState::Up
+    };
+    Some(KernelEvent::LinkState(ifindex, state))
+}
+
+fn decode_addr_added(payload: &[u8]) -> Option<KernelEvent> {
+    let (_, ifindex) = decode_ifaddrmsg(payload)?;
+    Some(KernelEvent::AddrAdded(ifindex))
+}
+
+fn decode_addr_deleted(payload: &[u8]) -> Option<KernelEvent> {
+    match decode_ifaddrmsg(payload)? {
+        (AF_INET, _) => Some(KernelEvent::Ipv4AddrDeleted),
+        (AF_INET6, ifindex) => Some(KernelEvent::Ipv6AddrDeleted(ifindex)),
+        _ => None,
+    }
+}
+
+/// The family and interface in an `RTM_NEWADDR` or `RTM_DELADDR` payload
+/// (`struct ifaddrmsg`).
+fn decode_ifaddrmsg(payload: &[u8]) -> Option<(i32, InterfaceIndex)> {
+    if payload.len() < IFADDRMSG_LEN {
+        return None;
+    }
+    let ifindex = InterfaceIndex::new(read_u32(&payload[4..]))?;
+    Some((i32::from(payload[0]), ifindex))
 }
 
 /// An add or replace of our route with kernel metric `metric`. It names its
@@ -569,12 +622,15 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
         }),
         _ => return None,
     };
-    let nhs = match (kind, multipath) {
+    let (nhs, skipped_ifaces) = match (kind, multipath) {
         (FibRouteKind::Unicast, Some(data)) => decode_multipath(data),
-        (FibRouteKind::Unicast, None) => decode_fib_nh(None, flags as u8, Weight::ONE, attrs)
-            .into_iter()
-            .collect(),
-        _ => Vec::new(),
+        (FibRouteKind::Unicast, None) => {
+            let ifindex = attr_ifindex(attrs);
+            let nh = decode_fib_nh(ifindex, flags as u8, Weight::ONE, attrs);
+            let skipped = ifindex.filter(|_| nh.is_none());
+            (Vec::from_iter(nh), Vec::from_iter(skipped))
+        }
+        _ => (Vec::new(), Vec::new()),
     };
     let ours = protocol == RTPROT_GGRT;
     let connected = matches!(protocol, RTPROT_KERNEL | RTPROT_RA)
@@ -586,6 +642,7 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
         connected,
         kind,
         nhs,
+        skipped_ifaces,
         nh_group: nh_id.filter(|_| ours),
         other_attrs: if ours {
             Box::default()
@@ -618,12 +675,20 @@ fn encode_other_attrs(payload: &[u8]) -> Box<[u8]> {
     buf.into_boxed_slice()
 }
 
-/// A next hop from its attributes, on `ifindex` or the interface in
-/// `RTA_OIF`, with its `RTNH_F_*` flags. None if it is dead, without an
-/// interface (a route by next hop id only), with encapsulation (e.g. MPLS
-/// labels), which we can't write, or if the gateway isn't an IP address.
+/// The interface in a route's `RTA_OIF`.
+fn attr_ifindex(attrs: &[u8]) -> Option<InterfaceIndex> {
+    let attrs = parse_rtattrs(attrs).into_iter();
+    let mut oifs = attrs.filter(|(attr_type, data)| *attr_type == RTA_OIF && data.len() >= 4);
+    oifs.next()
+        .and_then(|(_, data)| InterfaceIndex::new(read_u32(data)))
+}
+
+/// A next hop from its attributes, on the interface `ifindex`, with its
+/// `RTNH_F_*` flags. None if it is dead, without an interface (a route by
+/// next hop id only), with encapsulation (e.g. MPLS labels), which we can't
+/// write, or if the gateway isn't an IP address.
 fn decode_fib_nh(
-    mut ifindex: Option<InterfaceIndex>,
+    ifindex: Option<InterfaceIndex>,
     flags: u8,
     weight: Weight,
     attrs: &[u8],
@@ -637,7 +702,6 @@ fn decode_fib_nh(
             RTA_GATEWAY => gateway = Some(ip_addr(data)?),
             // `struct rtvia`: an address family, then the address.
             RTA_VIA if data.len() >= 2 => gateway = Some(ip_addr(&data[2..])?),
-            RTA_OIF if data.len() >= 4 => ifindex = InterfaceIndex::new(read_u32(data)),
             RTA_ENCAP => return None,
             _ => {}
         }
@@ -654,17 +718,20 @@ fn decode_fib_nh(
     Some(FibNextHop { via, weight })
 }
 
-fn decode_multipath(data: &[u8]) -> Vec<FibNextHop> {
-    let nhs = parse_rtnexthops(data).into_iter();
-    nhs.filter_map(|nh| {
-        decode_fib_nh(
-            InterfaceIndex::new(read_u32(&nh[4..])),
-            nh[2],
-            Weight::from_kernel(nh[3]),
-            &nh[RTNH_LEN..],
-        )
-    })
-    .collect()
+/// The next hops of an `RTA_MULTIPATH` attribute, and the interfaces of those
+/// that `decode_fib_nh` skips.
+fn decode_multipath(data: &[u8]) -> (Vec<FibNextHop>, Vec<InterfaceIndex>) {
+    let mut nhs = Vec::new();
+    let mut skipped_ifaces = Vec::new();
+    for nh in parse_rtnexthops(data) {
+        let ifindex = InterfaceIndex::new(read_u32(&nh[4..]));
+        let weight = Weight::from_kernel(nh[3]);
+        match decode_fib_nh(ifindex, nh[2], weight, &nh[RTNH_LEN..]) {
+            Some(nh) => nhs.push(nh),
+            None => skipped_ifaces.extend(ifindex),
+        }
+    }
+    (nhs, skipped_ifaces)
 }
 
 /// The next hops of an `RTA_MULTIPATH` attribute: each a `struct
@@ -1033,27 +1100,62 @@ mod tests {
             write_header(&mut msg, msg_type, 0);
             msg
         };
-        // `struct ifinfomsg`: family, padding, type, index, flags, change.
-        let link = |family: i32, index: u32| {
-            let mut payload = vec![family as u8, 0, 0, 0];
-            payload.extend_from_slice(&index.to_ne_bytes());
-            payload.extend_from_slice(&[0; 8]);
-            payload
-        };
         let route = other_route("10.0.0.0/8", RTN_UNICAST, 0, &[]);
         let decoded = decode_route(&route).unwrap();
         let mut replaced = message(RTM_NEWROUTE, &route);
         write_header(&mut replaced, RTM_NEWROUTE, NLM_F_REPLACE as u16);
+        // `struct ifinfomsg` of the link with index 3.
+        let link = |msg_type: u16, family: i32, flags: i32| {
+            let mut payload = vec![0u8; IFINFOMSG_LEN];
+            payload[0] = family as u8;
+            payload[4..8].copy_from_slice(&3u32.to_ne_bytes());
+            payload[8..12].copy_from_slice(&(flags as u32).to_ne_bytes());
+            message(msg_type, &payload)
+        };
+        let link_state = |state| KernelEvent::LinkState(iface_index(3), state);
+        // `struct ifaddrmsg` of an address on that link.
+        let addr = |msg_type: u16, family: i32| {
+            let mut payload = vec![0u8; IFADDRMSG_LEN];
+            payload[0] = family as u8;
+            payload[4..8].copy_from_slice(&3u32.to_ne_bytes());
+            message(msg_type, &payload)
+        };
         let cases = [
             (
-                "link",
-                vec![message(RTM_NEWLINK, &[])],
-                vec![KernelEvent::InterfacesChanged],
+                "link states, in order",
+                vec![
+                    link(RTM_NEWLINK, AF_UNSPEC, IFF_UP | IFF_RUNNING),
+                    link(RTM_NEWLINK, AF_UNSPEC, IFF_UP),
+                    link(RTM_NEWLINK, AF_UNSPEC, 0),
+                ],
+                vec![
+                    KernelEvent::InterfacesChanged,
+                    link_state(LinkState::Up),
+                    link_state(LinkState::NoCarrier),
+                    link_state(LinkState::Down),
+                ],
             ),
             (
-                "addresses, once",
-                vec![message(RTM_NEWADDR, &[]), message(RTM_DELADDR, &[])],
-                vec![KernelEvent::InterfacesChanged],
+                "IPv6 address added and deleted",
+                vec![addr(RTM_NEWADDR, AF_INET6), addr(RTM_DELADDR, AF_INET6)],
+                vec![
+                    KernelEvent::InterfacesChanged,
+                    KernelEvent::AddrAdded(iface_index(3)),
+                    KernelEvent::Ipv6AddrDeleted(iface_index(3)),
+                ],
+            ),
+            (
+                "IPv4 address added",
+                vec![addr(RTM_NEWADDR, AF_INET)],
+                vec![
+                    KernelEvent::InterfacesChanged,
+                    KernelEvent::AddrAdded(iface_index(3)),
+                ],
+            ),
+            (
+                "IPv4 address deleted",
+                vec![addr(RTM_DELADDR, AF_INET)],
+                vec![KernelEvent::InterfacesChanged, KernelEvent::Ipv4AddrDeleted],
             ),
             (
                 "route deleted",
@@ -1083,7 +1185,7 @@ mod tests {
             ),
             (
                 "link deleted",
-                vec![message(RTM_DELLINK, &link(AF_UNSPEC, 3))],
+                vec![link(RTM_DELLINK, AF_UNSPEC, 0)],
                 vec![
                     KernelEvent::InterfaceDeleted(iface_index(3)),
                     KernelEvent::InterfacesChanged,
@@ -1091,7 +1193,7 @@ mod tests {
             ),
             (
                 "link left a bridge",
-                vec![message(RTM_DELLINK, &link(AF_BRIDGE, 3))],
+                vec![link(RTM_DELLINK, AF_BRIDGE, IFF_UP | IFF_RUNNING)],
                 vec![KernelEvent::InterfacesChanged],
             ),
             (
@@ -1255,6 +1357,28 @@ mod tests {
                 "{}",
                 name
             );
+        }
+    }
+
+    #[test]
+    fn test_decode_skipped_nhs() {
+        let oif = (RTA_OIF, 3u32.to_ne_bytes().to_vec());
+        let encap = (RTA_ENCAP, vec![0; 8]);
+        let live = rtnexthop(2, "192.0.2.1".parse().unwrap(), 1);
+        let mut dead = rtnexthop(3, "192.0.2.2".parse().unwrap(), 1);
+        dead[2] = RTNH_F_DEAD;
+        let multipath = (RTA_MULTIPATH, [live, dead].concat());
+        // (name, flags, attributes, interfaces of skipped next hops)
+        let cases = [
+            ("live", 0, vec![oif.clone()], vec![]),
+            ("dead", RTNH_F_DEAD, vec![oif.clone()], vec![iface_index(3)]),
+            ("encapsulated", 0, vec![oif, encap], vec![iface_index(3)]),
+            ("one of two dead", 0, vec![multipath], vec![iface_index(3)]),
+        ];
+        for (name, flags, attrs, expected) in cases {
+            let payload = other_route("10.0.0.0/8", RTN_UNICAST, flags.into(), &attrs);
+            let route = decode_route(&payload).unwrap();
+            assert_eq!(route.skipped_ifaces, expected, "{}", name);
         }
     }
 

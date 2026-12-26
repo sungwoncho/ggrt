@@ -54,6 +54,8 @@ pub struct KernelRouteInfo {
     pub kind: FibRouteKind,
     pub nhs: Vec<FibNextHop>,
     /// As in `FibRoute`.
+    pub skipped_ifaces: Vec<InterfaceIndex>,
+    /// As in `FibRoute`.
     pub other_attrs: Box<[u8]>,
 }
 
@@ -87,6 +89,7 @@ impl From<FibRoute> for Route {
             connected: route.connected,
             kind: route.kind,
             nhs: route.nhs,
+            skipped_ifaces: route.skipped_ifaces,
             other_attrs: route.other_attrs,
         }))
     }
@@ -208,6 +211,26 @@ impl Destination {
         self.routes.len() != before
     }
 
+    /// Removes the kernel's routes that go only through an interface. Returns
+    /// false if there is none.
+    pub fn remove_kernel_through(&mut self, ifindex: InterfaceIndex) -> bool {
+        let before = self.routes.len();
+        self.routes.retain(|route| match route {
+            Route::Kernel(info) => {
+                info.nhs.is_empty() || info.nhs.iter().any(|nh| nh.via.ifindex() != ifindex)
+            }
+            Route::Protocol { .. } => true,
+        });
+        self.routes.len() != before
+    }
+
+    /// Removes one of the kernel's routes. Returns false if it isn't there.
+    pub fn remove_kernel_route(&mut self, removed: &Route) -> bool {
+        let before = self.routes.len();
+        self.routes.retain(|route| route != removed);
+        self.routes.len() != before
+    }
+
     /// Replaces the kernel's routes with those of `other`. Returns false if
     /// they are the same.
     pub fn replace_kernel(&mut self, other: Destination) -> bool {
@@ -263,18 +286,35 @@ impl Destination {
             .any(|nh| up_ifaces.contains(&nh.via.ifindex()))
     }
 
-    /// Interfaces the kernel's routes and our stale one go through.
+    /// Interfaces the kernel's routes and our stale one go through, also those
+    /// of next hops we skipped.
     pub fn ifaces(&self) -> HashSet<InterfaceIndex> {
         let stale = self.install_state.stale();
-        self.routes
-            .iter()
-            .flat_map(|route| match route {
-                Route::Kernel(info) => info.nhs.as_slice(),
-                Route::Protocol { .. } => &[],
-            })
-            .chain(stale.into_iter().flat_map(|stale| &stale.nhs))
+        let stale_nhs = stale.into_iter().flat_map(|stale| &stale.nhs);
+        self.kernel_infos()
+            .flat_map(|info| &info.nhs)
+            .chain(stale_nhs)
             .map(|nh| nh.via.ifindex())
+            .chain(
+                self.kernel_infos()
+                    .flat_map(|info| &info.skipped_ifaces)
+                    .copied(),
+            )
             .collect()
+    }
+
+    /// Whether one of the kernel's routes has a next hop on an interface that we
+    /// skipped.
+    pub fn has_skipped_nhs_on(&self, ifindex: InterfaceIndex) -> bool {
+        self.kernel_infos()
+            .any(|info| info.skipped_ifaces.contains(&ifindex))
+    }
+
+    fn kernel_infos(&self) -> impl Iterator<Item = &KernelRouteInfo> {
+        self.routes.iter().filter_map(|route| match route {
+            Route::Kernel(info) => Some(info.as_ref()),
+            Route::Protocol { .. } => None,
+        })
     }
 
     fn is_empty(&self) -> bool {
@@ -369,6 +409,7 @@ impl RouteTable {
                     connected: info.connected,
                     kind: info.kind,
                     nhs: info.nhs.clone(),
+                    skipped_ifaces: info.skipped_ifaces.clone(),
                     nh_group: None,
                     other_attrs: info.other_attrs.clone(),
                 }),
@@ -396,6 +437,7 @@ mod tests {
                 }),
                 weight: Weight::ONE,
             }],
+            skipped_ifaces: Vec::new(),
             other_attrs: Box::default(),
         }))
     }
@@ -468,6 +510,7 @@ mod tests {
                     connected: false,
                     kind: FibRouteKind::Blackhole,
                     nhs: Vec::new(),
+                    skipped_ifaces: Vec::new(),
                     other_attrs: Box::default(),
                 })),
             ),

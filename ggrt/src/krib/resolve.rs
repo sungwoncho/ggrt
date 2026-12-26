@@ -446,6 +446,7 @@ mod tests {
                 }),
                 weight: Weight::ONE,
             }],
+            skipped_ifaces: Vec::new(),
             nh_group: None,
             other_attrs: Box::default(),
         }

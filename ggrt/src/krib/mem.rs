@@ -16,16 +16,17 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::mpsc;
 
-use super::iface::InterfaceInfo;
+use super::iface::{InterfaceIndex, InterfaceInfo};
 use super::kernel::{
-    fib_route, FibRoute, Gateway, Kernel, KernelError, KernelEvent, NextHopGroupId, NextHopId,
-    NextHopObject, Via,
+    fib_route, FibRoute, Gateway, Kernel, KernelError, KernelEvent, LinkState, NextHopGroupId,
+    NextHopId, NextHopObject, Via,
 };
 use super::{KernelNextHop, KernelNextHops, KernelRoute, Weight};
 use crate::net::IpNetwork;
@@ -48,6 +49,8 @@ struct MemoryState {
     nh_group_error: Option<KernelError>,
     /// Routes written since the start.
     route_writes: usize,
+    /// How many times all routes were read.
+    route_reads: usize,
 }
 
 #[derive(Default)]
@@ -116,6 +119,11 @@ impl MemoryKernel {
     /// How many routes were written since the start.
     pub fn route_writes(&self) -> usize {
         self.lock().route_writes
+    }
+
+    /// How many times all routes were read.
+    pub fn route_reads(&self) -> usize {
+        self.lock().route_reads
     }
 
     /// Fails every write of a next hop group with `error`, or stops failing
@@ -200,7 +208,7 @@ impl MemoryKernel {
         self.lock().notify(KernelEvent::NextHopGroupsChanged);
     }
 
-    /// Tells subscribers that route events were lost, as on `ENOBUFS`.
+    /// Tells subscribers that events were lost, as on `ENOBUFS`.
     pub fn lose_route_events(&self) {
         self.lock().notify(KernelEvent::RoutesLost);
     }
@@ -218,13 +226,45 @@ impl MemoryKernel {
     /// Replaces the interfaces and tells subscribers.
     pub fn set_ifaces(&self, ifaces: Vec<InterfaceInfo>) {
         let mut state = self.lock();
-        state.ifaces = ifaces;
+        let before = mem::replace(&mut state.ifaces, ifaces.clone());
+        for old in &before {
+            if !ifaces.iter().any(|iface| iface.index == old.index) {
+                state.notify(KernelEvent::InterfaceDeleted(old.index));
+            }
+        }
         state.notify(KernelEvent::InterfacesChanged);
+        for iface in &ifaces {
+            let link_state = if iface.up {
+                LinkState::Up
+            } else {
+                LinkState::Down
+            };
+            state.notify(KernelEvent::LinkState(iface.index, link_state));
+        }
+        let addrs_before = iface_addrs(&before);
+        let addrs = iface_addrs(&ifaces);
+        for (ifindex, _) in addrs.difference(&addrs_before) {
+            state.notify(KernelEvent::AddrAdded(*ifindex));
+        }
+        for (ifindex, addr) in addrs_before.difference(&addrs) {
+            state.notify(match addr {
+                IpAddr::V4(_) => KernelEvent::Ipv4AddrDeleted,
+                IpAddr::V6(_) => KernelEvent::Ipv6AddrDeleted(*ifindex),
+            });
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, MemoryState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Each interface's addresses.
+fn iface_addrs(ifaces: &[InterfaceInfo]) -> HashSet<(InterfaceIndex, IpAddr)> {
+    ifaces
+        .iter()
+        .flat_map(|iface| iface.addrs.iter().map(|addr| (iface.index, *addr)))
+        .collect()
 }
 
 impl MemoryState {
@@ -379,7 +419,8 @@ impl Kernel for MemoryKernel {
     }
 
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
-        let state = self.lock();
+        let mut state = self.lock();
+        state.route_reads += 1;
         let ours = state
             .routes
             .values()

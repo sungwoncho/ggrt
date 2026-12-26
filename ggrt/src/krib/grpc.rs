@@ -320,6 +320,7 @@ mod tests {
             connected: kind == FibRouteKind::Unicast,
             kind,
             nhs,
+            skipped_ifaces: Vec::new(),
             nh_group: None,
             other_attrs: Box::default(),
         }

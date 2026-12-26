@@ -147,6 +147,7 @@ fn kernel_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
             }),
             weight: Weight::ONE,
         }],
+        skipped_ifaces: Vec::new(),
         nh_group: None,
         other_attrs: Box::default(),
     }

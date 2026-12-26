@@ -23,7 +23,9 @@ use std::sync::Arc;
 
 use tracing::{debug, info};
 
-use super::kernel::{FibNextHop, FibRoute, FibRouteKind, KernelError, NextHopGroupId, Via};
+use super::kernel::{
+    FibNextHop, FibRoute, FibRouteKind, KernelError, LinkState, NextHopGroupId, Via,
+};
 use super::resolve::{split_weights, Gateways, ResolvedNextHop, Resolver};
 use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, ResolvedGroup};
 use super::tbl_nh::NextHopTable;
@@ -70,6 +72,9 @@ pub struct Rib {
     /// through it.
     iface_routes: HashMap<InterfaceIndex, HashSet<IpNetwork>>,
     up_ifaces: HashSet<InterfaceIndex>,
+    /// The last state the kernel sent for each link. Not known at the start and
+    /// after lost events.
+    link_states: HashMap<InterfaceIndex, LinkState>,
     /// Prefixes whose routes changed, ours or others': next hops inside them
     /// have to be resolved again.
     to_resolve: HashSet<IpNetwork>,
@@ -347,6 +352,75 @@ impl Rib {
         }
     }
 
+    /// The kernel sent a link's state. Returns false like
+    /// `kernel_route_added`: the kernel may have deleted routes through the
+    /// link, or use next hops on it again, without an event.
+    pub fn link_state_changed(&mut self, ifindex: InterfaceIndex, state: LinkState) -> bool {
+        if self.link_states.insert(ifindex, state) == Some(state) {
+            return true;
+        }
+        match state {
+            LinkState::Up => !self.has_skipped_nhs_on(ifindex),
+            LinkState::NoCarrier => !self.is_iface_used(ifindex),
+            LinkState::Down => self.iface_routes_deleted(ifindex),
+        }
+    }
+
+    /// An interface was deleted. Returns false like `kernel_route_added`.
+    pub fn iface_deleted(&mut self, ifindex: InterfaceIndex) -> bool {
+        self.link_states.remove(&ifindex);
+        self.iface_routes_deleted(ifindex)
+    }
+
+    /// Events were lost: a link may have another state by now.
+    pub fn events_lost(&mut self) {
+        self.link_states.clear();
+    }
+
+    /// An interface got an address. Returns false like `kernel_route_added`:
+    /// the kernel may use next hops on it again.
+    pub fn addr_added(&self, ifindex: InterfaceIndex) -> bool {
+        !self.has_skipped_nhs_on(ifindex)
+    }
+
+    /// An IPv6 address was deleted from an interface. Returns false like
+    /// `kernel_route_added`: IPv6 may have stopped on it, and its routes with it.
+    pub fn ipv6_addr_deleted(&self, ifindex: InterfaceIndex) -> bool {
+        !self.is_iface_used(ifindex)
+    }
+
+    /// The kernel can have deleted the routes through an interface without an
+    /// event. Returns false like `kernel_route_added`.
+    fn iface_routes_deleted(&mut self, ifindex: InterfaceIndex) -> bool {
+        // Every interface has these. With `skip_notify_on_dev_down` the kernel
+        // deletes them without an event too.
+        let prefixes = self.iface_routes.get(&ifindex).into_iter().flatten();
+        let link_local: Vec<IpNetwork> = prefixes
+            .filter(|prefix| is_link_local(prefix))
+            .copied()
+            .collect();
+        for prefix in link_local {
+            self.update_kernel_routes(prefix, |dest| dest.remove_kernel_through(ifindex));
+        }
+        !self.is_iface_used(ifindex)
+    }
+
+    /// Whether routes other than its link-local subnet, or our next hops, use
+    /// an interface.
+    fn is_iface_used(&self, ifindex: InterfaceIndex) -> bool {
+        let mut prefixes = self.iface_routes.get(&ifindex).into_iter().flatten();
+        prefixes.any(|prefix| !is_link_local(prefix)) || self.next_hops.has_link_local_on(&ifindex)
+    }
+
+    /// Whether a route has a next hop on an interface that we skipped.
+    fn has_skipped_nhs_on(&self, ifindex: InterfaceIndex) -> bool {
+        let mut prefixes = self.iface_routes.get(&ifindex).into_iter().flatten();
+        prefixes.any(|prefix| {
+            let dest = self.routes.get(prefix);
+            dest.is_some_and(|dest| dest.has_skipped_nhs_on(ifindex))
+        })
+    }
+
     /// A route was added to the kernel. Returns false if we can't tell which
     /// routes are left: read all of them again.
     pub fn kernel_route_added(&mut self, route: FibRoute) -> bool {
@@ -365,6 +439,7 @@ impl Rib {
         let metric = route.metric;
         let at_our_metric = metric == self.metric;
         if !route.ours {
+            let per_iface = is_link_local_subnet(&route);
             let route = Route::from(route);
             let existing = self.kernel_routes_at(&prefix, metric);
             let known = existing.contains(&&route);
@@ -376,6 +451,9 @@ impl Rib {
                     dest.insert(route)
                 }),
                 _ if known && !replaces => {}
+                _ if per_iface && !replaces => {
+                    self.update_kernel_routes(prefix, |dest| dest.insert(route))
+                }
                 _ => known_routes = false,
             }
             if at_our_metric {
@@ -399,6 +477,8 @@ impl Rib {
                 [existing] if *existing == deleted => {
                     self.update_kernel_routes(route.prefix, |dest| dest.remove_kernel(route.metric))
                 }
+                _ if is_link_local_subnet(route) => self
+                    .update_kernel_routes(route.prefix, |dest| dest.remove_kernel_route(&deleted)),
                 _ => known_routes = false,
             }
         }
@@ -469,9 +549,7 @@ impl Rib {
                 self.check_installed(prefix, None);
             }
         }
-        // Still refused until the kernel accepts them.
-        self.changed_prefixes
-            .extend(self.prefixes(Destination::is_refused));
+        self.retry_refused();
         for prefix in self.prefixes(|dest| dest.kernel_routes().next().is_some()) {
             let read = others.remove(&prefix).unwrap_or_default();
             self.update_kernel_routes(prefix, |dest| dest.replace_kernel(read));
@@ -479,6 +557,13 @@ impl Rib {
         for (prefix, read) in others {
             self.update_kernel_routes(prefix, |dest| dest.replace_kernel(read));
         }
+    }
+
+    /// Writes every refused route again. They stay refused until the kernel
+    /// accepts them.
+    pub fn retry_refused(&mut self) {
+        self.changed_prefixes
+            .extend(self.prefixes(Destination::is_refused));
     }
 
     /// Changes the kernel's routes for a prefix with `update`, which returns
@@ -941,6 +1026,20 @@ fn resolve_group(nhs: &NextHopTable, group: &NextHopGroup) -> Option<ResolvedGro
     })
 }
 
+fn is_link_local(prefix: &IpNetwork) -> bool {
+    match prefix {
+        IpNetwork::V4(_) => false,
+        IpNetwork::V6(net) => net.prefix_length >= 10 && net.addr.is_unicast_link_local(),
+    }
+}
+
+/// A route like `fe80::/64 dev eth0`. Every interface has its own, with the
+/// same metric.
+fn is_link_local_subnet(route: &FibRoute) -> bool {
+    is_link_local(&route.prefix)
+        && matches!(route.nhs[..], [ref nh] if matches!(nh.via, Via::Interface(_)))
+}
+
 /// Removes `value` from the set of an interface, and the set once empty.
 pub(super) fn unlink<V: Eq + Hash>(
     links: &mut HashMap<InterfaceIndex, HashSet<V>>,
@@ -967,6 +1066,7 @@ mod tests {
     use rand::seq::SliceRandom;
     use rand::{Rng, SeedableRng};
     use std::net::Ipv4Addr;
+    use LinkState::{Down, NoCarrier, Up};
     use RouteProtocol::Bgp;
 
     fn net(s: &str) -> IpNetwork {
@@ -1046,6 +1146,7 @@ mod tests {
                 }),
                 weight: Weight::ONE,
             }],
+            skipped_ifaces: Vec::new(),
             nh_group: None,
             other_attrs: Box::default(),
         }
@@ -1646,6 +1747,135 @@ mod tests {
         nhs.map(|nh| nh.gateway)
             .map(|gateway| (gateway.addr.to_string(), gateway.ifindex.get()))
             .collect()
+    }
+
+    #[test]
+    fn test_link_state() {
+        let fe80 = |ifindex| kernel_route("fe80::/64", 256, None, ifindex);
+        let gateway = |ifindex| kernel_route("10.1.0.0/16", 0, Some("192.0.2.9"), ifindex);
+        let link_local_nh = || {
+            KribChange::Set(ProtocolRoute {
+                protocol: Bgp,
+                prefix: net("20.0.0.0/24"),
+                nhs: BTreeMap::from([(
+                    NextHop::LinkLocal("fe80::2".parse().unwrap(), iface_index(2)),
+                    Weight::ONE,
+                )]),
+            })
+        };
+        let one_skipped = FibRoute {
+            skipped_ifaces: vec![iface_index(2)],
+            ..gateway(1)
+        };
+        // (name, others' routes, our change, states of interface 2 (None once it
+        // is deleted) and whether we know the routes left after each, interfaces
+        // with fe80::/64 left)
+        let cases = [
+            (
+                "only its link-local subnet",
+                vec![fe80(1), fe80(2), fe80(3)],
+                None,
+                vec![
+                    (Some(Up), true),
+                    (Some(NoCarrier), true),
+                    (Some(Down), true),
+                    (None, true),
+                ],
+                vec![1, 3],
+            ),
+            (
+                "no carrier keeps the link-local subnet",
+                vec![fe80(1), fe80(2)],
+                None,
+                vec![(Some(NoCarrier), true)],
+                vec![1, 2],
+            ),
+            (
+                "a route through it, asked once per state",
+                vec![gateway(2)],
+                None,
+                vec![
+                    (Some(Up), true),
+                    (Some(NoCarrier), false),
+                    (Some(NoCarrier), true),
+                    (Some(Down), false),
+                    (Some(Up), true),
+                    (Some(Down), false),
+                    (None, false),
+                ],
+                vec![],
+            ),
+            (
+                "a route through another interface",
+                vec![gateway(1)],
+                None,
+                vec![(Some(Down), true), (None, true)],
+                vec![],
+            ),
+            (
+                "a route with a dead gateway on it",
+                vec![one_skipped],
+                None,
+                vec![(Some(Up), false), (Some(Up), true), (Some(Down), false)],
+                vec![],
+            ),
+            (
+                "ours through a link-local next hop",
+                vec![],
+                Some(link_local_nh()),
+                vec![(Some(Down), false)],
+                vec![],
+            ),
+        ];
+        for (name, routes, change, states, fe80_left) in cases {
+            let mut rib = rib();
+            for route in routes {
+                assert!(rib.kernel_route_added(route), "{}", name);
+            }
+            rib.apply(change.into_iter().collect());
+            for (state, known) in states {
+                let found = match state {
+                    Some(state) => rib.link_state_changed(iface_index(2), state),
+                    None => rib.iface_deleted(iface_index(2)),
+                };
+                assert_eq!(found, known, "{} {:?}", name, state);
+            }
+            rib.resolve_nhs();
+            assert_consistent(&rib, name);
+            let left = rib.kernel_routes_at(&net("fe80::/64"), 256);
+            let expected: Vec<Route> = fe80_left
+                .into_iter()
+                .map(|ifindex| fe80(ifindex).into())
+                .collect();
+            assert_eq!(left, expected.iter().collect::<Vec<_>>(), "{}", name);
+        }
+    }
+
+    /// Each interface has its own `fe80::/64`, with the same metric.
+    #[test]
+    fn test_link_local_subnet_events() {
+        let fe80 = |ifindex| kernel_route("fe80::/64", 256, None, ifindex);
+        let mut rib = rib();
+        for ifindex in [1, 2, 3, 2] {
+            assert!(rib.kernel_route_added(fe80(ifindex)), "added {}", ifindex);
+        }
+        // The second delete is late: a link going down already removed it.
+        for ifindex in [2, 2] {
+            assert!(
+                rib.kernel_route_deleted(&fe80(ifindex)),
+                "deleted {}",
+                ifindex
+            );
+            let left: Vec<Route> = [1, 3].map(|ifindex| fe80(ifindex).into()).into();
+            assert_eq!(
+                rib.kernel_routes_at(&net("fe80::/64"), 256),
+                left.iter().collect::<Vec<_>>()
+            );
+        }
+        assert_consistent(&rib, "link-local subnets");
+        // Others' routes with one prefix and metric stay unclear.
+        let on = |ifindex| kernel_route("192.0.2.0/24", 0, None, ifindex);
+        assert!(!rib.kernel_route_added(on(2)));
     }
 
     #[test]

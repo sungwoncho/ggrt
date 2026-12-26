@@ -38,8 +38,23 @@ pub enum KernelEvent {
     InterfacesChanged,
     /// An interface was deleted or left our network namespace. Reading the
     /// interfaces again may not show it: another one may have its index by
-    /// now. `InterfacesChanged` follows.
+    /// now. `InterfacesChanged` follows. The kernel deletes its routes without
+    /// an event.
     InterfaceDeleted(InterfaceIndex),
+    /// A link's state, sent on each change to it. The kernel can delete the
+    /// routes through a link that isn't up without an event.
+    LinkState(InterfaceIndex, LinkState),
+    /// An interface got an address. The kernel can use dead next hops on it
+    /// again, without an event.
+    AddrAdded(InterfaceIndex),
+    /// An IPv4 address was deleted. The kernel deletes routes with this source
+    /// address, and those through an interface without IPv4 addresses, without
+    /// an event.
+    Ipv4AddrDeleted,
+    /// An IPv6 address was deleted from an interface. If IPv6 stopped on it,
+    /// the kernel can delete the IPv6 routes through it, or stop using their
+    /// next hops on it, without an event.
+    Ipv6AddrDeleted(InterfaceIndex),
     /// Another process added or replaced a route in the main table. Our
     /// writes are filtered out.
     RouteAdded(FibRoute),
@@ -47,11 +62,20 @@ pub enum KernelEvent {
     RouteReplaced(FibRoute),
     /// Another process deleted a route in the main table, or the kernel did.
     RouteDeleted(FibRoute),
-    /// Route events were lost. Read routes again.
+    /// Events were lost. Read routes again.
     RoutesLost,
     /// Another process changed or deleted next hop groups of ours. Read them
     /// again.
     NextHopGroupsChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    /// Admin up, with carrier.
+    Up,
+    NoCarrier,
+    /// Admin down.
+    Down,
 }
 
 /// A gateway on an interface, e.g. `via 192.0.2.1 dev eth0`. For a directly
@@ -167,6 +191,9 @@ pub struct FibRoute {
     pub kind: FibRouteKind,
     /// Several with ECMP. None unless unicast.
     pub nhs: Vec<FibNextHop>,
+    /// Interfaces of its next hops that aren't in `nhs`: dead, or with
+    /// encapsulation.
+    pub skipped_ifaces: Vec<InterfaceIndex>,
     /// The next hop group it uses, if it is ours.
     pub nh_group: Option<NextHopGroupId>,
     /// The attributes we don't use, e.g. the source address, as the kernel sent
@@ -214,6 +241,7 @@ pub(super) fn fib_route(route: &KernelRoute, metric: u32) -> FibRoute {
         connected: false,
         kind: FibRouteKind::Unicast,
         nhs: nhs.iter().map(FibNextHop::from).collect(),
+        skipped_ifaces: Vec::new(),
         nh_group: route.nhs.nh_group(),
         other_attrs: Box::default(),
     }
@@ -326,7 +354,9 @@ pub trait Kernel: Send + 'static {
     fn ifaces(&mut self) -> impl Future<Output = Result<Vec<InterfaceInfo>, KernelError>> + Send;
 
     /// Sends each change in the kernel until krib is gone: to interfaces, and to
-    /// routes others make.
+    /// routes others make. If the kernel can delete routes, or use skipped next
+    /// hops again, without an event, an event about the interface or address
+    /// has to tell krib.
     fn subscribe(
         &mut self,
         kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,

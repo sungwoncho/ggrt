@@ -419,6 +419,70 @@ def test_dead_ecmp_gateway(topo: Topo) -> None:
         )
 
 
+def test_ipv6_off_on_link(topo: Topo) -> None:
+    """r1 sends r2 two iBGP routes. r2 has static routes to their next hops, via
+    r1, 2001:db8:200::1, and r3, 2001:db8:201::1:
+
+    route               next hop            r2's static route to it
+    2001:db8:98::/48    2001:db8:255::1     via r1 and r3
+    2001:db8:99::/48    2001:db8:255::2     via r3
+
+    When IPv6 is turned off on r2's link to r3, the link stays up, but the kernel
+    marks the gateway r3 dead in the first static route and deletes the second,
+    both without a message. r2 must move the first BGP route to r1 alone and delete
+    the second. Once IPv6 is back, the first must use both gateways again.
+    """
+    r1, r2 = linked_pair(topo)
+    r3 = topo.router("r3")
+    topo.add_link(r3, r2)
+    to_r3 = r2.links[1]
+    # Otherwise the kernel tells us about the route it deletes.
+    r2.run("sysctl", "-w", "net.ipv6.route.skip_notify_on_dev_down=1")
+    r2.ip(
+        f"-6 route add 2001:db8:255::1/128 nexthop via {r1.addr_v6} dev {r2.iface}"
+        f" nexthop via {r3.addr_v6} dev {to_r3.iface}"
+    )
+    r2.ip(f"-6 route add 2001:db8:255::2/128 via {r3.addr_v6} dev {to_r3.iface}")
+    family = block("family ipv6 unicast")
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1",
+        "originate 2001:db8:98::/48 nexthop 2001:db8:255::1",
+        f"originate {PREFIX_V6} nexthop 2001:db8:255::2",
+        peer_conf("r2", r2.addr, family),
+    ))
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2", peer_conf("r1", r1.addr, family),
+    ))
+
+    def installed(prefix: str, via_r1: bool, via_r3: bool) -> bool:
+        return (
+            r2.has_our_route(prefix, r1.addr_v6, r2.iface) == via_r1
+            and r2.has_our_route(prefix, r3.addr_v6, to_r3.iface) == via_r3
+        )
+
+    poll_until(
+        lambda: installed("2001:db8:98::/48", via_r1=True, via_r3=True)
+        and installed(PREFIX_V6, via_r1=False, via_r3=True),
+        "routes not installed",
+    )
+    disable_ipv6 = f"net.ipv6.conf.{to_r3.iface}.disable_ipv6"
+    r2.run("sysctl", "-w", f"{disable_ipv6}=1")
+    poll_until(
+        lambda: installed("2001:db8:98::/48", via_r1=True, via_r3=False),
+        "route not moved off the dead gateway",
+    )
+    poll_until(
+        lambda: installed(PREFIX_V6, via_r1=False, via_r3=False),
+        "route kept without a route to its next hop",
+    )
+    r2.run("sysctl", "-w", f"{disable_ipv6}=0")
+    r2.ip(f"addr add {to_r3.addr_v6}/64 dev {to_r3.iface} nodad")
+    poll_until(
+        lambda: installed("2001:db8:98::/48", via_r1=True, via_r3=True),
+        "route not back on both gateways",
+    )
+
+
 def test_remove_one_of_two_addresses(topo: Topo) -> None:
     """r2 must keep its routes via r1 when it loses one of its two addresses:
 

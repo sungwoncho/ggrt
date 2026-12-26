@@ -232,23 +232,38 @@ krib follows every route in the main table, connected subnets included.
 - Each route is unicast with next hops, or blackhole, unreachable or
   prohibit. Other tables and cached routes are left out.
 
-**Updates** come as kernel events. krib reads every route again when
-interfaces change, after lost events, and when an event doesn't tell which of
-several routes with the same prefix and metric changed.
+**Updates** come as kernel events. Some changes don't have one, so krib
+reads every route again when:
 
-A read of a big table is slow, and krib does nothing else meanwhile. So it first
-goes through all waiting events and then reads the routes once. Say three links
-change at once while the kernel has 500,000 of our routes: krib reads them once,
-not three times.
+- a link that others' routes or our next hops use loses carrier, goes down
+  or is deleted: Linux can delete the routes through it without a message,
+- an IPv4 address is deleted: routes with that source address go with it,
+  and after the last address every IPv4 route through the interface,
+- an IPv6 address is deleted from a link that others' routes or our next hops
+  use: IPv6 may be off on it now, e.g. with `disable_ipv6` or an MTU below 1280.
+  Linux then marks IPv6 ECMP gateways on the link `dead` without a message, and
+  with `skip_notify_on_dev_down` it also deletes IPv6 routes without one,
+- a link comes up or gets an address, and a route has a gateway on it
+  that we skipped because it was `dead`,
+- an event doesn't tell which of several routes with the same prefix and
+  metric changed,
+- events were lost.
 
-It has to read them when interfaces change because the kernel changes IPv4
-routes without a message when a link goes down or loses its last IPv4 address.
-Say eth1 loses its address, and `192.168.2.1` was reached through it:
+Say eth1 loses its last IPv4 address, and `192.168.2.1` was reached through it:
 
 | Route | What the kernel does without a message |
 |---|---|
 | `10.6.0.0/24` via `192.168.2.1` | deletes it |
 | `10.5.0.1/32` via `192.168.1.1` on eth0 and `192.168.2.1` on eth1 | keeps it, but marks `192.168.2.1` as `dead` until eth1 has its address back |
+
+Other interface changes cost no read, so containers or tunnels that come and
+go don't hold up our writes. Each interface's own `fe80::/64` doesn't count as
+a route that uses it.
+
+A read of a big table is slow, and krib does nothing else meanwhile. So it first
+goes through all waiting events and then reads the routes once. Say three links
+that routes use go down at once while the kernel has 500,000 of our routes: krib
+reads them once, not three times.
 
 **If someone else deletes or changes our route**, we put it back. Say we
 installed `10.0.0.0/24 via 192.0.2.1 proto 210 metric 20`:
@@ -931,11 +946,21 @@ pub trait Kernel: Send + 'static {
 pub enum KernelEvent {
     InterfacesChanged,
     InterfaceDeleted(InterfaceIndex), // its index may be another link's by now
+    LinkState(InterfaceIndex, LinkState), // on each change to the link
+    AddrAdded(InterfaceIndex),
+    Ipv4AddrDeleted,
+    Ipv6AddrDeleted(InterfaceIndex),
     RouteAdded(FibRoute),   // by another process
     RouteReplaced(FibRoute), // took the place of one with its prefix and metric
     RouteDeleted(FibRoute),
     RoutesLost,             // ENOBUFS: read everything again
     NextHopGroupsChanged,   // another process changed ours: read them again
+}
+
+pub enum LinkState {
+    Up,
+    NoCarrier,
+    Down,
 }
 ```
 
