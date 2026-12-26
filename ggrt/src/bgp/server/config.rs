@@ -39,7 +39,7 @@ use crate::bgp::wire::msg_update_types::{Aggregator, AsPathSegment, AsPathSegmen
 use crate::bgp::wire::multiprotocol::{Afi, Safi};
 use crate::conf::bgp::{AfiSafiConfig, BgpConfig, PeerConfig, TelemetrySink, TunnelSetConfig};
 use crate::conf::fs::{write_service_block, WRITE_LOCK_TIMEOUT};
-use crate::conf::language::{remove_stmts, set_stmt};
+use crate::conf::language::{remove_stmts, set_stmts};
 use crate::conf::language_bgp::{
     is_printable_word, AsSegment, AsSegmentType, BgpServiceBody, BodyStmt, LsAttrItem, LsLinkBlock,
     LsNlriKind, LsNodeBlock, LsPrefixBlock, LsTlvEntry, OriginateLsBlock, OriginateLsRoute,
@@ -385,18 +385,18 @@ pub(crate) async fn save_originates(
         "saving originated routes via request"
     );
     let edit = |body: &mut BgpServiceBody| {
-        for (prefix, entry) in ip_entries {
+        let ip_stmts = ip_entries.into_iter().map(|(prefix, entry)| {
             let stmt = BodyStmt::Setting(Setting::Originate(Box::new(entry)));
-            set_stmt(&mut body.items, stmt, |stmt| {
-                ip_stmt_key(stmt).as_ref() == Some(&prefix)
-            });
-        }
-        for (nlri, entry) in ls_entries {
+            (prefix, stmt)
+        });
+        set_stmts(&mut body.items, ip_stmts, ip_stmt_key);
+        let ls_stmts = ls_entries.into_iter().map(|(nlri, entry)| {
             let stmt = BodyStmt::OriginateLs(OriginateLsBlock::from(&entry));
-            set_stmt(&mut body.items, stmt, |stmt| {
-                ls_stmt_key(stmt, identifier).as_ref() == Some(&nlri)
-            });
-        }
+            (nlri, stmt)
+        });
+        set_stmts(&mut body.items, ls_stmts, |stmt| {
+            ls_stmt_key(stmt, identifier)
+        });
     };
     change_config(server, edit).await
 }

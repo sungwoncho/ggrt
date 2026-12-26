@@ -784,13 +784,20 @@ async fn test_add_route_stream() {
                 ..Default::default()
             }))),
         },
+        // A prefix sent twice keeps its last route.
+        AddRouteRequest {
+            route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
+                prefix: "10.0.0.0/24".to_string(),
+                next_hop: "192.168.1.9".to_string(),
+                origin: Origin::Igp as i32,
+                ..Default::default()
+            }))),
+        },
     ];
 
     // Add routes using streaming API
     let count = server.client.add_route_stream(routes_to_add).await.unwrap();
-
-    // Should have added 3 routes
-    assert_eq!(count, 3);
+    assert_eq!(count, 4);
 
     // Verify routes are in RIB
     let routes = server
@@ -799,6 +806,21 @@ async fn test_add_route_stream() {
         .await
         .unwrap();
     assert_eq!(routes.len(), 3);
+
+    // Each prefix is saved to ggrt.conf once, in the order first sent.
+    let saved: Vec<_> = server
+        .read_conf()
+        .originate
+        .iter()
+        .map(|entry| (entry.prefix.clone(), entry.nexthop.clone()))
+        .collect();
+    let want = [
+        ("10.0.0.0/24", "192.168.1.9"),
+        ("10.0.1.0/24", "192.168.1.2"),
+        ("10.0.2.0/24", "192.168.1.3"),
+    ]
+    .map(|(prefix, nexthop)| (prefix.to_string(), nexthop.to_string()));
+    assert_eq!(saved, want);
 }
 
 #[tokio::test]
