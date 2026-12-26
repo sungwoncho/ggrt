@@ -243,7 +243,8 @@ peer task owns both and picks one:
   losing connection of a simultaneous dial that the peer is about to
   close. We keep the session and run the OPEN and KEEPALIVE exchange on
   the new connection. If the peer completes it, the peer has restarted:
-  the new connection replaces the old session and the routes are kept.
+  the new connection replaces the old session and the routes are kept
+  (removed if graceful restart is disabled for the peer).
   If the peer closes it instead, we drop it and keep the session.
   Without graceful restart, the new connection is rejected.
 

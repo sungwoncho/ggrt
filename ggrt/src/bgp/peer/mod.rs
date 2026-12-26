@@ -842,6 +842,10 @@ impl Peer {
     /// Check if routes should be preserved with Graceful Restart (RFC 4724)
     /// Returns true if GR is enabled and peer advertised a restart time > 0
     fn should_preserve_routes_with_gr(&self, reason: &PeerDownReason) -> bool {
+        if !self.config.graceful_restart.enabled {
+            return false;
+        }
+
         // RFC 4724 Section 5: NOTIFICATION always deletes routes, even with GR
         // Only TcpConnectionFails preserves routes when GR is active
         match reason {
