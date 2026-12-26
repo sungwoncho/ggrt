@@ -310,6 +310,11 @@ impl<A: PathIdAllocator> Rib<A> {
         &self.routes_by_nh
     }
 
+    /// Every path peers sent at `key`, accepted or not.
+    pub fn received(&self, key: &RouteKey) -> &[Arc<Path>] {
+        self.routes.get(key).map_or(&[], |dest| &dest.received)
+    }
+
     pub fn loc(&self) -> LocRib<'_> {
         LocRib::new(&self.routes)
     }

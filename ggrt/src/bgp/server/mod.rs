@@ -16,6 +16,7 @@ pub(crate) mod config;
 mod handle;
 mod krib;
 pub(crate) mod metrics;
+mod nh_reimport;
 pub use config::build_telemetry_sink;
 use config::{originated_routes, session_effect, validate_values, SessionEffect};
 pub use handle::{ConfigSnapshot, Error, Server, ServerInfo};
@@ -67,7 +68,7 @@ use krib::{wait_until, Krib};
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
+use std::future::{ready, Future};
 use std::hash::Hash;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -81,7 +82,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, Notify};
-use tokio::task::{self, JoinHandle};
+use tokio::task::{self, yield_now, JoinHandle};
 
 /// Parse a CIDR prefix and forwarding next-hop address into runtime types.
 pub(crate) fn parse_prefix_and_nexthop(
@@ -857,7 +858,13 @@ impl BgpServer {
                     self.handle_krib_event(event).await;
                 }
 
-                now = wait_until(pending_nh_deadline) => self.expire_pending_nhs(now).await,
+                now = wait_until(pending_nh_deadline) => self.expire_pending_nhs(now),
+
+                _ = ready(()), if !self.krib.reimports.is_empty() => {
+                    self.step_nh_reimport().await;
+                    // This branch never waits, so let other tasks run.
+                    yield_now().await;
+                }
 
                 _ = metrics_interval.tick() => {
                     let snapshot = self.collect_metrics_snapshot();
