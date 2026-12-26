@@ -330,7 +330,8 @@ link-local and multicast addresses:
 The daemon connects to BMP collectors (default port 11019) and streams:
 
 - Peer Up and Peer Down when sessions change.
-- Route Monitoring for routes as they are received.
+- Route Monitoring for routes as the peer sent them, before import policy.
+  A route that fails a check, like an AS path loop, is sent as a withdrawal.
 - Statistics, if `statistics-timeout` is set.
 
 A collector added while the daemon runs first gets Peer Up for every
