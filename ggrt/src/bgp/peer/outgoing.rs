@@ -677,8 +677,20 @@ fn compute_export_path(
         return None;
     }
 
+    let attrs = build_export_attrs(&exported, ctx, route_key)?;
+
+    // RFC 4271 Section 5.1.3: don't send an originated route to a peer whose
+    // address is its NEXT_HOP (unless that is our address too).
+    let peer_next_hop = NextHopAddr::from(ctx.peer_addr);
+    if path.source().is_local()
+        && attrs.next_hop.global_addr() == peer_next_hop
+        && NextHopAddr::from(ctx.local_next_hop(ctx.is_ipv6_session(), false)) != peer_next_hop
+    {
+        return None;
+    }
+
     Some(
-        Path::new(build_export_attrs(&exported, ctx, route_key)?)
+        Path::new(attrs)
             .with_local_path_id(exported.local_path_id)
             .with_remote_path_id(exported.remote_path_id),
     )
