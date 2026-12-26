@@ -885,6 +885,11 @@ fn parse_attr_value(
             }
         },
         AttrType::As4Path => match read_attr_as4_path(attr_data) {
+            // Nothing left once confed segments are removed (RFC 6793 Section 6)
+            Ok(as4_path) if as4_path.segments.is_empty() => {
+                warn!("discarded AS4_PATH left empty per RFC 6793");
+                return None;
+            }
             Ok(as4_path) => PathAttrValue::As4Path(as4_path),
             Err(_) => {
                 warn!("malformed AS4_PATH per RFC 6793");
@@ -3019,7 +3024,7 @@ mod tests {
 
         let tests = vec![
             TestCase {
-                name: "only confederation segments - result is empty",
+                name: "only confederation segments - attribute discarded",
                 input: &[
                     PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE,
                     AttrType::As4Path as u8,
@@ -3074,7 +3079,16 @@ mod tests {
         for test in tests {
             let result = read_path_attribute(test.input, DEFAULT_FORMAT, &[]);
             assert!(result.is_ok(), "{}: should return Ok", test.name);
-            let (result, _) = result.unwrap();
+            let (result, offset) = result.unwrap();
+            assert_eq!(usize::from(offset), test.input.len(), "{}", test.name);
+            if test.expected_segments == 0 {
+                assert!(
+                    matches!(result, PathAttrResult::Malformed(PathAttrError::Discard)),
+                    "{}: empty AS4_PATH should be discarded",
+                    test.name
+                );
+                continue;
+            }
             let attr = result.unwrap();
             if let PathAttrValue::As4Path(as_path) = attr.value {
                 assert_eq!(
@@ -3083,19 +3097,17 @@ mod tests {
                     "{}: segment count mismatch",
                     test.name
                 );
-                if test.expected_segments > 0 {
-                    assert_eq!(
-                        as_path.segments[0].segment_type,
-                        AsPathSegmentType::AsSequence,
-                        "{}: segment type mismatch",
-                        test.name
-                    );
-                    assert_eq!(
-                        as_path.segments[0].asn_list, test.expected_asns,
-                        "{}: ASN list mismatch",
-                        test.name
-                    );
-                }
+                assert_eq!(
+                    as_path.segments[0].segment_type,
+                    AsPathSegmentType::AsSequence,
+                    "{}: segment type mismatch",
+                    test.name
+                );
+                assert_eq!(
+                    as_path.segments[0].asn_list, test.expected_asns,
+                    "{}: ASN list mismatch",
+                    test.name
+                );
             } else {
                 panic!("{}: Expected As4Path attribute", test.name);
             }
