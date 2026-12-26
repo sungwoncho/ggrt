@@ -53,7 +53,7 @@ use ggrt::bgp::wire::msg_update_types::AS_TRANS;
 use ggrt::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use ggrt::bgp::Server;
 use ggrt::conf::bgp::BgpConfig;
-use ggrt::conf::fs::{bind_socket, prev_path_for};
+use ggrt::conf::fs::{bind_socket, prev_path_for, ConfigChange};
 use ggrt::conf::testutil::TempDir;
 use ggrt::krib::{self, MemoryKernel, RouteInstall};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -162,7 +162,11 @@ impl TestServer {
     /// Replace the whole config with `text` through ApplyConfig.
     #[allow(clippy::result_large_err)]
     pub async fn apply_config(&self, text: String) -> Result<(), tonic::Status> {
-        self.client.apply_config(text, None).await.map(|_| ())
+        let change = ConfigChange {
+            text,
+            ..Default::default()
+        };
+        self.client.apply_config(change).await.map(|_| ())
     }
 }
 
@@ -2158,10 +2162,10 @@ impl FakePeer {
         self.stream = Some(stream);
     }
 
-    /// Scan raw capabilities for ADD-PATH (code 69) entries where we advertised
-    /// receive (mode bit 0). Returns an AfiSafiMask for those AFI/SAFIs.
-    fn parse_addpath_receive(caps: &[Vec<u8>]) -> AfiSafiMask {
-        let mut mask = AfiSafiMask::NONE;
+    /// AFI/SAFIs in raw ADD-PATH (code 69) capabilities whose mode has
+    /// `mode_bit` set (1 = receive, 2 = send).
+    fn parse_addpath(caps: &[Vec<u8>], mode_bit: u8) -> Vec<AfiSafi> {
+        let mut families = Vec::new();
         for cap in caps {
             if cap.len() >= 6 && cap[0] == 69 {
                 let data = &cap[2..];
@@ -2169,16 +2173,45 @@ impl FakePeer {
                     let afi = u16::from_be_bytes([chunk[0], chunk[1]]);
                     let safi = chunk[2];
                     let mode = chunk[3];
-                    // Bit 0 = receive: we told the peer we can receive ADD-PATH
-                    if mode & 1 != 0 {
+                    if mode & mode_bit != 0 {
                         if let (Ok(afi), Ok(safi)) = (Afi::try_from(afi), Safi::try_from(safi)) {
-                            mask = mask.with(&AfiSafi::new(afi, safi));
+                            families.push(AfiSafi::new(afi, safi));
                         }
                     }
                 }
             }
         }
-        mask
+        families
+    }
+
+    /// Raw capabilities (code, len, value) from an OPEN's optional parameters.
+    fn open_capabilities(open: &OpenMessage) -> Vec<Vec<u8>> {
+        let body = open.to_bytes();
+        let mut caps = Vec::new();
+        let mut params = body.get(10..).unwrap_or_default();
+        while let [param_type, param_len, rest @ ..] = params {
+            let (value, next) = rest.split_at((*param_len as usize).min(rest.len()));
+            // Optional parameter type 2 = Capabilities (RFC 5492)
+            let mut cap_bytes = if *param_type == 2 { value } else { &[] };
+            while let [_code, cap_len, ..] = cap_bytes {
+                let (cap, next_cap) =
+                    cap_bytes.split_at((2 + *cap_len as usize).min(cap_bytes.len()));
+                caps.push(cap.to_vec());
+                cap_bytes = next_cap;
+            }
+            params = next;
+        }
+        caps
+    }
+
+    /// ADD-PATH families where we receive path IDs: we advertised receive
+    /// and the server's OPEN advertised send (RFC 7911).
+    fn negotiated_addpath_receive(caps: &[Vec<u8>], server_open: &OpenMessage) -> AfiSafiMask {
+        let server_send = Self::parse_addpath(&Self::open_capabilities(server_open), 2);
+        Self::parse_addpath(caps, 1)
+            .iter()
+            .filter(|family| server_send.contains(family))
+            .fold(AfiSafiMask::NONE, |mask, family| mask.with(family))
     }
 
     /// Returns the MessageFormat based on negotiated capabilities.
@@ -2275,13 +2308,13 @@ impl FakePeer {
         self.asn = asn;
 
         // Read their OPEN
-        let _server_open = self.read_open().await;
+        let server_open = self.read_open().await;
 
         // Send our OPEN
         if let Some(caps) = &capabilities {
             let asn_2byte = if asn > 65535 { AS_TRANS } else { asn as u16 };
             self.supports_4byte_asn = true;
-            self.add_path = Self::parse_addpath_receive(caps);
+            self.add_path = Self::negotiated_addpath_receive(caps, &server_open);
             let open = build_raw_open(
                 asn_2byte,
                 300,
