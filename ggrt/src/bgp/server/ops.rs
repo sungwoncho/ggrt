@@ -721,7 +721,8 @@ impl BgpServer {
 
     /// Server-initiated session teardown for max-prefix exceeded.
     /// Server owns all state; peer just sends the NOTIFICATION and closes TCP.
-    async fn handle_max_prefix_terminate(&mut self, peer_ip: IpAddr) {
+    /// `delta` is what the UPDATE over the limit changed in the Loc-RIB.
+    async fn handle_max_prefix_terminate(&mut self, peer_ip: IpAddr, mut delta: RouteDelta) {
         let Some(peer) = self.peers.get_mut(&peer_ip) else {
             return;
         };
@@ -751,11 +752,11 @@ impl BgpServer {
             let _ = tx.send(PeerOp::AutomaticStop(CeaseSubcode::MaxPrefixesReached));
         }
 
-        // Remove the peer's routes and propagate withdrawals
+        // Remove the peer's routes and propagate that with the UPDATE's changes
         if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
             peer_info.gr_stale_afi_safis.clear();
         }
-        let delta = self.rib.remove_peer(peer_ip);
+        delta.extend(self.rib.remove_peer(peer_ip));
         self.apply_delta(delta).await;
 
         // BMP PeerDown
@@ -919,12 +920,12 @@ impl BgpServer {
         checks.withdraw_invalid(&mut routes);
 
         let (delta, over_limit) = self.import_update(peer_ip, &mut routes, &checks, &max_prefix);
-        if self
-            .enforce_max_prefix(peer_ip, &over_limit, &max_prefix)
+        let Some(delta) = self
+            .enforce_max_prefix(peer_ip, &over_limit, &max_prefix, delta)
             .await
-        {
+        else {
             return;
-        }
+        };
 
         info!(%peer_ip, "UPDATE processing complete");
         self.apply_delta(delta).await;
@@ -957,13 +958,16 @@ impl BgpServer {
     }
 
     /// Log the families over their limit, and terminate the session if
-    /// configured to. Returns true if it was terminated.
+    /// configured to. `delta` is what the UPDATE changed in the Loc-RIB:
+    /// returned for the caller to apply, or None if the session was
+    /// terminated, which applies it.
     async fn enforce_max_prefix(
         &mut self,
         peer_ip: IpAddr,
         over_limit: &HashSet<AfiSafi>,
         max_prefix: &HashMap<AfiSafi, MaxPrefixSetting>,
-    ) -> bool {
+        delta: RouteDelta,
+    ) -> Option<RouteDelta> {
         let allow_automatic_stop = self
             .config
             .find_peer(peer_ip)
@@ -974,12 +978,12 @@ impl BgpServer {
             };
             warn!(%peer_ip, %family, limit = setting.limit, "max prefix limit exceeded");
             if matches!(setting.action, MaxPrefixAction::Terminate) && allow_automatic_stop {
-                self.handle_max_prefix_terminate(peer_ip).await;
-                return true;
+                self.handle_max_prefix_terminate(peer_ip, delta).await;
+                return None;
             }
             warn!(%peer_ip, %family, "discarding new prefixes over the limit");
         }
-        false
+        Some(delta)
     }
 
     /// Store routes in adj-rib-in in arrival order (RFC 4271 Section 3.2:

@@ -391,6 +391,122 @@ async fn test_max_prefix_ignores_withdrawn_routes() {
     .await;
 }
 
+/// Withdrawals and best-path changes in the UPDATE that goes over the limit
+/// still reach other peers when the session is closed.
+#[tokio::test]
+async fn test_max_prefix_terminate_propagates_last_update() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    let downstream = start_test_server(test_config(65004, 4)).await;
+    server.add_peer(&downstream).await;
+    downstream.add_peer(&server).await;
+    apply_permit_all_routes(&server, &downstream).await;
+
+    let mut sources = Vec::new();
+    for (addr, asn, limit) in [("127.0.0.2", 65002, Some(2)), ("127.0.0.3", 65003, None)] {
+        server
+            .client
+            .add_peer(
+                addr.to_string(),
+                Some(SessionConfig {
+                    passive_mode: Some(true),
+                    max_prefix: limit.map(|limit| MaxPrefixSetting {
+                        limit,
+                        action: MaxPrefixAction::Terminate as i32,
+                    }),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        apply_permit_all(&server, addr).await;
+        sources.push(
+            FakePeer::connect_and_handshake(
+                Some(addr),
+                &server,
+                asn,
+                addr.parse().unwrap(),
+                Some(vec![build_capability_4byte_asn(asn)]),
+            )
+            .await,
+        );
+    }
+    let update = |withdrawn: &[u8], as_path: Vec<u32>, next_hop: [u8; 4], nlri: &[u8]| {
+        build_raw_update(
+            withdrawn,
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_4byte(as_path),
+                &attr_next_hop(Ipv4Addr::from(next_hop)),
+            ],
+            nlri,
+            None,
+        )
+    };
+    let expected = |prefix: &str, as_path: Vec<u32>| {
+        expected_route(
+            prefix,
+            PathParams {
+                as_path: vec![as_sequence(as_path)],
+                ..PathParams::from_peer(&server)
+            },
+        )
+    };
+
+    // The limited peer is at its limit and has the best path for 10.0.1.0/24
+    let limited_nlri = [24, 10, 0, 0, 24, 10, 0, 1];
+    sources[0]
+        .send_raw(&update(&[], vec![65002], [127, 0, 0, 2], &limited_nlri))
+        .await;
+    let backup_path = vec![65003, 65010];
+    sources[1]
+        .send_raw(&update(&[], backup_path, [127, 0, 0, 3], &[24, 10, 0, 1]))
+        .await;
+    poll_until(
+        || async {
+            server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|routes| {
+                    routes.iter().map(|route| route.paths.len()).sum::<usize>() == 3
+                })
+        },
+        "Timeout waiting for both peers' routes",
+    )
+    .await;
+    poll_rib(&[(
+        &downstream,
+        vec![
+            expected("10.0.0.0/24", vec![65001, 65002]),
+            expected("10.0.1.0/24", vec![65001, 65002]),
+        ],
+    )])
+    .await;
+
+    // Withdraw 10.0.0.0/24, make 10.0.1.0/24 worse than the backup path, and
+    // go over the limit
+    let worse_path = vec![65002, 65010, 65011];
+    let over_limit_nlri = [24, 10, 0, 1, 24, 10, 0, 2, 24, 10, 0, 3];
+    sources[0]
+        .send_raw(&update(
+            &[24, 10, 0, 0],
+            worse_path,
+            [127, 0, 0, 2],
+            &over_limit_nlri,
+        ))
+        .await;
+    let notification = sources[0].read_notification().await;
+    assert_eq!(
+        notification.error(),
+        &BgpError::Cease(CeaseSubcode::MaxPrefixesReached)
+    );
+    poll_rib(&[(
+        &downstream,
+        vec![expected("10.0.1.0/24", vec![65001, 65003, 65010])],
+    )])
+    .await;
+}
+
 /// RemovePeer sends Cease/PeerDeconfigured and closes the connection. During
 /// DelayOpen (Connect/Active) Cease is only sent with SendNOTIFICATIONwithoutOPEN
 /// (RFC 4271 Section 8.2.2).
