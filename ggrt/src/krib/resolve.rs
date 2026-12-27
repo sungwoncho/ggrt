@@ -18,9 +18,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use super::iface::UpInterfaces;
 use super::kernel::{FibNextHop, FibRouteKind, Gateway, Via};
 use super::tbl_route::{Destination, NextHopGroup, Route, RouteTable};
 use super::{InterfaceIndex, NextHop, NextHopState, RouteLookup, Weight};
+use crate::net::IpNetwork;
 
 /// Most gateways of a route. The kernel has no limit of its own, but a route
 /// must fit in one netlink message: about 1000 IPv6 gateways.
@@ -100,12 +102,12 @@ impl ResolvedNextHop {
 /// for as long as the routes and interfaces stay the same.
 pub struct Resolver<'a> {
     routes: &'a RouteTable,
-    up_ifaces: &'a HashSet<InterfaceIndex>,
+    up_ifaces: &'a UpInterfaces,
     answers: HashMap<NextHop, ResolvedNextHop>,
 }
 
 impl<'a> Resolver<'a> {
-    pub fn new(routes: &'a RouteTable, up_ifaces: &'a HashSet<InterfaceIndex>) -> Self {
+    pub fn new(routes: &'a RouteTable, up_ifaces: &'a UpInterfaces) -> Self {
         Resolver {
             routes,
             up_ifaces,
@@ -152,7 +154,7 @@ impl<'a> Resolver<'a> {
                 return Ok(on_iface(nh_addr, ifindex));
             }
             NextHop::LinkLocal(nh_addr, ifindex) => {
-                let ifindex = Some(ifindex).filter(|ifindex| self.up_ifaces.contains(ifindex));
+                let ifindex = Some(ifindex).filter(|ifindex| self.up_ifaces.contains_key(ifindex));
                 return Ok(on_iface(IpAddr::V6(nh_addr), ifindex));
             }
         };
@@ -160,7 +162,7 @@ impl<'a> Resolver<'a> {
         let nh_prefixes = self.routes.covering(nh_addr);
         for (prefix, dest) in nh_prefixes.filter(|(prefix, _)| prefix.prefix_len() > 0) {
             for route in dest.routes_to_resolve() {
-                if !can_resolve(dest, &route, &nh, self.up_ifaces) {
+                if !can_resolve(&prefix, dest, &route, &nh, self.up_ifaces) {
                     continue;
                 }
                 let lookup = RouteLookup {
@@ -252,7 +254,7 @@ impl<'a> Resolver<'a> {
                     onlink: false,
                 },
             };
-            if self.up_ifaces.contains(&gateway.ifindex) {
+            if self.up_ifaces.contains_key(&gateway.ifindex) {
                 *shares.entry(gateway).or_default() += u64::from(nh.weight.get());
             }
         }
@@ -272,10 +274,11 @@ impl<'a> Resolver<'a> {
 /// prefix is a connected subnet or it has `nh` itself: a route can't be used to
 /// reach its own next hop.
 fn can_resolve(
+    prefix: &IpNetwork,
     dest: &Destination,
     route: &Route,
     nh: &NextHop,
-    up_ifaces: &HashSet<InterfaceIndex>,
+    up_ifaces: &UpInterfaces,
 ) -> bool {
     match route {
         Route::Kernel(_) => true,
@@ -285,7 +288,7 @@ fn can_resolve(
                 .is_some_and(|(_, selected)| Arc::ptr_eq(selected, group));
             selected
                 && !dest.is_refused()
-                && !dest.is_connected(up_ifaces)
+                && !dest.is_connected(prefix, up_ifaces)
                 && !group.nhs.contains_key(nh)
         }
     }
@@ -383,7 +386,7 @@ fn on_iface(addr: IpAddr, ifindex: Option<InterfaceIndex>) -> ResolvedNextHop {
 /// with no gateway and its interface up, never the default route.
 fn connected_iface(
     routes: &RouteTable,
-    up_ifaces: &HashSet<InterfaceIndex>,
+    up_ifaces: &UpInterfaces,
     addr: IpAddr,
 ) -> Option<InterfaceIndex> {
     let nh_prefixes = routes.covering(addr);
@@ -400,14 +403,14 @@ fn connected_iface(
                 Via::Interface(ifindex) => Some(ifindex),
                 Via::Gateway(..) => None,
             })
-            .find(|ifindex| up_ifaces.contains(ifindex))
+            .find(|ifindex| up_ifaces.contains_key(ifindex))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::krib::iface::iface_index;
+    use crate::krib::iface::{iface_index, up_ifaces};
     use crate::krib::kernel::{FibRoute, KernelError};
     use crate::krib::rib::Rib;
     use crate::krib::tbl_group::NextHopMode;
@@ -454,7 +457,7 @@ mod tests {
     /// A rib with these routes in the kernel, and interfaces 1 and 3 up.
     fn rib(kernel_routes: Vec<FibRoute>) -> Rib {
         let mut rib = Rib::new(20, NextHopMode::Inline);
-        rib.replace_up_ifaces(HashSet::from([1, 3].map(iface_index)));
+        rib.replace_up_ifaces(up_ifaces([1, 3]));
         rib.replace_kernel_routes(kernel_routes);
         rib
     }

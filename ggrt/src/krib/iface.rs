@@ -14,7 +14,7 @@
 
 //! The kernel's interfaces and their addresses, and lookups in them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -22,9 +22,11 @@ use std::num::NonZeroU32;
 use std::ptr;
 
 use libc::{
-    c_uint, freeifaddrs, getifaddrs, if_nametoindex, ifaddrs, sockaddr_in, sockaddr_in6,
-    IFF_RUNNING, IFF_UP,
+    c_int, c_uint, freeifaddrs, getifaddrs, if_nametoindex, ifaddrs, sockaddr, sockaddr_in,
+    sockaddr_in6, IFF_RUNNING, IFF_UP,
 };
+
+use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 
 /// The flags of an interface that is admin up, with carrier.
 const UP_FLAGS: c_uint = (IFF_UP | IFF_RUNNING) as c_uint;
@@ -53,6 +55,8 @@ pub struct InterfaceInfo {
     pub index: InterfaceIndex,
     pub name: InterfaceName,
     pub addrs: Vec<IpAddr>,
+    /// The subnets of its addresses, e.g. `192.0.2.0/24` for `192.0.2.10/24`.
+    pub subnets: HashSet<IpNetwork>,
     /// Admin up, with carrier.
     pub up: bool,
 }
@@ -66,6 +70,9 @@ impl InterfaceInfo {
         })
     }
 }
+
+/// Interfaces that are up, with their subnets.
+pub(super) type UpInterfaces = HashMap<InterfaceIndex, HashSet<IpNetwork>>;
 
 /// Every interface by index, with its addresses in the kernel's order.
 pub(super) fn read_ifaces() -> io::Result<Vec<InterfaceInfo>> {
@@ -97,11 +104,25 @@ pub(super) fn read_ifaces() -> io::Result<Vec<InterfaceInfo>> {
             index,
             name: name_str.to_string(),
             addrs: Vec::new(),
+            subnets: HashSet::new(),
             up: entry.ifa_flags & UP_FLAGS == UP_FLAGS,
         });
-        // SAFETY: a non-null `ifa_addr` points to a sockaddr of its family.
-        if let Some(addr) = unsafe { ip_addr(entry) } {
+        if entry.ifa_addr.is_null() {
+            continue;
+        }
+        // SAFETY: a non-null `ifa_addr` points to a sockaddr of its family, and
+        // a non-null `ifa_netmask` to one of the same.
+        let (addr, netmask) = unsafe {
+            let family = c_int::from((*entry.ifa_addr).sa_family);
+            (
+                ip_addr(entry.ifa_addr, family),
+                ip_addr(entry.ifa_netmask, family),
+            )
+        };
+        if let Some(addr) = addr {
             iface.addrs.push(addr);
+            let subnet = netmask.and_then(|netmask| subnet(addr, netmask));
+            iface.subnets.extend(subnet);
         }
     }
 
@@ -110,25 +131,38 @@ pub(super) fn read_ifaces() -> io::Result<Vec<InterfaceInfo>> {
     Ok(ifaces.into_values().collect())
 }
 
-/// The entry's IPv4 or IPv6 address.
+/// The IPv4 or IPv6 address in a sockaddr. None if it is null.
 ///
 /// # Safety
-/// A non-null `ifa_addr` must point to a sockaddr of its family.
-unsafe fn ip_addr(entry: &ifaddrs) -> Option<IpAddr> {
-    if entry.ifa_addr.is_null() {
+/// A non-null `addr` must point to a sockaddr of this family.
+unsafe fn ip_addr(addr: *const sockaddr, family: c_int) -> Option<IpAddr> {
+    if addr.is_null() {
         return None;
     }
-    match i32::from(unsafe { (*entry.ifa_addr).sa_family }) {
+    match family {
         libc::AF_INET => {
-            let sockaddr = unsafe { &*entry.ifa_addr.cast::<sockaddr_in>() };
-            Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
-                sockaddr.sin_addr.s_addr,
-            ))))
+            let in_addr = unsafe { (*addr.cast::<sockaddr_in>()).sin_addr };
+            Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(in_addr.s_addr))))
         }
         libc::AF_INET6 => {
-            let sockaddr = unsafe { &*entry.ifa_addr.cast::<sockaddr_in6>() };
-            Some(IpAddr::V6(Ipv6Addr::from(sockaddr.sin6_addr.s6_addr)))
+            let in6_addr = unsafe { (*addr.cast::<sockaddr_in6>()).sin6_addr };
+            Some(IpAddr::V6(Ipv6Addr::from(in6_addr.s6_addr)))
         }
+        _ => None,
+    }
+}
+
+/// The subnet of an address. None if the netmask is of the other family.
+fn subnet(addr: IpAddr, netmask: IpAddr) -> Option<IpNetwork> {
+    match (addr, netmask) {
+        (IpAddr::V4(addr), IpAddr::V4(netmask)) => Some(IpNetwork::V4(Ipv4Net {
+            addr: addr & netmask,
+            prefix_length: netmask.to_bits().count_ones() as u8,
+        })),
+        (IpAddr::V6(addr), IpAddr::V6(netmask)) => Some(IpNetwork::V6(Ipv6Net {
+            addr: addr & netmask,
+            prefix_length: netmask.to_bits().count_ones() as u8,
+        })),
         _ => None,
     }
 }
@@ -137,6 +171,13 @@ unsafe fn ip_addr(entry: &ifaddrs) -> Option<IpAddr> {
 #[cfg(test)]
 pub(super) fn iface_index(index: u32) -> InterfaceIndex {
     InterfaceIndex::new(index).unwrap()
+}
+
+/// These interfaces up, without addresses.
+#[cfg(test)]
+pub(super) fn up_ifaces(ifindexes: impl IntoIterator<Item = u32>) -> UpInterfaces {
+    let ifindexes = ifindexes.into_iter().map(iface_index);
+    ifindexes.map(|ifindex| (ifindex, HashSet::new())).collect()
 }
 
 #[cfg(test)]
@@ -151,6 +192,28 @@ mod tests {
             .find(|iface| iface.addrs.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)))
             .expect("loopback interface");
         assert!(loopback.up);
+        assert!(loopback.subnets.contains(&"127.0.0.0/8".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_subnet() {
+        // (address, netmask, subnet)
+        let cases = [
+            ("192.0.2.10", "255.255.255.0", Some("192.0.2.0/24")),
+            ("10.1.2.3", "255.255.240.0", Some("10.1.0.0/20")),
+            ("192.0.2.10", "255.255.255.255", Some("192.0.2.10/32")),
+            (
+                "2001:db8:1::10",
+                "ffff:ffff:ffff:ffff::",
+                Some("2001:db8:1::/64"),
+            ),
+            ("192.0.2.10", "ffff::", None),
+        ];
+        for (addr, netmask, expected) in cases {
+            let expected = expected.map(|subnet| subnet.parse().unwrap());
+            let found = subnet(addr.parse().unwrap(), netmask.parse().unwrap());
+            assert_eq!(found, expected, "{} {}", addr, netmask);
+        }
     }
 
     #[test]
@@ -167,6 +230,7 @@ mod tests {
             index: iface_index(2),
             name: "eth0".to_string(),
             addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
+            subnets: HashSet::new(),
             up: true,
         };
         let cases = [

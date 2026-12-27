@@ -21,7 +21,7 @@ use ggrt::krib::{
     NextHopObject, ProtocolRoute, RouteInstall, RouteProtocol, Via, Weight,
 };
 use ggrt::net::{IpNetwork, Ipv4Net};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -113,6 +113,7 @@ impl Kernel for CountingKernel {
             index: eth0_index(),
             name: "eth0".to_string(),
             addrs: vec!["192.0.2.10".parse().unwrap()],
+            subnets: HashSet::new(),
             up: true,
         }])
     }

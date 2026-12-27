@@ -603,3 +603,38 @@ def test_connected_subnet(topo: Topo) -> None:
     )
     r1.ip(f"-6 addr del 2001:db8:300::1/64 dev {r1.iface}")
     poll_until(both_via_r2, "routes not back via r2")
+
+
+def test_connected_subnet_of_dhcp_client(topo: Topo) -> None:
+    """Our interface is on a subnet whose route another program added, like the
+    DHCP client dhcpcd does. We (r1) don't install a BGP route for that subnet.
+
+    r2 sends us 10.210.0.0/24 via itself. A program on r1 has added this route:
+
+    route                                               metric
+    10.210.0.0/24 dev to-r2 proto dhcp scope link       1002
+
+    While our interface has no address in the subnet, we install ours, with
+    metric 20. When it gets the address 10.210.0.1/24, we delete ours. When the
+    address is removed, we install ours again.
+    """
+    subnet = "10.210.0.0/24"
+    r1, r2 = linked_pair(topo)
+    r1.ip(f"route add {subnet} dev {r1.iface} proto dhcp scope link metric 1002")
+    r1.start("ggrtd", "service krib {}\n" + bgp_conf("1.1.1.1", peer_conf("r2", r2.addr)))
+    r2.start("ggrtd", bgp_conf(
+        "2.2.2.2", f"originate {subnet} nexthop {r2.addr}", peer_conf("r1", r1.addr),
+    ))
+
+    def installed() -> bool:
+        return r1.has_our_route(subnet, r2.addr, r1.iface, 20)
+
+    poll_until(installed, "route not installed without an address in the subnet")
+    # noprefixroute: the kernel doesn't add a route for the subnet itself.
+    r1.ip(f"addr add 10.210.0.1/24 dev {r1.iface} noprefixroute")
+    poll_until(lambda: not r1.our_routes(), "route for our own subnet still used")
+    assert r1.krib_shows(
+        f"routes {subnet}", r"^10\.210\.0\.0/24 +bgp .* skipped: connected subnet$",
+    )
+    r1.ip(f"addr del 10.210.0.1/24 dev {r1.iface}")
+    poll_until(installed, "route not back without the address")

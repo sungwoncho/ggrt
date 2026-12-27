@@ -445,6 +445,7 @@ mod tests {
             index: InterfaceIndex::new(2).unwrap(),
             name: "eth0".to_string(),
             addrs: vec![],
+            subnets: HashSet::new(),
             up: true,
         }]);
         let krib = start_krib(kernel, RouteInstall::Off).await.unwrap();

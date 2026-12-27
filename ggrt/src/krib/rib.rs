@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use tracing::{debug, info};
 
+use super::iface::UpInterfaces;
 use super::kernel::{FibNextHop, FibRoute, FibRouteKind, KernelError, NextHopGroupId, Via};
 use super::resolve::{split_weights, Gateways, ResolvedNextHop, Resolver};
 use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, ResolvedGroup};
@@ -69,7 +70,7 @@ pub struct Rib {
     /// By interface index, prefixes of the kernel's routes and our stale ones
     /// through it.
     iface_routes: HashMap<InterfaceIndex, HashSet<IpNetwork>>,
-    up_ifaces: HashSet<InterfaceIndex>,
+    up_ifaces: UpInterfaces,
     /// Prefixes whose routes changed, ours or others': next hops inside them
     /// have to be resolved again.
     to_resolve: HashSet<IpNetwork>,
@@ -328,17 +329,26 @@ impl Rib {
         self.next_hops.take_changed()
     }
 
-    /// Replaces the set of interfaces that are up. Our routes whose prefix
-    /// becomes or stops being a connected subnet have to be written.
-    pub fn replace_up_ifaces(&mut self, up_ifaces: HashSet<InterfaceIndex>) {
+    /// Replaces the interfaces that are up. Our routes whose prefix becomes or
+    /// stops being a connected subnet have to be written.
+    pub fn replace_up_ifaces(&mut self, up_ifaces: UpInterfaces) {
         let before = mem::replace(&mut self.up_ifaces, up_ifaces);
-        for ifindex in &before ^ &self.up_ifaces {
+        let ifindexes: HashSet<InterfaceIndex> = before
+            .keys()
+            .chain(self.up_ifaces.keys())
+            .copied()
+            .collect();
+        for ifindex in ifindexes {
+            if before.get(&ifindex) == self.up_ifaces.get(&ifindex) {
+                continue;
+            }
             if let Some(routes) = self.iface_routes.get(&ifindex) {
                 self.to_resolve.extend(routes);
                 let changed = routes.iter().filter(|prefix| {
                     self.routes.get(prefix).is_some_and(|dest| {
                         dest.has_our_route()
-                            && dest.is_connected(&before) != dest.is_connected(&self.up_ifaces)
+                            && dest.is_connected(prefix, &before)
+                                != dest.is_connected(prefix, &self.up_ifaces)
                     })
                 });
                 self.changed_prefixes.extend(changed);
@@ -503,10 +513,10 @@ impl Rib {
     ) -> bool {
         let dest = self.routes.get_or_insert(prefix);
         let before = dest.ifaces();
-        let was_connected = dest.is_connected(&self.up_ifaces);
+        let was_connected = dest.is_connected(&prefix, &self.up_ifaces);
         let updated = update(dest);
         let after = dest.ifaces();
-        if dest.has_our_route() && dest.is_connected(&self.up_ifaces) != was_connected {
+        if dest.has_our_route() && dest.is_connected(&prefix, &self.up_ifaces) != was_connected {
             self.changed_prefixes.insert(prefix);
         }
         self.routes.remove_if_empty(&prefix);
@@ -568,9 +578,9 @@ impl Rib {
             .flat_map(|gateway| self.routes.covering(gateway))
             .filter(|(prefix, dest)| match dest.install_state {
                 InstallState::Installed(_) => {
-                    dest.is_connected(&self.up_ifaces) || self.route_nhs(prefix).is_none()
+                    dest.is_connected(prefix, &self.up_ifaces) || self.route_nhs(prefix).is_none()
                 }
-                InstallState::Stale(_) => dest.is_connected(&self.up_ifaces),
+                InstallState::Stale(_) => dest.is_connected(prefix, &self.up_ifaces),
                 InstallState::NotInstalled | InstallState::Failed(_) => false,
             })
             .map(|(prefix, _)| prefix)
@@ -701,7 +711,7 @@ impl Rib {
     /// Whether the prefix is the subnet of an interface that is up.
     fn is_connected(&self, prefix: &IpNetwork) -> bool {
         let dest = self.routes.get(prefix);
-        dest.is_some_and(|dest| dest.is_connected(&self.up_ifaces))
+        dest.is_some_and(|dest| dest.is_connected(prefix, &self.up_ifaces))
     }
 
     /// Why the kernel refused the group of our route for `prefix`.
@@ -851,7 +861,7 @@ impl Rib {
             let state = if self.changed_prefixes.contains(prefix) {
                 RouteState::Pending
             } else {
-                self.route_state(dest, group, !gateways.is_empty())
+                self.route_state(prefix, dest, group, !gateways.is_empty())
             };
             infos.push(RouteInfo {
                 prefix: *prefix,
@@ -891,13 +901,19 @@ impl Rib {
 
     /// The state of our route through `group`, with nothing left to write for
     /// its prefix.
-    fn route_state(&self, dest: &Destination, group: &NextHopGroup, reachable: bool) -> RouteState {
+    fn route_state(
+        &self,
+        prefix: &IpNetwork,
+        dest: &Destination,
+        group: &NextHopGroup,
+        reachable: bool,
+    ) -> RouteState {
         match &dest.install_state {
             InstallState::Installed(_) => return RouteState::Installed,
             InstallState::Failed(err) => return RouteState::Failed(err.clone()),
             InstallState::NotInstalled | InstallState::Stale(_) => {}
         }
-        if dest.is_connected(&self.up_ifaces) {
+        if dest.is_connected(prefix, &self.up_ifaces) {
             return RouteState::Skipped;
         }
         let mut blackhole = false;
@@ -959,7 +975,7 @@ pub(super) fn unlink<V: Eq + Hash>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::krib::iface::iface_index;
+    use crate::krib::iface::{iface_index, up_ifaces};
     use crate::krib::kernel::{fib_route, FibNextHop, FibRouteKind, Gateway, KernelError, Via};
     use crate::krib::NextHopState;
     use crate::net::{Ipv4Net, Prefix};
@@ -1021,7 +1037,7 @@ mod tests {
     /// A rib with interfaces 1 and 2 up, and 192.0.2.0/24 on 1.
     fn rib() -> Rib {
         let mut rib = Rib::new(20, NextHopMode::Inline);
-        rib.replace_up_ifaces(HashSet::from([1, 2].map(iface_index)));
+        rib.replace_up_ifaces(up_ifaces([1, 2]));
         rib.kernel_route_added(kernel_route("192.0.2.0/24", 0, None, 1));
         rib.resolve_nhs();
         rib
@@ -1377,7 +1393,7 @@ mod tests {
         ];
         for (mode, group, added, removed) in cases {
             let mut rib = Rib::new(20, mode);
-            rib.replace_up_ifaces(HashSet::from([iface_index(1)]));
+            rib.replace_up_ifaces(up_ifaces([1]));
             rib.kernel_route_added(kernel_route("192.0.2.0/24", 0, None, 1));
             let steps = [
                 (set(Bgp, "10.0.0.0/24", "192.0.2.1"), added),
@@ -1480,12 +1496,12 @@ mod tests {
             ),
             (
                 "the interface goes down",
-                Box::new(|rib| rib.replace_up_ifaces(HashSet::from([iface_index(2)]))),
+                Box::new(|rib| rib.replace_up_ifaces(up_ifaces([2]))),
                 vec!["10.0.0.0/24", "10.5.0.0/16", "20.0.0.0/24", "30.0.0.0/24"],
             ),
             (
                 "the interface comes back up",
-                Box::new(|rib| rib.replace_up_ifaces(HashSet::from([1, 2].map(iface_index)))),
+                Box::new(|rib| rib.replace_up_ifaces(up_ifaces([1, 2]))),
                 vec!["10.0.0.0/24", "10.5.0.0/16", "20.0.0.0/24", "30.0.0.0/24"],
             ),
             (
@@ -1604,7 +1620,7 @@ mod tests {
         let second = Some("192.0.2.2".to_string());
 
         let mut rib = Rib::new(20, NextHopMode::Inline);
-        rib.replace_up_ifaces(HashSet::from([iface_index(2)]));
+        rib.replace_up_ifaces(up_ifaces([2]));
         rib.track_nhs(&[nh]);
         rib.add_stale(vec![stale("192.0.2.1")], HashMap::new());
         assert_eq!(gateway_of(&mut rib), first);
@@ -1617,9 +1633,9 @@ mod tests {
         assert_eq!(gateway_of(&mut rib), second);
         assert_consistent(&rib, "changed");
 
-        rib.replace_up_ifaces(HashSet::new());
+        rib.replace_up_ifaces(up_ifaces([]));
         assert_eq!(gateway_of(&mut rib), None);
-        rib.replace_up_ifaces(HashSet::from([iface_index(2)]));
+        rib.replace_up_ifaces(up_ifaces([2]));
         assert_eq!(gateway_of(&mut rib), second);
 
         // A protocol's route takes its place, until it is removed.
@@ -1661,7 +1677,7 @@ mod tests {
         for (name, up, expected) in cases {
             let mut rib = rib();
             rib.replace_kernel_routes(vec![on(1), on(2)]);
-            rib.replace_up_ifaces(up.into_iter().map(iface_index).collect());
+            rib.replace_up_ifaces(up_ifaces(up));
             rib.apply(vec![set(Bgp, "10.0.0.0/24", "192.0.2.1")]);
             rib.resolve_nhs();
             let expected: Vec<_> = expected
@@ -1857,7 +1873,7 @@ mod tests {
                 }
                 7 => {
                     let up = [1, 2].into_iter().filter(|_| random.gen_bool(0.7));
-                    rib.replace_up_ifaces(up.map(iface_index).collect());
+                    rib.replace_up_ifaces(up_ifaces(up));
                 }
                 _ if rib.route_to_install(&prefix).is_some() => {
                     let state = match random.gen_range(0..3) {

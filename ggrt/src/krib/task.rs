@@ -21,7 +21,7 @@ use std::net::IpAddr;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
-use super::iface::{InterfaceIndex, InterfaceInfo};
+use super::iface::{InterfaceIndex, InterfaceInfo, UpInterfaces};
 use super::kernel::{FibRoute, Kernel, KernelError, KernelEvent, NextHopGroupId};
 use super::nh::NextHopManager;
 use super::rib::{KernelWrites, Rib, RouteWrite};
@@ -607,12 +607,12 @@ fn take_waiting<T>(rx: &mut mpsc::UnboundedReceiver<T>, messages: &mut Vec<T>) {
     }
 }
 
-/// Indexes of the interfaces that are up.
-fn up_ifaces(ifaces: &[InterfaceInfo]) -> HashSet<InterfaceIndex> {
+/// The interfaces that are up.
+fn up_ifaces(ifaces: &[InterfaceInfo]) -> UpInterfaces {
     ifaces
         .iter()
         .filter(|iface| iface.up)
-        .map(|iface| iface.index)
+        .map(|iface| (iface.index, iface.subnets.clone()))
         .collect()
 }
 
@@ -793,6 +793,7 @@ mod tests {
             index: iface_index(index),
             name: name.to_string(),
             addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
+            subnets: HashSet::new(),
             up: true,
         }
     }
@@ -1423,6 +1424,79 @@ mod tests {
             handle_waiting(&mut task).await;
             write_all(&mut task).await;
             assert!(kernel.routes().is_empty(), "{}: withdrawn", prefix);
+        }
+    }
+
+    /// Another program's route out of eth1 is for a connected subnet only while
+    /// eth1 has an address in that subnet.
+    #[tokio::test]
+    async fn test_connected_subnet_by_address() {
+        const OURS: &str = "192.0.2.11";
+        let on_link = |prefix| FibRoute {
+            metric: 1002,
+            connected: false,
+            ..connected_route(prefix, 3)
+        };
+        let via_gateway = |prefix| other_route(prefix, 1002, "192.0.2.12");
+        // (name, the other program's route, subnets of eth1, whether our route
+        // is in the kernel)
+        let steps = [
+            ("no address", on_link("10.5.0.0/16"), vec![], true),
+            (
+                "address",
+                on_link("10.5.0.0/16"),
+                vec!["10.5.0.0/16"],
+                false,
+            ),
+            (
+                "smaller subnet",
+                on_link("10.5.0.0/16"),
+                vec!["10.5.1.0/24"],
+                true,
+            ),
+            (
+                "two addresses",
+                on_link("10.5.0.0/16"),
+                vec!["10.5.1.0/24", "10.5.0.0/16"],
+                false,
+            ),
+            (
+                "through a gateway",
+                via_gateway("10.5.0.0/16"),
+                vec!["10.5.0.0/16"],
+                true,
+            ),
+            (
+                "address again",
+                on_link("10.5.0.0/16"),
+                vec!["10.5.0.0/16"],
+                false,
+            ),
+            ("address removed", on_link("10.5.0.0/16"), vec![], true),
+        ];
+        let kernel = connected_kernel();
+        let (mut task, _client) = new_task_with_client(&kernel).await;
+        task.handle_op(KribOp::BestRouteChange(vec![set("10.5.0.0/16", OURS)]))
+            .await;
+        for (name, other, subnets, in_kernel) in steps {
+            kernel.delete_other_route(other.prefix, other.metric, true);
+            kernel.add_other_route(other, true);
+            kernel.set_ifaces(vec![
+                iface(2, "eth0", &["192.0.2.10"]),
+                InterfaceInfo {
+                    subnets: subnets.into_iter().map(net).collect(),
+                    ..iface(3, "eth1", &[])
+                },
+            ]);
+            handle_waiting(&mut task).await;
+            write_all(&mut task).await;
+            let expected = in_kernel.then(|| installed("10.5.0.0/16", OURS));
+            assert_eq!(
+                kernel.routes().remove(&net("10.5.0.0/16")),
+                expected,
+                "{}",
+                name
+            );
         }
     }
 
@@ -2391,7 +2465,7 @@ mod tests {
                 let mut task = new_task(&kernel).await;
                 assert!(is_reachable(&mut task), "{}: started", name);
                 let up_ifaces = up_ifaces(&task.ifaces);
-                task.rib.replace_up_ifaces(HashSet::new());
+                task.rib.replace_up_ifaces(UpInterfaces::new());
                 assert!(!is_reachable(&mut task), "{}: interface down", name);
                 task.rib.replace_up_ifaces(up_ifaces);
                 assert!(is_reachable(&mut task), "{}: interface up", name);

@@ -661,6 +661,7 @@ mod tests {
             index: InterfaceIndex::new(index).unwrap(),
             name: name.to_string(),
             addrs: vec!["fe80::1".parse().unwrap(), v4.parse().unwrap()],
+            subnets: HashSet::new(),
             up: true,
         };
         let kernel = MemoryKernel::new();
