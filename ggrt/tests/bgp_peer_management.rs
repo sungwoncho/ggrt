@@ -211,7 +211,8 @@ async fn test_manually_stopped_no_auto_reconnect() {
             server2.addr.to_string(),
             Some(SessionConfig {
                 port: Some(server2.bgp_port as u32),
-                idle_hold_time_secs: Some(0),
+                idle_hold_time_secs: Some(1),
+                damp_peer_oscillations: Some(false),
                 ..Default::default()
             }),
         )

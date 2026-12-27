@@ -56,9 +56,7 @@ use tonic::Code;
 
 #[tokio::test]
 async fn test_add_peer_failure() {
-    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 90);
-    // Active state exits instantly.
-    config.connect_retry_secs = 0;
+    let config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 90);
     let server1 = start_test_server(config).await;
 
     // Initially no peers
@@ -205,6 +203,21 @@ async fn test_bgp_handle() {
             .await
             .unwrap_err(),
             ApiError::InvalidArgument("peer 192.0.2.1: unsupported family: ipv4 multicast".into()),
+        ),
+        (
+            bgp.add_peer(ConfPeerConfig {
+                idle_hold_time_secs: Some(0),
+                ..ConfPeerConfig::new(
+                    PeerAddr::new(unknown, None).unwrap(),
+                    Asn::new(65003).unwrap(),
+                )
+            })
+            .await
+            .unwrap_err(),
+            ApiError::InvalidArgument(
+                "peer 192.0.2.1: idle-hold-time-secs must be at least 1 unless the peer is passive"
+                    .into(),
+            ),
         ),
         (
             bgp.add_peer(ConfPeerConfig {

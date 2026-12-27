@@ -446,7 +446,7 @@ async fn test_reconnect_after_winner_drops() {
         .insert_peer(BgpPeerConfig {
             addr: Some("127.0.0.3".parse().unwrap()),
             port: peer.port(),
-            idle_hold_time_secs: Some(0),
+            idle_hold_time_secs: Some(1),
             ..Default::default()
         })
         .unwrap();
@@ -466,8 +466,8 @@ async fn test_reconnect_after_winner_drops() {
     winner.send_keepalive().await;
     poll_peers(&server, vec![winner.to_peer(BgpState::Established)]).await;
 
-    // The winner drops: the task goes Idle and re-dials immediately
-    // (idle_hold_time 0).
+    // The winner drops: the task goes Idle and re-dials
+    // (idle_hold_time 1).
     drop(winner);
     peer.accept().await;
     peer.read_open().await;
@@ -571,7 +571,7 @@ async fn setup_collision(
             addr: Some("127.0.0.3".parse().unwrap()),
             port: peer.port(),
             asn: expected_asn.and_then(Asn::new),
-            idle_hold_time_secs: Some(0),
+            idle_hold_time_secs: Some(1),
             ..Default::default()
         })
         .unwrap();
@@ -745,7 +745,7 @@ async fn test_collision_winner_fails_asn_validation() {
     );
     assert_conn_closed(candidate.stream.as_mut().unwrap()).await;
 
-    // Peer task goes Idle and re-dials (idle_hold_time 0). Clean handshake
+    // Peer task goes Idle and re-dials (idle_hold_time 1). Clean handshake
     // succeeds this time.
     peer.accept().await;
     peer.read_open().await;

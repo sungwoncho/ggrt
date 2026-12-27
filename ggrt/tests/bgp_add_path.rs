@@ -279,7 +279,7 @@ async fn setup_fakepeer_addpath(
                         restart_time_secs: Some(secs),
                     }
                 }),
-                idle_hold_time_secs: gr_restart_time.map(|_| 0),
+                idle_hold_time_secs: gr_restart_time.map(|_| 1),
                 ..Default::default()
             }),
         )

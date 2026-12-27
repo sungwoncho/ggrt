@@ -28,7 +28,7 @@ service bgp {
   listen-addr 0.0.0.0:179            # Optional: BGP listen address
   log-level info                     # Optional: error|warn|info|debug|trace
   hold-time 180                      # Optional: BGP hold time (seconds)
-  connect-retry 30                   # Optional: connect retry interval (seconds)
+  connect-retry 30                   # Optional: connect retry interval (seconds), at least 1
   cluster-id 1.1.1.1                 # Optional: route reflector cluster ID
   sys-name "ggrt router"            # Optional: BMP system name
   sys-descr "BGP daemon"             # Optional: BMP system description
@@ -116,7 +116,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `tunnel-encap-accept` | bool | Keep the Tunnel Encapsulation attribute and Encapsulation extended community on received routes (default `false`). See [Tunnel Encapsulation](tunnel-encapsulation.md). |
 | `tunnel-encap-send` | bool | Keep them on sent routes (default `false`). |
 | `admin-down` | bool | Administratively disable the peer. |
-| `idle-hold-time-secs` | u64 | Idle hold time before retry. |
+| `idle-hold-time-secs` | u64 | Idle hold time before retry, at least 1. A `passive` peer may use 0. |
 | `delay-open-time-secs` | u64 | Delay before sending OPEN. |
 | `damp-peer-oscillations` | bool | Exponential backoff on flaps. |
 | `min-route-advertisement-interval-secs` | u64 | MRAI. |

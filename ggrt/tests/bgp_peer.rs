@@ -354,7 +354,7 @@ async fn test_peer_crash_and_recover() {
             "127.0.0.2".to_string(),
             Some(SessionConfig {
                 port: Some(server2.bgp_port as u32),
-                idle_hold_time_secs: Some(0),
+                idle_hold_time_secs: Some(1),
                 ..Default::default()
             }),
         )
@@ -400,7 +400,7 @@ async fn test_peer_crash_and_recover() {
             "127.0.0.2".to_string(),
             Some(SessionConfig {
                 port: Some(server2.bgp_port as u32),
-                idle_hold_time_secs: Some(0),
+                idle_hold_time_secs: Some(1),
                 ..Default::default()
             }),
         )
@@ -430,14 +430,14 @@ async fn test_auto_reconnect() {
     let mut peer = FakePeer::new("127.0.0.2:0", 65002).await;
     let port = peer.port();
 
-    // Use idle_hold_time_secs=0 for fast test (no delay before reconnect)
+    // Use idle_hold_time_secs=1 for a fast reconnect
     server
         .client
         .add_peer(
             "127.0.0.2".to_string(),
             Some(SessionConfig {
                 port: Some(port as u32),
-                idle_hold_time_secs: Some(0),
+                idle_hold_time_secs: Some(1),
                 ..Default::default()
             }),
         )
@@ -1674,7 +1674,7 @@ async fn test_graceful_restart() {
 /// Test BGP Graceful Restart reconnect scenario (RFC 4724)
 ///
 /// Flow:
-/// 1. Server peers with FakePeer (GR enabled, 5s timer, idle_hold=0 for fast reconnect)
+/// 1. Server peers with FakePeer (GR enabled, 5s timer, idle_hold=1 for fast reconnect)
 /// 2. FakePeer announces route 10.0.0.0/24
 /// 3. FakePeer drops TCP (simulates restart)
 /// 4. Server retains route during GR timer, goes Idle, then reconnects
@@ -1697,7 +1697,7 @@ async fn test_graceful_restart_reconnect() {
     ))
     .await;
 
-    // Add peer with GR enabled and idle_hold_time=0 for immediate reconnect
+    // Add peer with GR enabled and idle_hold_time=1 for fast reconnect
     server
         .client
         .add_peer(
@@ -1708,7 +1708,7 @@ async fn test_graceful_restart_reconnect() {
                     enabled: Some(true),
                     restart_time_secs: Some(gr_restart_time_secs),
                 }),
-                idle_hold_time_secs: Some(0), // Reconnect immediately after TCP drop
+                idle_hold_time_secs: Some(1), // Reconnect soon after TCP drop
                 ..Default::default()
             }),
         )
@@ -1765,7 +1765,7 @@ async fn test_graceful_restart_reconnect() {
     // Drop TCP without NOTIFICATION -> triggers GR
     drop(peer.stream.take());
 
-    // With idle_hold=0, peer reconnects immediately - just verify it's no longer Established
+    // With idle_hold=1, peer reconnects soon - just verify it's no longer Established
     poll_until(
         || async {
             server.client.get_peers().await.ok().is_some_and(|peers| {
@@ -1776,7 +1776,7 @@ async fn test_graceful_restart_reconnect() {
     )
     .await;
 
-    // Route retained during GR timer (verify briefly - peer reconnects fast with idle_hold=0)
+    // Route retained during GR timer (verify briefly - peer reconnects fast with idle_hold=1)
     let routes = server
         .client
         .list_routes(ListRoutesRequest::default())
@@ -2010,7 +2010,7 @@ async fn test_graceful_restart_sweeps_stale() {
                         enabled: Some(true),
                         restart_time_secs: Some(gr_restart_time_secs),
                     }),
-                    idle_hold_time_secs: Some(0),
+                    idle_hold_time_secs: Some(1),
                     ..Default::default()
                 }),
             )
@@ -2700,7 +2700,7 @@ async fn test_gr_restart_time_zero_sweeps_immediately() {
                     enabled: Some(true),
                     restart_time_secs: Some(30),
                 }),
-                idle_hold_time_secs: Some(0),
+                idle_hold_time_secs: Some(1),
                 ..Default::default()
             }),
         )
@@ -2803,7 +2803,7 @@ async fn test_retry_open_without_capabilities() {
             "127.0.0.2".to_string(),
             Some(SessionConfig {
                 port: Some(port as u32),
-                idle_hold_time_secs: Some(0),
+                idle_hold_time_secs: Some(1),
                 ..Default::default()
             }),
         )

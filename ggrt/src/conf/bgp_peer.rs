@@ -473,6 +473,12 @@ impl PeerConfig {
                 ));
             }
         }
+        // A passive peer never dials, so 0 only means it listens again at once.
+        if self.idle_hold_time_secs == Some(0) && !self.passive_mode {
+            return Err(
+                "idle-hold-time-secs must be at least 1 unless the peer is passive".to_string(),
+            );
+        }
         if self.rr_client && self.rs_client {
             return Err("Peer cannot be both rr-client and rs-client".to_string());
         }

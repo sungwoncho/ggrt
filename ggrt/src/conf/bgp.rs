@@ -360,6 +360,9 @@ impl BgpConfig {
                 word
             ));
         }
+        if self.connect_retry_secs == 0 {
+            return Err("connect-retry must be at least 1".to_string());
+        }
         for peer in &self.peers {
             peer.validate().map_err(|e| match &peer.addr {
                 Some(addr) => format!("peer {}: {}", addr, e),
@@ -1250,6 +1253,39 @@ service bgp {
                     ..base()
                 },
                 Some("peer 192.0.2.1: unsupported family"),
+            ),
+            (
+                "zero connect retry",
+                BgpConfig {
+                    connect_retry_secs: 0,
+                    ..base()
+                },
+                Some("connect-retry must be at least 1"),
+            ),
+            (
+                "zero idle hold time",
+                BgpConfig {
+                    peers: vec![PeerConfig {
+                        addr: Some(Ipv4Addr::new(192, 0, 2, 1).into()),
+                        idle_hold_time_secs: Some(0),
+                        ..Default::default()
+                    }],
+                    ..base()
+                },
+                Some("peer 192.0.2.1: idle-hold-time-secs must be at least 1"),
+            ),
+            (
+                "zero idle hold time on a passive peer",
+                BgpConfig {
+                    peers: vec![PeerConfig {
+                        addr: Some(Ipv4Addr::new(192, 0, 2, 1).into()),
+                        idle_hold_time_secs: Some(0),
+                        passive_mode: true,
+                        ..Default::default()
+                    }],
+                    ..base()
+                },
+                None,
             ),
             (
                 "bad BMP address",
