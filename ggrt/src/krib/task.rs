@@ -62,6 +62,9 @@ struct KribTask<B: Kernel> {
     /// From clients, and the kernel's events.
     ops: mpsc::UnboundedReceiver<KribOp>,
     ifaces: Vec<InterfaceInfo>,
+    /// Our address and the peer's, for each session whose interface we couldn't
+    /// tell since `ifaces` was last sent.
+    unknown_sessions: HashSet<(IpAddr, IpAddr)>,
     watchers: Vec<mpsc::UnboundedSender<KribEvent>>,
     /// Failed installs since start, per error reason.
     install_failures: BTreeMap<&'static str, u64>,
@@ -76,6 +79,7 @@ impl<B: Kernel> KribTask<B> {
             route_install,
             ops,
             ifaces: Vec::new(),
+            unknown_sessions: HashSet::new(),
             watchers: Vec::new(),
             install_failures: BTreeMap::new(),
         }
@@ -172,7 +176,11 @@ impl<B: Kernel> KribTask<B> {
                 peer_addr,
                 reply,
             } => {
-                let _ = reply.send(self.session_iface(local_addr, peer_addr));
+                let iface = self.session_iface(local_addr, peer_addr);
+                if iface.is_none() {
+                    self.unknown_sessions.insert((local_addr, peer_addr));
+                }
+                let _ = reply.send(iface);
             }
             KribOp::FibLookup(addr, reply) => {
                 let _ = reply.send(self.rib.kernel_lookup(addr));
@@ -262,7 +270,31 @@ impl<B: Kernel> KribTask<B> {
         with_addr.into_iter().find(on_route).cloned()
     }
 
+    /// Sends the interfaces again if a changed kernel route tells the interface
+    /// of a session we didn't know. `changed` is the route's prefix, or None if
+    /// any route may have changed.
+    fn check_unknown_sessions(&mut self, changed: Option<IpNetwork>) {
+        let found = self
+            .unknown_sessions
+            .iter()
+            .filter(|(_, peer_addr)| {
+                changed.is_none_or(|prefix| prefix.contains(&IpNetwork::host(*peer_addr)))
+            })
+            .any(|(local_addr, peer_addr)| self.session_iface(*local_addr, *peer_addr).is_some());
+        if found {
+            self.send_ifaces();
+        }
+    }
+
     async fn handle_kernel_event(&mut self, event: KernelEvent) {
+        let changed = match &event {
+            KernelEvent::RouteAdded(route)
+            | KernelEvent::RouteReplaced(route)
+            | KernelEvent::RouteDeleted(route) => Some(route.prefix),
+            KernelEvent::InterfacesChanged
+            | KernelEvent::RoutesLost
+            | KernelEvent::NextHopGroupsChanged => None,
+        };
         let known_routes = match event {
             KernelEvent::InterfacesChanged => {
                 match self.read_ifaces().await {
@@ -293,6 +325,7 @@ impl<B: Kernel> KribTask<B> {
         if !known_routes {
             self.read_routes().await;
         }
+        self.check_unknown_sessions(changed.filter(|_| known_routes));
     }
 
     /// Reads the kernel's interfaces again. Returns true if they changed. On
@@ -304,8 +337,15 @@ impl<B: Kernel> KribTask<B> {
         }
         self.ifaces = ifaces;
         self.rib.set_up_ifaces(up_ifaces(&self.ifaces));
-        self.send_event(KribEvent::InterfacesChanged(self.ifaces.clone()));
+        self.send_ifaces();
         Ok(true)
+    }
+
+    /// Sends every interface. BGP then asks for the interface of each session
+    /// again.
+    fn send_ifaces(&mut self) {
+        self.unknown_sessions.clear();
+        self.send_event(KribEvent::InterfacesChanged(self.ifaces.clone()));
     }
 
     /// Reads all the kernel's routes.

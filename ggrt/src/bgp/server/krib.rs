@@ -421,7 +421,8 @@ impl BgpServer {
     }
 
     /// Finds the interface of each session again: its address may have moved,
-    /// or the interface was created again with a new index.
+    /// the interface was created again with a new index, or the kernel now has
+    /// the route to the peer that tells it.
     async fn handle_iface_changes(&mut self, ifaces: &[InterfaceInfo]) {
         let sessions: Vec<(IpAddr, IpAddr)> = self
             .peers

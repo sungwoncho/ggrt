@@ -867,14 +867,20 @@ The session to 172.20.0.30 is on wg1.
 If the main table has no route to the peer, we can't tell, and we don't guess. A
 session that is up keeps its interface. A new session has no address for us to
 send as next hop for the other family, and if the peer connected before, its
-link-local next hops stay on the last session's interface. On FreeBSD this is
-always so, since we [don't read its routes yet](future-work.md#freebsd-route-writes).
+link-local next hops stay on the last session's interface. When the main table
+gets a route to the peer that uses one of the interfaces, they move there. On
+FreeBSD we can never tell, since we [don't read its routes yet](future-work.md#freebsd-route-writes).
 
 The interface can change while the session stays up: someone moves our address
 from eth0 to eth1, or deletes eth0 and creates it again, which gives it a new
 index. When a link or address changes, krib sends BGP all interfaces. BGP finds
 the one of each session again, and moves the peer's link-local next hops to the new one. While
 no interface matches, BGP keeps the old one.
+
+For example, 172.20.0.1 is on lo and wg1, and `wg-quick` creates wg1 again. It
+adds 172.20.0.1 first and the route to 172.20.0.30 a moment later. After the
+address, krib can't tell the session's interface yet. After the route it can, and
+sends BGP all interfaces again.
 
 ### Next hop tracking
 

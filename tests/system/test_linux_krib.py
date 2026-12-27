@@ -184,6 +184,51 @@ def test_link_local_next_hop(topo: Topo) -> None:
         )
 
 
+def test_tunnel_created_again(topo: Topo) -> None:
+    """r1's session address is on its loopback and on a tunnel to r2. The tunnel is
+    deleted and created again while the session stays up, and the route to r2 comes
+    after the address. r2's route with next hop fe80::2 must come back."""
+    r1, r2 = topo.router("r1"), topo.router("r2")
+    topo.add_link(r1, r2)
+    r1.ip("addr add 172.20.0.1/32 dev lo")
+
+    def add_tunnel(router: Router, peer: Router, idx: int) -> None:
+        router.ip(f"link add gre1 type gre local {router.addr} remote {peer.addr}")
+        router.ip("link set gre1 addrgenmode none")
+        router.ip(f"addr add 172.20.0.{idx}/32 dev gre1")
+        router.ip(f"addr add fe80::{idx}/64 dev gre1 nodad")
+        router.ip("link set gre1 up")
+
+    add_tunnel(r1, r2, 1)
+    r1.ip("route add 172.20.0.2/32 dev gre1")
+    add_tunnel(r2, r1, 2)
+    r2.ip("route add 172.20.0.1/32 dev gre1")
+
+    family_conf = block("family ipv6 unicast")
+    r1.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "1.1.1.1", peer_conf("r2", "172.20.0.2", "local-addr 172.20.0.1", family_conf),
+    ))
+    r2.start("ggrtd", bgp_conf(
+        "2.2.2.2",
+        f"originate {PREFIX_V6} nexthop fe80::2",
+        peer_conf("r1", "172.20.0.1", family_conf),
+    ))
+
+    def installed() -> bool:
+        return r1.has_our_route(PREFIX_V6, "fe80::2", "gre1")
+
+    poll_until(installed, "route not installed")
+
+    r1.ip("link del gre1")
+    poll_until(lambda: not r1.our_routes(6), "route kept without the tunnel")
+    add_tunnel(r1, r2, 1)
+    # Gives r1 time to see the address before the route.
+    poll_while(lambda: not installed(), "route installed without a route to r2", 1)
+    r1.ip("route add 172.20.0.2/32 dev gre1")
+    poll_until(installed, "route not installed via the tunnel created again")
+    assert r1.is_established()
+
+
 def test_recursive_next_hop(topo: Topo) -> None:
     """r1 sends an iBGP route whose next hop is not on the link. r2 installs
     it only once a route other than the default reaches the next hop, and

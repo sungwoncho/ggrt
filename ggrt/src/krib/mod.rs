@@ -153,7 +153,9 @@ pub enum KribEvent {
     /// next hop, and each time its state changes. If there are several updates
     /// for the same next hop, the last one is the current state.
     NextHopUpdates(Vec<NextHopUpdate>),
-    /// A link or address changed. Has every interface.
+    /// A link or address changed, or a kernel route now tells the interface of
+    /// a session for which `KribClient::get_session_iface` returned None. Has
+    /// every interface.
     InterfacesChanged(Vec<InterfaceInfo>),
 }
 
@@ -450,7 +452,8 @@ impl KribClient {
     /// returns wg1.
     ///
     /// None if we can't tell: no interface has our address, or several have it
-    /// and the kernel has no route to the peer.
+    /// and the kernel has no route to the peer. Once a new route tells it, krib
+    /// sends `KribEvent::InterfacesChanged`.
     pub async fn get_session_iface(
         &self,
         local_addr: IpAddr,

@@ -451,14 +451,14 @@ async fn test_link_local_nh_follows_session_iface() {
     poll_kernel(&kernel, installed_on(1)).await;
 
     // The kernel's route to the peer goes through interface 6.
-    let peer_route = FibRoute {
+    let route_on = |prefix: &str, idx| FibRoute {
         nhs: vec![FibNextHop {
-            via: Via::Interface(InterfaceIndex::new(6).unwrap()),
+            via: Via::Interface(InterfaceIndex::new(idx).unwrap()),
             weight: Weight::ONE,
         }],
-        ..other_route("127.0.0.2/32", None)
+        ..other_route(prefix, None)
     };
-    kernel.add_other_route(peer_route, false);
+    kernel.add_other_route(route_on("127.0.0.2/32", 6), false);
 
     let addr = "127.0.0.1";
     let wg0 = iface(5, "wg0", &[addr]);
@@ -499,7 +499,7 @@ async fn test_link_local_nh_follows_session_iface() {
     // through the new interface once the peer is back, without a new UPDATE.
     drop(peer);
     poll_peer_not_established(&server, "127.0.0.2").await;
-    kernel.set_ifaces(vec![iface(3, "eth1", &[]), wg0, wg1]);
+    kernel.set_ifaces(vec![iface(3, "eth1", &[]), wg0.clone(), wg1]);
     poll_while(
         || async { kernel.routes() == installed_on(3) },
         Duration::from_secs(1),
@@ -508,6 +508,25 @@ async fn test_link_local_nh_follows_session_iface() {
     .await;
     let _peer = connect().await;
     poll_kernel(&kernel, installed_on(6)).await;
+
+    // wg1 is created again, and the kernel's route to the peer comes after its
+    // address. Until then, no route covers the peer, or one through eth1 does,
+    // which doesn't have our address.
+    for (idx, covering) in [(7, None), (8, Some(route_on("127.0.0.0/8", 3)))] {
+        kernel.delete_other_route("127.0.0.2/32".parse().unwrap(), 0, false);
+        if let Some(covering) = covering {
+            kernel.add_other_route(covering, false);
+        }
+        let wg1 = iface(idx, "wg1", &[addr]);
+        kernel.set_ifaces(vec![iface(3, "eth1", &[]), wg0.clone(), wg1]);
+        poll_until(
+            || async { kernel.routes().is_empty() && !has_route(&server, "2001:db9::/32").await },
+            "route kept on the deleted wg1",
+        )
+        .await;
+        kernel.add_other_route(route_on("127.0.0.2/32", idx), true);
+        poll_kernel(&kernel, installed_on(idx)).await;
+    }
 }
 
 /// Another program's route out of interface 1, through `gateway` if any.

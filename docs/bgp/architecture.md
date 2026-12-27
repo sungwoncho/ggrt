@@ -356,6 +356,9 @@ fd42:30::1, the address on wg1, until his session restarts. The routes we get fr
 him with a link-local next hop move to wg0 when a link or address changes, but not
 when only the kernel's route to him does.
 
+If wg1 is deleted and created again while Bob's session is up, those routes go
+through the new wg1 as soon as the kernel has a route to Bob again.
+
 ## BMP (RFC 7854)
 
 The daemon connects to BMP collectors (default port 11019) and streams:
