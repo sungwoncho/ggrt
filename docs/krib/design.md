@@ -615,8 +615,10 @@ table each time a group changes.
 
 - We write next hops first, then groups, then routes. We delete a group after
   the last route that uses it.
-- All programs on the host share the ids. Ours start at 210000000. If another
-  program has an id already, we take the next one.
+- All programs on the host share the ids. Ours go from 210000000 to 219999999,
+  then start over, skipping those we still have. If another program has an id
+  already, we take the next one. After 1000 of those we give up, and the group
+  counts as refused.
 - If the kernel refuses a group, no route that points to it can be installed.
   All of them become `Failed`, and we delete any that are in the kernel, as
   they would still use the old gateway. We try the group again when its gateways
@@ -630,6 +632,7 @@ what we have in the kernel:
 ```rust
 struct InstalledNextHops {
     nh_by_gateway: HashMap<Gateway, InstalledNextHop>,
+    nh_ids: HashSet<NextHopId>,       // the ids of these next hops
     gateways_by_group: HashMap<NextHopGroupId, Vec<Gateway>>,
 }
 

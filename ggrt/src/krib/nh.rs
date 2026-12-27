@@ -17,7 +17,7 @@
 //! delete those that nothing uses.
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 
 use tracing::{info, warn};
@@ -34,7 +34,7 @@ const FIRST_ID: NonZeroU32 = match NonZeroU32::new(210_000_000) {
 };
 const LAST_ID: u32 = 219_999_999;
 
-/// Most ids to try for a new next hop or group, if others have them.
+/// Most ids to try for a new next hop or group, if other programs have them.
 const MAX_ID_ATTEMPTS: usize = 1000;
 
 /// Our next hops and groups in the kernel: picks their ids, writes them, and
@@ -148,13 +148,22 @@ impl NextHopManager {
         }
     }
 
+    /// The next id that none of our next hops and groups has. Another program
+    /// can have it already.
+    fn next_free_id(&mut self) -> Result<NonZeroU32, KernelError> {
+        (FIRST_ID.get()..=LAST_ID)
+            .map(|_| self.ids.next_id())
+            .find(|id| !self.installed.has_id(*id))
+            .ok_or(KernelError::Exists)
+    }
+
     async fn create_nh(
         &mut self,
         kernel: &mut impl Kernel,
         gateway: &Gateway,
     ) -> Result<NextHopId, KernelError> {
         for _ in 0..MAX_ID_ATTEMPTS {
-            let id = NextHopId::from(self.ids.next_id());
+            let id = NextHopId::from(self.next_free_id()?);
             match kernel.create_nh(id, gateway).await {
                 Ok(()) => {
                     self.installed.add_nh(*gateway, id);
@@ -173,7 +182,7 @@ impl NextHopManager {
         members: &[(NextHopId, Weight)],
     ) -> Result<NextHopGroupId, KernelError> {
         for _ in 0..MAX_ID_ATTEMPTS {
-            let id = NextHopGroupId::from(self.ids.next_id());
+            let id = NextHopGroupId::from(self.next_free_id()?);
             match kernel.create_nh_group(id, members).await {
                 Ok(()) => return Ok(id),
                 Err(KernelError::Exists) => {}
@@ -241,7 +250,7 @@ impl NextHopIds {
         NextHopIds { next: FIRST_ID }
     }
 
-    /// The next id to try. Another program can have it already.
+    /// The next id in our range, the first one again after the last.
     fn next_id(&mut self) -> NonZeroU32 {
         let id = self.next;
         let next = id.checked_add(1).filter(|next| next.get() <= LAST_ID);
@@ -263,6 +272,8 @@ impl NextHopIds {
 struct InstalledNextHops {
     /// The next hop we created in the kernel for each gateway.
     nh_by_gateway: HashMap<Gateway, InstalledNextHop>,
+    /// The ids of these next hops.
+    nh_ids: HashSet<NextHopId>,
     /// Each group's gateways.
     gateways_by_group: HashMap<NextHopGroupId, Vec<Gateway>>,
 }
@@ -297,7 +308,13 @@ impl InstalledNextHops {
             .map(|installed| installed.id)
     }
 
+    /// Whether one of our next hops or groups has this id.
+    fn has_id(&self, id: NonZeroU32) -> bool {
+        self.nh_ids.contains(&id.into()) || self.gateways_by_group.contains_key(&id.into())
+    }
+
     fn add_nh(&mut self, gateway: Gateway, id: NextHopId) {
+        self.nh_ids.insert(id);
         self.nh_by_gateway
             .insert(gateway, InstalledNextHop { id, groups: 0 });
     }
@@ -340,7 +357,9 @@ impl InstalledNextHops {
         for gateway in gateways {
             if let Entry::Occupied(entry) = self.nh_by_gateway.entry(*gateway) {
                 if entry.get().groups == 0 {
-                    unused.push(entry.remove().id);
+                    let id = entry.remove().id;
+                    self.nh_ids.remove(&id);
+                    unused.push(id);
                 }
             }
         }
@@ -380,7 +399,8 @@ fn split_nhs(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::BTreeMap;
+    use std::net::Ipv4Addr;
 
     use super::*;
     use crate::krib::iface::iface_index;
@@ -495,6 +515,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_ids_start_over() {
+        let mut kernel = MemoryKernel::with_nh_groups();
+        let mut nh_mgr = NextHopManager::new();
+        // A next hop and a group each, so more ids than we try.
+        let group_num = MAX_ID_ATTEMPTS as u32 / 2 + 1;
+        for idx in 0..group_num {
+            let addr = Ipv4Addr::from_bits(0x0a00_0000 + idx).to_string();
+            let write = create(&[addr.as_str()]);
+            nh_mgr.write_group(&mut kernel, &write).await.unwrap();
+        }
+        let first_free = FIRST_ID.get() + 2 * group_num;
+        // Another program has the first id after ours.
+        kernel.take_nh_id(NonZeroU32::new(first_free).unwrap());
+
+        // (next id, new gateway, id of its next hop, id of its group)
+        let cases = [
+            (LAST_ID, "192.0.2.1", LAST_ID, first_free + 1),
+            (FIRST_ID.get(), "192.0.2.2", first_free + 2, first_free + 3),
+        ];
+        for (next, addr, expected_nh, expected_group) in cases {
+            nh_mgr.ids.next = NonZeroU32::new(next).unwrap();
+            let group = nh_mgr.write_group(&mut kernel, &create(&[addr])).await;
+            assert_eq!(group, Ok(group_id(expected_group)), "{}", next);
+            let nh = nh_mgr.installed.nh_id(&gateway(addr, 2, false));
+            assert_eq!(nh, Some(nh_id(expected_nh)), "{}", next);
+        }
+    }
+
+    #[tokio::test]
     async fn test_init() {
         let mut kernel = MemoryKernel::new();
         let loaded = NextHopManager::new().init(&mut kernel).await;
@@ -541,6 +590,8 @@ mod tests {
         let unused = installed.set_group(group_id(10), vec![first]);
         assert_eq!(unused, vec![nh_id(2)]);
         assert_eq!(installed.nh_id(&second), None);
+        let used = [1, 2, 10, 11, 12].map(|id| installed.has_id(NonZeroU32::new(id).unwrap()));
+        assert_eq!(used, [true, false, true, true, false]);
 
         // The kernel refused a group with a new next hop.
         installed.add_nh(second, nh_id(3));
