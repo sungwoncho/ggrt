@@ -16,6 +16,8 @@ Every call is documented in [BGP gRPC API](../bgp/grpc.md) and [krib gRPC API](.
 
 The API is served on a local socket, without TLS or a password: whoever can open the socket can change the config. The daemon's user and group can. As root the socket is `/run/ggrt/ggrtd.sock` or `/run/ggrt/ggbgpd.sock`, see [Files and Paths](configuration.md#files-and-paths) for other users.
 
+gRPC for Python and Ruby sends the socket's path as the server name, e.g. `%2Frun%2Fggrt%2Fggrtd.sock`. The daemon can't parse a name with a `%`, so every call fails with `INTERNAL` and `RST_STREAM`. Set the channel option `grpc.default_authority` to `localhost`, as the examples do.
+
 To manage a remote router, forward its socket over SSH:
 
 ```bash
