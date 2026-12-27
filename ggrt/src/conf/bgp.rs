@@ -401,9 +401,9 @@ impl BgpConfig {
         Ok(())
     }
 
-    /// Names of peers, policies, statements and defined sets, and AS path
-    /// patterns.
-    fn words(&self) -> impl Iterator<Item = &String> {
+    /// Names of peers, policies, statements and defined sets, AS path
+    /// patterns, interfaces, file paths and SSH usernames.
+    fn words(&self) -> impl Iterator<Item = &str> {
         let sets = &self.defined_sets;
         let policies = &self.policy_definitions;
         self.peers
@@ -424,6 +424,22 @@ impl BgpConfig {
             .chain(sets.large_community_sets.iter().map(|set| &set.name))
             .chain(sets.as_path_sets.iter().flat_map(|set| &set.patterns))
             .chain(sets.tunnel_sets.iter().map(|set| &set.name))
+            .chain(
+                self.peers
+                    .iter()
+                    .filter_map(|peer| peer.md5_key_file.as_ref()),
+            )
+            .chain(self.rpki_caches.iter().flat_map(|cache| {
+                [
+                    &cache.ssh_username,
+                    &cache.ssh_private_key_file,
+                    &cache.ssh_known_hosts_file,
+                ]
+                .into_iter()
+                .flatten()
+            }))
+            .map(String::as_str)
+            .chain(self.peers.iter().filter_map(PeerConfig::interface))
     }
 
     /// Parse a ggrt.conf string into a BgpConfig.

@@ -1486,6 +1486,88 @@ async fn test_rpki_add_ssh_missing_fields() {
     assert!(result.is_err());
 }
 
+/// AddPeer and AddRpkiCache refuse a path, username or interface that can't be
+/// read back from ggrt.conf, and leave the file alone. A tab is saved.
+#[tokio::test]
+async fn test_saved_paths_load_back() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    let client = &server.client;
+    let md5_key_file = |value: &str| SessionConfig {
+        md5_key_file: Some(value.to_string()),
+        ..Default::default()
+    };
+    let interface = |value: &str| SessionConfig {
+        interface: Some(value.to_string()),
+        ..Default::default()
+    };
+    let cache = |username: &str, key: &str, known_hosts: &str| AddRpkiCacheRequest {
+        addr: "127.0.0.1:1".to_string(),
+        transport: Some("ssh".to_string()),
+        ssh_username: Some(username.to_string()),
+        ssh_private_key_file: Some(key.to_string()),
+        ssh_known_hosts_file: Some(known_hosts.to_string()),
+        ..Default::default()
+    };
+
+    let before = fs::read_to_string(server.config_path()).unwrap();
+    for value in ["bad\n", "two\nlines", "say\"hi", "del\x7f"] {
+        let results = [
+            (
+                "md5_key_file",
+                client
+                    .add_peer("127.0.0.2".to_string(), Some(md5_key_file(value)))
+                    .await,
+            ),
+            (
+                "interface",
+                client
+                    .add_peer("fe80::2".to_string(), Some(interface(value)))
+                    .await,
+            ),
+            (
+                "ssh_username",
+                client.add_rpki_cache(cache(value, "key", "hosts")).await,
+            ),
+            (
+                "ssh_private_key_file",
+                client.add_rpki_cache(cache("rtr", value, "hosts")).await,
+            ),
+            (
+                "ssh_known_hosts_file",
+                client.add_rpki_cache(cache("rtr", "key", value)).await,
+            ),
+        ];
+        for (field, result) in results {
+            let err = result.expect_err(field);
+            assert!(
+                err.message().contains("can't contain"),
+                "{field} {value:?}: {err}"
+            );
+        }
+    }
+    assert_eq!(fs::read_to_string(server.config_path()).unwrap(), before);
+
+    let with_tab = "a\tb";
+    client
+        .add_peer("127.0.0.2".to_string(), Some(md5_key_file(with_tab)))
+        .await
+        .unwrap();
+    client
+        .add_rpki_cache(cache(with_tab, with_tab, with_tab))
+        .await
+        .unwrap();
+    let saved = server.read_conf();
+    assert_eq!(saved.peers[0].md5_key_file.as_deref(), Some(with_tab));
+    let saved_cache = &saved.rpki_caches[0];
+    for value in [
+        &saved_cache.ssh_username,
+        &saved_cache.ssh_private_key_file,
+        &saved_cache.ssh_known_hosts_file,
+    ] {
+        assert_eq!(value.as_deref(), Some(with_tab));
+    }
+}
+
 fn make_ls_node_nlri(as_number: u32, router_id: &[u8]) -> LsNlri {
     LsNlri {
         nlri_type: LsNlriType::LsNode as i32,

@@ -334,9 +334,10 @@ pub(super) fn to_strings<T: ToString>(values: &[T]) -> Vec<String> {
     values.iter().map(ToString::to_string).collect()
 }
 
-/// Whether a word prints and parses back unchanged.
+/// Whether a word prints and parses back unchanged. Whitespace other than a
+/// newline does, in quotes.
 pub(crate) fn is_printable_word(word: &str) -> bool {
-    !word.contains(|ch: char| ch == '"' || ch.is_control())
+    !word.contains(|ch: char| ch == '"' || ch == '\n' || (ch.is_control() && !ch.is_whitespace()))
 }
 
 /// Each statement of `items` quoted where needed.
