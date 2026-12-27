@@ -55,9 +55,16 @@ pub struct IfaceInfo {
     pub addrs: Vec<IpAddr>,
     /// Admin up, with carrier.
     pub up: bool,
+    /// We run in a VRF, and this interface isn't in it.
+    pub other_vrf: bool,
 }
 
 impl IfaceInfo {
+    /// Whether a session from our address `local_addr` can run on it.
+    pub fn has_session_addr(&self, local_addr: IpAddr) -> bool {
+        !self.other_vrf && self.addrs.contains(&local_addr)
+    }
+
     /// The first link-local IPv6 address.
     pub fn link_local(&self) -> Option<Ipv6Addr> {
         self.addrs.iter().find_map(|addr| match addr {
@@ -87,6 +94,10 @@ impl IfaceTable {
 
     pub fn is_up(&self, ifindex: IfaceIndex) -> bool {
         self.0.get(&ifindex).is_some_and(|iface| iface.up)
+    }
+
+    pub fn in_other_vrf(&self, ifindex: IfaceIndex) -> bool {
+        self.0.get(&ifindex).is_some_and(|iface| iface.other_vrf)
     }
 
     /// The interfaces that are up.
@@ -138,6 +149,7 @@ pub(super) fn read_ifaces() -> io::Result<Vec<IfaceInfo>> {
             name: name_str.to_string(),
             addrs: Vec::new(),
             up: entry.ifa_flags & UP_FLAGS == UP_FLAGS,
+            other_vrf: false,
         });
         // SAFETY: a non-null `ifa_addr` points to a sockaddr of its family.
         if let Some(addr) = unsafe { ip_addr(entry) } {
@@ -208,6 +220,7 @@ mod tests {
             name: "eth0".to_string(),
             addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
             up: true,
+            other_vrf: false,
         };
         let cases = [
             (vec!["10.0.0.1"], None),

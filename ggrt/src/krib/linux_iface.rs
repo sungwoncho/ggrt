@@ -18,8 +18,8 @@ use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 
 use libc::{
-    AF_INET, AF_UNSPEC, IFF_LOWER_UP, IFF_RUNNING, IFF_UP, RTM_DELADDR, RTM_DELLINK, RTM_NEWADDR,
-    RTM_NEWLINK,
+    AF_INET, AF_UNSPEC, IFF_LOWER_UP, IFF_RUNNING, IFF_UP, IFLA_MASTER, RTM_DELADDR, RTM_DELLINK,
+    RTM_NEWADDR, RTM_NEWLINK,
 };
 
 use super::iface::IfaceIndex;
@@ -284,6 +284,19 @@ pub(super) fn decode_iface_state(payload: &[u8]) -> Option<IfaceState> {
     })
 }
 
+/// The index of an interface in a VRF or bridge, and the VRF's or bridge's own
+/// index, from an `RTM_NEWLINK` payload.
+pub(super) fn decode_master(payload: &[u8]) -> Option<(IfaceIndex, IfaceIndex)> {
+    if payload.len() < IFINFOMSG_LEN {
+        return None;
+    }
+    let index = IfaceIndex::new(read_u32(&payload[4..]))?;
+    let (_, master) = parse_rtattrs(&payload[IFINFOMSG_LEN..])
+        .into_iter()
+        .find(|(attr_type, data)| *attr_type == IFLA_MASTER && data.len() >= 4)?;
+    Some((index, IfaceIndex::new(read_u32(master))?))
+}
+
 /// The address in an `RTM_NEWADDR` or `RTM_DELADDR` payload. None for IPv6.
 pub(super) fn decode_ipv4_addr(payload: &[u8]) -> Option<(IfaceIndex, Ipv4IfaceAddr)> {
     if payload.len() < IFADDRMSG_LEN || i32::from(payload[0]) != AF_INET {
@@ -318,7 +331,7 @@ pub(super) fn decode_ipv4_addr(payload: &[u8]) -> Option<(IfaceIndex, Ipv4IfaceA
 
 #[cfg(test)]
 mod tests {
-    use libc::{AF_BRIDGE, AF_INET6};
+    use libc::{AF_BRIDGE, AF_INET6, IFLA_MTU};
     use AddrChange::{Ipv4Added, NoIpv4Left};
     use IfaceChange::{Addr, Link};
     use LinkChange::{CarrierDown, CarrierUp, Deleted, Down, Up};
@@ -493,6 +506,31 @@ mod tests {
         let mut tracker = IfaceTracker::from_ifaces(vec![iface_state(3, false)], vec![]);
         let (ifindex, event) = decode_iface_event(RTM_NEWADDR, &addr1()).unwrap();
         assert_eq!(tracker.update(ifindex, event), [Addr(AddrChange::Other)]);
+    }
+
+    #[test]
+    fn test_decode_master() {
+        let link = |index: u32, attrs: &[(u16, u32)]| {
+            let mut payload = vec![0u8; IFINFOMSG_LEN];
+            payload[4..8].copy_from_slice(&index.to_ne_bytes());
+            for (attr_type, value) in attrs {
+                push_attr(&mut payload, *attr_type, &value.to_ne_bytes());
+            }
+            payload
+        };
+        let mtu = (IFLA_MTU, 1500);
+        let cases = [
+            ("no master", link(3, &[mtu]), None),
+            (
+                "in a VRF",
+                link(3, &[mtu, (IFLA_MASTER, 9)]),
+                Some((iface_index(3), iface_index(9))),
+            ),
+            ("cut short", vec![0u8; IFINFOMSG_LEN - 1], None),
+        ];
+        for (name, payload, expected) in cases {
+            assert_eq!(decode_master(&payload), expected, "{}", name);
+        }
     }
 
     /// Interface  link         IPv4 address

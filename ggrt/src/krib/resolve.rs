@@ -448,6 +448,7 @@ mod tests {
             name: format!("eth{}", index),
             addrs: Vec::new(),
             up: true,
+            other_vrf: false,
         });
         route_mgr.replace_ifaces(ifaces.to_vec().into());
         let snapshot = FibSnapshot {

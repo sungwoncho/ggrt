@@ -14,6 +14,7 @@
 
 //! Linux kernel: routes and interface events over rtnetlink.
 
+use std::collections::HashMap;
 use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -21,12 +22,13 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
 
 use libc::{
-    AF_INET, AF_INET6, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
+    AF_INET, AF_INET6, ENODEV, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
     RTA_CACHEINFO, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY, RTA_TABLE,
     RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE,
     RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE, RTPROT_KERNEL, RT_SCOPE_NOWHERE,
     RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
+use tokio::net::TcpSocket;
 use tokio::select;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
@@ -261,7 +263,27 @@ impl Kernel for LinuxKernel {
     }
 
     async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError> {
-        read_ifaces().map_err(io_error)
+        let mut ifaces = read_ifaces().map_err(io_error)?;
+        // `ip vrf exec red` binds each socket we open to red.
+        let probe = TcpSocket::new_v4().map_err(io_error)?;
+        let vrf = match probe.device() {
+            Ok(None) => return Ok(ifaces),
+            Ok(Some(vrf_name)) => ifaces
+                .iter()
+                .find(|iface| iface.name.as_bytes() == vrf_name)
+                .map(|iface| iface.index),
+            // red was deleted, and no interface is in it anymore.
+            Err(err) if err.raw_os_error() == Some(ENODEV) => None,
+            Err(err) => return Err(io_error(err)),
+        };
+        let masters: HashMap<IfaceIndex, IfaceIndex> =
+            self.netlink.masters().await?.into_iter().collect();
+        for iface in &mut ifaces {
+            let in_vrf = vrf
+                .is_some_and(|vrf| iface.index == vrf || masters.get(&iface.index) == Some(&vrf));
+            iface.other_vrf = !in_vrf;
+        }
+        Ok(ifaces)
     }
 
     async fn wait_for_events(&mut self) {

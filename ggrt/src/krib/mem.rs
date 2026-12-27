@@ -268,7 +268,7 @@ impl MemoryKernel {
                 state.iface_changed(old.index, IfaceChange::Link(LinkChange::CarrierDown));
             } else if !old.up && new.up {
                 state.iface_changed(old.index, IfaceChange::Link(LinkChange::CarrierUp));
-            } else if old.name != new.name {
+            } else if old.name != new.name || old.other_vrf != new.other_vrf {
                 state.iface_changed(old.index, IfaceChange::Link(LinkChange::Other));
             }
             if has_ipv4(old) && !has_ipv4(new) {

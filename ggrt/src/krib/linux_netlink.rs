@@ -35,7 +35,8 @@ use super::kernel::{KernelError, NhObject, ObservedRoute, WATCH_RETRY};
 use super::linux::{decode_route, RTMSG_LEN};
 use super::linux_bpf::set_filter;
 use super::linux_iface::{
-    decode_iface_state, decode_ipv4_addr, IfaceState, Ipv4IfaceAddr, IFADDRMSG_LEN, IFINFOMSG_LEN,
+    decode_iface_state, decode_ipv4_addr, decode_master, IfaceState, Ipv4IfaceAddr, IFADDRMSG_LEN,
+    IFINFOMSG_LEN,
 };
 use super::linux_nh::{decode_nh, NHMSG_LEN, RTM_GETNEXTHOP, RTM_NEWNEXTHOP};
 
@@ -232,6 +233,12 @@ impl NetlinkClient {
     /// Every link.
     pub(super) async fn links(&mut self) -> Result<Vec<IfaceState>, KernelError> {
         self.dump(RTM_GETLINK, IFINFOMSG_LEN, RTM_NEWLINK, decode_iface_state)
+            .await
+    }
+
+    /// Each interface in a VRF or bridge, and the VRF or bridge.
+    pub(super) async fn masters(&mut self) -> Result<Vec<(IfaceIndex, IfaceIndex)>, KernelError> {
+        self.dump(RTM_GETLINK, IFINFOMSG_LEN, RTM_NEWLINK, decode_master)
             .await
     }
 

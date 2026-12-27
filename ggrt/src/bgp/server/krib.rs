@@ -421,7 +421,7 @@ impl BgpServer {
 
     /// Whether the peer's session, or its stale routes if it is down, can stay on
     /// its interface. Not if the interface was deleted, or if the session found it
-    /// by our address and it lost that.
+    /// by our address and it lost that or left our VRF.
     fn keeps_iface(&self, ifaces: &[IfaceInfo], peer_addr: IpAddr) -> bool {
         let Some(peer) = self.peers.get(&peer_addr) else {
             return true;
@@ -434,7 +434,7 @@ impl BgpServer {
         };
         let named = self.named_iface(peer_addr).is_some();
         let conn_info = peer.conn.conn_info.as_ref();
-        named || conn_info.is_none_or(|info| iface.addrs.contains(&info.local_addr))
+        named || conn_info.is_none_or(|info| iface.has_session_addr(info.local_addr))
     }
 
     /// Takes out the routes that need the interface of the peer's session, and
@@ -667,6 +667,7 @@ mod tests {
             name: name.to_string(),
             addrs: addrs.to_vec(),
             up: true,
+            other_vrf: false,
         };
         // The last session was on eth0, with index 3.
         // (name, interfaces after each change, index of the interface)

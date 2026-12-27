@@ -138,6 +138,7 @@ impl Kernel for CountingKernel {
             name: "eth0".to_string(),
             addrs: vec!["192.0.2.10".parse().unwrap()],
             up: true,
+            other_vrf: false,
         }])
     }
 

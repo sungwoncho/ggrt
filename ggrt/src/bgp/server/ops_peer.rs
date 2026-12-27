@@ -694,6 +694,7 @@ mod tests {
             name: name.to_string(),
             addrs: vec!["fe80::1".parse().unwrap(), v4.parse().unwrap()],
             up: true,
+            other_vrf: false,
         };
         let kernel = MemoryKernel::new();
         kernel.set_ifaces(vec![

@@ -139,3 +139,15 @@ read. She could be on wg0 or behind eth0, and we don't guess: she isn't sent our
 routes. This is so on most hosts with one uplink, where Carol is behind the default
 route. Set the next hop in her export policy, as for Bob above, with
 `set next-hop fd42::1`.
+
+## VRFs with the same IPv4 address
+
+VRFs often use the same IPv4 addresses. Say eth1 is in VRF red and eth2 in VRF blue,
+and both have 10.9.1.1. If you run ggbgpd in red (`ip vrf exec red ggbgpd`), we only
+look at the interfaces in red, so we send eth1's IPv6 address.
+
+If two tunnels in red have the same address, we look for the route to the peer in the
+main table, not in red's. Without a route there through one of the tunnels, we have no
+IPv6 address to send him. As with Bob above, he then isn't sent any IPv6 routes if he is
+an eBGP peer, or an iBGP peer with `next-hop-self`. Otherwise he gets them with their
+original next hop. Set the next hop in his export policy, as for Bob.

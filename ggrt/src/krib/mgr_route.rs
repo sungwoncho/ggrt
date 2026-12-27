@@ -1142,6 +1142,7 @@ mod tests {
             name: format!("eth{}", index),
             addrs: Vec::new(),
             up: true,
+            other_vrf: false,
         });
         IfaceTable::from(ifaces.collect::<Vec<_>>())
     }

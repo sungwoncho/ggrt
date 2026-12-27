@@ -105,11 +105,13 @@ class LinkEnd:
 
 
 class Router:
-    """A daemon and its ggsh, in network namespace `netns` if it has one."""
+    """A daemon and its ggsh, in network namespace `netns` if it has one. The
+    daemon runs in `vrf` if set."""
 
     def __init__(self, name: str, tmp_path: Path, netns: str | None = None) -> None:
         self.name = name
         self.netns = netns
+        self.vrf: str | None = None
         self.links: list[LinkEnd] = []
         self.conf_path = tmp_path / f"{name}.conf"
         self.sock_path = tmp_path / f"{name}.sock"
@@ -159,8 +161,10 @@ class Router:
         assert self.proc is None, f"{self.name} is already running"
         if conf is not None:
             self.conf_path.write_text(conf + "\n")
+        in_vrf = ["ip", "vrf", "exec", self.vrf] if self.vrf else []
         with self.log_path.open("a") as log:
             self.proc = self.popen(
+                *in_vrf,
                 BINS[daemon],
                 "--config",
                 self.conf_path,

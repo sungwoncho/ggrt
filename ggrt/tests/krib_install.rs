@@ -45,6 +45,7 @@ fn kernel_with_lo() -> MemoryKernel {
         name: "lo".to_string(),
         addrs: vec!["127.0.0.1".parse().unwrap()],
         up: true,
+        other_vrf: false,
     }]);
     kernel.add_other_route(other_route("127.0.0.0/8", None), false);
     kernel
@@ -467,6 +468,7 @@ fn iface(idx: u32, name: &str, addrs: &[&str]) -> IfaceInfo {
         name: name.to_string(),
         addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
         up: true,
+        other_vrf: false,
     }
 }
 
@@ -489,6 +491,18 @@ async fn test_session_iface_changes() {
         (
             "address moved from wg1 to lo",
             vec![iface(1, "lo", &[addr]), wg0(), iface(6, "wg1", &[])],
+            true,
+        ),
+        (
+            "wg1 left our VRF",
+            vec![
+                lo(),
+                wg0(),
+                IfaceInfo {
+                    other_vrf: true,
+                    ..wg1(6)
+                },
+            ],
             true,
         ),
         ("wg0 deleted", vec![lo(), wg1(6)], false),
