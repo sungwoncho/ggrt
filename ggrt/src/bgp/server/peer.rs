@@ -32,12 +32,14 @@ use crate::net::apply_tcp_md5;
 use crate::net::remove_tcp_md5;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::set_outgoing_ttl;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use crate::net::BgpListener;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::unix::io::AsRawFd;
 use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 impl BgpServer {
@@ -66,15 +68,15 @@ impl BgpServer {
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    pub(super) fn setup_listener_tcp_md5(&mut self, listener: &TcpListener) {
-        let fd = listener.as_raw_fd();
-        self.listener_fd = Some(fd);
+    pub(super) fn setup_listener_tcp_md5(&mut self, listener: &BgpListener) {
+        let fds = listener.fds();
+        self.listener_fds = Some(fds);
         for peer_cfg in &self.config.peers {
             let Some(addr) = peer_cfg.socket_addr() else {
                 continue;
             };
             if let Some(key) = peer_cfg.read_md5_key() {
-                if let Err(e) = apply_tcp_md5(fd, addr.ip(), &key) {
+                if let Err(e) = apply_tcp_md5(fds.for_peer(addr.ip()), addr.ip(), &key) {
                     error!(peer = %addr, error = %e, "failed to set TCP MD5 on listener");
                 }
             }
@@ -269,8 +271,8 @@ impl BgpServer {
         let peer_op_tx = self.spawn_peer(peer_ip, config.clone());
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if let (Some(fd), Some(key)) = (self.listener_fd, config.read_md5_key()) {
-            if let Err(e) = apply_tcp_md5(fd, peer_ip, &key) {
+        if let (Some(fds), Some(key)) = (self.listener_fds, config.read_md5_key()) {
+            if let Err(e) = apply_tcp_md5(fds.for_peer(peer_ip), peer_ip, &key) {
                 error!(peer = %peer_ip, error = %e, "failed to set TCP MD5 on listener for new peer");
             }
         }
@@ -308,9 +310,9 @@ impl BgpServer {
         }
 
         #[cfg(target_os = "freebsd")]
-        if let (Some(fd), Some(cfg)) = (self.listener_fd, self.config.find_peer(peer_ip)) {
+        if let (Some(fds), Some(cfg)) = (self.listener_fds, self.config.find_peer(peer_ip)) {
             if cfg.md5_key_file.is_some() {
-                if let Err(e) = remove_tcp_md5(fd, peer_ip) {
+                if let Err(e) = remove_tcp_md5(fds.for_peer(peer_ip), peer_ip) {
                     error!(peer = %peer_ip, error = %e, "failed to remove TCP MD5 from listener");
                 }
             }

@@ -1219,43 +1219,61 @@ async fn test_gtsm_matching_both_peers() {
 // Rejection path: server1 sets ttl_min=255 (IP_MINTTL=255), server2 sends
 // with TTL 1 (multihop false). Over loopback the kernel does not decrement TTL, so
 // server1 receives packets with TTL 1 < 255 and drops them. The session never
-// establishes.
+// establishes, also for an IPv4 peer of a dual-stack listener.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[tokio::test]
 async fn test_gtsm_rejects_low_ttl() {
-    let server1 = start_test_server(test_config(65001, 1)).await;
-    let server2 = start_test_server(test_config(65002, 2)).await;
+    let mut servers = Vec::new();
+    for listen_addr in ["127.0.0.1:0", "[::]:0"] {
+        let server1 = start_test_server(bgp_config(
+            65001,
+            listen_addr,
+            Ipv4Addr::new(1, 1, 1, 1),
+            90,
+        ))
+        .await;
+        let server2 = start_test_server(test_config(65002, 2)).await;
 
-    // Passive so only server2 -> server1 TCP path exists; GTSM is applied
-    // on accept before any BGP messages.
-    server1
-        .add_peer_with_config(
-            &server2,
-            SessionConfig {
-                ttl_min: Some(255),
-                passive_mode: Some(true),
-                ..Default::default()
-            },
-        )
-        .await;
-    server2
-        .add_peer_with_config(
-            &server1,
-            SessionConfig {
-                multihop: Some(false),
-                ..Default::default()
-            },
-        )
-        .await;
+        // Passive so only server2 -> server1 TCP path exists; GTSM is applied
+        // on accept before any BGP messages.
+        server1
+            .add_peer_with_config(
+                &server2,
+                SessionConfig {
+                    ttl_min: Some(255),
+                    passive_mode: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await;
+        server2
+            .client
+            .add_peer(
+                "127.0.0.1".to_string(),
+                Some(SessionConfig {
+                    port: Some(server1.bgp_port as u32),
+                    local_addr: Some("127.0.0.2".to_string()),
+                    multihop: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        servers.push((server1, server2));
+    }
 
     poll_while(
         || async {
-            match server1.client.get_peers().await {
-                Ok(peers) => peers
+            for (server1, _) in &servers {
+                let peers = server1.client.get_peers().await.unwrap_or_default();
+                if peers
                     .iter()
-                    .all(|p| p.state != BgpState::Established as i32),
-                Err(_) => true,
+                    .any(|peer| peer.state == BgpState::Established as i32)
+                {
+                    return false;
+                }
             }
+            true
         },
         Duration::from_secs(5),
         "Session should not establish when peer sends with low TTL",

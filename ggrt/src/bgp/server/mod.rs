@@ -60,9 +60,9 @@ use crate::conf::lang_bgp::BgpServiceBody;
 use crate::krib::{
     start as start_krib, KernelError, KribClient, RouteInstall, RouteProtocol, SystemKernel,
 };
-use crate::net::{create_tcp_listener, IpNetwork};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::{set_outgoing_ttl, TTL_MAX};
+use crate::net::{BgpListener, IpNetwork, ListenerFds};
 use crate::telemetry::Telemetry;
 use krib::{wait_until, Krib};
 use ops::ServerOp;
@@ -73,13 +73,10 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::{self, JoinHandle};
@@ -173,8 +170,8 @@ pub struct BgpServer {
     pub(crate) rpki_op_tx: Option<mpsc::UnboundedSender<RpkiOp>>,
     /// RPKI VRP table for origin validation (RFC 6811).
     pub(crate) vrp_table: VrpTable,
-    /// Raw fd of the listener socket, stored for TCP MD5 setup on new peers
-    pub(crate) listener_fd: Option<i32>,
+    /// The listener's sockets, for TCP MD5 setup on new peers
+    pub(crate) listener_fds: Option<ListenerFds>,
     /// Path to ggrt.conf. Config changes write the `service bgp` block
     /// here. `None` when started from a `BgpConfig` value: changes stay in
     /// memory.
@@ -257,7 +254,7 @@ impl BgpServer {
             bmp_tasks: HashMap::new(),
             rpki_op_tx: None,
             vrp_table: VrpTable::new(),
-            listener_fd: None,
+            listener_fds: None,
             config_path: None,
             telemetry,
             prometheus_listener: None,
@@ -330,10 +327,10 @@ impl BgpServer {
         Ok(bgp)
     }
 
-    fn bind(&mut self) -> Result<TcpListener, Error> {
+    fn bind(&mut self) -> Result<BgpListener, Error> {
         info!(listen_addr = %self.config.listen_addr, "BGP server starting");
 
-        let listener = create_tcp_listener(SocketAddr::new(self.local_addr, self.local_port))
+        let listener = BgpListener::bind(SocketAddr::new(self.local_addr, self.local_port))
             .map_err(|e| Error::Bind(self.config.listen_addr.clone(), e.kind()))?;
         self.local_port = listener
             .local_addr()
@@ -344,8 +341,10 @@ impl BgpServer {
         // Remote peers that enforce GTSM by setting IP_MINTTL before connect() will
         // otherwise drop our SYN-ACK (which arrives with the OS default TTL of 64).
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if let Err(e) = set_outgoing_ttl(listener.as_raw_fd(), TTL_MAX) {
-            warn!(error = %e, "failed to set TTL=255 on listener");
+        for fd in listener.fds().iter() {
+            if let Err(e) = set_outgoing_ttl(fd, TTL_MAX) {
+                warn!(error = %e, "failed to set TTL=255 on listener");
+            }
         }
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -372,7 +371,7 @@ impl BgpServer {
         Ok(())
     }
 
-    async fn serve(mut self, listener: TcpListener) {
+    async fn serve(mut self, listener: BgpListener) {
         // Periodic metrics (peer counts, uptime, RIB sizes, memory)
         let mut metrics_interval = tokio::time::interval(METRICS_INTERVAL);
         metrics_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -383,7 +382,7 @@ impl BgpServer {
             let deferral_deadline = self.deferral_deadline();
             tokio::select! {
                 // Handle incoming BGP connections
-                Ok((stream, _)) = listener.accept() => {
+                Ok(stream) = listener.accept() => {
                     self.accept_peer(stream).await;
                 }
 

@@ -16,7 +16,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 
 #[cfg(target_os = "freebsd")]
 mod bsd;
@@ -278,8 +278,89 @@ pub async fn create_and_bind_tcp_socket(
     Ok(stream)
 }
 
-/// TCP listener on `addr`. An IPv6 listener also accepts IPv4 connections.
-pub fn create_tcp_listener(addr: SocketAddr) -> io::Result<TcpListener> {
+/// Listener for BGP connections. One on `[::]` also accepts IPv4 connections.
+pub struct BgpListener {
+    listener: TcpListener,
+    /// Takes the IPv4 connections of a `[::]` listener on FreeBSD, where an
+    /// IPv6 socket can't enforce GTSM for an IPv4 peer.
+    ipv4: Option<TcpListener>,
+}
+
+impl BgpListener {
+    pub fn bind(addr: SocketAddr) -> io::Result<Self> {
+        if !cfg!(target_os = "freebsd") || addr.ip() != Ipv6Addr::UNSPECIFIED {
+            return Ok(Self {
+                listener: create_tcp_listener(addr, false)?,
+                ipv4: None,
+            });
+        }
+        let listener = create_tcp_listener(addr, true)?;
+        let port = listener.local_addr()?.port();
+        let ipv4_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
+        let ipv4 = match create_tcp_listener(ipv4_addr, false) {
+            Ok(ipv4) => Some(ipv4),
+            // A jail or a kernel without IPv4.
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EPROTONOSUPPORT | libc::EAFNOSUPPORT)
+                ) =>
+            {
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Self { listener, ipv4 })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// The next connection. Cancel safe.
+    pub async fn accept(&self) -> io::Result<TcpStream> {
+        let (stream, _) = match &self.ipv4 {
+            Some(ipv4) => tokio::select! {
+                accepted = self.listener.accept() => accepted?,
+                accepted = ipv4.accept() => accepted?,
+            },
+            None => self.listener.accept().await?,
+        };
+        Ok(stream)
+    }
+
+    pub fn fds(&self) -> ListenerFds {
+        ListenerFds {
+            listener: self.listener.as_raw_fd(),
+            ipv4: self.ipv4.as_ref().map(AsRawFd::as_raw_fd),
+        }
+    }
+}
+
+/// The sockets of a `BgpListener`.
+#[derive(Debug, Clone, Copy)]
+pub struct ListenerFds {
+    listener: RawFd,
+    ipv4: Option<RawFd>,
+}
+
+impl ListenerFds {
+    /// The socket that accepts connections from `peer_ip`.
+    pub fn for_peer(&self, peer_ip: IpAddr) -> RawFd {
+        match self.ipv4 {
+            Some(ipv4) if peer_ip.is_ipv4() => ipv4,
+            _ => self.listener,
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = RawFd> {
+        [Some(self.listener), self.ipv4].into_iter().flatten()
+    }
+}
+
+/// TCP listener on `addr`. An IPv6 listener also accepts IPv4 connections
+/// unless `v6only`.
+fn create_tcp_listener(addr: SocketAddr, v6only: bool) -> io::Result<TcpListener> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
@@ -288,7 +369,7 @@ pub fn create_tcp_listener(addr: SocketAddr) -> io::Result<TcpListener> {
             socket.as_raw_fd(),
             libc::IPPROTO_IPV6,
             libc::IPV6_V6ONLY,
-            0 as libc::c_int,
+            libc::c_int::from(v6only),
         )?;
         socket
     };

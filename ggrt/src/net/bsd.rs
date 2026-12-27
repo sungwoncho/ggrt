@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::utils::{setsockopt, socket_is_ipv6};
+use super::utils::setsockopt;
 use super::TTL_MAX;
 use std::io;
 use std::mem;
@@ -29,10 +29,9 @@ const IP_MINTTL: libc::c_int = 66;
 /// Sets outgoing TTL to 255 and enforces a minimum inbound TTL for IPv4.
 /// IPv6 inbound hop-count filtering is not available on this platform
 /// (FreeBSD lacks IPV6_MINHOPCOUNT); only the outgoing hop count is set.
-/// An IPv6 socket rejects IPv4 options, so a v4-mapped peer is handled like
-/// an IPv6 one: the IPv6 hop count also sets its IPv4 TTL.
+/// An IPv4 peer needs an IPv4 socket: an IPv6 one rejects IP_MINTTL.
 pub fn apply_gtsm(fd: RawFd, addr: IpAddr, min_ttl: u8) -> io::Result<()> {
-    if addr.is_ipv4() && !socket_is_ipv6(fd)? {
+    if addr.is_ipv4() {
         setsockopt(
             fd,
             libc::IPPROTO_IP,
@@ -483,8 +482,8 @@ pub fn remove_tcp_md5(fd: RawFd, peer_addr: IpAddr) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::create_tcp_listener;
     use crate::net::utils::getsockopt_int;
+    use crate::net::BgpListener;
     use std::net::TcpListener;
     use std::os::unix::io::AsRawFd;
     use tokio::net::TcpSocket;
@@ -597,8 +596,9 @@ mod tests {
             ("[::1]:0", "::1", "::1"),
         ];
         for (listen, peer, want) in cases {
-            let listener = create_tcp_listener(listen.parse().unwrap()).unwrap();
-            let got = sadb_local_addr(listener.as_raw_fd(), peer.parse().unwrap()).unwrap();
+            let listener = BgpListener::bind(listen.parse().unwrap()).unwrap();
+            let peer_ip = peer.parse().unwrap();
+            let got = sadb_local_addr(listener.fds().for_peer(peer_ip), peer_ip).unwrap();
             assert_eq!(got, want.parse::<IpAddr>().unwrap(), "{listen} -> {peer}");
         }
     }

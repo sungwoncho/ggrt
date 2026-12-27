@@ -102,7 +102,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `remote-as` | ASN | Required. Peer ASN. |
 | `port` | u16 | TCP port (default 179). |
 | `md5-key-file` | path | TCP MD5 key file (RFC 2385). Mode 600 recommended. |
-| `ttl-min` | u8 | RFC 5082 GTSM minimum TTL. |
+| `ttl-min` | u8 | RFC 5082 GTSM minimum TTL. On FreeBSD it isn't enforced for IPv6 peers: we send with TTL 255, but accept packets with any TTL. |
 | `multihop` | bool | Whether the peer may be several hops away. `false`: it must be on a subnet of one of our interfaces, and we send with TTL 1. `true`: we send with TTL 255. Unset: `false` for eBGP, `true` for iBGP. With `ttl-min`, we always send with TTL 255. |
 | `local-addr` | IP | Source IP of our connections to the peer. Unset, the OS picks it. |
 | `passive` | bool | Do not initiate connections. |
