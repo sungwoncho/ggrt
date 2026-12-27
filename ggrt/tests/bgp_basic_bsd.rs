@@ -20,9 +20,10 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{BgpState, SessionConfig};
+use ggrt::conf::bgp::PeerConfig as ConfPeerConfig;
 use std::io::Write;
 use std::net::Ipv4Addr;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 // Test that TCP MD5 keys are cleaned up from SADB when a peer is removed.
 // BSD only: Uses PF_KEY/SADB API. Linux TCP-MD5 uses socket options that are automatically cleaned up.
@@ -172,4 +173,98 @@ async fn test_tcp_md5_cleanup_on_peer_removal() {
             child.wait()
         })
         .ok();
+}
+
+// Runs setkey commands.
+fn setkey(commands: &str) {
+    let mut child = Command::new("setkey")
+        .arg("-c")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(commands.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+// A key that an earlier run left in the kernel doesn't keep a peer without
+// md5-key-file from connecting.
+//
+// | Address    | Who                         |
+// |------------|-----------------------------|
+// | 127.0.0.16 | the server                  |
+// | 127.0.0.17 | peer without md5-key-file   |
+// | 127.0.0.18 | peer with md5-key-file      |
+#[tokio::test]
+async fn test_stale_tcp_md5_key() {
+    let (server_ip, unsigned_ip, signed_ip) = ("127.0.0.16", "127.0.0.17", "127.0.0.18");
+    let key_path = write_key_file("stale", b"stale-secret");
+    let delete_keys = |peer_ip: &str| {
+        setkey(&format!(
+            "deleteall {server_ip} {peer_ip} tcp;\ndeleteall {peer_ip} {server_ip} tcp;\n"
+        ));
+    };
+
+    // (peers in the config at start, peers added later)
+    let cases = [
+        (vec![signed_ip, unsigned_ip], vec![]),
+        (vec![signed_ip], vec![unsigned_ip]),
+        (vec![unsigned_ip], vec![signed_ip]),
+    ];
+    for (at_start, added) in cases {
+        delete_keys(unsigned_ip);
+        setkey(&format!(
+            "add {server_ip} {unsigned_ip} tcp 0x1000 -A tcp-md5 \"old\";\n\
+             add {unsigned_ip} {server_ip} tcp 0x1000 -A tcp-md5 \"old\";\n"
+        ));
+
+        let key_file = |peer_ip: &str| (peer_ip == signed_ip).then(|| key_path.clone());
+        let mut config = test_config(65001, 16);
+        for peer_ip in &at_start {
+            config
+                .insert_peer(ConfPeerConfig {
+                    addr: Some(peer_ip.parse().unwrap()),
+                    passive_mode: true,
+                    md5_key_file: key_file(peer_ip),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let server = start_test_server(config).await;
+        for peer_ip in &added {
+            let config = SessionConfig {
+                passive_mode: Some(true),
+                md5_key_file: key_file(peer_ip),
+                ..Default::default()
+            };
+            server
+                .client
+                .add_peer(peer_ip.to_string(), Some(config))
+                .await
+                .unwrap();
+        }
+
+        let connect = FakePeer::connect(Some(unsigned_ip), &server);
+        let mut peer = tokio::time::timeout(Duration::from_secs(5), connect)
+            .await
+            .unwrap_or_else(|_| panic!("no connection: {at_start:?}, then {added:?}"));
+        peer.handshake_open(65002, Ipv4Addr::new(17, 17, 17, 17), 300)
+            .await;
+        peer.handshake_keepalive().await;
+        poll_until(
+            || async {
+                server.client.get_peers().await.is_ok_and(|peers| {
+                    peers.iter().any(|peer| {
+                        peer.addr == unsigned_ip && peer.state == BgpState::Established as i32
+                    })
+                })
+            },
+            "Session should establish",
+        )
+        .await;
+    }
+
+    delete_keys(signed_ip);
+    std::fs::remove_file(&key_path).ok();
 }

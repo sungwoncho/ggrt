@@ -28,10 +28,10 @@ use crate::conf::bgp::{get_peer_llgr, BgpConfig, PeerConfig};
 use crate::net::apply_gtsm;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::apply_tcp_md5;
-#[cfg(target_os = "freebsd")]
-use crate::net::remove_tcp_md5;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::set_outgoing_ttl;
+#[cfg(target_os = "freebsd")]
+use crate::net::{remove_tcp_md5, requires_tcp_md5};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -77,6 +77,30 @@ impl BgpServer {
                 if let Err(e) = apply_tcp_md5(fd, addr.ip(), &key) {
                     error!(peer = %addr, error = %e, "failed to set TCP MD5 on listener");
                 }
+            }
+        }
+        #[cfg(target_os = "freebsd")]
+        self.remove_stale_tcp_md5(&self.config.peers);
+    }
+
+    /// Removes the keys of peers without `md5-key-file`. FreeBSD keeps keys
+    /// after the process that stored them exits, and drops unsigned connections
+    /// from peers that have one.
+    #[cfg(target_os = "freebsd")]
+    fn remove_stale_tcp_md5(&self, peers: &[PeerConfig]) {
+        let Some(fd) = self.listener_fd.filter(|fd| requires_tcp_md5(*fd)) else {
+            return;
+        };
+        for peer_cfg in peers {
+            // Link-local peers never have a key in the kernel.
+            if peer_cfg.md5_key_file.is_some() || peer_cfg.interface().is_some() {
+                continue;
+            }
+            let Some(peer_ip) = peer_cfg.ip() else {
+                continue;
+            };
+            if let Err(e) = remove_tcp_md5(fd, peer_ip) {
+                warn!(peer = %peer_ip, error = %e, "failed to remove stale TCP MD5 key");
             }
         }
     }
@@ -172,6 +196,8 @@ impl BgpServer {
                 refresh_peers.push(ip);
             }
         }
+        #[cfg(target_os = "freebsd")]
+        self.remove_stale_tcp_md5(&new.peers);
         refresh_peers
     }
 

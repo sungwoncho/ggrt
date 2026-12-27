@@ -38,7 +38,7 @@ pub use bsd::apply_tcp_md5;
 pub use linux::apply_tcp_md5;
 
 #[cfg(target_os = "freebsd")]
-pub use bsd::remove_tcp_md5;
+pub use bsd::{remove_tcp_md5, requires_tcp_md5};
 
 /// The highest IP TTL. GTSM (RFC 5082) sends with it.
 pub const TTL_MAX: u8 = 255;

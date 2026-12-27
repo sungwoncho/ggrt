@@ -66,7 +66,7 @@ pub fn set_tcp_keepalive(fd: RawFd) -> io::Result<()> {
     setsockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1 as libc::c_int)
 }
 
-#[cfg(test)]
+#[cfg(any(test, target_os = "freebsd"))]
 pub(crate) fn getsockopt_int(fd: RawFd, level: libc::c_int, opt: libc::c_int) -> libc::c_int {
     let mut val: libc::c_int = 0;
     let mut len = mem::size_of_val(&val) as libc::socklen_t;

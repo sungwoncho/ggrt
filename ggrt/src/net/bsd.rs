@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::utils::{setsockopt, socket_is_ipv6};
+use super::utils::{getsockopt_int, setsockopt, socket_is_ipv6};
 use super::TTL_MAX;
 use std::io;
 use std::mem;
@@ -451,6 +451,11 @@ pub fn apply_tcp_md5(fd: RawFd, peer_addr: IpAddr, key: &[u8]) -> io::Result<()>
     sadb_add(peer_addr, local_addr, key)?;
 
     setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_MD5SIG, 1i32)
+}
+
+/// Whether the socket drops unsigned segments between addresses that have a key.
+pub fn requires_tcp_md5(fd: RawFd) -> bool {
+    getsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_MD5SIG) != 0
 }
 
 // Delete a single SADB entry identified by src/dst address pair.
