@@ -466,3 +466,47 @@ def test_next_hop_behind_gateway(topo: Topo) -> None:
         monitor.kill()
         monitor.wait()
     assert f"Deleted {PREFIX_V6}" not in monitor_path.read_text(), "route deleted"
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_route_hidden_by_multipath(topo: Topo, replace: bool) -> None:
+    """r1 sends r2 the iBGP route 2001:db8:99::/48 with next hop fd0a:5::1. r2
+    has three routes to it with one metric, added in this order:
+
+    route          via
+    fd0a:5::/32    2001:db8:200::1, r1
+    fd0a:5::/32    directly on the link
+    fd0a:5::/32    2001:db8:200::13
+
+    The kernel joins the two with a gateway into one multipath route, and then
+    leaves out the one between them when it lists its routes. When the multipath
+    route is deleted, or replaced by a route that is then deleted, fd0a:5::1 is
+    still on the link, so r2 must keep the BGP route.
+    """
+    r1, r2 = linked_pair(topo)
+    route = "fd0a:5::/32 metric 1024"
+    for via in [f"via {r1.addr_v6}", "", "via 2001:db8:200::13"]:
+        r2.ip(f"-6 route append {route} {via} dev {r2.iface}")
+    shown = r2.ip("-6 -o route show fd0a:5::/32")
+    assert shown.count("fd0a:5::/32") == 1 and shown.count("nexthop") == 2, shown
+
+    families = [block("family ipv4 unicast"), block("family ipv6 unicast")]
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2", peer_conf("r1", r1.addr, *families),
+    ))
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1",
+        f"originate {PREFIX_V6} nexthop fd0a:5::1",
+        peer_conf("r2", r2.addr, *families),
+    ))
+
+    def installed(gateway: str) -> bool:
+        return r2.has_our_route(PREFIX_V6, gateway, r2.iface)
+
+    poll_until(lambda: installed(r1.addr_v6), "route not installed via r1")
+    if replace:
+        r2.ip(f"-6 route replace {route} via 2001:db8:200::14 dev {r2.iface}")
+        r2.ip(f"-6 route del {route} via 2001:db8:200::14 dev {r2.iface}")
+    else:
+        r2.ip(f"-6 route del {route}")
+    poll_until(lambda: installed("fd0a:5::1"), "route not installed on the link")

@@ -360,10 +360,11 @@ impl Rib {
             match existing.len() {
                 0 => self.update_kernel_routes(prefix, |dest| dest.insert(route)),
                 1 if known => {}
-                1 if replaces => self.update_kernel_routes(prefix, |dest| {
-                    dest.remove_kernel(metric);
-                    dest.insert(route)
-                }),
+                1 if replaces && !may_hide_route(&prefix, existing[0]) => self
+                    .update_kernel_routes(prefix, |dest| {
+                        dest.remove_kernel(metric);
+                        dest.insert(route)
+                    }),
                 _ if known && !replaces => {}
                 _ => known_routes = false,
             }
@@ -385,7 +386,7 @@ impl Rib {
             let deleted = Route::from(route.clone());
             match self.kernel_routes_at(&route.prefix, route.metric)[..] {
                 [] => {}
-                [existing] if *existing == deleted => {
+                [existing] if *existing == deleted && !may_hide_route(&route.prefix, existing) => {
                     self.update_kernel_routes(route.prefix, |dest| dest.remove_kernel(route.metric))
                 }
                 _ => known_routes = false,
@@ -841,6 +842,14 @@ impl Rib {
             .map(|(prefix, _)| prefix)
             .collect()
     }
+}
+
+/// Whether the kernel may have another route with this one's prefix and metric
+/// that it leaves out when we read its routes. Linux does that with an IPv6
+/// route without a gateway that was added between two gateways of a multipath
+/// route.
+fn may_hide_route(prefix: &IpNetwork, route: &Route) -> bool {
+    matches!((prefix, route), (IpNetwork::V6(_), Route::Kernel(info)) if info.nhs.len() > 1)
 }
 
 /// What a group resolves to. None if nothing resolves.

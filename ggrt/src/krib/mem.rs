@@ -46,6 +46,8 @@ struct MemoryState {
     nh_group_error: Option<KernelError>,
     /// Routes written since the start.
     route_writes: usize,
+    /// Reads of all routes since the start.
+    route_reads: usize,
 }
 
 #[derive(Default)]
@@ -126,6 +128,11 @@ impl MemoryKernel {
     /// goes down: with no event.
     pub fn remove_gateway(&self, addr: IpAddr) {
         self.lock().delete_nhs(|_, gateway| gateway.addr == addr);
+    }
+
+    /// How many times all routes were read.
+    pub fn route_reads(&self) -> usize {
+        self.lock().route_reads
     }
 
     /// Installed routes.
@@ -377,7 +384,8 @@ impl Kernel for MemoryKernel {
     }
 
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
-        let state = self.lock();
+        let mut state = self.lock();
+        state.route_reads += 1;
         let ours = state
             .routes
             .values()

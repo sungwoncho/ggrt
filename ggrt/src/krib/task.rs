@@ -62,6 +62,8 @@ struct KribTask<B: Kernel> {
     /// From clients, and the kernel's events.
     ops: mpsc::UnboundedReceiver<KribOp>,
     ifaces: Vec<InterfaceInfo>,
+    /// The rib may miss changes to the kernel's routes: read them again.
+    routes_outdated: bool,
     watchers: Vec<mpsc::UnboundedSender<KribEvent>>,
     /// Failed installs since start, per error reason.
     install_failures: BTreeMap<&'static str, u64>,
@@ -76,6 +78,7 @@ impl<B: Kernel> KribTask<B> {
             route_install,
             ops,
             ifaces: Vec::new(),
+            routes_outdated: false,
             watchers: Vec::new(),
             install_failures: BTreeMap::new(),
         }
@@ -134,11 +137,11 @@ impl<B: Kernel> KribTask<B> {
     }
 
     /// Handles every op in the queue before each write, so a burst costs one
-    /// write.
+    /// write, and one read if its route events don't tell which routes are left.
     async fn run(mut self) {
         self.read_routes().await;
         loop {
-            if self.rib.has_work() && self.ops.is_empty() {
+            if self.has_work() && self.ops.is_empty() {
                 self.write_next().await;
                 continue;
             }
@@ -172,9 +175,11 @@ impl<B: Kernel> KribTask<B> {
                 peer_addr,
                 reply,
             } => {
+                self.read_outdated_routes().await;
                 let _ = reply.send(self.session_iface(local_addr, peer_addr));
             }
             KribOp::FibLookup(addr, reply) => {
+                self.read_outdated_routes().await;
                 let _ = reply.send(self.rib.kernel_lookup(addr));
             }
             KribOp::TrackNextHops(nhs) => {
@@ -237,7 +242,7 @@ impl<B: Kernel> KribTask<B> {
             KribOp::Converged => {
                 // A route still waiting to be written may be the same as a stale
                 // one.
-                while self.rib.has_work() {
+                while self.has_work() {
                     self.write_next().await;
                 }
                 self.delete_stale();
@@ -298,7 +303,7 @@ impl<B: Kernel> KribTask<B> {
             }
         };
         if !known_routes {
-            self.read_routes().await;
+            self.routes_outdated = true;
         }
     }
 
@@ -329,8 +334,19 @@ impl<B: Kernel> KribTask<B> {
         true
     }
 
+    fn has_work(&self) -> bool {
+        self.routes_outdated || self.rib.has_work()
+    }
+
+    async fn read_outdated_routes(&mut self) {
+        if self.routes_outdated {
+            self.read_routes().await;
+        }
+    }
+
     /// Reads all the kernel's routes.
     async fn read_routes(&mut self) {
+        self.routes_outdated = false;
         match self.kernel.routes().await {
             Ok(routes) => self.rib.replace_kernel_routes(routes),
             Err(KernelError::Unsupported) => {}
@@ -361,8 +377,10 @@ impl<B: Kernel> KribTask<B> {
             .retain(|events_tx| events_tx.send(event.clone()).is_ok());
     }
 
-    /// Resolves next hops, then writes the next batch to the kernel.
+    /// Reads outdated routes and resolves next hops, then writes the next batch
+    /// to the kernel.
     async fn write_next(&mut self) {
+        self.read_outdated_routes().await;
         self.rib.resolve_nhs();
         self.send_nh_changes();
         let RouteInstall::On { metric, .. } = self.route_install else {
@@ -660,7 +678,7 @@ mod tests {
 
     /// Writes until nothing is left to write.
     async fn write_all(task: &mut KribTask<MemoryKernel>) {
-        while task.rib.has_work() {
+        while task.has_work() {
             task.write_next().await;
         }
     }
@@ -1081,21 +1099,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_unclear_event_reads_routes_again() {
-        let addr = "10.255.0.1".parse().unwrap();
-        let kernel = connected_kernel();
-        kernel.add_other_route(other_route("10.255.0.0/16", 0, "192.0.2.1"), false);
-        let mut task = new_task(&kernel).await;
+    async fn test_unclear_events_read_routes_again() {
+        let multipath = FibRoute {
+            nhs: ["2001:db8::1", "2001:db8::2"]
+                .iter()
+                .flat_map(|gateway| other_route("fd0a:5::/32", 0, gateway).nhs)
+                .collect(),
+            ..connected_route("fd0a:5::/32", 2)
+        };
+        // (name, route we know, event, route in the kernel after it)
+        let cases = [
+            (
+                "another route at the same metric",
+                other_route("10.255.0.0/16", 0, "192.0.2.1"),
+                KernelEvent::RouteAdded(other_route("10.255.0.0/16", 0, "192.0.2.3")),
+                other_route("10.255.0.0/16", 0, "192.0.2.2"),
+            ),
+            (
+                "IPv6 multipath route that hid another is deleted",
+                multipath.clone(),
+                KernelEvent::RouteDeleted(multipath.clone()),
+                connected_route("fd0a:5::/32", 2),
+            ),
+            (
+                "IPv6 multipath route that hid another is replaced",
+                multipath,
+                KernelEvent::RouteReplaced(other_route("fd0a:5::/32", 0, "2001:db8::3")),
+                connected_route("fd0a:5::/32", 2),
+            ),
+        ];
+        for (name, known, event, left) in cases {
+            let kernel = connected_kernel();
+            kernel.add_other_route(known, false);
+            let mut task = new_task(&kernel).await;
+            kernel.add_other_route(left.clone(), false);
 
-        // Another route at the same metric: we can't tell what is left.
-        kernel.add_other_route(other_route("10.255.0.0/16", 0, "192.0.2.2"), false);
-        let added = other_route("10.255.0.0/16", 0, "192.0.2.3");
-        task.handle_kernel_event(KernelEvent::RouteAdded(added))
-            .await;
-        assert_eq!(
-            task.rib.kernel_lookup(addr),
-            Some(other_route("10.255.0.0/16", 0, "192.0.2.2"))
-        );
+            let reads_before = kernel.route_reads();
+            for _ in 0..3 {
+                task.handle_kernel_event(event.clone()).await;
+            }
+            write_all(&mut task).await;
+            assert_eq!(kernel.route_reads(), reads_before + 1, "{}", name);
+            let addr = match left.prefix {
+                IpNetwork::V4(net) => IpAddr::V4(net.addr),
+                IpNetwork::V6(net) => IpAddr::V6(net.addr),
+            };
+            assert_eq!(task.rib.kernel_lookup(addr), Some(left), "{}", name);
+        }
     }
 
     /// NetworkManager adds a route per address: two in one subnet differ only

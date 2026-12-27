@@ -226,8 +226,24 @@ krib follows every route in the main table, connected subnets included.
   prohibit. Other tables and cached routes are left out.
 
 **Updates** come as kernel events. krib reads every route again when
-interfaces change, after lost events, and when an event doesn't tell which of
-several routes with the same prefix and metric changed.
+interfaces change, after lost events, and when an event doesn't tell which
+routes with the same prefix and metric are left. For such events, it reads once
+every waiting message is handled, so a burst of them costs one read.
+
+An event doesn't tell which routes are left when an IPv6 multipath route is
+deleted or replaced, because it may have hidden another route. Say someone adds
+these, all with metric 1024:
+
+| Added | `ip -6 route show` |
+|---|---|
+| `fd0a:5::/32 via fd01:1::2 dev eth1` | `via fd01:1::2` |
+| `fd0a:5::/32 dev eth0` | `via fd01:1::2`, `dev eth0` |
+| `fd0a:5::/32 via fd01:2::2 dev eth2` | one route `via fd01:1::2` and `via fd01:2::2` |
+
+Linux joins the two gateways into one route, and leaves out `dev eth0`, which
+was added between them, when it lists its routes. `ip -6 route del fd0a:5::/32
+metric 1024` then deletes only the multipath route, and `dev eth0` is still
+there. Without another read, krib would take `fd0a:5::1` for unreachable.
 
 It has to read them when interfaces change because the kernel changes IPv4
 routes without a message when a link goes down or loses its last IPv4 address.
@@ -316,8 +332,10 @@ krib repeats these steps:
 1. Read every message that is waiting: route changes from BGP, and events
    from the kernel. They share one queue and are handled in the order they
    came. Update the table.
-2. Resolve the next hops that those changes affect.
-3. Write one batch to the kernel, the first of these that has any:
+2. If an event didn't tell which routes are left, read every route from the
+   kernel again.
+3. Resolve the next hops that those changes affect.
+4. Write one batch to the kernel, the first of these that has any:
    1. Next hop groups that changed, up to 1000. Routes point to them, so they
       go first.
    2. Routes, up to 1000.
