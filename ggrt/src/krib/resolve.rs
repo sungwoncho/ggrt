@@ -148,12 +148,17 @@ impl<'a> Resolver<'a> {
         let nh_addr = match nh {
             NextHop::Recursive(nh_addr) => nh_addr,
             NextHop::Direct(nh_addr) => {
-                let ifindex = connected_iface(self.routes, self.up_ifaces, nh_addr);
-                return Ok(on_iface(nh_addr, ifindex));
+                let gateway = connected_gateway(self.routes, self.up_ifaces, nh_addr);
+                return Ok(through_gateway(gateway));
             }
             NextHop::LinkLocal(nh_addr, ifindex) => {
-                let ifindex = Some(ifindex).filter(|ifindex| self.up_ifaces.contains(ifindex));
-                return Ok(on_iface(IpAddr::V6(nh_addr), ifindex));
+                let gateway = Gateway {
+                    addr: IpAddr::V6(nh_addr),
+                    ifindex,
+                    onlink: false,
+                };
+                let is_up = self.up_ifaces.contains(&ifindex);
+                return Ok(through_gateway(is_up.then_some(gateway)));
             }
         };
         // Never the default route: it would hide a next hop that is gone.
@@ -171,7 +176,7 @@ impl<'a> Resolver<'a> {
                 let resolved = match route.as_ref() {
                     Route::Protocol { group, .. } => self.through_group(lookup, group)?,
                     Route::Kernel(info) => match info.kind {
-                        FibRouteKind::Unicast => self.through_kernel_route(lookup, &info.nhs),
+                        FibRouteKind::Unicast => self.through_kernel_route(lookup, dest, &info.nhs),
                         FibRouteKind::Blackhole => ResolvedNextHop::Blackhole {
                             metric: lookup.metric,
                             lookups: vec![lookup],
@@ -239,9 +244,14 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    /// What a next hop resolves to if `lookup` matched a kernel route with
-    /// `nhs`.
-    fn through_kernel_route(&self, lookup: RouteLookup, nhs: &[FibNextHop]) -> ResolvedNextHop {
+    /// What a next hop resolves to if `lookup` matched a kernel route of
+    /// `dest` with `nhs`.
+    fn through_kernel_route(
+        &self,
+        lookup: RouteLookup,
+        dest: &Destination,
+        nhs: &[FibNextHop],
+    ) -> ResolvedNextHop {
         let mut shares = BTreeMap::new();
         for nh in nhs {
             let gateway = match nh.via {
@@ -249,7 +259,7 @@ impl<'a> Resolver<'a> {
                 Via::Interface(ifindex) => Gateway {
                     addr: lookup.addr,
                     ifindex,
-                    onlink: false,
+                    onlink: needs_onlink(dest, lookup.addr, ifindex, lookup.metric),
                 },
             };
             if self.up_ifaces.contains(&gateway.ifindex) {
@@ -352,46 +362,63 @@ fn lcm(left: u64, right: u64) -> u64 {
     left / gcd(left, right) * right
 }
 
-fn on_iface(addr: IpAddr, ifindex: Option<InterfaceIndex>) -> ResolvedNextHop {
-    match ifindex {
-        Some(ifindex) => {
-            let gateway = Gateway {
-                addr,
-                ifindex,
-                onlink: false,
-            };
-            ResolvedNextHop::Reachable {
-                gateways: BTreeMap::from([(gateway, Weight::ONE)]),
-                metric: 0,
-                lookups: Vec::new(),
-            }
-        }
+fn through_gateway(gateway: Option<Gateway>) -> ResolvedNextHop {
+    match gateway {
+        Some(gateway) => ResolvedNextHop::Reachable {
+            gateways: BTreeMap::from([(gateway, Weight::ONE)]),
+            metric: 0,
+            lookups: Vec::new(),
+        },
         None => ResolvedNextHop::Unreachable,
     }
 }
 
-/// The interface `addr` is directly connected on: that of the longest match
-/// with no gateway and its interface up, never the default route.
-fn connected_iface(
+/// `addr` as a gateway, on the interface it is directly connected on: that of
+/// the longest match with no gateway and its interface up, never the default
+/// route.
+fn connected_gateway(
     routes: &RouteTable,
     up_ifaces: &HashSet<InterfaceIndex>,
     addr: IpAddr,
-) -> Option<InterfaceIndex> {
+) -> Option<Gateway> {
     let nh_prefixes = routes.covering(addr);
     let mut specific = nh_prefixes.filter(|(prefix, _)| prefix.prefix_len() > 0);
     specific.find_map(|(_, dest)| {
-        dest.routes()
-            .iter()
-            .flat_map(|route| match route {
-                Route::Kernel(info) => info.nhs.as_slice(),
-                // Never through ours.
-                Route::Protocol { .. } => &[],
-            })
-            .filter_map(|nh| match nh.via {
-                Via::Interface(ifindex) => Some(ifindex),
+        // Never through ours.
+        let (metric, ifindex) = kernel_nhs(dest)
+            .filter_map(|(metric, via)| match via {
+                Via::Interface(ifindex) => Some((metric, ifindex)),
                 Via::Gateway(..) => None,
             })
-            .find(|ifindex| up_ifaces.contains(ifindex))
+            .find(|(_, ifindex)| up_ifaces.contains(ifindex))?;
+        Some(Gateway {
+            addr,
+            ifindex,
+            onlink: needs_onlink(dest, addr, ifindex, metric),
+        })
+    })
+}
+
+/// Whether Linux may refuse `addr` as a gateway on `ifindex`, where a route of
+/// `dest` with `metric` connects it, unless it is `onlink`. It does if it
+/// prefers another route of `dest`, through a gateway on `ifindex`. With one
+/// metric it can prefer either, e.g. by router preference (RFC 4191).
+fn needs_onlink(dest: &Destination, addr: IpAddr, ifindex: InterfaceIndex, metric: u32) -> bool {
+    addr.is_ipv6()
+        && kernel_nhs(dest).any(|(other_metric, via)| {
+            other_metric <= metric
+                && matches!(via, Via::Gateway(gateway) if gateway.ifindex == ifindex)
+        })
+}
+
+/// The next hops of the kernel's routes, each with its route's metric.
+fn kernel_nhs(dest: &Destination) -> impl Iterator<Item = (u32, Via)> + '_ {
+    dest.routes().iter().flat_map(|route| {
+        let nhs = match route {
+            Route::Kernel(info) => info.nhs.as_slice(),
+            Route::Protocol { .. } => &[],
+        };
+        nhs.iter().map(|nh| (route.metric(), nh.via))
     })
 }
 
@@ -622,6 +649,85 @@ mod tests {
             vec![("192.0.2.250".to_string(), 1)]
         );
         assert!(resolved(&mut rib, "172.18.0.0/16").is_empty());
+    }
+
+    /// A connected subnet that a router on the link also has a route to.
+    #[test]
+    fn test_connected_and_through_router() {
+        let at = |metric, route: FibRoute| FibRoute { metric, ..route };
+        let connected = || at(1024, fib_route("2001:db8:5::/48", None, 1));
+        let router = |metric, ifindex| {
+            at(
+                metric,
+                fib_route("2001:db8:5::/48", Some("fe80::9"), ifindex),
+            )
+        };
+        let ipv4 = |gateway| fib_route("192.0.2.0/24", gateway, 1);
+        let direct = |addr: &str| NextHop::Direct(addr.parse().unwrap());
+        let addr = "2001:db8:5::1";
+        // (name, next hops, kernel routes, onlink)
+        let cases = [
+            (
+                "no router",
+                vec![recursive(addr), direct(addr)],
+                vec![connected()],
+                false,
+            ),
+            (
+                "router with the same metric",
+                vec![recursive(addr), direct(addr)],
+                vec![connected(), router(1024, 1)],
+                true,
+            ),
+            // A recursive next hop goes through the router.
+            (
+                "router with a lower metric",
+                vec![direct(addr)],
+                vec![connected(), router(100, 1)],
+                true,
+            ),
+            (
+                "router with a higher metric",
+                vec![recursive(addr), direct(addr)],
+                vec![connected(), router(2000, 1)],
+                false,
+            ),
+            (
+                "router on another interface",
+                vec![recursive(addr), direct(addr)],
+                vec![connected(), router(1024, 3)],
+                false,
+            ),
+            (
+                "IPv4",
+                vec![recursive("192.0.2.7"), direct("192.0.2.7")],
+                vec![ipv4(None), ipv4(Some("192.0.2.1"))],
+                false,
+            ),
+        ];
+        let prefix = "2001:db8:99::/48";
+        for (name, nhs, kernel_routes, onlink) in cases {
+            let mut rib = rib(kernel_routes);
+            for nh in nhs {
+                let (NextHop::Recursive(addr) | NextHop::Direct(addr)) = nh else {
+                    panic!("{}: unexpected {:?}", name, nh);
+                };
+                rib.apply(vec![set(prefix, vec![nh])]);
+                rib.resolve_nhs();
+                let kernel_nhs = rib.route_nhs(&prefix.parse().unwrap());
+                let gateways: Vec<_> = kernel_nhs
+                    .into_iter()
+                    .flatten()
+                    .map(|nh| nh.gateway)
+                    .collect();
+                let expected = Gateway {
+                    addr,
+                    ifindex: iface_index(1),
+                    onlink,
+                };
+                assert_eq!(gateways, [expected], "{}, {:?}", name, nh);
+            }
+        }
     }
 
     #[test]

@@ -671,6 +671,12 @@ Say BGP gives us `20.0.0.0/24` with next hop `10.5.0.1`, and two routes cover
 - A route in the kernel can have an `onlink` gateway: one that no connected
   subnet covers, common on unnumbered links. We write our route with `onlink`
   too, or the kernel would refuse it.
+- A router can announce an IPv6 subnet that is also directly connected (RFC
+  4191). Say `2001:db8:5::/48` has two routes with metric 1024, one straight
+  out of eth0 and one through `fe80::9` on eth0. Linux may prefer the one
+  through `fe80::9`, and then refuses `2001:db8:5::1` as a gateway: it isn't
+  directly on a link. So we write `2001:db8:5::1` with `onlink`, and the
+  traffic goes straight to it.
 - An interface can lose its only IPv4 address and stay up. Say `10.5.0.1/32`
   goes through `192.168.1.1` on eth0 and `192.168.2.1` on eth1, and eth1 loses
   its address. The kernel keeps the route, because `192.168.1.1` still works,

@@ -466,3 +466,40 @@ def test_next_hop_behind_gateway(topo: Topo) -> None:
         monitor.kill()
         monitor.wait()
     assert f"Deleted {PREFIX_V6}" not in monitor_path.read_text(), "route deleted"
+
+
+@pytest.mark.parametrize("multihop", ["true", "false"])
+def test_next_hop_subnet_also_behind_router(topo: Topo, multihop: str) -> None:
+    """r2 has two routes to the subnet of r1's next hop 2001:db8:5::1, with the
+    same metric:
+
+    route              via               preference
+    2001:db8:5::/48    to-r1 itself      medium
+    2001:db8:5::/48    fe80::9, to-r1    high
+
+    The kernel prefers the second, as if a router had announced it (RFC 4191),
+    and refuses 2001:db8:5::1 as a gateway unless it is onlink. r2 must install
+    r1's route via 2001:db8:5::1, also when r1 sends it again.
+    """
+    r1, r2 = linked_pair(topo)
+    subnet = "2001:db8:5::/48"
+    r2.ip(f"-6 route add {subnet} dev {r2.iface}")
+    r2.ip(f"-6 route append {subnet} via fe80::9 dev {r2.iface} pref high")
+    families = [block("family ipv4 unicast"), block("family ipv6 unicast")]
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2",
+        peer_conf("r1", r1.addr, f"multihop {multihop}", *families),
+    ))
+    originate = f"originate {PREFIX_V6} nexthop 2001:db8:5::1"
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1", originate, peer_conf("r2", r2.addr, *families),
+    ))
+
+    def installed() -> bool:
+        return r2.has_our_route(PREFIX_V6, "2001:db8:5::1", r2.iface, onlink=True)
+
+    poll_until(installed, "route not installed")
+    r1.configure("bgp", f"unset originate {PREFIX_V6}")
+    poll_until(lambda: not r2.our_routes(6), "route not removed")
+    r1.configure("bgp", originate)
+    poll_until(installed, "route not installed again")
