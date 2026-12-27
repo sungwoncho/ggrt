@@ -198,9 +198,9 @@ impl MemoryKernel {
         self.lock().notify(KernelEvent::NextHopGroupsChanged);
     }
 
-    /// Tells subscribers that route events were lost, as on `ENOBUFS`.
-    pub fn lose_route_events(&self) {
-        self.lock().notify(KernelEvent::RoutesLost);
+    /// Tells subscribers that events were lost, as on `ENOBUFS`.
+    pub fn lose_events(&self) {
+        self.lock().notify(KernelEvent::EventsLost);
     }
 
     /// Fails every add of `prefix` with `error`, or stops failing with `None`.

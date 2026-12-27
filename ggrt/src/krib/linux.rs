@@ -347,7 +347,7 @@ async fn watch(mut socket: NetlinkSocket, own: Arc<AtomicU32>, events_tx: Kernel
             }
         }
         // Events lost: read everything again.
-        let lost = vec![KernelEvent::InterfacesChanged, KernelEvent::RoutesLost];
+        let lost = vec![KernelEvent::EventsLost];
         let batch = match socket.recv(&mut buf).await {
             Ok(len) => decode_events(&buf[..len]),
             Err(KernelError::Io(libc::ENOBUFS)) => lost,

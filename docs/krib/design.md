@@ -101,7 +101,9 @@ How our routes look in the kernel.
   event. They change rarely.
 - A link is up when it is admin up and has carrier.
 - If the event socket drops messages (`ENOBUFS`), krib reads everything
-  again.
+  again. One of them may say that eth0 was deleted. So if eth0's index now
+  belongs to eth9, krib handles it as if eth0 was deleted. If eth0 was only
+  renamed to eth9, its sessions find it again by their address.
 
 ## Rib
 
@@ -925,7 +927,7 @@ pub enum KernelEvent {
     RouteAdded(FibRoute),   // by another process
     RouteReplaced(FibRoute), // took the place of one with its prefix and metric
     RouteDeleted(FibRoute),
-    RoutesLost,             // ENOBUFS: read everything again
+    EventsLost,             // ENOBUFS: read everything again
     NextHopGroupsChanged,   // another process changed ours: read them again
 }
 ```

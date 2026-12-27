@@ -47,8 +47,8 @@ pub enum KernelEvent {
     RouteReplaced(FibRoute),
     /// Another process deleted a route in the main table, or the kernel did.
     RouteDeleted(FibRoute),
-    /// Route events were lost. Read routes again.
-    RoutesLost,
+    /// Events were lost, maybe an `InterfaceDeleted`. Read everything again.
+    EventsLost,
     /// Another process changed or deleted next hop groups of ours. Read them
     /// again.
     NextHopGroupsChanged,

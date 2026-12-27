@@ -317,7 +317,14 @@ impl<B: Kernel> KribTask<B> {
             KernelEvent::RouteAdded(route) => self.rib.kernel_route_added(route),
             KernelEvent::RouteReplaced(route) => self.rib.kernel_route_replaced(route),
             KernelEvent::RouteDeleted(route) => self.rib.kernel_route_deleted(&route),
-            KernelEvent::RoutesLost => {
+            KernelEvent::EventsLost => {
+                match self.kernel.ifaces().await {
+                    Ok(ifaces) => {
+                        self.drop_replaced_ifaces(&ifaces);
+                        self.set_ifaces(ifaces);
+                    }
+                    Err(err) => warn!(%err, "failed to read interfaces"),
+                }
                 self.read_routes().await;
                 self.read_nh_groups().await;
                 true
@@ -336,13 +343,36 @@ impl<B: Kernel> KribTask<B> {
     /// failure, keeps the old ones.
     async fn read_ifaces(&mut self) -> Result<bool, KernelError> {
         let ifaces = self.kernel.ifaces().await?;
+        Ok(self.set_ifaces(ifaces))
+    }
+
+    /// Keeps `ifaces` and tells clients. Returns true if they changed.
+    fn set_ifaces(&mut self, ifaces: Vec<InterfaceInfo>) -> bool {
         if self.ifaces == ifaces {
-            return Ok(false);
+            return false;
         }
         self.ifaces = ifaces;
         self.rib.replace_up_ifaces(up_ifaces(&self.ifaces));
         self.send_event(KribEvent::InterfacesChanged(self.ifaces.clone()));
-        Ok(true)
+        true
+    }
+
+    /// Drops the interfaces whose index has another name in `ifaces`: the
+    /// event that they were deleted may be lost. They may also just be renamed.
+    fn drop_replaced_ifaces(&mut self, ifaces: &[InterfaceInfo]) {
+        let replaced: Vec<InterfaceIndex> = self
+            .ifaces
+            .iter()
+            .filter(|old| {
+                ifaces
+                    .iter()
+                    .any(|iface| iface.index == old.index && iface.name != old.name)
+            })
+            .map(|old| old.index)
+            .collect();
+        for index in replaced {
+            self.drop_iface(index);
+        }
     }
 
     /// Drops a deleted interface, so that clients see it go even if another
@@ -1034,25 +1064,52 @@ mod tests {
 
     #[tokio::test]
     async fn test_iface_index_reused() {
-        let kernel = connected_kernel();
-        let (mut task, client) = new_task_with_client(&kernel).await;
-        let mut events_rx = client.watch();
-        handle_queued_ops(&mut task).await;
-
         // eth9 has eth0's index before we read the interfaces.
         let eth9 = iface(2, "eth9", &["203.0.113.1"]);
-        kernel.set_ifaces(vec![eth9.clone()]);
-        for event in [
-            KernelEvent::InterfaceDeleted(iface_index(2)),
-            KernelEvent::InterfacesChanged,
-        ] {
-            task.handle_kernel_event(event).await;
-        }
-        for expected in [vec![], vec![eth9]] {
-            assert_eq!(
-                events_rx.try_recv(),
-                Ok(KribEvent::InterfacesChanged(expected))
-            );
+        let eth0_moved = iface(2, "eth0", &["203.0.113.1"]);
+        // (name, interface with index 2, events, what clients get)
+        let cases = [
+            (
+                "deleted",
+                &eth9,
+                vec![
+                    KernelEvent::InterfaceDeleted(iface_index(2)),
+                    KernelEvent::InterfacesChanged,
+                ],
+                vec![vec![], vec![eth9.clone()]],
+            ),
+            (
+                "delete event lost",
+                &eth9,
+                vec![KernelEvent::EventsLost],
+                vec![vec![], vec![eth9.clone()]],
+            ),
+            (
+                "events lost, same interface",
+                &eth0_moved,
+                vec![KernelEvent::EventsLost],
+                vec![vec![eth0_moved.clone()]],
+            ),
+        ];
+        for (name, link, events, expected) in cases {
+            let kernel = connected_kernel();
+            let (mut task, client) = new_task_with_client(&kernel).await;
+            let mut events_rx = client.watch();
+            handle_queued_ops(&mut task).await;
+
+            kernel.set_ifaces(vec![link.clone()]);
+            for event in events {
+                task.handle_kernel_event(event).await;
+            }
+            let mut received = Vec::new();
+            while let Ok(event) = events_rx.try_recv() {
+                received.push(event);
+            }
+            let expected: Vec<KribEvent> = expected
+                .into_iter()
+                .map(KribEvent::InterfacesChanged)
+                .collect();
+            assert_eq!(received, expected, "{}", name);
         }
     }
 
@@ -1471,7 +1528,7 @@ mod tests {
                 "read again after lost events",
                 Box::new(|kernel| {
                     kernel.add_other_route(other_route("10.1.2.0/24", 0, "192.0.2.4"), false);
-                    kernel.lose_route_events();
+                    kernel.lose_events();
                 }),
                 "192.0.2.4",
             ),
