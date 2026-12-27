@@ -57,10 +57,16 @@ deletes the routes anymore. Set `retain-fib false` before you stop it, or
 delete them by hand:
 
 ```
+ip nexthop flush proto 210
 ip route flush proto 210
 ip -6 route flush proto 210
-ip nexthop flush proto 210
 ```
+
+Flush the next hops first: the kernel deletes the routes along with them.
+On routes that still have theirs, `ip route flush` fails with `Invalid
+argument` and deletes nothing. `ip nexthop flush` may print `No such file
+or directory`; the routes are gone all the same. The other two commands are
+for kernels before 5.3, where our routes have no next hop objects.
 
 When a link goes down, the kernel deletes our routes through it;
 we install them again when it comes back up. If someone else deletes or
