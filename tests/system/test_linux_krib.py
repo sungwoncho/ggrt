@@ -2,6 +2,7 @@
 
 import signal
 import subprocess
+import sys
 from typing import Any
 
 import pytest
@@ -466,3 +467,78 @@ def test_next_hop_behind_gateway(topo: Topo) -> None:
         monitor.kill()
         monitor.wait()
     assert f"Deleted {PREFIX_V6}" not in monitor_path.read_text(), "route deleted"
+
+
+# Adds or deletes 5.0.0.0/8 with many gateways: too long for `ip`.
+WIDE_ROUTE_SCRIPT = """
+import ipaddress, socket, struct, sys
+
+action, iface, gateway_num = sys.argv[1], sys.argv[2], int(sys.argv[3])
+RTM_NEWROUTE, RTM_DELROUTE = 24, 25
+REQUEST_ACK, CREATE = 0x5, 0x400
+RTA_DST, RTA_GATEWAY, RTA_MULTIPATH = 1, 5, 9
+
+def attr(attr_type, data):
+    return struct.pack("HH", 4 + len(data), attr_type) + data
+
+def nexthop(idx):
+    gateway = attr(RTA_GATEWAY, (ipaddress.ip_address("10.50.1.0") + idx).packed)
+    return struct.pack("HBBi", 8 + len(gateway), 0, 0, socket.if_nametoindex(iface)) + gateway
+
+# AF_INET, /8, table main, proto static, scope universe, unicast.
+body = struct.pack("BBBBBBBBI", 2, 8, 0, 0, 254, 4, 0, 1, 0)
+body += attr(RTA_DST, ipaddress.ip_address("5.0.0.0").packed)
+msg_type, flags = RTM_DELROUTE, REQUEST_ACK
+if action == "add":
+    msg_type, flags = RTM_NEWROUTE, REQUEST_ACK | CREATE
+    body += attr(RTA_MULTIPATH, b"".join(nexthop(idx) for idx in range(gateway_num)))
+sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
+sock.send(struct.pack("IHHII", 16 + len(body), msg_type, flags, 1, 0) + body)
+error = struct.unpack_from("i", sock.recv(65536), 16)[0]
+sys.exit(f"netlink error {error}" if error else 0)
+"""
+
+
+def test_route_too_large_to_read(topo: Topo) -> None:
+    """r2 has r1's route 10.99.0.0/24. Another program adds a route to r2:
+
+    route        gateways
+    5.0.0.0/8    2400, from 10.50.1.0 on
+
+    The kernel can't list a route that long. A read of its routes ends there
+    with an error, before 10.200.0.0/24, the subnet of r1 and r2. When r2 reads
+    them because an address was added, it must keep its route. It must also start
+    while 5.0.0.0/8 is there, and install its route once that is gone.
+    """
+    r1, r2 = linked_pair(topo)
+    r2.ip("link add wide type dummy")
+    r2.ip("addr add 10.50.0.1/16 dev wide")
+    r2.ip("link set wide up")
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1",
+        f"originate {PREFIX} nexthop {r1.addr}",
+        peer_conf("r2", r2.addr),
+    ))
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2", peer_conf("r1", r1.addr),
+    ))
+
+    def installed() -> bool:
+        return r2.has_our_route(PREFIX, r1.addr, r2.iface)
+
+    def wide_route(action: str) -> None:
+        r2.run(sys.executable, "-I", "-c", WIDE_ROUTE_SCRIPT, action, "wide", "2400")
+
+    poll_until(installed, "route not installed")
+    wide_route("add")
+    r2.ip("addr add 10.51.0.1/32 dev lo")
+    poll_while(installed, "route lost after a failed read", 3)
+    assert "failed to read kernel routes" in r2.log_path.read_text()
+
+    r2.stop()
+    # Our routes stay when we stop.
+    r2.ip(f"route del {PREFIX} proto {OUR_PROTO}")
+    r2.start("ggrtd")
+    wide_route("del")
+    r2.ip("addr del 10.51.0.1/32 dev lo")
+    poll_until(installed, "route not installed after a restart")

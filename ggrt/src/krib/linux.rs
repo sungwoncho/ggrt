@@ -205,6 +205,27 @@ impl LinuxKernel {
         reply_type: u16,
         decode: fn(&[u8]) -> Option<T>,
     ) -> Result<Vec<T>, KernelError> {
+        let first = self
+            .try_dump(request_type, body_len, reply_type, decode)
+            .await;
+        match first {
+            // The kernel's buffer is about 4 KB until we have read from the
+            // socket, then up to 32 KB.
+            Err(KernelError::Io(libc::EMSGSIZE)) => {
+                self.try_dump(request_type, body_len, reply_type, decode)
+                    .await
+            }
+            result => result,
+        }
+    }
+
+    async fn try_dump<T>(
+        &mut self,
+        request_type: u16,
+        body_len: usize,
+        reply_type: u16,
+        decode: fn(&[u8]) -> Option<T>,
+    ) -> Result<Vec<T>, KernelError> {
         let mut message = vec![0u8; NLMSG_HDRLEN + body_len];
         write_header(
             &mut message,
@@ -218,7 +239,10 @@ impl LinuxKernel {
             let len = self.recv().await?;
             for reply in parse_nlmsgs(&self.recv_buf[..len]) {
                 match reply.msg_type {
-                    t if t == NLMSG_DONE as u16 => return Ok(decoded),
+                    // It has the result too: the kernel may have stopped early.
+                    t if t == NLMSG_DONE as u16 => {
+                        return nlmsgerr_result(reply.payload).map(|()| decoded)
+                    }
                     t if t == NLMSG_ERROR as u16 => nlmsgerr_result(reply.payload)?,
                     t if t == reply_type => decoded.extend(decode(reply.payload)),
                     _ => {}

@@ -301,7 +301,7 @@ pub(super) fn parse_rtattrs(mut buf: &[u8]) -> Vec<(u16, &[u8])> {
     attrs
 }
 
-/// The result an `NLMSG_ERROR` payload reports.
+/// The result an `NLMSG_ERROR` or `NLMSG_DONE` payload reports.
 pub(super) fn nlmsgerr_result(payload: &[u8]) -> Result<(), KernelError> {
     if payload.len() < 4 {
         return Err(KernelError::Io(libc::EIO));

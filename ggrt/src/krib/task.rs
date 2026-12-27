@@ -97,9 +97,17 @@ impl<B: Kernel> KribTask<B> {
     /// Loads our routes and next hop groups left in the kernel from the last run.
     async fn load_stale(&mut self, metric: u32) -> Result<(), KernelError> {
         let (mode, groups) = self.nh_mgr.init(&mut self.kernel).await;
-        let routes = self.kernel.routes().await?.into_iter();
+        let routes = match self.kernel.routes().await {
+            // A route too large to read must not keep us from starting.
+            Err(err @ KernelError::Io(libc::EMSGSIZE)) => {
+                warn!(%err, "failed to read our routes left in the kernel");
+                Vec::new()
+            }
+            result => result?,
+        };
         // Those at another metric are from before a config change.
         let (routes, other_metrics): (Vec<_>, Vec<_>) = routes
+            .into_iter()
             .filter(|route| route.ours)
             .partition(|route| route.metric == metric);
         self.delete_other_metrics(other_metrics).await?;
@@ -1392,6 +1400,28 @@ mod tests {
         }
         krib.shutdown().await;
         assert_eq!(KribClient::disconnected().fib_lookup(addr).await, None);
+    }
+
+    #[tokio::test]
+    async fn test_failed_route_read() {
+        let addr: IpAddr = "10.1.2.3".parse().unwrap();
+        let too_large = Some(KernelError::Io(libc::EMSGSIZE));
+        let kernel = connected_kernel();
+        kernel.add_other_route(other_route("10.0.0.0/8", 0, "192.0.2.1"), false);
+        kernel.set_read_error(too_large.clone());
+        let krib = start(kernel.clone(), INSTALL).await.unwrap();
+        assert_eq!(krib.fib_lookup(addr).await, None);
+
+        kernel.set_read_error(None);
+        kernel.lose_route_events();
+        assert!(krib.fib_lookup(addr).await.is_some(), "not read again");
+
+        kernel.set_read_error(too_large);
+        kernel.lose_route_events();
+        assert!(
+            krib.fib_lookup(addr).await.is_some(),
+            "lost after a failed read"
+        );
     }
 
     /// The gateways of our routes in the kernel, by prefix. Each must use a group.

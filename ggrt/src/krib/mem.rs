@@ -44,6 +44,8 @@ struct MemoryState {
     /// By gateway, why its next hop is refused.
     gateway_errors: HashMap<IpAddr, KernelError>,
     nh_group_error: Option<KernelError>,
+    /// Why reads of the routes fail.
+    read_error: Option<KernelError>,
     /// Routes written since the start.
     route_writes: usize,
 }
@@ -201,6 +203,12 @@ impl MemoryKernel {
     /// Tells subscribers that route events were lost, as on `ENOBUFS`.
     pub fn lose_route_events(&self) {
         self.lock().notify(KernelEvent::RoutesLost);
+    }
+
+    /// Fails every read of the routes with `error`, or stops failing with
+    /// `None`.
+    pub fn set_read_error(&self, error: Option<KernelError>) {
+        self.lock().read_error = error;
     }
 
     /// Fails every add of `prefix` with `error`, or stops failing with `None`.
@@ -378,6 +386,9 @@ impl Kernel for MemoryKernel {
 
     async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
         let state = self.lock();
+        if let Some(error) = &state.read_error {
+            return Err(error.clone());
+        }
         let ours = state
             .routes
             .values()

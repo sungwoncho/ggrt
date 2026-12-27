@@ -238,6 +238,14 @@ Say eth1 loses its address, and `192.168.2.1` was reached through it:
 | `10.6.0.0/24` via `192.168.2.1` | deletes it |
 | `10.5.0.1/32` via `192.168.1.1` on eth0 and `192.168.2.1` on eth1 | keeps it, but marks `192.168.2.1` as `dead` until eth1 has its address back |
 
+Linux can't list a route that needs more than 32 KB, such as an IPv4 route with
+2400 gateways. It then stops there, and leaves out the routes after it. krib
+logs that the read failed and keeps the routes it knew, so ours stay in the
+kernel. If this happens at startup, krib starts without knowing the kernel's
+routes, and learns them with the next read that works. Routes without a next hop
+group that are left from the last run then stay in the kernel if no protocol
+sends them again.
+
 **If someone else deletes or changes our route**, we put it back. Say we
 installed `10.0.0.0/24 via 192.0.2.1 proto 210 metric 20`:
 
