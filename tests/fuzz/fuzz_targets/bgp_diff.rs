@@ -34,11 +34,8 @@ use libfuzzer_sys::fuzz_target;
 use std::collections::HashSet;
 use std::net::IpAddr;
 
-/// bgpkit-parser's prefixes, without IPv4 multicast ones: we ignore those
-/// (RFC 4271 Section 6.3).
 fn kit_prefixes(list: &[NetworkPrefix]) -> HashSet<Prefix> {
     list.iter()
-        .filter(|prefix| !matches!(prefix.prefix.addr(), IpAddr::V4(addr) if addr.is_multicast()))
         .map(|prefix| {
             Prefix::from_ip(
                 prefix.prefix.addr(),
@@ -125,12 +122,13 @@ fuzz_target!(|data: &[u8]| {
         }
     };
 
-    let mut kit_announced = kit_prefixes(&kit.announced_prefixes);
+    let mut kit_nlri = kit.announced_prefixes.clone();
     let mut kit_withdrawn = kit_prefixes(&kit.withdrawn_prefixes);
     let unicast = |safi: KitSafi| safi == KitSafi::Unicast;
     if let Some(nlri) = attrs.get_reachable_nlri().filter(|nlri| unicast(nlri.safi)) {
-        kit_announced.extend(kit_prefixes(&nlri.prefixes));
+        kit_nlri.extend_from_slice(&nlri.prefixes);
     }
+    let kit_announced = kit_prefixes(&kit_nlri);
     if let Some(nlri) = attrs
         .get_unreachable_nlri()
         .filter(|nlri| unicast(nlri.safi))
@@ -150,7 +148,10 @@ fuzz_target!(|data: &[u8]| {
         // ggrt treated it as withdraw; bgpkit-parser has no such notion.
         return;
     }
-    kit_announced.retain(|prefix| !prefix.is_ipv6_link_local_or_multicast());
+    // Multicast is matched on the address as sent, trailing bits included.
+    kit_nlri.retain(|nlri| !matches!(nlri.prefix.addr(), IpAddr::V4(addr) if addr.is_multicast()));
+    let mut kit_announced = kit_prefixes(&kit_nlri);
+    kit_announced.retain(|prefix| !prefix.is_link_local_or_multicast());
     differ("announced", ggrt_announced, kit_announced, body);
     differ("withdrawn", ggrt_withdrawn, kit_withdrawn, body);
 

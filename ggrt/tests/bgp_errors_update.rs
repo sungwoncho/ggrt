@@ -905,43 +905,61 @@ async fn test_update_no_nlri_valid() {
     );
 }
 
+/// RFC 4271 Section 6.3: IPv4 multicast prefixes are ignored, the other
+/// routes of the peer are kept.
 #[tokio::test]
 async fn test_update_multicast_nlri_ignored() {
-    let (server, mut peer) = setup_server_and_fake_peer().await;
-
-    // Send UPDATE with multicast NLRI (224.0.0.0/24)
-    let multicast_nlri = &[24, 224, 0, 0];
-    let msg = build_raw_update(
-        &[],
-        &[
-            &attr_origin_igp(),
-            &attr_as_path_empty(),
-            &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
-        ],
-        multicast_nlri,
-        None,
+    let (server, mut peer) = setup_dual_stack_fake_peer().await;
+    let nh = attr_nh(Ipv4Addr::new(10, 0, 0, 1));
+    let multicast = nlri("224.0.0.5/32", None);
+    let mixed = [nlri("224.0.0.0/24", None), nlri("10.11.12.0/24", None)].concat();
+    let mp_multicast = mp_reach(Afi::Ipv4, Safi::Unicast, &multicast);
+    let bad_comms = build_attr_bytes(
+        attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+        attr_type_code::COMMUNITIES,
+        3,
+        &[0; 3],
     );
 
-    peer.send_raw(&msg).await;
-
-    // Wait for UPDATE to be received
+    // The ones with bad communities are treat-as-withdraw, not a session
+    // reset (RFC 7606 Section 5.2).
+    let updates: [(&[&[u8]], &[u8]); 5] = [
+        (&[&nh], &mixed),
+        (&[&nh], &multicast),
+        (&[&mp_multicast], &[]),
+        (&[&nh, &bad_comms], &multicast),
+        (&[&mp_multicast, &bad_comms], &[]),
+    ];
+    for (attrs, nlri) in updates {
+        let origin = attr_origin_igp();
+        let as_path = attr_as_path_4byte(vec![65002]);
+        let attrs = [&[origin.as_slice(), as_path.as_slice()], attrs].concat();
+        peer.send_raw(&build_raw_update(&[], &attrs, nlri, None))
+            .await;
+    }
     poll_peer_stats(
         &server,
         &peer.addr,
         ExpectedStats {
-            update_received: Some(1),
+            update_received: Some(5),
             ..Default::default()
         },
     )
     .await;
 
-    // Multicast prefix should be silently ignored, not installed
-    let routes = server
-        .client
-        .list_routes(ListRoutesRequest::default())
-        .await
-        .expect("Failed to get routes");
-    assert!(routes.is_empty(), "Multicast NLRI should be ignored");
+    let has_want = || async {
+        let routes = server
+            .client
+            .list_routes(ListRoutesRequest::default())
+            .await
+            .unwrap_or_default();
+        routes.len() == 1 && route_has_prefix(&routes[0], "10.11.12.0/24")
+    };
+    poll_until(has_want, "only the unicast prefix is installed").await;
+    assert!(
+        verify_peers(&server, vec![peer.to_peer(BgpState::Established)]).await,
+        "peer should stay established"
+    );
 }
 
 /// RFC 4271 Section 6.3: IPv6 link-local and multicast prefixes are ignored,

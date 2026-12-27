@@ -15,7 +15,6 @@
 use super::msg_notification::{BgpError, UpdateMessageError};
 use super::msg_update_types::{Nlri, PathId};
 use super::reader::ByteReader;
-use crate::bgp::log::warn;
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -87,19 +86,11 @@ pub fn parse_nlri_list(bytes: &[u8], add_path: bool) -> Result<Vec<Nlri>, Parser
     while !reader.is_empty() {
         let (path_id, octets, prefix_length) =
             read_nlri_entry::<4>(&mut reader, add_path, MAX_IPV4_PREFIX_LEN)?;
-        let net = Ipv4Net {
-            addr: Ipv4Addr::from(octets),
-            prefix_length,
-        };
-
-        // Semantic check: skip multicast prefixes (RFC 4271 Section 6.3)
-        if net.is_multicast() {
-            warn!(prefix = %IpNetwork::V4(net), "ignoring multicast prefix per RFC 4271 Section 6.3");
-            continue;
-        }
-
         nlri_list.push(Nlri {
-            prefix: IpNetwork::V4(net),
+            prefix: IpNetwork::V4(Ipv4Net {
+                addr: Ipv4Addr::from(octets),
+                prefix_length,
+            }),
             path_id,
         });
     }
@@ -180,31 +171,6 @@ mod tests {
                 ],
             ),
             (
-                "multicast filtered",
-                vec![
-                    24, 10, 11, 12, // 10.11.12.0/24 - valid
-                    24, 224, 0, 0, // 224.0.0.0/24 - multicast, filtered
-                    24, 192, 168, 1, // 192.168.1.0/24 - valid
-                ],
-                false,
-                vec![
-                    Nlri {
-                        prefix: IpNetwork::V4(Ipv4Net {
-                            addr: Ipv4Addr::new(10, 11, 12, 0),
-                            prefix_length: 24,
-                        }),
-                        path_id: None,
-                    },
-                    Nlri {
-                        prefix: IpNetwork::V4(Ipv4Net {
-                            addr: Ipv4Addr::new(192, 168, 1, 0),
-                            prefix_length: 24,
-                        }),
-                        path_id: None,
-                    },
-                ],
-            ),
-            (
                 "add_path single",
                 vec![
                     0x00, 0x00, 0x00, 0x01, // path_id = 1
@@ -242,34 +208,6 @@ mod tests {
                             prefix_length: 16,
                         }),
                         path_id: Some(PathId::from(2)),
-                    },
-                ],
-            ),
-            (
-                "add_path multicast filtered",
-                vec![
-                    0x00, 0x00, 0x00, 0x01, // path_id = 1
-                    24, 10, 11, 12, // 10.11.12.0/24 - valid
-                    0x00, 0x00, 0x00, 0x02, // path_id = 2
-                    24, 224, 0, 0, // 224.0.0.0/24 - multicast, filtered
-                    0x00, 0x00, 0x00, 0x03, // path_id = 3
-                    24, 192, 168, 1, // 192.168.1.0/24 - valid
-                ],
-                true,
-                vec![
-                    Nlri {
-                        prefix: IpNetwork::V4(Ipv4Net {
-                            addr: Ipv4Addr::new(10, 11, 12, 0),
-                            prefix_length: 24,
-                        }),
-                        path_id: Some(PathId::from(1)),
-                    },
-                    Nlri {
-                        prefix: IpNetwork::V4(Ipv4Net {
-                            addr: Ipv4Addr::new(192, 168, 1, 0),
-                            prefix_length: 24,
-                        }),
-                        path_id: Some(PathId::from(3)),
                     },
                 ],
             ),

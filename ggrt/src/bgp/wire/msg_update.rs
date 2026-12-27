@@ -519,7 +519,7 @@ impl UpdateMessage {
             read_path_attributes(attrs, format, skip_attrs)?;
         treat_as_withdraw |= attr_treat_as_withdraw;
 
-        let nlri_list: Vec<Nlri> = match total_path_attributes_len {
+        let mut nlri_list: Vec<Nlri> = match total_path_attributes_len {
             0 => vec![],
             _ => parse_nlri_list(nlri, ipv4_add_path)?,
         };
@@ -566,7 +566,7 @@ impl UpdateMessage {
                 format,
             ))
         } else {
-            remove_invalid_ipv6_prefixes(&mut path_attributes);
+            remove_invalid_prefixes(&mut nlri_list, &mut path_attributes);
             Ok(UpdateMessage {
                 withdrawn_routes_len,
                 withdrawn_routes,
@@ -751,22 +751,27 @@ fn remove_invalid_tunnels(path_attributes: &mut [PathAttribute]) {
     }
 }
 
-/// RFC 4271 Section 6.3: remove link-local and multicast prefixes from
-/// MP_REACH_NLRI. MP_UNREACH_NLRI keeps them, as an empty one is an End-of-RIB
-/// marker (RFC 4724 Section 2).
-fn remove_invalid_ipv6_prefixes(path_attributes: &mut [PathAttribute]) {
+/// RFC 4271 Section 6.3: remove multicast and IPv6 link-local prefixes from
+/// the NLRI field and MP_REACH_NLRI. Withdrawn routes keep them, as an empty
+/// list is an End-of-RIB marker (RFC 4724 Section 2).
+fn remove_invalid_prefixes(nlri_list: &mut Vec<Nlri>, path_attributes: &mut [PathAttribute]) {
+    nlri_list.retain(has_valid_prefix);
     for attr in path_attributes {
         if let PathAttrValue::MpReachNlri(mp_reach) = &mut attr.value {
-            mp_reach.nlri.retain(|nlri| {
-                let invalid = matches!(nlri.prefix, IpNetwork::V6(net)
-                    if net.is_link_local() || net.is_multicast());
-                if invalid {
-                    warn!(prefix = %nlri.prefix, "ignoring link-local or multicast prefix per RFC 4271 Section 6.3");
-                }
-                !invalid
-            });
+            mp_reach.nlri.retain(has_valid_prefix);
         }
     }
+}
+
+fn has_valid_prefix(nlri: &Nlri) -> bool {
+    let invalid = match nlri.prefix {
+        IpNetwork::V4(net) => net.is_multicast(),
+        IpNetwork::V6(net) => net.is_link_local() || net.is_multicast(),
+    };
+    if invalid {
+        warn!(prefix = %nlri.prefix, "ignoring link-local or multicast prefix per RFC 4271 Section 6.3");
+    }
+    !invalid
 }
 
 /// Collect all NLRI from MP_REACH_NLRI and MP_UNREACH_NLRI attributes.
@@ -2008,6 +2013,27 @@ pub(crate) mod tests {
         ];
         let msg = UpdateMessage::from_bytes(body, format, &[]).unwrap();
         assert_eq!(msg.eor_afi_safi(), None);
+
+        // Neither is withdrawing only an IPv4 multicast prefix
+        let withdrawn = vec![0x00, 0x02, 0x04, 0xe0, 0x00, 0x00]; // 224.0.0.0/4
+        let mp_withdrawn = vec![
+            0x00,
+            0x00, // Withdrawn routes length
+            0x00,
+            0x08, // Total path attribute length
+            PathAttrFlag::OPTIONAL,
+            attr_type_code::MP_UNREACH_NLRI,
+            0x05,
+            0x00,
+            0x01,
+            0x01, // IPv4 Unicast
+            0x04,
+            0xe0, // 224.0.0.0/4
+        ];
+        for body in [withdrawn, mp_withdrawn] {
+            let msg = UpdateMessage::from_bytes(body, format, &[]).unwrap();
+            assert_eq!(msg.eor_afi_safi(), None);
+        }
     }
 
     #[test]

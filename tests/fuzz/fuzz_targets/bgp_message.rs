@@ -128,7 +128,7 @@ fn update_checks(fmt: MessageFormat, body: &[u8], first: &UpdateMessage, second:
     let kept: HashSet<_> = expected
         .announced
         .iter()
-        .filter(|prefix| !prefix.is_ipv6_link_local_or_multicast())
+        .filter(|prefix| !prefix.is_link_local_or_multicast())
         .cloned()
         .collect();
     let as_sent = withdrawn == expected.withdrawn && announced == kept;
