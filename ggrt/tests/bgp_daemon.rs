@@ -23,7 +23,7 @@ use ggrt::conf::testutil::TempDir;
 use ggrt::krib::grpc::proto::{krib_service_client::KribServiceClient, ListNextHopsRequest};
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
@@ -112,6 +112,63 @@ async fn test_daemon_survives_fd_exhaustion() {
     drop(clients);
     poll_until(serves, "gRPC never recovered").await;
     assert!(daemon.0.try_wait().unwrap().is_none());
+}
+
+// Under systemd, a daemon reports that it is ready once gRPC clients can
+// connect. With a broken config it exits without reporting.
+#[tokio::test]
+async fn test_notify_ready() {
+    const GOOD: &str =
+        "service bgp {\n  asn 65000\n  router-id 5.5.5.5\n  listen-addr 127.0.0.1:0\n}\n";
+    const BROKEN: &str = "asn x\n";
+
+    for (name, bin, conf, ready) in [
+        ("ggbgpd", env!("CARGO_BIN_EXE_ggbgpd"), GOOD, true),
+        ("ggrtd", env!("CARGO_BIN_EXE_ggrtd"), GOOD, true),
+        (
+            "ggrtd, broken config",
+            env!("CARGO_BIN_EXE_ggrtd"),
+            BROKEN,
+            false,
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("ggrt.conf");
+        fs::write(&config, conf).unwrap();
+        let grpc_socket = dir.path().join("grpc.sock");
+        let notify_path = dir.path().join("notify.sock");
+        let notify_socket = UnixDatagram::bind(&notify_path).unwrap();
+
+        let child = Command::new(bin)
+            .arg("--config")
+            .arg(&config)
+            .arg("--grpc-socket")
+            .arg(&grpc_socket)
+            .env("NOTIFY_SOCKET", &notify_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut daemon = Daemon(child);
+
+        let mut msg = [0; 64];
+        if ready {
+            notify_socket
+                .set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            let len = notify_socket.recv(&mut msg).expect(name);
+            assert_eq!(&msg[..len], b"READY=1", "{name}");
+            // No retry: the first client must get through.
+            let url = format!("unix:{}", grpc_socket.display());
+            let client = BgpClient::connect(url).await.expect(name);
+            client.get_server_info().await.expect(name);
+        } else {
+            assert!(!daemon.0.wait().unwrap().success(), "{name}");
+            notify_socket.set_nonblocking(true).unwrap();
+            let err = notify_socket.recv(&mut msg).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{name}");
+        }
+    }
 }
 
 // With only `service krib`, ggrtd serves krib's gRPC service, and removes

@@ -29,11 +29,13 @@ use ggrt::krib::BsdKernel;
 #[cfg(target_os = "linux")]
 use ggrt::krib::LinuxKernel;
 use ggrt::krib::{self, KribClient, RouteInstall};
+use std::env;
 use std::error::Error;
 use std::ffi::c_char;
 use std::fs;
 use std::future::Future;
 use std::io;
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process;
@@ -156,6 +158,8 @@ async fn serve(
     info!(grpc_socket = %grpc_socket.display(), "serving gRPC");
     let krib_config = ConfigClient::start(config, krib_body, krib.clone());
     let krib_service = KribGrpcService::new(krib.clone(), krib_config);
+    // Clients that connect from here on wait in the socket's queue.
+    notify_ready();
     let result = tokio::select! {
         reason = serve_grpc(socket, krib_service, bgp.clone()) => {
             error!(error = %reason, "gRPC server ended; shutting down");
@@ -179,6 +183,17 @@ async fn serve(
         error!("krib shutdown timed out");
     }
     result
+}
+
+/// Tells systemd that we are up, for units with `Type=notify`.
+fn notify_ready() {
+    let Some(path) = env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    let sent = UnixDatagram::unbound().and_then(|socket| socket.send_to(b"READY=1", &path));
+    if let Err(e) = sent {
+        warn!(error = %e, path = %path.display(), "failed to notify systemd");
+    }
 }
 
 fn bind_grpc_socket(path: &Path) -> Result<UnixListener, Box<dyn Error>> {

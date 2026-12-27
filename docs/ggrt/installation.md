@@ -60,6 +60,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
+Type=notify
 ExecStart=/usr/local/bin/ggrtd
 Restart=on-failure
 
@@ -75,6 +76,7 @@ sudo systemctl enable --now ggrtd
 sudo ggsh show bgp summary
 ```
 
+- With `Type=notify`, `systemctl start` and `restart` wait until ggsh can connect. If the daemon can't start, for example because of a mistake in `ggrt.conf`, they fail, and `journalctl -u ggrtd` says why.
 - The daemon runs as root, to listen on port 179 and to change the kernel's routes. Only root can use its socket, so ggsh needs `sudo`.
 - `ggrtd` is the only daemon you need. If you only want BGP, you can run `ggbgpd` instead, with the same `ggrt.conf`. Don't run both.
 - Logs are JSON, one message per line: `journalctl -u ggrtd`. Set how much is logged with [`log-level`](../bgp/configuration.md#server-settings).
