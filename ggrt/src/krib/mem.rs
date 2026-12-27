@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 use super::iface::InterfaceInfo;
 use super::kernel::{
     fib_route, FibRoute, Gateway, Kernel, KernelError, KernelEvent, NextHopGroupId, NextHopId,
-    NextHopObject, Via,
+    NextHopObject, RouteReadId, Via,
 };
 use super::{KernelNextHop, KernelNextHops, KernelRoute, Weight};
 use crate::net::IpNetwork;
@@ -465,5 +465,9 @@ impl Kernel for MemoryKernel {
     ) -> Result<(), KernelError> {
         self.lock().subscribers.push(kernel_event_tx);
         Ok(())
+    }
+
+    fn catch_up(&mut self, read: RouteReadId) {
+        self.lock().notify(KernelEvent::CaughtUp(read));
     }
 }

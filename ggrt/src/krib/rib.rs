@@ -59,6 +59,17 @@ pub enum RouteWrite {
     Refused(IpNetwork, KernelError),
 }
 
+/// What we did since the last read of all the kernel's routes, with events that
+/// may be older than it.
+#[derive(Default)]
+struct CatchUp {
+    /// Prefix and metric of others' routes replaced by one the read didn't have.
+    /// If the event is older, the route from the read is still there.
+    replaced: HashSet<(IpNetwork, u32)>,
+    /// We can't tell which routes are left.
+    unclear: bool,
+}
+
 #[derive(Default)]
 pub struct Rib {
     /// Kernel metric of our routes.
@@ -78,6 +89,8 @@ pub struct Rib {
     /// Prefixes whose route in the kernel is another one now, or gone: what was
     /// refused with a gateway inside them has to be written again.
     to_retry: HashSet<IpNetwork>,
+    /// None once we have every event older than the last read.
+    catch_up: Option<CatchUp>,
 }
 
 impl Rib {
@@ -371,10 +384,15 @@ impl Rib {
             match existing.len() {
                 0 => self.update_kernel_routes(prefix, |dest| dest.insert(route)),
                 1 if known => {}
-                1 if replaces => self.update_kernel_routes(prefix, |dest| {
-                    dest.remove_kernel(metric);
-                    dest.insert(route)
-                }),
+                1 if replaces => {
+                    self.update_kernel_routes(prefix, |dest| {
+                        dest.remove_kernel(metric);
+                        dest.insert(route)
+                    });
+                    if let Some(catch_up) = &mut self.catch_up {
+                        catch_up.replaced.insert((prefix, metric));
+                    }
+                }
                 _ if known && !replaces => {}
                 _ => known_routes = false,
             }
@@ -396,9 +414,16 @@ impl Rib {
             let deleted = Route::from(route.clone());
             match self.kernel_routes_at(&route.prefix, route.metric)[..] {
                 [] => {}
-                [existing] if *existing == deleted => {
-                    self.update_kernel_routes(route.prefix, |dest| dest.remove_kernel(route.metric))
-                }
+                [existing] if *existing == deleted => match &mut self.catch_up {
+                    // Kept until we read again, so that its next hops don't
+                    // become unreachable for a moment.
+                    Some(catch_up) if catch_up.replaced.contains(&(route.prefix, route.metric)) => {
+                        catch_up.unclear = true;
+                    }
+                    _ => self.update_kernel_routes(route.prefix, |dest| {
+                        dest.remove_kernel(route.metric)
+                    }),
+                },
                 _ => known_routes = false,
             }
         }
@@ -406,6 +431,13 @@ impl Rib {
             self.write_again_if_lost(route.prefix, None);
         }
         known_routes
+    }
+
+    /// We have every event older than the last read. Returns false like
+    /// `kernel_route_added`.
+    pub fn caught_up(&mut self) -> bool {
+        let catch_up = self.catch_up.take();
+        catch_up.is_none_or(|catch_up| !catch_up.unclear)
     }
 
     fn kernel_routes_at(&self, prefix: &IpNetwork, metric: u32) -> Vec<&Route> {
@@ -453,6 +485,7 @@ impl Rib {
     /// Replaces the kernel's routes with a fresh read of all of them. Ours
     /// that are missing, different or refused have to be written.
     pub fn replace_kernel_routes(&mut self, routes: Vec<FibRoute>) {
+        self.catch_up = Some(CatchUp::default());
         let mut ours = HashSet::new();
         let mut others: HashMap<IpNetwork, Destination> = HashMap::new();
         for route in routes {
@@ -1853,6 +1886,8 @@ mod tests {
                     };
                     if !known {
                         rib.replace_kernel_routes(kernel.clone());
+                        // No event is older than the read.
+                        assert!(rib.caught_up(), "step {}", step);
                     }
                 }
                 7 => {

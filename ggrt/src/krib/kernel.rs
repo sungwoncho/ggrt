@@ -49,9 +49,21 @@ pub enum KernelEvent {
     RouteDeleted(FibRoute),
     /// Route events were lost. Read routes again.
     RoutesLost,
+    /// Every event from before this read was sent.
+    CaughtUp(RouteReadId),
     /// Another process changed or deleted next hop groups of ours. Read them
     /// again.
     NextHopGroupsChanged,
+}
+
+/// Numbers our reads of all the kernel's routes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteReadId(u64);
+
+impl RouteReadId {
+    pub fn next(self) -> Self {
+        RouteReadId(self.0.wrapping_add(1))
+    }
 }
 
 /// A gateway on an interface, e.g. `via 192.0.2.1 dev eth0`. For a directly
@@ -331,4 +343,8 @@ pub trait Kernel: Send + 'static {
         &mut self,
         kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
     ) -> Result<(), KernelError>;
+
+    /// Sends subscribers `CaughtUp(read)` once they have the event of every
+    /// change made until now. A later call may take the place of this one.
+    fn catch_up(&mut self, read: RouteReadId);
 }

@@ -27,14 +27,16 @@ use libc::{
     RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST,
     RTN_UNREACHABLE, RTPROT_KERNEL, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
-use tokio::sync::mpsc;
+use tokio::select;
+use tokio::sync::{mpsc, watch};
+use tokio::task::yield_now;
 use tokio::time::sleep;
 use tracing::warn;
 
 use super::iface::{read_ifaces, InterfaceIndex, InterfaceInfo};
 use super::kernel::{
     FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent, NextHopGroupId,
-    NextHopId, NextHopObject, Via, WATCH_RETRY,
+    NextHopId, NextHopObject, RouteReadId, Via, WATCH_RETRY,
 };
 use super::linux_netlink::{
     align, encode_batch, io_error, nlmsgerr_result, parse_nlmsgs, parse_rtattrs, push_attr,
@@ -102,6 +104,8 @@ pub struct LinuxKernel {
     /// The write socket's port ID, shared with the watcher so its filter
     /// drops the events of our own writes.
     port_id: Arc<AtomicU32>,
+    /// Tells the watcher of our last read of all routes.
+    reads_tx: watch::Sender<RouteReadId>,
     recv_buf: Vec<u8>,
 }
 
@@ -112,6 +116,7 @@ impl LinuxKernel {
         Ok(LinuxKernel {
             socket,
             port_id,
+            reads_tx: watch::Sender::default(),
             recv_buf: vec![0u8; RECV_BUF_LEN],
         })
     }
@@ -299,8 +304,18 @@ impl Kernel for LinuxKernel {
         kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
     ) -> Result<(), KernelError> {
         let socket = open_event_socket(self.port_id.load(Ordering::Relaxed))?;
-        tokio::spawn(watch(socket, self.port_id.clone(), kernel_event_tx));
+        let reads = self.reads_tx.subscribe();
+        tokio::spawn(watch_kernel(
+            socket,
+            self.port_id.clone(),
+            reads,
+            kernel_event_tx,
+        ));
         Ok(())
+    }
+
+    fn catch_up(&mut self, read: RouteReadId) {
+        self.reads_tx.send_replace(read);
     }
 }
 
@@ -337,12 +352,15 @@ fn open_event_socket(own: u32) -> Result<NetlinkSocket, KernelError> {
 
 /// Tells krib about each change to interfaces and each route change others
 /// make, until krib is gone. On `ENOBUFS` or a socket error, events were
-/// lost, so krib reads everything again.
-async fn watch(
+/// lost, so krib reads everything again. After each of `reads`, we send the
+/// events already waiting in the socket, then `CaughtUp`.
+async fn watch_kernel(
     mut socket: NetlinkSocket,
     own: Arc<AtomicU32>,
+    mut reads: watch::Receiver<RouteReadId>,
     kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
 ) {
+    let mut catching_up = None;
     let mut filtered = own.load(Ordering::Relaxed);
     let mut buf = vec![0u8; RECV_BUF_LEN];
     loop {
@@ -356,7 +374,30 @@ async fn watch(
         }
         // Events lost: read everything again.
         let lost = vec![KernelEvent::InterfacesChanged, KernelEvent::RoutesLost];
-        let batch = match socket.recv(&mut buf).await {
+        let received = match catching_up {
+            Some(read) => match socket.try_recv(&mut buf) {
+                Some(received) => {
+                    // Many may be waiting.
+                    yield_now().await;
+                    received
+                }
+                None => {
+                    catching_up = None;
+                    if kernel_event_tx.send(KernelEvent::CaughtUp(read)).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            },
+            None => select! {
+                received = socket.recv(&mut buf) => received,
+                Ok(()) = reads.changed() => {
+                    catching_up = Some(*reads.borrow_and_update());
+                    continue;
+                }
+            },
+        };
+        let batch = match received {
             Ok(len) => decode_events(&buf[..len]),
             Err(KernelError::Io(libc::ENOBUFS)) => lost,
             Err(err) => {

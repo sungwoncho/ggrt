@@ -18,7 +18,7 @@
 use ggrt::krib::{
     self, FibNextHop, FibRoute, FibRouteKind, Gateway, InterfaceIndex, InterfaceInfo, Kernel,
     KernelError, KernelEvent, KernelRoute, KribChange, NextHop, NextHopGroupId, NextHopId,
-    NextHopObject, ProtocolRoute, RouteInstall, RouteProtocol, Via, Weight,
+    NextHopObject, ProtocolRoute, RouteInstall, RouteProtocol, RouteReadId, Via, Weight,
 };
 use ggrt::net::{IpNetwork, Ipv4Net};
 use std::collections::BTreeMap;
@@ -43,6 +43,7 @@ struct CountingKernel {
     /// Whether it has next hop groups.
     nh_groups: bool,
     subscribers: UnboundedSender<UnboundedSender<KernelEvent>>,
+    kernel_event_tx: Option<UnboundedSender<KernelEvent>>,
 }
 
 impl Kernel for CountingKernel {
@@ -121,8 +122,15 @@ impl Kernel for CountingKernel {
         &mut self,
         kernel_event_tx: UnboundedSender<KernelEvent>,
     ) -> Result<(), KernelError> {
-        let _ = self.subscribers.send(kernel_event_tx);
+        let _ = self.subscribers.send(kernel_event_tx.clone());
+        self.kernel_event_tx = Some(kernel_event_tx);
         Ok(())
+    }
+
+    fn catch_up(&mut self, read: RouteReadId) {
+        if let Some(kernel_event_tx) = &self.kernel_event_tx {
+            let _ = kernel_event_tx.send(KernelEvent::CaughtUp(read));
+        }
     }
 }
 
@@ -191,6 +199,7 @@ async fn run(nhs: usize, nh_groups: bool) {
         writes: Arc::clone(&writes),
         nh_groups,
         subscribers,
+        kernel_event_tx: None,
     };
     let krib = krib::start(
         kernel,

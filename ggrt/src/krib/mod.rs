@@ -47,7 +47,7 @@ pub use bsd::BsdKernel;
 pub use iface::{InterfaceIndex, InterfaceInfo, InterfaceName};
 pub use kernel::{
     FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent, NextHopGroupId,
-    NextHopId, NextHopObject, Via,
+    NextHopId, NextHopObject, RouteReadId, Via,
 };
 #[cfg(target_os = "linux")]
 pub use linux::LinuxKernel;

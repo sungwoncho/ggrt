@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use super::iface::{InterfaceIndex, InterfaceInfo};
-use super::kernel::{FibRoute, Kernel, KernelError, KernelEvent, NextHopGroupId};
+use super::kernel::{FibRoute, Kernel, KernelError, KernelEvent, NextHopGroupId, RouteReadId};
 use super::nh::NextHopManager;
 use super::rib::{KernelWrites, Rib, RouteWrite};
 use super::tbl_group::{GroupWrite, NextHopMode};
@@ -61,6 +61,8 @@ struct KribTask<B: Kernel> {
     krib_op_rx: mpsc::UnboundedReceiver<KribOp>,
     kernel_events: UnboundedChannel<KernelEvent>,
     ifaces: Vec<InterfaceInfo>,
+    /// Our last read of all the kernel's routes.
+    last_read: RouteReadId,
     watchers: Vec<mpsc::UnboundedSender<KribEvent>>,
     /// Failed installs since start, per error reason.
     install_failures: BTreeMap<&'static str, u64>,
@@ -80,6 +82,7 @@ impl<B: Kernel> KribTask<B> {
             krib_op_rx,
             kernel_events: UnboundedChannel::new(),
             ifaces: Vec::new(),
+            last_read: RouteReadId::default(),
             watchers: Vec::new(),
             install_failures: BTreeMap::new(),
         }
@@ -338,6 +341,7 @@ impl<B: Kernel> KribTask<B> {
                     read_nh_groups = true;
                     false
                 }
+                KernelEvent::CaughtUp(read) => read != self.last_read || self.rib.caught_up(),
                 KernelEvent::NextHopGroupsChanged => {
                     read_nh_groups = true;
                     true
@@ -391,7 +395,11 @@ impl<B: Kernel> KribTask<B> {
     /// Reads all the kernel's routes.
     async fn read_routes(&mut self) {
         match self.kernel.routes().await {
-            Ok(routes) => self.rib.replace_kernel_routes(routes),
+            Ok(routes) => {
+                self.rib.replace_kernel_routes(routes);
+                self.last_read = self.last_read.next();
+                self.kernel.catch_up(self.last_read);
+            }
             Err(KernelError::Unsupported) => {}
             Err(err) => warn!(%err, "failed to read kernel routes"),
         }
@@ -1193,6 +1201,34 @@ mod tests {
                 .map(|addr| task.rib.kernel_lookup(addr.parse().unwrap()));
             assert_eq!(found, [Some(igp_route("192.0.2.2")), None], "{}", name);
         }
+    }
+
+    /// The kernel had two routes for the prefix, and the read finds only the one
+    /// left. The events of how the other one went come after it.
+    #[tokio::test]
+    async fn test_events_older_than_the_read() {
+        let addr = "10.255.0.1".parse().unwrap();
+        let left = || other_route("10.255.0.0/16", 0, "192.0.2.1");
+        let other = || other_route("10.255.0.0/16", 0, "192.0.2.2");
+        let kernel = connected_kernel();
+        kernel.add_other_route(left(), false);
+        let mut task = new_task(&kernel).await;
+
+        for event in [
+            KernelEvent::RouteReplaced(other()),
+            KernelEvent::RouteDeleted(other()),
+        ] {
+            task.handle_kernel_events(vec![event]).await;
+            assert!(task.rib.kernel_lookup(addr).is_some());
+        }
+        handle_waiting(&mut task).await;
+        assert_eq!(task.rib.kernel_lookup(addr), Some(left()));
+
+        // The same events after we caught up are newer than the read.
+        kernel.add_other_route(other(), true);
+        kernel.delete_other_route(net("10.255.0.0/16"), 0, true);
+        handle_waiting(&mut task).await;
+        assert_eq!(task.rib.kernel_lookup(addr), None);
     }
 
     /// NetworkManager adds a route per address: two in one subnet differ only

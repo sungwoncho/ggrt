@@ -241,6 +241,22 @@ goes through all waiting events and then reads the routes once. Say three links
 change at once while the kernel has 500,000 of our routes: krib reads them once,
 not three times.
 
+Events from before a read may still be waiting when it is done. Say a script
+runs these in quick succession, and krib reads the routes after the last one:
+
+| Someone runs | Routes for `10.6.0.0/16` in the kernel |
+|---|---|
+| `ip route append 10.6.0.0/16 via 192.0.2.1 metric 50` | `via 192.0.2.1` |
+| `ip route append 10.6.0.0/16 dev eth1 metric 50` | `via 192.0.2.1`, `dev eth1` |
+| `ip route replace 10.6.0.0/16 via 192.0.2.2 metric 50` | `via 192.0.2.2`, `dev eth1` |
+| `ip route del 10.6.0.0/16 via 192.0.2.2 metric 50` | `dev eth1` |
+
+The read finds `dev eth1`. The replace event comes after it and doesn't say
+which route it replaced, so krib takes it for `dev eth1`. The delete event would
+then leave nothing. So the watcher tells krib when it has sent every event from
+before the read (`CaughtUp`). If a route was replaced and then deleted before
+that, krib keeps it for now and reads every route again at `CaughtUp`.
+
 It has to read them when interfaces change because the kernel changes IPv4
 routes without a message when a link goes down or loses its last IPv4 address.
 Say eth1 loses its address, and `192.168.2.1` was reached through it:
@@ -926,6 +942,7 @@ pub trait Kernel: Send + 'static {
     async fn delete_nh_group(&mut self, id: NextHopGroupId) -> Result<(), KernelError>;
     async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError>;
     fn subscribe(&mut self, kernel_event_tx: mpsc::UnboundedSender<KernelEvent>) -> Result<(), KernelError>;
+    fn catch_up(&mut self, read: RouteReadId); // ask for CaughtUp
 }
 
 pub enum KernelEvent {
@@ -935,6 +952,7 @@ pub enum KernelEvent {
     RouteReplaced(FibRoute), // took the place of one with its prefix and metric
     RouteDeleted(FibRoute),
     RoutesLost,             // ENOBUFS: read everything again
+    CaughtUp(RouteReadId),  // every event from before this read was sent
     NextHopGroupsChanged,   // another process changed ours: read them again
 }
 ```

@@ -25,7 +25,7 @@ use tokio::time::sleep;
 use tracing::warn;
 
 use super::iface::{read_ifaces, InterfaceInfo};
-use super::kernel::{FibRoute, Kernel, KernelError, KernelEvent, WATCH_RETRY};
+use super::kernel::{FibRoute, Kernel, KernelError, KernelEvent, RouteReadId, WATCH_RETRY};
 use super::KernelRoute;
 use crate::net::IpNetwork;
 
@@ -77,6 +77,9 @@ impl Kernel for BsdKernel {
         tokio::spawn(watch_ifaces(fd, kernel_event_tx));
         Ok(())
     }
+
+    /// We read no routes.
+    fn catch_up(&mut self, _read: RouteReadId) {}
 }
 
 /// A non-blocking routing socket.

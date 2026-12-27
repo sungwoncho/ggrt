@@ -455,6 +455,58 @@ def test_remove_one_of_two_addresses(topo: Topo) -> None:
     poll_while(installed, "route lost with 10.200.0.7", 5)
 
 
+def test_burst_of_route_changes(topo: Topo) -> None:
+    """r1 sends r2 two iBGP routes, and r2 reaches their next hops by these routes:
+
+    route               next hop          r2's route to it
+    10.99.0.0/24        10.255.0.1        10.255.0.0/16 dev to-r1
+    2001:db8:99::/48    2001:db8:255::1   2001:db8:255::/48 dev to-r1
+
+    Another program adds r2's route together with one through a gateway, and
+    replaces and deletes the second one, all at once. r2 must keep the routes
+    from r1: the route to their next hop is still there.
+    """
+    r1, r2 = linked_pair(topo)
+    families = [block("family ipv4 unicast"), block("family ipv6 unicast")]
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1",
+        f"originate {PREFIX} nexthop 10.255.0.1",
+        f"originate {PREFIX_V6} nexthop 2001:db8:255::1",
+        peer_conf("r2", r2.addr, *families),
+    ))
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2", peer_conf("r1", r1.addr, *families),
+    ))
+    for prefix in [PREFIX, PREFIX_V6]:
+        poll_until(
+            lambda: prefix in r2.ggsh(f"show bgp peers {r1.addr} in"), "route not received"
+        )
+
+    # (route, its next hop, r2's route to it, gateway, gateway that replaces it)
+    cases = [
+        (PREFIX, "10.255.0.1", "10.255.0.0/16", "10.200.0.3", "10.200.0.4"),
+        (PREFIX_V6, "2001:db8:255::1", "2001:db8:255::/48",
+         "2001:db8:200::3", "2001:db8:200::4"),
+    ]
+    # It depends on timing, so try it a few times.
+    for _ in range(5):
+        for prefix, next_hop, subnet, first, second in cases:
+            def installed() -> bool:
+                return r2.has_our_route(prefix, next_hop, r2.iface)
+
+            family = "-6" if ":" in subnet else "-4"
+            r2.run("ip", family, "-batch", "-", stdin=(
+                f"route append {subnet} via {first} dev {r2.iface} metric 50\n"
+                f"route append {subnet} dev {r2.iface} metric 50\n"
+                f"route replace {subnet} via {second} dev {r2.iface} metric 50\n"
+                f"route del {subnet} via {second} dev {r2.iface} metric 50\n"
+            ))
+            poll_until(installed, f"{prefix} not installed", 5)
+            poll_while(installed, f"{prefix} lost after the burst", 0.5)
+            r2.ip(f"{family} route del {subnet} metric 50")
+            poll_until(lambda: not installed(), f"{prefix} still installed")
+
+
 def test_next_hop_behind_gateway(topo: Topo) -> None:
     """r1 sends r2 two iBGP routes. The second covers the first one's next hop:
 

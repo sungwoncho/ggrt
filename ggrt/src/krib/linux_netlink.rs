@@ -160,22 +160,30 @@ impl NetlinkSocket {
     pub(super) async fn recv(&self, buf: &mut [u8]) -> Result<usize, KernelError> {
         loop {
             let mut guard = self.fd.readable().await.map_err(io_error)?;
-            let result = guard.try_io(|inner| {
-                // SAFETY: `buf` is valid for `buf.len()` bytes.
-                let len =
-                    unsafe { libc::recv(inner.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-                if len < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(len as usize)
-                }
-            });
+            let result = guard.try_io(|fd| recv_now(fd, buf));
             match result {
                 Ok(result) => return result.map_err(io_error),
                 Err(_would_block) => continue,
             }
         }
     }
+
+    /// Like `recv`, but returns None if no message is waiting.
+    pub(super) fn try_recv(&self, buf: &mut [u8]) -> Option<Result<usize, KernelError>> {
+        match recv_now(&self.fd, buf) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => None,
+            result => Some(result.map_err(io_error)),
+        }
+    }
+}
+
+fn recv_now(fd: &AsyncFd<OwnedFd>, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: `buf` is valid for `buf.len()` bytes.
+    let len = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+    if len < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(len as usize)
 }
 
 /// A socket filter that drops messages whose `nlmsg_pid` is `port_id`.
