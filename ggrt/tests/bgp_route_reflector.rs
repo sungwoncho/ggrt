@@ -910,3 +910,94 @@ async fn test_rr_next_hop_self() {
     )])
     .await;
 }
+
+/// An eBGP peer isn't sent a route again when the best path moves to another
+/// reflector and only attributes it doesn't get differ (RFC 4271 Section 9.2).
+///
+/// FakePeer rr1(AS65000) --+
+/// FakePeer rr2(AS65000) --+-- Server(AS65000) -- FakePeer sink(AS65002)
+#[tokio::test]
+async fn test_redundant_reflectors_unchanged_route_not_resent() {
+    let server = start_test_server(test_config(65000, 1)).await;
+    let mut rr1 = connect_passive(&server, "127.0.0.5", 65000).await;
+    let mut rr2 = connect_passive(&server, "127.0.0.6", 65000).await;
+    let mut sink = connect_passive(&server, "127.0.0.7", 65002).await;
+
+    // rr1's path is the best one: its CLUSTER_LIST is shorter.
+    let announce = |cluster_list: &[Ipv4Addr], third_octet: u8| {
+        build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_empty(),
+                &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
+                &attr_local_pref(100),
+                &attr_originator_id(Ipv4Addr::new(9, 9, 9, 9)),
+                &attr_cluster_list(cluster_list),
+            ],
+            &[24, 10, 0, third_octet],
+            None,
+        )
+    };
+    let rr1_clusters = [Ipv4Addr::new(5, 5, 5, 5)];
+    let rr2_clusters = [Ipv4Addr::new(6, 6, 6, 6), Ipv4Addr::new(7, 7, 7, 7)];
+    let withdraw = build_raw_update(&[24, 10, 0, 0], &[], &[], None);
+
+    rr1.send_raw(&announce(&rr1_clusters, 0)).await;
+    expect_announced(&mut sink, "10.0.0.0/24", "first announcement").await;
+
+    // Each step ends with a new prefix from the same peer as a marker.
+    rr2.send_raw(&announce(&rr2_clusters, 0)).await;
+    rr2.send_raw(&announce(&rr2_clusters, 1)).await;
+    expect_announced(&mut sink, "10.0.1.0/24", "worse path added").await;
+
+    rr1.send_raw(&withdraw).await;
+    rr1.send_raw(&announce(&rr1_clusters, 2)).await;
+    expect_announced(&mut sink, "10.0.2.0/24", "best path moved to rr2").await;
+
+    rr1.send_raw(&announce(&rr1_clusters, 0)).await;
+    rr1.send_raw(&announce(&rr1_clusters, 3)).await;
+    expect_announced(&mut sink, "10.0.3.0/24", "best path moved back to rr1").await;
+
+    // The route is still withdrawn once both paths are gone.
+    rr1.send_raw(&withdraw).await;
+    rr1.send_raw(&announce(&rr1_clusters, 4)).await;
+    expect_announced(&mut sink, "10.0.4.0/24", "best path moved to rr2 again").await;
+    rr2.send_raw(&withdraw).await;
+    let update = sink.read_update().await;
+    assert_eq!(update.withdrawn_routes().len(), 1);
+    assert_eq!(
+        update.withdrawn_routes()[0].prefix.to_string(),
+        "10.0.0.0/24"
+    );
+}
+
+/// Connect a FakePeer at `addr` with accept-all policies.
+async fn connect_passive(server: &TestServer, addr: &str, asn: u32) -> FakePeer {
+    server
+        .client
+        .add_peer(
+            addr.to_string(),
+            Some(SessionConfig {
+                passive_mode: Some(true),
+                asn: Some(asn),
+                min_route_advertisement_interval_secs: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    apply_permit_all(server, addr).await;
+    FakePeer::connect_and_handshake(Some(addr), server, asn, addr.parse().unwrap(), None).await
+}
+
+/// The next UPDATE `sink` gets must announce `prefix` alone.
+async fn expect_announced(sink: &mut FakePeer, prefix: &str, step: &str) {
+    let update = sink.read_update().await;
+    let prefixes: Vec<String> = update
+        .nlri_list()
+        .iter()
+        .map(|nlri| nlri.prefix.to_string())
+        .collect();
+    assert_eq!(prefixes, vec![prefix], "{step}");
+}

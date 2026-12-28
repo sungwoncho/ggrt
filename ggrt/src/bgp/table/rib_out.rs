@@ -21,7 +21,7 @@ use std::slice;
 use std::sync::Arc;
 
 /// A path we sent.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 struct SentPath {
     path_id: Option<PathId>,
     attrs: Interned<PathAttrs>,
@@ -33,6 +33,20 @@ impl From<&Path> for SentPath {
             path_id: path.local_path_id,
             attrs: path.attrs.clone(),
         }
+    }
+}
+
+impl SentPath {
+    /// Same attributes on the wire: `source` isn't sent.
+    fn has_attrs(&self, attrs: &Interned<PathAttrs>) -> bool {
+        if self.attrs.source == attrs.source {
+            return self.attrs == *attrs;
+        }
+        let sent = PathAttrs {
+            source: attrs.source,
+            ..PathAttrs::clone(&self.attrs)
+        };
+        sent == **attrs
     }
 }
 
@@ -120,12 +134,16 @@ impl AdjRibOut {
         }
     }
 
-    /// Whether we sent `route`: the same path ID with the same attributes.
-    pub fn contains(&self, route: &RoutePath) -> bool {
-        let sent = SentPath::from(route.path.as_ref());
-        self.paths
-            .get(&route.key)
-            .is_some_and(|paths| paths.as_slice().contains(&sent))
+    /// Whether we sent `route`: the same attributes, and the same path ID if
+    /// path IDs are sent (`send_add_path`).
+    pub fn contains(&self, route: &RoutePath, send_add_path: bool) -> bool {
+        let path = &route.path;
+        self.paths.get(&route.key).is_some_and(|paths| {
+            paths.as_slice().iter().any(|sent| {
+                (!send_add_path || sent.path_id == path.local_path_id)
+                    && sent.has_attrs(&path.attrs)
+            })
+        })
     }
 
     /// Path IDs sent at `key` that are not in `active`.
@@ -191,7 +209,8 @@ impl AdjRibOut {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::test_helpers::create_test_path_with;
+    use crate::bgp::table::RouteSource;
+    use crate::bgp::test_helpers::{create_test_path_with, ebgp_source};
     use crate::net::IpNetwork;
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -254,23 +273,43 @@ mod tests {
 
     #[test]
     fn test_contains() {
-        let route = |prefix: &str, path_id: u32, med: u32| {
+        let route_from = |source: RouteSource, prefix: &str, path_id: u32, med: u32| {
             let mut path = Path::clone(&make_path(PathId::from(path_id)));
-            path.update_attrs(|attrs| attrs.med = Some(med));
+            path.update_attrs(|attrs| {
+                attrs.med = Some(med);
+                attrs.source = source;
+            });
             RoutePath::new(route_key_v4(prefix), path)
         };
+        let peer = |last: u8| {
+            ebgp_source(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)),
+                Ipv4Addr::new(1, 1, 1, last),
+            )
+        };
+        let route = |prefix, path_id, med| route_from(peer(1), prefix, path_id, med);
+        let other_peer = |path_id, med| route_from(peer(2), "10.0.0.0/24", path_id, med);
         let mut rib = AdjRibOut::new();
         let sent = route("10.0.0.0/24", 1, 10);
         rib.insert_path(sent.key.clone(), &sent.path);
 
+        // (name, route, sent to an ADD-PATH peer, sent to another peer)
         let cases = [
-            ("same path", route("10.0.0.0/24", 1, 10), true),
-            ("other attributes", route("10.0.0.0/24", 1, 20), false),
-            ("other path ID", route("10.0.0.0/24", 2, 10), false),
-            ("other prefix", route("10.0.1.0/24", 1, 10), false),
+            ("same path", route("10.0.0.0/24", 1, 10), true, true),
+            ("other MED", route("10.0.0.0/24", 1, 20), false, false),
+            ("other path ID", route("10.0.0.0/24", 2, 10), false, true),
+            ("other prefix", route("10.0.1.0/24", 1, 10), false, false),
+            ("other source", other_peer(1, 10), true, true),
+            ("other source, path ID", other_peer(2, 10), false, true),
+            ("other source, MED", other_peer(1, 20), false, false),
         ];
-        for (name, route, expected) in cases {
-            assert_eq!(rib.contains(&route), expected, "case: {name}");
+        for (name, route, add_path, no_add_path) in cases {
+            assert_eq!(rib.contains(&route, true), add_path, "ADD-PATH: {name}");
+            assert_eq!(
+                rib.contains(&route, false),
+                no_add_path,
+                "no ADD-PATH: {name}"
+            );
         }
     }
 

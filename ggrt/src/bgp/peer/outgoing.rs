@@ -499,7 +499,7 @@ fn build_withdrawals_for_route(
 /// - Withdrawal NLRIs: path_id included (ADD-PATH) vs omitted
 ///
 /// A path that adj-rib-out already holds with the same attributes is not
-/// announced again.
+/// announced again (RFC 4271 Section 9.2).
 pub fn propagate_routes_to_peer(
     ctx: &PeerExportContext,
     delta: &RouteDelta,
@@ -528,7 +528,7 @@ pub fn propagate_routes_to_peer(
         let announcements: Vec<RoutePath> = selected
             .iter()
             .flat_map(|(_, export_paths)| export_paths.iter())
-            .filter(|route| !adj_rib_out.contains(route))
+            .filter(|route| !adj_rib_out.contains(route, send_add_path))
             .cloned()
             .collect();
         let encoded = encode_announcements(ctx.peer_addr, &announcements, ctx.send_format);
