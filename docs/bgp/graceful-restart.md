@@ -94,6 +94,8 @@ stateDiagram-v2
   says it didn't keep forwarding (the F bit is 0), or that it no longer lists.
 - When LLGR starts, routes tagged NO_LLGR are dropped and the rest are tagged
   LLGR_STALE. Any other path is preferred over an LLGR_STALE one.
+- Import policy can match an LLGR_STALE that the peer sent, but not the one we
+  add. A policy that rejects LLGR_STALE doesn't remove the routes we keep.
 
 ### Route refresh
 

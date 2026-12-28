@@ -18,8 +18,9 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
-    ActionsConfig, AfiSafi as ProtoAfiSafi, BgpState, ConditionsConfig, GracefulRestartConfig,
-    ListRoutesRequest, LlgrConfig as ProtoLlgrConfig, RibType, RpkiValidation, SessionConfig,
+    defined_set_config, ActionsConfig, AfiSafi as ProtoAfiSafi, BgpState, CommunitySetData,
+    ConditionsConfig, DefinedSetConfig, GracefulRestartConfig, ListRoutesRequest,
+    LlgrConfig as ProtoLlgrConfig, MatchSetRef, RibType, RpkiValidation, SessionConfig,
     StatementConfig,
 };
 use ggrt::bgp::rpki::vrp::Vrp;
@@ -940,7 +941,7 @@ async fn test_failed_reconnect_drops_gr_stale_routes() {
 
 /// RFC 9494 Section 4.2: an RPKI update during the LLGR phase keeps stale
 /// paths LLGR_STALE and doesn't bring back a path that import policy tagged
-/// NO_LLGR.
+/// NO_LLGR. Import policy rejects LLGR_STALE, but doesn't see the one we add.
 #[tokio::test]
 async fn test_llgr_survives_vrp_update() {
     let mut cache = FakeTcpCache::listen().await;
@@ -967,9 +968,36 @@ async fn test_llgr_survives_vrp_update() {
     poll_peer_established(&server, "127.0.0.2").await;
     server
         .client
+        .add_defined_set(
+            DefinedSetConfig {
+                set_type: "community-set".to_string(),
+                name: "llgr-stale".to_string(),
+                config: Some(defined_set_config::Config::CommunitySet(CommunitySetData {
+                    communities: vec![LLGR_STALE.to_string()],
+                })),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    server
+        .client
         .add_policy(
             "tag-no-llgr".to_string(),
             vec![
+                StatementConfig {
+                    conditions: Some(ConditionsConfig {
+                        match_community_set: Some(MatchSetRef {
+                            set_name: "llgr-stale".to_string(),
+                            match_option: "any".to_string(),
+                        }),
+                        ..Default::default()
+                    }),
+                    actions: Some(ActionsConfig {
+                        reject: Some(true),
+                        ..Default::default()
+                    }),
+                },
                 StatementConfig {
                     conditions: Some(ConditionsConfig {
                         prefix: Some("10.2.0.0/24".to_string()),

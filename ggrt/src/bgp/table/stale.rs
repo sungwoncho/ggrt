@@ -16,12 +16,12 @@ use crate::bgp::table::Path;
 use crate::bgp::wire::comm;
 
 /// RFC 9494 Section 4.2: NO_LLGR paths are not retained in the LLGR phase.
-fn has_no_llgr(path: &Path) -> bool {
+pub(super) fn has_no_llgr(path: &Path) -> bool {
     path.attrs.communities.contains(&comm::NO_LLGR)
 }
 
 /// Add LLGR_STALE if missing.
-fn mark_llgr_stale(path: &mut Path) {
+pub(super) fn mark_llgr_stale(path: &mut Path) {
     if !path.attrs.communities.contains(&comm::LLGR_STALE) {
         path.update_attrs(|attrs| attrs.communities.push(comm::LLGR_STALE));
     }

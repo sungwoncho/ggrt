@@ -17,7 +17,7 @@ use crate::bgp::table::path_id::{BitmapPathIdAllocator, PathIdAllocator};
 use crate::bgp::table::rib_in::AdjRibIn;
 use crate::bgp::table::rib_loc::{LocRib, LocRibConfig, LocRibError};
 use crate::bgp::table::rib_out::AdjRibOut;
-use crate::bgp::table::stale::filter_and_mark_llgr_stale;
+use crate::bgp::table::stale::{has_no_llgr, mark_llgr_stale};
 use crate::bgp::table::{
     rank_paths, AcceptedPath, Path, PathAttrs, PendingRoute, PerFamily, RouteKey, RoutePath,
     RouteSource, RouteTable, DEFAULT_LOCAL_PREF,
@@ -738,30 +738,35 @@ impl<A: PathIdAllocator> Rib<A> {
 
     /// Remove the peer's stale paths of the families.
     pub fn sweep_stale(&mut self, peer_ip: IpAddr, afi_safis: &[AfiSafi]) -> RouteDelta {
-        self.edit_stale(peer_ip, afi_safis, |_| false)
+        self.edit_stale(peer_ip, afi_safis, |_| false, |_| {})
     }
 
     /// RFC 9494: move the peer's stale paths of the families to the LLGR
     /// phase.
     pub fn apply_llgr(&mut self, peer_ip: IpAddr, afi_safis: &[AfiSafi]) -> RouteDelta {
-        self.edit_stale(peer_ip, afi_safis, |path| {
-            filter_and_mark_llgr_stale(Arc::make_mut(path))
-        })
+        self.edit_stale(
+            peer_ip,
+            afi_safis,
+            |path| !has_no_llgr(path),
+            |path| mark_llgr_stale(Arc::make_mut(path)),
+        )
     }
 
     /// Keep the peer's stale paths of the families for which `keep` returns
-    /// true, received and accepted alike.
+    /// true, received and accepted alike. Run `mark` on the accepted ones: the
+    /// received ones stay as the peer sent them.
     fn edit_stale(
         &mut self,
         peer_ip: IpAddr,
         afi_safis: &[AfiSafi],
-        keep: impl Fn(&mut Arc<Path>) -> bool,
+        keep: impl Fn(&Path) -> bool,
+        mark: impl Fn(&mut Arc<Path>),
     ) -> RouteDelta {
         let mut delta = RouteDelta::new();
         for afi_safi in afi_safis {
             self.edit_peer(Some(*afi_safi), peer_ip, |dest, path_ids| {
                 let mut stale_ids = Vec::new();
-                dest.received.retain_mut(|path| {
+                dest.received.retain(|path| {
                     if !path.stale || !path.is_from_peer(peer_ip) {
                         return true;
                     }
@@ -777,6 +782,7 @@ impl<A: PathIdAllocator> Rib<A> {
                     }
                     visited = true;
                     if keep(path) {
+                        mark(path);
                         return true;
                     }
                     freed.extend(path.local_path_id);
@@ -1167,7 +1173,8 @@ mod tests {
 
     #[test]
     fn test_llgr() {
-        // NO_LLGR paths go, the rest get LLGR_STALE, received and accepted.
+        // NO_LLGR paths go, the rest get LLGR_STALE. Received paths stay as the
+        // peer sent them.
         let mut rib = Rib::default();
         let routes = vec![
             announce(1, Some(PathId::from(1))),
@@ -1201,7 +1208,7 @@ mod tests {
             received,
             vec![
                 (Some(PathId::from(1)), false),
-                (Some(PathId::from(2)), true)
+                (Some(PathId::from(2)), false)
             ]
         );
         let mut accepted: Vec<_> = dest
