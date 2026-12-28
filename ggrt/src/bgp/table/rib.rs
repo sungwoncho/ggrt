@@ -557,7 +557,7 @@ impl<A: PathIdAllocator> Rib<A> {
                 ImportDecision::Wait => {}
                 ImportDecision::Reject => {
                     debug!(route_key = ?key, %peer_ip, "route rejected on import");
-                    self.remove_peer_path(key, peer_ip, path.remote_path_id);
+                    self.remove_rejected_path(key, &path);
                 }
             }
         }
@@ -615,7 +615,7 @@ impl<A: PathIdAllocator> Rib<A> {
                         ImportDecision::Accept { igp_metric } => igp_metric,
                         ImportDecision::Reject => {
                             debug!(route_key = ?key, peer_ip = %peer_ip, "route rejected on import");
-                            self.remove_peer_path(key, peer_ip, received.remote_path_id);
+                            self.remove_rejected_path(key, received);
                             continue;
                         }
                         ImportDecision::Wait => continue,
@@ -680,6 +680,14 @@ impl<A: PathIdAllocator> Rib<A> {
                     && remote_path_id.is_none_or(|id| path.remote_path_id == Some(id))
             })
         })
+    }
+
+    /// Remove the accepted path at `key` that has the peer and remote path ID
+    /// of `rejected`, or no path ID if `rejected` has none (RFC 7911 Section 5).
+    fn remove_rejected_path(&mut self, key: &RouteKey, rejected: &Path) {
+        self.edit(key, None, false, |dest, path_ids| {
+            dest.remove_paths(path_ids, |path| path.matches_remote(rejected))
+        });
     }
 
     /// Keep the peer's paths of the `keep` families. Remove the rest.
@@ -1065,6 +1073,28 @@ mod tests {
                     (key(1), Some(PathId::from(2))),
                 ],
                 all.clone(),
+            ),
+            (
+                "import rejects a path without path ID",
+                |rib| {
+                    update(rib, vec![announce(1, None)], false);
+                },
+                all.clone(),
+                [vec![(key(1), None)], all.clone()].concat(),
+            ),
+            (
+                "reimport rejects a path without path ID",
+                |rib| {
+                    update(rib, vec![announce(1, None)], true);
+                    rib.reimport(&[test_peer_ip()], None, |_, route_key, path| {
+                        match (route_key == &key(1), path.remote_path_id) {
+                            (true, None) => ImportDecision::Reject,
+                            _ => ACCEPT,
+                        }
+                    });
+                },
+                all.clone(),
+                [vec![(key(1), None)], all.clone()].concat(),
             ),
             (
                 "over the limit",

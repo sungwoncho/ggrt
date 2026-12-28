@@ -18,8 +18,9 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
-    ActionsConfig, AfiSafi as ProtoAfiSafi, BgpState, ConditionsConfig, GracefulRestartConfig,
-    ListRoutesRequest, LlgrConfig as ProtoLlgrConfig, RibType, RpkiValidation, SessionConfig,
+    defined_set_config, ActionsConfig, AfiSafi as ProtoAfiSafi, BgpState, CommunitySetData,
+    ConditionsConfig, DefinedSetConfig, GracefulRestartConfig, ListRoutesRequest,
+    LlgrConfig as ProtoLlgrConfig, MatchSetRef, Path, RibType, RpkiValidation, SessionConfig,
     StatementConfig,
 };
 use ggrt::bgp::rpki::vrp::Vrp;
@@ -1131,4 +1132,211 @@ async fn test_import_policy_change_applies_to_stale_routes() {
         )
         .await;
     }
+}
+
+/// Connect with LLGR, with or without ADD-PATH, and announce 10.0.0.0/24 with
+/// the path ID and community. Restart Time is 1s.
+async fn announce_from_new_session(
+    server: &TestServer,
+    path_id: Option<u32>,
+    comm: u32,
+) -> FakePeer {
+    let mut fake = FakePeer::connect(Some("127.0.0.2"), server).await;
+    fake.read_open().await;
+    let mut capabilities = vec![
+        build_multiprotocol_capability_ipv4_unicast(),
+        build_gr_capability(1, true),
+        build_llgr_capability(true, 600),
+    ];
+    if path_id.is_some() {
+        capabilities.push(build_addpath_capability_ipv4_unicast());
+    }
+    let open = build_raw_open(
+        65002,
+        90,
+        u32::from(Ipv4Addr::new(2, 2, 2, 2)),
+        RawOpenOptions {
+            capabilities: Some(capabilities),
+            ..Default::default()
+        },
+    );
+    fake.send_raw(&open).await;
+    fake.asn = 65002;
+    fake.send_keepalive().await;
+    fake.read_keepalive().await;
+    poll_peer_established(server, "127.0.0.2").await;
+
+    let mut nlri = path_id.map_or(vec![], |id| id.to_be_bytes().to_vec());
+    nlri.extend([24, 10, 0, 0]);
+    let update = build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &fake.as_path(),
+            &attr_nh(Ipv4Addr::new(127, 0, 0, 2)),
+            &attr_comms(&[comm]),
+        ],
+        &nlri,
+        None,
+    );
+    fake.send_raw(&update).await;
+    fake
+}
+
+/// Wait until the paths in the RIB are exactly `want`, as (path ID, has
+/// `comm`), in any order.
+async fn poll_path_ids(
+    server: &TestServer,
+    rib_type: RibType,
+    comm: u32,
+    want: &[(Option<u32>, bool)],
+    msg: &str,
+) {
+    let request = ListRoutesRequest {
+        rib_type: Some(rib_type as i32),
+        peer_addr: (rib_type == RibType::AdjIn).then(|| "127.0.0.2".to_string()),
+        ..Default::default()
+    };
+    let summary = |path: &Path| (path.remote_path_id, path.communities.contains(&comm));
+    poll_until(
+        || async {
+            let Ok(routes) = server.client.list_routes(request.clone()).await else {
+                return false;
+            };
+            let mut paths: Vec<_> = routes.iter().flat_map(|r| &r.paths).map(summary).collect();
+            paths.sort();
+            paths == want
+        },
+        msg,
+    )
+    .await;
+}
+
+/// Import policy that rejects routes with 65002:1 and tags the others with
+/// `tag`.
+async fn apply_reject_policy(server: &TestServer, name: &str, tag: &str) {
+    let statements = vec![
+        StatementConfig {
+            conditions: Some(ConditionsConfig {
+                match_community_set: Some(MatchSetRef {
+                    set_name: "rejected".to_string(),
+                    match_option: "any".to_string(),
+                }),
+                ..Default::default()
+            }),
+            actions: Some(ActionsConfig {
+                reject: Some(true),
+                ..Default::default()
+            }),
+        },
+        StatementConfig {
+            conditions: None,
+            actions: Some(ActionsConfig {
+                add_communities: vec![tag.to_string()],
+                accept: Some(true),
+                ..Default::default()
+            }),
+        },
+    ];
+    server
+        .client
+        .add_policy(name.to_string(), statements)
+        .await
+        .unwrap();
+    apply_policy_to_common_families(server, "127.0.0.2", "import", name).await;
+}
+
+/// RFC 7911 Section 5: rejecting a path without a path ID leaves the peer's
+/// path 1 for the same prefix alone, stale or not.
+#[tokio::test]
+async fn test_rejected_path_without_id_keeps_other_paths() {
+    const REJECTED: u32 = 65002 << 16 | 1;
+    const ACCEPTED: u32 = 65002 << 16 | 2;
+    const FIRST_TAG: u32 = 65001 << 16 | 1;
+    const SECOND_TAG: u32 = 65001 << 16 | 2;
+
+    let server = start_test_server(test_config(65001, 1)).await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                passive_mode: Some(true),
+                idle_hold_time_secs: Some(0),
+                add_path_receive: Some(true),
+                graceful_restart: Some(GracefulRestartConfig {
+                    enabled: Some(true),
+                    restart_time_secs: Some(1),
+                }),
+                llgr: llgr_config(1, 600),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    server
+        .client
+        .add_defined_set(
+            DefinedSetConfig {
+                set_type: "community-set".to_string(),
+                name: "rejected".to_string(),
+                config: Some(defined_set_config::Config::CommunitySet(CommunitySetData {
+                    communities: vec!["65002:1".to_string()],
+                })),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    apply_reject_policy(&server, "first", "65001:1").await;
+
+    // Session 1 has ADD-PATH and sends path 1.
+    let fake = announce_from_new_session(&server, Some(1), ACCEPTED).await;
+    let msg = "path 1 should be accepted";
+    poll_path_ids(&server, RibType::Global, FIRST_TAG, &[(Some(1), true)], msg).await;
+    drop(fake);
+    poll_llgr_stale(&server, "10.0.0.0/24").await;
+
+    // Session 2 has no ADD-PATH, and its path is rejected.
+    let fake = announce_from_new_session(&server, None, REJECTED).await;
+    let both = [(None, true), (Some(1), false)];
+    let msg = "both paths should be in the Adj-RIB-In";
+    poll_path_ids(&server, RibType::AdjIn, REJECTED, &both, msg).await;
+    let msg = "stale path 1 should be kept";
+    poll_path_ids(
+        &server,
+        RibType::Global,
+        LLGR_STALE,
+        &[(Some(1), true)],
+        msg,
+    )
+    .await;
+    drop(fake);
+    poll_peer_not_established(&server, "127.0.0.2").await;
+
+    // Session 3 has ADD-PATH again and sends path 1 again.
+    let _fake = announce_from_new_session(&server, Some(1), ACCEPTED).await;
+    let msg = "path 1 should be fresh";
+    poll_path_ids(
+        &server,
+        RibType::Global,
+        LLGR_STALE,
+        &[(Some(1), false)],
+        msg,
+    )
+    .await;
+    let msg = "the rejected path should still be in the Adj-RIB-In";
+    poll_path_ids(&server, RibType::AdjIn, REJECTED, &both, msg).await;
+
+    // The second tag shows that import ran again.
+    apply_reject_policy(&server, "second", "65001:2").await;
+    let msg = "path 1 should be kept after the policy change";
+    poll_path_ids(
+        &server,
+        RibType::Global,
+        SECOND_TAG,
+        &[(Some(1), true)],
+        msg,
+    )
+    .await;
 }

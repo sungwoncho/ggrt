@@ -487,7 +487,7 @@ fuzz_target!(|ops: Vec<Op>| {
                     } else {
                         let path = path(peer, path_id, &route.attrs);
                         if route.attrs.reject {
-                            model.remove(index, peer, path_id);
+                            model.paths.remove(&(index, peer, path_id));
                         } else {
                             model.paths.insert((index, peer, path_id), path.clone());
                         }
