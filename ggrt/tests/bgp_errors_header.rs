@@ -17,11 +17,11 @@
 mod utils;
 pub use utils::*;
 
+use ggrt::bgp::grpc::proto::BgpState;
 use ggrt::bgp::wire::msg::BGP_MARKER;
 use ggrt::bgp::wire::msg_notification::{BgpError, MessageHeaderError};
+use ggrt::conf::bgp::PeerConfig as BgpPeerConfig;
 use std::net::Ipv4Addr;
-use tokio::io::AsyncReadExt;
-use tokio::time::timeout;
 
 #[tokio::test]
 async fn test_invalid_marker() {
@@ -147,12 +147,17 @@ async fn test_invalid_message_type() {
     assert_eq!(notif.data(), &[99]);
 }
 
+/// During DelayOpen, a NOTIFICATION is only sent with SendNOTIFICATIONwithoutOPEN
+/// (RFC 4271 Section 8.1.1). An OPEN sent in an earlier session doesn't count.
 #[tokio::test]
 async fn test_send_notification_without_open() {
-    for flag in [true, false] {
+    // (send_notification_without_open, had_session)
+    let test_cases = [(true, false), (false, false), (true, true), (false, true)];
+
+    for (flag, had_session) in test_cases {
         let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
         config
-            .insert_peer(ggrt::conf::bgp::PeerConfig {
+            .insert_peer(BgpPeerConfig {
                 addr: Some("127.0.0.1".parse().unwrap()),
                 passive_mode: true,
                 send_notification_without_open: flag,
@@ -161,6 +166,23 @@ async fn test_send_notification_without_open() {
             })
             .unwrap();
         let server = start_test_server(config).await;
+
+        if had_session {
+            let mut peer = FakePeer::connect(None, &server).await;
+            peer.handshake_open(65002, Ipv4Addr::new(2, 2, 2, 2), 300)
+                .await;
+            peer.handshake_keepalive().await;
+            poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+            drop(peer);
+            poll_until(
+                || async {
+                    let peers = server.client.get_peers().await.unwrap();
+                    peers[0].state != BgpState::Established as i32
+                },
+                "Timeout waiting for the session to end",
+            )
+            .await;
+        }
 
         let mut peer = FakePeer::connect(None, &server).await;
 
@@ -178,20 +200,14 @@ async fn test_send_notification_without_open() {
         );
         peer.send_raw(&msg).await;
 
-        let mut buf = [0u8; 1];
-        let result = timeout(
-            Duration::from_millis(100),
-            peer.stream.as_mut().unwrap().read(&mut buf),
-        )
-        .await;
-
         if flag {
-            assert!(result.is_ok(), "flag={}: should receive notification", flag);
-        } else {
-            match result {
-                Ok(Ok(0)) | Err(_) => {} // EOF or timeout - no notification sent
-                other => panic!("flag={}: unexpected {:?}", flag, other),
-            }
+            let notif = peer.read_notification().await;
+            assert_eq!(
+                notif.error(),
+                &BgpError::MessageHeaderError(MessageHeaderError::ConnectionNotSynchronized),
+                "had_session={had_session}"
+            );
         }
+        assert_conn_closed(peer.stream.as_mut().unwrap()).await;
     }
 }

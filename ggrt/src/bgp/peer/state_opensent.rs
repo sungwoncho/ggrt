@@ -216,7 +216,7 @@ mod tests {
             let mut peer = create_test_peer_with_state(BgpState::OpenSent).await;
             peer.fsm.connect_retry_counter = 2;
             peer.fsm.timers.start_connect_retry();
-            peer.statistics.open_sent = 1;
+            peer.send_open().unwrap();
 
             let notif = NotificationMessage::new(error, vec![]);
             let event = match notif.error() {
@@ -285,7 +285,7 @@ mod tests {
             let mut peer = create_test_peer_with_state(BgpState::OpenSent).await;
             peer.fsm.timers.start_connect_retry();
             peer.config.damp_peer_oscillations = true;
-            peer.statistics.open_sent = 1;
+            peer.send_open().unwrap();
 
             let result = peer.process_event(&event).await;
 

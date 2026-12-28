@@ -566,10 +566,12 @@ impl Peer {
         self.fsm.state()
     }
 
-    /// Check if NOTIFICATION can be sent (RFC 4271 8.2.1.5).
+    /// True if a NOTIFICATION may be sent on this connection: our OPEN went out
+    /// on it, or SendNOTIFICATIONwithoutOPEN is set (RFC 4271 Section 8.1.1).
     fn can_send_notification(&self) -> bool {
-        self.conn.is_some()
-            && (self.config.send_notification_without_open || self.statistics.open_sent > 0)
+        self.conn.as_ref().is_some_and(|conn| {
+            self.config.send_notification_without_open || conn.sent_open.is_some()
+        })
     }
 
     /// Parse BGP message from raw bytes received from TCP connection.

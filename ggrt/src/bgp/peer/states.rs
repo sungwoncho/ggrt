@@ -573,7 +573,7 @@ pub(super) mod tests {
             peer.fsm.timers.start_connect_retry();
             peer.fsm.timers.start_hold_timer();
             peer.fsm.timers.start_keepalive_timer();
-            peer.statistics.open_sent = 1;
+            peer.send_open().unwrap();
 
             let result = peer
                 .process_event(&FsmEvent::AutomaticStop(CeaseSubcode::MaxPrefixesReached))
@@ -611,7 +611,7 @@ pub(super) mod tests {
             peer.fsm.timers.start_connect_retry();
             peer.fsm.timers.start_hold_timer();
             peer.fsm.timers.start_keepalive_timer();
-            peer.statistics.open_sent = 1;
+            peer.send_open().unwrap();
 
             peer.process_event(&FsmEvent::HoldTimerExpires)
                 .await
