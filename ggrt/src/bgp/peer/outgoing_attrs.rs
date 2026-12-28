@@ -306,14 +306,13 @@ fn build_export_nh(
     ctx: &PeerExportContext,
     route_key: &RouteKey,
 ) -> Option<NextHopAddr> {
-    // RFC 9552 Section 5.5: next hop usually set to local endpoint by producers.
-    // As propagator, follow standard BGP rules: eBGP/next-hop-self rewrite,
-    // iBGP/RS preserve (next-hop used for tiebreak per Section 5.5).
+    // RFC 9552 Section 5.5: the next hop is usually the local endpoint address.
+    // Set it for eBGP, next-hop-self and our own routes without one. Otherwise
+    // iBGP peers and RS clients get it unchanged.
     if matches!(route_key, RouteKey::LinkState(_)) {
-        if ctx.rs_client {
-            return Some(*path.nh());
-        }
-        if ctx.is_ebgp() || ctx.is_next_hop_self(path) {
+        let missing_nh = path.source().is_local() && path.nh().is_unspecified();
+        let rewrite = !ctx.rs_client && (ctx.is_ebgp() || ctx.is_next_hop_self(path));
+        if missing_nh || rewrite {
             return Some(ctx.local_nh(ctx.is_ipv6_session(), false).into());
         }
         return Some(*path.nh());
@@ -906,12 +905,15 @@ mod tests {
             route_distinguisher: None,
         }));
         let path_nh = NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 4, 1));
+        let no_nh = NextHopAddr::Ipv4(Ipv4Addr::UNSPECIFIED);
         let local = NextHopAddr::Ipv4(Ipv4Addr::new(1, 1, 1, 1));
 
         struct TestCase {
             name: &'static str,
+            path_nh: NextHopAddr,
             path_source: RouteSource,
             peer_asn: Asn,
+            rs_client: bool,
             next_hop_self: bool,
             expected: NextHopAddr,
         }
@@ -919,20 +921,25 @@ mod tests {
         let test_cases = vec![
             TestCase {
                 name: "eBGP -> local",
+                path_nh,
                 path_source: RouteSource::Local,
                 peer_asn: Asn::new(65001).unwrap(),
+                rs_client: false,
                 next_hop_self: false,
                 expected: local,
             },
             TestCase {
                 name: "next_hop_self: eBGP-learned -> local",
+                path_nh,
                 path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
                 peer_asn: Asn::new(65000).unwrap(),
+                rs_client: false,
                 next_hop_self: true,
                 expected: local,
             },
             TestCase {
                 name: "next_hop_self: reflected iBGP route -> preserve",
+                path_nh,
                 path_source: RouteSource::Ibgp {
                     peer_ip: test_ip(1),
                     bgp_id: test_bgp_id(1),
@@ -940,17 +947,54 @@ mod tests {
                     multihop: true,
                 },
                 peer_asn: Asn::new(65000).unwrap(),
+                rs_client: false,
                 next_hop_self: true,
+                expected: path_nh,
+            },
+            TestCase {
+                name: "iBGP: local route without NH -> local",
+                path_nh: no_nh,
+                path_source: RouteSource::Local,
+                peer_asn: Asn::new(65000).unwrap(),
+                rs_client: false,
+                next_hop_self: false,
+                expected: local,
+            },
+            TestCase {
+                name: "iBGP: local route with explicit NH -> preserve",
+                path_nh,
+                path_source: RouteSource::Local,
+                peer_asn: Asn::new(65000).unwrap(),
+                rs_client: false,
+                next_hop_self: false,
+                expected: path_nh,
+            },
+            TestCase {
+                name: "RS client: local route without NH -> local",
+                path_nh: no_nh,
+                path_source: RouteSource::Local,
+                peer_asn: Asn::new(65001).unwrap(),
+                rs_client: true,
+                next_hop_self: false,
+                expected: local,
+            },
+            TestCase {
+                name: "RS client: local route with explicit NH -> preserve",
+                path_nh,
+                path_source: RouteSource::Local,
+                peer_asn: Asn::new(65001).unwrap(),
+                rs_client: true,
+                next_hop_self: false,
                 expected: path_nh,
             },
         ];
 
         for test_case in test_cases {
-            let path = make_path(test_case.path_source, vec![], path_nh);
+            let path = make_path(test_case.path_source, vec![], test_case.path_nh);
             let ctx = make_peer_export_ctx(
                 Asn::new(65000).unwrap(),
                 test_case.peer_asn,
-                false,
+                test_case.rs_client,
                 test_case.next_hop_self,
                 false,
             );

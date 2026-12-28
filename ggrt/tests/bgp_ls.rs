@@ -17,13 +17,14 @@
 mod utils;
 pub use utils::*;
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use ggrt::bgp::grpc::proto::{
     remove_route_request, AfiSafiConfig, BgpState, ListRoutesRequest, LsAttribute, LsLinkAttribute,
     LsLinkDescriptor, LsNlri, LsNlriType, LsNodeAttribute, LsNodeDescriptor, LsPrefixAttribute,
     LsPrefixDescriptor, LsProtocolId, LsTlv, RemoveRouteRequest, Route, SessionConfig,
 };
+use ggrt::bgp::wire::msg_update_types::NextHopAddr;
 
 fn ls_peer_config() -> PeerConfig {
     PeerConfig {
@@ -472,6 +473,70 @@ async fn test_ls_nlri_without_attribute_propagates() {
         ),
     )
     .await;
+}
+
+/// RFC 9552 Section 5.5: a route we originate without a next hop gets our
+/// address on the session. An explicit next hop is kept.
+#[tokio::test]
+async fn test_ls_originated_nh_to_ibgp() {
+    // (our address, iBGP peer's address)
+    let sessions = [("127.0.0.1", "127.0.0.2"), ("::1", "::1")];
+
+    for (local, peer_addr) in sessions {
+        let local: IpAddr = local.parse().unwrap();
+        let listen_addr = SocketAddr::new(local, 0).to_string();
+        let server = start_test_server(bgp_config(
+            65001,
+            &listen_addr,
+            Ipv4Addr::new(1, 1, 1, 1),
+            300,
+        ))
+        .await;
+        let config = SessionConfig {
+            passive_mode: Some(true),
+            ..ls_session_config()
+        };
+        server
+            .client
+            .add_peer(peer_addr.to_string(), Some(config))
+            .await
+            .unwrap();
+        let mut peer = FakePeer::connect_and_handshake(
+            Some(peer_addr),
+            &server,
+            65001,
+            Ipv4Addr::new(2, 2, 2, 2),
+            Some(vec![
+                vec![1, 4, 0x40, 0x04, 0, 71],
+                build_capability_4byte_asn(65001),
+            ]),
+        )
+        .await;
+
+        // (IGP router ID, next hop, expected next hop)
+        let explicit = IpAddr::from([192, 0, 2, 1]);
+        let cases = [
+            ([10, 0, 0, 1], None, local),
+            ([10, 0, 0, 2], Some(explicit), explicit),
+        ];
+        for (router_id, nh, expected) in cases {
+            announce_route(
+                &server,
+                RouteParams::Ls(Box::new(LsRouteParams {
+                    nlri: Some(make_ls_node_nlri(65001, &router_id)),
+                    attribute: None,
+                    next_hop: nh.map(|addr| addr.to_string()),
+                })),
+            )
+            .await;
+            let update = peer.read_update().await;
+            assert_eq!(
+                update.mp_reach_nh(),
+                Some(NextHopAddr::from(expected)),
+                "session from {local}, next hop {nh:?}"
+            );
+        }
+    }
 }
 
 /// RFC 9552 Section 5.3: the BGP-LS Attribute is optional non-transitive.

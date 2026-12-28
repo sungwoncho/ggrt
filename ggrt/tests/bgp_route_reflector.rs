@@ -287,7 +287,7 @@ async fn test_route_reflector_basic() {
             ls_nlri,
             PathParams {
                 peer_addr: rr.addr.to_string(),
-                next_hop: "0.0.0.0".to_string(),
+                next_hop: client1.addr.to_string(),
                 local_pref: Some(100),
                 ls_attribute: Some(LsAttribute {
                     node: Some(LsNodeAttribute {

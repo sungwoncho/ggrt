@@ -62,7 +62,7 @@ originate-ls link {
 | Line or block | Value |
 |---|---|
 | `protocol` | Required. `isis-l1`, `isis-l2`, `ospfv2`, `direct`, `static`, `ospfv3` or a number |
-| `nexthop`, `link-local` | Next hop, `0.0.0.0` when left out. `link-local` as for `originate` |
+| `nexthop`, `link-local` | Next hop. When left out, each peer gets our address on its session. `link-local` as for `originate` |
 | `local-node`, `remote-node` | `as`, `bgp-ls-id`, `ospf-area-id`, `igp-router-id` (hex). `remote-node` is for links only |
 | `link` | Links only. `local-id` and `remote-id` (together), `ipv4-interface`, `ipv4-neighbor`, `ipv6-interface`, `ipv6-neighbor`, `multi-topology-id` |
 | `prefix` | Prefixes only. `multi-topology-id`, `ospf-route-type`, `ip-reachability` (e.g. `10.1.0.0/16`) |

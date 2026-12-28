@@ -8,13 +8,16 @@ sidebar:
 The next hop we send with a route depends on the peer:
 
 - eBGP peers, and peers with `next-hop-self`, get our own address.
-- iBGP peers and route server clients get the route's next hop unchanged. The
-  exception is a [link-local next hop](#link-local-next-hops) that a peer sent
-  us: iBGP peers don't get it.
+- iBGP peers and route server clients get the route's next hop unchanged, with
+  two exceptions:
+  - iBGP peers don't get a [link-local next hop](#link-local-next-hops) that a
+    peer sent us.
+  - A route we originate without a next hop has none to keep. iBGP peers get our
+    own address, and so do route server clients if it is a BGP-LS route.
 
 Our own address comes from the session. For the other family, we use the
 first address of that family on the session's interface, skipping loopback,
-link-local and multicast addresses:
+link-local and multicast addresses. BGP-LS routes always get the session address:
 
 | | IPv4 session | IPv6 session |
 |---|---|---|
