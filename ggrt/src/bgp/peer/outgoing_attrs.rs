@@ -300,7 +300,7 @@ fn build_ibgp_nh(
 /// Build the NEXT_HOP for export to a peer
 /// RFC 4271 Section 5.1.3: Rewrite NEXT_HOP to local interface address
 /// RFC 2545/4760: Cross-family (e.g., IPv6 route over IPv4 session) must preserve explicit next hop
-/// RFC 7947: Route servers preserve NEXT_HOP unchanged
+/// RFC 7947 Section 2.2.1: Route servers pass NEXT_HOP on unchanged
 fn build_export_nh(
     path: &Path,
     ctx: &PeerExportContext,
@@ -329,8 +329,10 @@ fn build_export_nh(
         .extended_next_hop
         .contains(&route_key.afi_safi());
 
-    // RFC 7947: Route servers preserve NEXT_HOP unchanged
-    if ctx.rs_client {
+    // RFC 7947 Section 2.2.1: RS clients get the next hop unchanged. Our own
+    // routes without one get our address (RFC 4271 Section 5.1.3).
+    let missing_nh = path.source().is_local() && path.nh().is_unspecified();
+    if ctx.rs_client && !missing_nh {
         return checked_nh(prefix, *path.nh(), ipv6_for_ipv4);
     }
 
@@ -838,6 +840,26 @@ mod tests {
                 expected: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 3, 1)),
             },
             TestCase {
+                name: "RS client: local route with unspecified NH -> set to local",
+                path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::UNSPECIFIED),
+                path_source: RouteSource::Local,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
+                rs_client: true,
+                next_hop_self: false,
+                expected: NextHopAddr::Ipv4(router_id),
+            },
+            TestCase {
+                name: "RS client: local route with explicit NH -> preserve",
+                path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
+                path_source: RouteSource::Local,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
+                rs_client: true,
+                next_hop_self: false,
+                expected: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
+            },
+            TestCase {
                 name: "iBGP + next_hop_self: learned route -> rewrite to local",
                 path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 9, 1)),
                 path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
@@ -1163,6 +1185,30 @@ mod tests {
                 local_next_hop: "1.1.1.1",
                 extended_next_hop: true,
                 expected: Some(v6_nh),
+            },
+            TestCase {
+                name: "RS client: local IPv6 route without NH -> local",
+                prefix: "2001:db8:1::/48",
+                path_source: RouteSource::Local,
+                path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::UNSPECIFIED),
+                peer_asn: Asn::new(65001).unwrap(),
+                rs_client: true,
+                next_hop_self: false,
+                local_next_hop: "2001:db8::1",
+                extended_next_hop: false,
+                expected: Some(local_v6),
+            },
+            TestCase {
+                name: "RS client: local IPv6 route without NH, no IPv6 address -> filtered",
+                prefix: "2001:db8:1::/48",
+                path_source: RouteSource::Local,
+                path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::UNSPECIFIED),
+                peer_asn: Asn::new(65001).unwrap(),
+                rs_client: true,
+                next_hop_self: false,
+                local_next_hop: "1.1.1.1",
+                extended_next_hop: false,
+                expected: None,
             },
         ];
 

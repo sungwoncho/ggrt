@@ -19,14 +19,14 @@ pub use utils::*;
 use ggrt::bgp::grpc::proto::{
     self as proto,
     extended_community::{Community as ProtoExtCommunity, TwoOctetAsSpecific},
-    route, AddPathSendMode, BgpState, ExtendedCommunity, ListRoutesRequest, Origin, Route,
-    SessionConfig, UnknownAttribute,
+    route, AddPathSendMode, AfiSafiConfig, BgpState, ExtendedCommunity, ListRoutesRequest, Origin,
+    Route, SessionConfig, UnknownAttribute,
 };
 use ggrt::bgp::wire::comm::{Community, NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED};
 use ggrt::bgp::wire::comm_ext::*;
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
-use ggrt::bgp::wire::msg_update_types::LargeCommunity as BgpLargeCommunity;
-use std::net::Ipv4Addr;
+use ggrt::bgp::wire::msg_update_types::{LargeCommunity as BgpLargeCommunity, NextHopAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// Helper to configure a server as a route server (eBGP)
 async fn setup_route_server(rs: &TestServer, clients: Vec<&TestServer>) {
@@ -422,6 +422,94 @@ async fn test_rs_attribute_transparency() {
             ),
         )
         .await;
+    }
+}
+
+/// RFC 4271 Section 5.1.3: a route the RS originates with an unspecified next
+/// hop gets the RS's own address. Any other next hop is kept.
+#[tokio::test]
+async fn test_rs_own_route_nh() {
+    // (RS address, client address, [(prefix, next hop, expected next hop)])
+    let sessions = [
+        (
+            "127.0.0.1",
+            "127.0.0.2",
+            vec![
+                ("10.0.0.0/24", "0.0.0.0", "127.0.0.1"),
+                ("10.0.1.0/24", "192.0.2.1", "192.0.2.1"),
+            ],
+        ),
+        (
+            "::1",
+            "::1",
+            vec![
+                ("2001:db8:1::/48", "0.0.0.0", "::1"),
+                ("2001:db8:2::/48", "::", "::1"),
+                ("2001:db8:3::/48", "2001:db8::9", "2001:db8::9"),
+            ],
+        ),
+    ];
+
+    for (rs_addr, client_addr, routes) in sessions {
+        let rs_ip: IpAddr = rs_addr.parse().unwrap();
+        let rs = start_test_server(bgp_config(
+            65000,
+            &SocketAddr::new(rs_ip, 0).to_string(),
+            Ipv4Addr::new(1, 1, 1, 1),
+            300,
+        ))
+        .await;
+        rs.client
+            .add_peer(
+                client_addr.to_string(),
+                Some(SessionConfig {
+                    rs_client: Some(true),
+                    passive_mode: Some(true),
+                    asn: Some(65001),
+                    min_route_advertisement_interval_secs: Some(0),
+                    afi_safis: [1, 2]
+                        .map(|afi| AfiSafiConfig {
+                            afi,
+                            safi: 1,
+                            ..Default::default()
+                        })
+                        .to_vec(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        apply_permit_all(&rs, client_addr).await;
+        let mut client = FakePeer::connect_and_handshake(
+            Some(client_addr),
+            &rs,
+            65001,
+            Ipv4Addr::new(2, 2, 2, 2),
+            Some(vec![
+                build_multiprotocol_capability_ipv4_unicast(),
+                build_multiprotocol_capability_ipv6_unicast(),
+            ]),
+        )
+        .await;
+
+        for (prefix, nh, expected) in routes {
+            announce_route(
+                &rs,
+                RouteParams::Ip(Box::new(IpRouteParams {
+                    prefix: prefix.to_string(),
+                    next_hop: nh.to_string(),
+                    ..Default::default()
+                })),
+            )
+            .await;
+            let update = client.read_update().await;
+            let expected: IpAddr = expected.parse().unwrap();
+            assert_eq!(
+                update.nh(),
+                Some(NextHopAddr::from(expected)),
+                "{prefix}, next hop {nh}"
+            );
+        }
     }
 }
 
