@@ -23,17 +23,15 @@ use crate::bgp::table::{
     ImportDecision, NhSource, Path, PendingRoute, RouteDelta, RouteKey, RouteSource,
 };
 use crate::bgp::wire::msg_update::NextHopAddr;
-use crate::krib::{
-    IfaceIndex, IfaceInfo, KribClient, KribEvent, Nh, NhState, NhUpdate, RouteLookup,
-};
+use crate::krib::{IfaceIndex, IfaceInfo, KribClient, KribEvent, Nh, NhState, RouteLookup};
 use crate::net::IpNetwork;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::pending;
 use std::mem;
 use std::net::IpAddr;
 use std::ops::Deref;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep_until, Instant};
 
 /// How long krib has to tell us the state of a new next hop.
@@ -57,7 +55,11 @@ pub(super) enum TrackedNh {
 /// The client, and what krib sent us.
 pub(super) struct Krib {
     pub client: KribClient,
-    pub nhs: HashMap<Nh, TrackedNh>,
+    pub nhs: BTreeMap<Nh, TrackedNh>,
+    /// States from krib that we don't use yet.
+    waiting_states: BTreeMap<Nh, NhState>,
+    /// krib's answer to our last `sync`. None if we aren't waiting for one.
+    pub sync_rx: Option<oneshot::Receiver<()>>,
     /// Next hops by deadline, earliest first. They may be resolved already.
     deadlines: VecDeque<(Instant, Nh)>,
     pub krib_event_rx: mpsc::UnboundedReceiver<KribEvent>,
@@ -68,7 +70,9 @@ impl Krib {
     pub fn disconnected() -> Self {
         Krib {
             client: KribClient::disconnected(),
-            nhs: HashMap::new(),
+            nhs: BTreeMap::new(),
+            waiting_states: BTreeMap::new(),
+            sync_rx: None,
             deadlines: VecDeque::new(),
             // Closed until next hops are tracked.
             krib_event_rx: mpsc::unbounded_channel().1,
@@ -111,6 +115,30 @@ impl Krib {
             }
         }
         expired
+    }
+
+    /// Adds the tracked next hops that a route for `prefix` can lead to. None for
+    /// the default route: next hops aren't resolved through it.
+    fn add_covered_nhs(&self, covered: &mut CoveredNhs, prefix: &IpNetwork) {
+        if prefix.prefix_len() == 0 {
+            return;
+        }
+        let first = match prefix {
+            IpNetwork::V4(net) => IpAddr::V4(net.addr),
+            IpNetwork::V6(net) => IpAddr::V6(net.addr),
+        };
+        for (nh, _) in self.nhs.range(Nh::Recursive(first)..) {
+            let Nh::Recursive(addr) = nh else {
+                break;
+            };
+            if !prefix.contains(&IpNetwork::host(*addr)) {
+                break;
+            }
+            let longest = covered.entry(*addr).or_insert(*prefix);
+            if prefix.prefix_len() > longest.prefix_len() {
+                *longest = *prefix;
+            }
+        }
     }
 
     /// Whether the path can be used: not if its next hop is unreachable or in
@@ -156,6 +184,27 @@ impl Deref for Krib {
     }
 }
 
+/// Addresses of next hops, each with the longest of the prefixes that cover it.
+type CoveredNhs = HashMap<IpAddr, IpNetwork>;
+
+/// The routes received with a next hop.
+#[derive(Default)]
+struct NhRoutes {
+    peer_ips: HashSet<IpAddr>,
+    keys: HashSet<RouteKey>,
+}
+
+/// Returns when krib has answered, or has stopped. Never returns if we didn't
+/// ask.
+pub(super) async fn wait_for_sync(sync_rx: &mut Option<oneshot::Receiver<()>>) {
+    match sync_rx {
+        Some(sync_rx) => {
+            let _ = sync_rx.await;
+        }
+        None => pending().await,
+    }
+}
+
 /// Returns the time at `deadline`. Never returns without one.
 pub(super) async fn wait_until(deadline: Option<Instant>) -> Instant {
     match deadline {
@@ -176,11 +225,15 @@ pub(super) async fn wait_until(deadline: Option<Instant>) -> Instant {
 ///    more specific. That route goes via 10.0.0.1: a loop.
 fn makes_loop(prefix: &IpNetwork, metric: u32, lookups: &[RouteLookup]) -> bool {
     lookups.iter().any(|lookup| {
-        let covers_nh = prefix.contains(&IpNetwork::host(lookup.addr));
-        let more_specific = prefix.prefix_len() > lookup.prefix.prefix_len();
-        let same_prefix = *prefix == lookup.prefix;
-        covers_nh && (more_specific || (same_prefix && metric <= lookup.metric))
+        prefix.contains(&IpNetwork::host(lookup.addr)) && is_preferred(prefix, metric, lookup)
     })
+}
+
+/// Whether the kernel prefers a route for `prefix` over the one that `lookup`
+/// matched. Both cover the address.
+fn is_preferred(prefix: &IpNetwork, metric: u32, lookup: &RouteLookup) -> bool {
+    let more_specific = prefix.prefix_len() > lookup.prefix.prefix_len();
+    more_specific || (*prefix == lookup.prefix && metric <= lookup.metric)
 }
 
 /// The next hop we forward packets to, for a route from `source` with
@@ -318,6 +371,7 @@ impl BgpServer {
             .collect();
         for nh in &unused {
             self.krib.nhs.remove(nh);
+            self.krib.waiting_states.remove(nh);
         }
         self.krib.untrack_nhs(unused);
     }
@@ -325,19 +379,29 @@ impl BgpServer {
     /// Handles the event and all others that are waiting, so that a burst of
     /// next hop updates costs one pass. Interfaces first: a session may have
     /// moved off the one its next hops went down with.
-    pub(super) async fn handle_krib_event(&mut self, event: KribEvent) {
-        let mut updates = Vec::new();
-        let mut next = Some(event);
+    pub(super) async fn handle_krib_events(&mut self, first: Option<KribEvent>) {
+        let mut next = first.or_else(|| self.krib.krib_event_rx.try_recv().ok());
         while let Some(event) = next {
             match event {
-                KribEvent::NhUpdates(changed) => updates.extend(changed),
+                KribEvent::NhUpdates(updates) => {
+                    // The last state of each is the current one.
+                    let states = updates.into_iter().map(|update| (update.nh, update.state));
+                    self.krib.waiting_states.extend(states);
+                }
                 KribEvent::IfacesChanged(ifaces) => self.handle_iface_changes(&ifaces).await,
             }
             next = self.krib.krib_event_rx.try_recv().ok();
         }
-        if !updates.is_empty() {
-            self.handle_nh_changes(updates).await;
+        // Until krib knows the routes we changed, its states can be out of date.
+        if self.krib.sync_rx.is_none() && !self.krib.waiting_states.is_empty() {
+            self.handle_nh_changes().await;
         }
+    }
+
+    /// krib knows the routes we changed, and has sent the states that follow.
+    pub(super) async fn handle_krib_synced(&mut self) {
+        self.krib.sync_rx = None;
+        self.handle_krib_events(None).await;
     }
 
     /// Selects again for the prefixes through next hops whose state changed.
@@ -349,14 +413,13 @@ impl BgpServer {
     ///
     /// If we dropped both, both would look usable again. We would add them
     /// back, and the loop with them.
-    async fn handle_nh_changes(&mut self, updates: Vec<NhUpdate>) {
-        // The last state of each is the current one.
-        let latest: HashMap<Nh, NhState> = updates
-            .into_iter()
-            .map(|update| (update.nh, update.state))
-            .collect();
-        let mut changed = HashSet::new();
-        for (nh, state) in latest {
+    ///
+    /// For the same reason, both are never added in one pass. A next hop waits
+    /// if routes that change in this pass can change how it is reached.
+    async fn handle_nh_changes(&mut self) {
+        let mut reachable = BTreeMap::new();
+        let mut unusable = BTreeMap::new();
+        for (nh, state) in mem::take(&mut self.krib.waiting_states) {
             let used = match self.krib.nhs.get(&nh) {
                 None => continue,
                 Some(TrackedNh::Resolved(known)) if *known == state => continue,
@@ -367,11 +430,45 @@ impl BgpServer {
             if used && matches!(state, NhState::Loop { lowest } if lowest != nh) {
                 continue;
             }
-            self.krib.set_nh_state(nh, state);
-            changed.insert(nh);
+            match state {
+                NhState::Reachable { .. } => reachable.insert(nh, state),
+                NhState::Loop { .. } | NhState::Unreachable => unusable.insert(nh, state),
+            };
         }
-        let delta = self.reimport_routes(&changed);
+
+        let nhs = unusable.keys().chain(reachable.keys()).copied().collect();
+        let mut routes = self.routes_with_nhs(&nhs);
+        let metric = self.krib.metric();
+        let mut covered = CoveredNhs::new();
+        let mut changed = Vec::new();
+        // Of two that need each other, the lowest waits.
+        for (nh, state) in unusable.into_iter().chain(reachable.into_iter().rev()) {
+            if let NhState::Reachable { lookups, .. } = &state {
+                let can_change = lookups.iter().any(|lookup| {
+                    let prefix = covered.get(&lookup.addr);
+                    prefix.is_some_and(|prefix| is_preferred(prefix, metric, lookup))
+                });
+                if can_change {
+                    self.krib.waiting_states.insert(nh, state);
+                    continue;
+                }
+            }
+            self.krib.set_nh_state(nh, state);
+            let Some(nh_routes) = routes.remove(&nh) else {
+                continue;
+            };
+            for key in &nh_routes.keys {
+                if let RouteKey::Prefix(prefix) = key {
+                    self.krib.add_covered_nhs(&mut covered, prefix);
+                }
+            }
+            changed.push(nh_routes);
+        }
+        let delta = self.reimport_routes(changed);
         self.apply_delta(delta).await;
+        if !covered.is_empty() || !self.krib.waiting_states.is_empty() {
+            self.krib.sync_rx = Some(self.krib.sync());
+        }
     }
 
     /// Stops waiting for next hops that krib didn't answer for in time: they
@@ -382,30 +479,45 @@ impl BgpServer {
             warn!(next_hop = ?nh, "no answer from krib for the next hop");
             self.krib.set_nh_state(*nh, NhState::Unreachable);
         }
-        let delta = self.reimport_routes(&expired.into_iter().collect());
+        let routes = self.routes_with_nhs(&expired.into_iter().collect());
+        let delta = self.reimport_routes(routes.into_values().collect());
         self.apply_delta(delta).await;
     }
 
-    /// Runs import again for the routes with these next hops. Those that pass
-    /// go into the Loc-RIB, the others are taken out.
-    fn reimport_routes(&mut self, nhs: &HashSet<Nh>) -> RouteDelta {
+    /// The received routes with each of these next hops.
+    fn routes_with_nhs(&self, nhs: &HashSet<Nh>) -> HashMap<Nh, NhRoutes> {
+        let mut routes: HashMap<Nh, NhRoutes> = HashMap::new();
         if nhs.is_empty() {
-            return RouteDelta::new();
+            return routes;
         }
-        let mut peer_ips: HashSet<IpAddr> = HashSet::new();
-        let mut routes: HashSet<RouteKey> = HashSet::new();
         for (NhSource { source, nh }, keys) in self.rib.routes_by_nh() {
             let Some(peer_ip) = source.peer_ip() else {
                 continue;
             };
             let krib_nh = forwarding_nh(*source, *nh, self.session_iface(peer_ip));
-            if krib_nh.is_some_and(|nh| nhs.contains(&nh)) {
-                peer_ips.insert(peer_ip);
-                routes.extend(keys.iter().cloned());
+            if let Some(krib_nh) = krib_nh.filter(|nh| nhs.contains(nh)) {
+                let nh_routes = routes.entry(krib_nh).or_default();
+                nh_routes.peer_ips.insert(peer_ip);
+                nh_routes.keys.extend(keys.iter().cloned());
             }
         }
+        routes
+    }
+
+    /// Runs import again for these routes. Those that pass go into the Loc-RIB,
+    /// the others are taken out.
+    fn reimport_routes(&mut self, routes: Vec<NhRoutes>) -> RouteDelta {
+        if routes.is_empty() {
+            return RouteDelta::new();
+        }
+        let mut peer_ips = HashSet::new();
+        let mut keys = HashSet::new();
+        for nh_routes in routes {
+            peer_ips.extend(nh_routes.peer_ips);
+            keys.extend(nh_routes.keys);
+        }
         let peer_ips: Vec<IpAddr> = peer_ips.into_iter().collect();
-        let keys: Vec<RouteKey> = routes.into_iter().collect();
+        let keys: Vec<RouteKey> = keys.into_iter().collect();
         self.reapply_import_policy(&peer_ips, Some(&keys))
     }
 
