@@ -19,7 +19,7 @@ use ggrt::bgp::grpc::proto::{
     extended_community::{Community, Opaque},
     ExtendedCommunity, ListRoutesRequest, Route, RpkiValidation, SessionConfig,
 };
-use ggrt::bgp::rpki::rtr::ErrorCode;
+use ggrt::bgp::rpki::rtr::{CacheResponse, ErrorCode, Message, Serial, SerialNotify};
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
 use ggrt::bgp::wire::comm_ext::from_rpki_state_comm;
 use ggrt::conf::bgp::{
@@ -30,6 +30,7 @@ use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::future::pending;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::timeout;
 use utils::rtr::{FakeCache, FakeSshCache, FakeTcpCache};
 
 fn vrp4(a: u8, b: u8, c: u8, d: u8, prefix_length: u8, max_length: u8, origin_as: u32) -> Vrp {
@@ -1221,6 +1222,99 @@ async fn test_rpki_fatal_error_resets_session() {
         )])
         .await;
     }
+}
+
+/// RFC 8210 Section 5.1: another Session ID, whatever the serial, ends the
+/// session with Corrupt Data and flushes the cache's VRPs.
+#[tokio::test]
+async fn test_rpki_new_session_id_flushes() {
+    let notify = |serial| {
+        Message::SerialNotify(SerialNotify {
+            session_id: 999,
+            serial: Serial(serial),
+        })
+    };
+
+    // The router is at serial 1.
+    for msg in [
+        notify(0),
+        notify(1),
+        notify(2),
+        Message::CacheResponse(CacheResponse { session_id: 999 }),
+    ] {
+        let mut cache = FakeTcpCache::listen().await;
+        let (server1, server2) = setup_rpki_peer(
+            vec![RpkiCacheConfig {
+                addr: cache.addr(),
+                ..Default::default()
+            }],
+            65002,
+        )
+        .await;
+
+        cache.accept().await;
+        cache.read_reset_query().await;
+        cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
+        announce_and_verify_rpki(&server2, &server1, "10.0.0.0/24", RpkiValidation::RpkiValid)
+            .await;
+
+        cache.send_raw(&msg.serialize()).await;
+        match timeout(Duration::from_secs(30), cache.read_message()).await {
+            Ok(Message::ErrorReport(report)) => {
+                assert_eq!(report.error_code, ErrorCode::CorruptData)
+            }
+            other => panic!("expected ErrorReport after {msg:?}, got {other:?}"),
+        }
+
+        // Flushed before the new connection has any data.
+        poll_rib(&[(
+            &server1,
+            vec![rpki_v4_route(
+                "10.0.0.0/24",
+                RpkiValidation::RpkiNotFound,
+                &server2,
+            )],
+        )])
+        .await;
+
+        cache.accept().await;
+        cache.read_reset_query().await;
+    }
+}
+
+/// RFC 8210 Section 5.2: a Serial Notify is ignored until the cache has
+/// answered on this connection, even with another Session ID.
+#[tokio::test]
+async fn test_rpki_new_session_id_ignored_during_startup() {
+    let mut cache = FakeTcpCache::listen().await;
+    let (_server1, _server2) = setup_rpki_peer(
+        vec![RpkiCacheConfig {
+            addr: cache.addr(),
+            ..Default::default()
+        }],
+        65002,
+    )
+    .await;
+
+    cache.accept().await;
+    cache.read_reset_query().await;
+    cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
+    cache.send_notify().await;
+    cache.read_serial_query().await;
+    cache.disconnect();
+
+    cache.accept().await;
+    cache.read_serial_query().await;
+    let notify = Message::SerialNotify(SerialNotify {
+        session_id: 999,
+        serial: Serial(100),
+    });
+    cache.send_raw(&notify.serialize()).await;
+    cache.send_vrps(&[]).await;
+
+    // The session is still up, and the ignored Notify caused no query.
+    cache.send_notify().await;
+    assert_eq!(cache.read_serial_query().await, Serial(2));
 }
 
 /// RFC 8210 Section 6: VRPs expire when the cache stays unreachable, and

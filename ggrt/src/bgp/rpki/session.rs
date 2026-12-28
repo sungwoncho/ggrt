@@ -496,6 +496,21 @@ impl CacheSession {
         let addr = self.config.addr;
         debug!(%addr, serial = ?notify.serial, "serial notify received");
 
+        // Serials of different sessions can't be compared.
+        if let Some(expected) = self.session_id {
+            if notify.session_id != expected {
+                // RFC 8210 Section 5.2: ignored during startup. The answer
+                // to our query carries the Session ID.
+                if self.answer_deadline.is_some() && !self.syncing {
+                    debug!(%addr, "serial notify before the cache's answer, ignoring");
+                    return None;
+                }
+                return self
+                    .session_id_mismatch(writer, expected, notify.session_id)
+                    .await;
+            }
+        }
+
         if let Some(our_serial) = self.serial_number {
             if our_serial >= notify.serial {
                 debug!(%addr, "serial notify is not newer, ignoring");
@@ -521,9 +536,8 @@ impl CacheSession {
 
         if let Some(expected) = self.session_id {
             if resp.session_id != expected {
-                error!(%addr, expected, got = resp.session_id, "session ID mismatch");
                 return self
-                    .protocol_error(writer, ErrorCode::CorruptData, "session ID mismatch")
+                    .session_id_mismatch(writer, expected, resp.session_id)
                     .await;
             }
         } else {
@@ -754,9 +768,14 @@ impl CacheSession {
         self.serial_number.is_some()
     }
 
-    /// Drop all VRPs from this cache and the session state (RFC 8210 Section 6).
+    /// RFC 8210 Section 6: the expire timer fired.
     fn expire(&mut self) {
         warn!(addr = %self.config.addr, "expire timer fired");
+        self.flush();
+    }
+
+    /// Drop all VRPs from this cache and the session state.
+    fn flush(&mut self) {
         self.local_vrps.clear();
         self.pending_announced.clear();
         self.pending_withdrawn.clear();
@@ -766,6 +785,20 @@ impl CacheSession {
         let _ = self
             .cache_event_tx
             .send(CacheEvent::Expired(self.config.addr));
+    }
+
+    /// RFC 8210 Section 5.1: a Session ID mismatch ends the session with
+    /// Corrupt Data, and the cache's data is flushed.
+    async fn session_id_mismatch<W: AsyncWriteExt + Unpin>(
+        &mut self,
+        writer: &mut W,
+        expected: u16,
+        got: u16,
+    ) -> Option<SessionResult> {
+        error!(addr = %self.config.addr, expected, got, "session ID mismatch");
+        self.flush();
+        self.protocol_error(writer, ErrorCode::CorruptData, "session ID mismatch")
+            .await
     }
 
     /// Clear session state for reconnection with a fresh Reset Query.
