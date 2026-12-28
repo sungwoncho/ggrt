@@ -1010,8 +1010,8 @@ How depends on the peer's address in the config:
 | link-local, `fe80::2%eth1` | eth1. The config must name it: `fe80::2` alone is an error. |
 | any other, `172.20.0.30` | the one that has our address of the session |
 
-If several interfaces have our address, we use the one that the kernel's route to
-the peer uses.
+If the kernel has a route to the peer, the interface must also be on that route.
+Without a route, we use the interface only if no other one has our address.
 
 For example, we have two peers, Alice and Bob, each over their own tunnel. We use
 172.20.0.1 on both tunnels:
@@ -1028,7 +1028,22 @@ Bob's traffic would go to Alice.
 
 #### The route uses an interface without our address
 
-Say Carol is a peer with `next-hop-self`. Our session with her runs between our
+Our address may be on only one interface, and the peer on another. Say we use
+172.20.0.1 on a dummy interface for all our peers, and Dave is on wg2:
+
+| Interface | Our addresses |
+|---|---|
+| lb0 | 172.20.0.1, fd42::1 |
+| wg2 | none |
+
+The kernel's route to Dave is `172.20.0.40 dev wg2`. He sends us 2001:db8:40::/48
+with the next hops fd42::40 and `fe80::9`. `fe80::9` isn't on lb0, where packets to it
+would be lost. So we use fd42::40, and the kernel's route to it leads out of wg2. If
+he sends only `fe80::9`, we don't use the route. If lb0 or wg2 goes away, his session
+stays up until the hold timer expires.
+
+Our address can also be on several interfaces, but not on the one that the route
+uses. Say Carol is a peer with `next-hop-self`. Our session with her runs between our
 loopback address 172.20.0.1 and hers, 172.20.0.2. We also use 172.20.0.1 on wg0:
 
 | Interface | Our addresses |

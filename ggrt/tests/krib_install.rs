@@ -28,7 +28,7 @@ use ggrt::krib::{
 };
 use ggrt::net::IpNetwork;
 use std::collections::{BTreeMap, HashMap};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
 
@@ -477,6 +477,48 @@ async fn test_session_iface_unknown() {
     poll_kernel(&kernel, link_local_route_on(6)).await;
 }
 
+/// Our address is only on lb0, and the peer is on wg1. Its link-local next hop
+/// isn't on lb0's link, so only its global one works.
+#[tokio::test]
+async fn test_link_local_nh_address_on_other_iface() {
+    let kernel = kernel_with_lo();
+    kernel.set_ifaces(vec![
+        iface(1, "lo", &[]),
+        iface(5, "lb0", &["127.0.0.1"]),
+        iface(6, "wg1", &[]),
+    ]);
+    kernel.add_other_route(peer_route_on(6), false);
+    let global: Ipv6Addr = "2001:db8:30::30".parse().unwrap();
+    let on_wg1 = FibRoute {
+        nhs: peer_route_on(6).nhs,
+        ..other_route("2001:db8:30::30/128", None)
+    };
+    kernel.add_other_route(on_wg1, false);
+
+    let (server, mut peer) = start_with_link_local_peer(&kernel).await;
+    poll_while(
+        || async { kernel.routes().is_empty() && !has_route(&server, "2001:db9::/32").await },
+        Duration::from_secs(1),
+        "link-local next hop used on lb0",
+    )
+    .await;
+
+    let mp_reach = attr_mp_reach_ipv6_with_link_local(
+        global,
+        "fe80::2".parse().unwrap(),
+        32,
+        &[0x20, 0x01, 0x0d, 0xb9],
+    );
+    let attrs: [&[u8]; 3] = [
+        &attr_origin_igp(),
+        &attr_as_path_4byte(vec![65002]),
+        &mp_reach,
+    ];
+    peer.send_raw(&build_raw_update(&[], &attrs, &[], None))
+        .await;
+    poll_kernel(&kernel, ipv6_route_on(global, 6)).await;
+}
+
 /// The routes of a peer that is down stay while its interface exists, and
 /// come back on the one of the next session.
 #[tokio::test]
@@ -484,6 +526,7 @@ async fn test_stale_link_local_routes() {
     let addr = "127.0.0.1";
     let kernel = kernel_with_lo();
     kernel.set_ifaces(vec![iface(6, "wg1", &[addr])]);
+    kernel.add_other_route(peer_route_on(6), false);
     let (server, peer) = start_with_link_local_peer(&kernel).await;
     poll_kernel(&kernel, link_local_route_on(6)).await;
 
@@ -505,6 +548,7 @@ async fn test_stale_link_local_routes() {
         "stale route installed again without a session",
     )
     .await;
+    kernel.add_other_route(peer_route_on(7), true);
     let _peer = connect_link_local_peer(&server).await;
     poll_kernel(&kernel, link_local_route_on(7)).await;
 }
@@ -564,12 +608,17 @@ async fn connect_link_local_peer(server: &TestServer) -> FakePeer {
 
 /// 2001:db9::/32 via fe80::2 on interface `idx`.
 fn link_local_route_on(idx: u32) -> HashMap<IpNetwork, KernelRoute> {
+    ipv6_route_on("fe80::2".parse().unwrap(), idx)
+}
+
+/// 2001:db9::/32 via `gateway` on interface `idx`.
+fn ipv6_route_on(gateway: Ipv6Addr, idx: u32) -> HashMap<IpNetwork, KernelRoute> {
     let prefix: IpNetwork = "2001:db9::/32".parse().unwrap();
     let route = KernelRoute {
         prefix,
         nhs: KernelNextHops::Inline(vec![KernelNextHop {
             gateway: Gateway {
-                addr: "fe80::2".parse().unwrap(),
+                addr: IpAddr::V6(gateway),
                 ifindex: InterfaceIndex::new(idx).unwrap(),
                 onlink: false,
             },

@@ -267,10 +267,12 @@ impl<B: Kernel> KribTask<B> {
     /// Answers `KribOp::GetSessionInterface`.
     fn session_iface(&self, addrs: SessionAddrs) -> Option<InterfaceInfo> {
         let with_addr = self.ifaces_with_addr(addrs.local);
-        if let [iface] = with_addr[..] {
-            return Some(iface.clone());
-        }
-        let route = self.peer_route(addrs.peer)?;
+        let Some(route) = self.peer_route(addrs.peer) else {
+            return match with_addr[..] {
+                [iface] => Some(iface.clone()),
+                _ => None,
+            };
+        };
         let on_route =
             |iface: &&InterfaceInfo| route.nhs.iter().any(|nh| nh.via.ifindex() == iface.index);
         with_addr.into_iter().find(on_route).cloned()
@@ -2650,6 +2652,7 @@ mod tests {
             iface(5, "wg2", &["172.20.0.1", "fd00::1"]),
         ]);
         for (prefix, ifindex) in [
+            ("10.0.0.0/24", 2),
             ("172.20.0.20/32", 3),
             ("172.20.0.30/32", 4),
             ("fd00::40/128", 5),
@@ -2686,8 +2689,12 @@ mod tests {
         let cases = [
             ("127.0.0.1", "127.0.0.2", [Some(1), Some(1)]),
             ("10.0.0.9", "10.0.0.2", [None, None]),
-            // On one interface: the route to the peer doesn't matter.
-            ("10.0.0.1", "172.20.0.20", [Some(2), Some(2)]),
+            // On one interface: with no route, a blackhole or a route that uses it.
+            ("10.0.0.1", "172.20.0.50", [Some(2), Some(2)]),
+            ("10.0.0.1", "172.20.0.60", [Some(2), Some(2)]),
+            ("10.0.0.1", "10.0.0.2", [Some(2), Some(2)]),
+            // The route uses wg0, which doesn't have the address.
+            ("10.0.0.1", "172.20.0.20", [None, Some(2)]),
             // On three tunnels: the one the peer is on.
             ("172.20.0.1", "172.20.0.20", [Some(3), Some(3)]),
             ("172.20.0.1", "172.20.0.30", [Some(4), Some(4)]),
@@ -2708,6 +2715,13 @@ mod tests {
             kernel.add_other_route(connected_route("0.0.0.0/0", ifindex), true);
             let found = lookup("172.20.0.1", "172.20.0.50").await;
             assert_eq!(found, [None, None], "default route on {}", ifindex);
+            let found = lookup("10.0.0.1", "172.20.0.50").await;
+            assert_eq!(
+                found,
+                [Some(2), Some(2)],
+                "one interface, default route on {}",
+                ifindex
+            );
         }
 
         // The kernel tells us about a new route to a peer.
