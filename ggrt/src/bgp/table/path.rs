@@ -385,7 +385,7 @@ pub struct AcceptedPath {
 impl AcceptedPath {
     /// Compare two paths per RFC 4271 Section 9.1.2.2. Greater means self is
     /// better. Not a total order across neighbor ASes: use rank_paths.
-    fn best_path_cmp(&self, other: &Self) -> Ordering {
+    pub(crate) fn best_path_cmp(&self, other: &Self) -> Ordering {
         // RFC 9494: LLGR_STALE routes are least preferred
         let self_llgr = self.path.attrs.communities.contains(&LLGR_STALE);
         let other_llgr = other.path.attrs.communities.contains(&LLGR_STALE);

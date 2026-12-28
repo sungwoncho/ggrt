@@ -20,8 +20,8 @@ use crate::bgp::peer::{PeerCapabilities, PeerOp, SessionNum, SessionType};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::table::rib_loc::LocRib;
 use crate::bgp::table::{
-    split_withdrawals, AdjRibOut, Interned, Path, PathAttrs, RouteDelta, RouteKey, RoutePath,
-    Withdrawal,
+    rank_paths, split_withdrawals, AcceptedPath, AdjRibOut, Interned, Path, PathAttrs, RouteDelta,
+    RouteKey, RoutePath, Withdrawal,
 };
 use crate::bgp::wire::comm::{self, Community};
 use crate::bgp::wire::ls_nlri::LsNlri;
@@ -426,10 +426,37 @@ pub fn announce_routes(
     send_updates(peer_addr, peer_op_tx, session_num, encoded.updates, count);
 }
 
+/// The best of the paths a route server client may have (RFC 7947 Section
+/// 2.3.2.1).
+fn select_rs_client_path(
+    route_key: &RouteKey,
+    loc_rib: &LocRib,
+    ctx: &PeerExportContext,
+) -> Option<Path> {
+    let accepted = &loc_rib.get(route_key)?.accepted;
+    let mut paths = accepted.iter();
+    let (first, exported) = paths.find_map(|candidate| {
+        compute_export_path(route_key, &candidate.path, ctx).map(|exported| (candidate, exported))
+    })?;
+
+    // A path that beats `first` can rank below it only because of the MED of
+    // another path from its neighbor AS, which the client may not have.
+    if !paths.any(|later| later.best_path_cmp(first).is_gt()) {
+        return Some(exported);
+    }
+    let mut allowed: Vec<AcceptedPath> = accepted
+        .iter()
+        .filter(|candidate| compute_export_path(route_key, &candidate.path, ctx).is_some())
+        .cloned()
+        .collect();
+    rank_paths(&mut allowed);
+    compute_export_path(route_key, &allowed.first()?.path, ctx)
+}
+
 /// Select paths for export to a peer, applying export policy.
 ///
 /// - ADD-PATH peers: all paths that pass policy
-/// - Non-ADD-PATH RS clients: iterate in preference order, return first accepted (RFC 7947 route iteration)
+/// - Non-ADD-PATH RS clients: best of the paths that pass policy
 /// - Normal peers: best path only
 fn select_paths_for_export(
     route_key: &RouteKey,
@@ -447,13 +474,10 @@ fn select_paths_for_export(
             })
             .collect()
     } else if ctx.rs_client {
-        // RFC 7947 route iteration: try paths in preference order, return first that passes policy.
-        for path in loc_rib.get_all_paths(route_key) {
-            if let Some(p) = compute_export_path(route_key, &path, ctx) {
-                return vec![RoutePath::new(route_key.clone(), p)];
-            }
-        }
-        vec![]
+        select_rs_client_path(route_key, loc_rib, ctx)
+            .map(|path| RoutePath::new(route_key.clone(), path))
+            .into_iter()
+            .collect()
     } else {
         loc_rib
             .get_best_path(route_key)
@@ -999,6 +1023,101 @@ pub(crate) mod tests {
         // Non-RS client only checks best path (path1) -> rejected
         let result = select_paths_for_export(&route_key, false, &loc_rib, &non_rs_ctx);
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_select_paths_rs_client_ranks_allowed_paths() {
+        // (name, paths as (id, neighbor AS, MED, allowed), expected id)
+        let tests = [
+            (
+                "hidden path doesn't lower its neighbor AS's other path",
+                vec![
+                    (1, 65001, 10, true),
+                    (3, 65001, 5, false),
+                    (2, 65002, 5, true),
+                ],
+                Some(1),
+            ),
+            (
+                "allowed path lowers its neighbor AS's other path",
+                vec![
+                    (1, 65001, 10, true),
+                    (3, 65001, 5, true),
+                    (2, 65002, 5, true),
+                ],
+                Some(2),
+            ),
+            (
+                "lowest MED among the allowed paths",
+                vec![
+                    (1, 65001, 20, true),
+                    (4, 65001, 10, true),
+                    (5, 65001, 5, false),
+                    (3, 65002, 5, true),
+                ],
+                Some(3),
+            ),
+            (
+                "no allowed path",
+                vec![(1, 65001, 10, false), (2, 65002, 5, false)],
+                None,
+            ),
+        ];
+
+        let route_key = RouteKey::Prefix(IpNetwork::V4(Ipv4Net {
+            addr: Ipv4Addr::new(10, 0, 0, 0),
+            prefix_length: 24,
+        }));
+        for (name, paths, expected) in tests {
+            let mut rib = Rib::default();
+            let mut policy = Policy::new("test".to_string());
+            for (id, asn, med, allowed) in paths {
+                let peer_ip = test_ip(id + 10);
+                let mut path = make_path(
+                    ebgp_source(peer_ip, test_bgp_id(id)),
+                    vec![as_seq(vec![Asn::new(asn).unwrap()])],
+                    NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, id)),
+                );
+                path.update_attrs(|attrs| attrs.med = Some(med));
+                rib.apply_update(
+                    peer_ip,
+                    &mut vec![PendingRoute::Announce(RoutePath::new(
+                        route_key.clone(),
+                        path,
+                    ))],
+                    &HashMap::new(),
+                    |_| {},
+                    |_, _| ImportDecision::Accept { igp_metric: 0 },
+                );
+                if !allowed {
+                    policy =
+                        policy.with(Statement::new().when(Condition::Neighbor(peer_ip)).reject());
+                }
+            }
+            let export_policies =
+                test_export_policies(vec![Arc::new(policy.with(Statement::new().accept()))]);
+            let ctx = PeerExportContext {
+                export_policies: &export_policies,
+                ..make_peer_export_ctx(
+                    Asn::new(65000).unwrap(),
+                    Asn::new(65003).unwrap(),
+                    true,
+                    false,
+                    false,
+                )
+            };
+
+            let selected: Vec<NextHopAddr> =
+                select_paths_for_export(&route_key, false, &rib.loc(), &ctx)
+                    .iter()
+                    .map(|route| route.path.attrs.next_hop)
+                    .collect();
+            let expected: Vec<NextHopAddr> = expected
+                .into_iter()
+                .map(|id| NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, id)))
+                .collect();
+            assert_eq!(selected, expected, "test case: {name}");
+        }
     }
 
     #[test]

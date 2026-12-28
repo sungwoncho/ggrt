@@ -750,6 +750,57 @@ async fn test_rs_client_gets_changed_route_once() {
     expect_next(&mut sink, "10.0.1.0/24", "nothing else sent").await;
 }
 
+/// A path the sink may not have doesn't change which route the sink gets
+/// (RFC 7947 Section 2.3.2.1).
+///
+/// peer     address    AS     MED  may go to the sink
+/// allowed  127.0.0.5  65001  10   yes
+/// other    127.0.0.6  65003  5    yes
+/// hidden   127.0.0.8  65001  5    no (NO_EXPORT)
+///
+/// `allowed` beats `other` on BGP Identifier, so the sink must keep its route
+/// while `hidden`, which beats `allowed` on MED, comes and goes.
+#[tokio::test]
+async fn test_rs_client_unaffected_by_hidden_path() {
+    let rs = start_test_server(test_config(65000, 2)).await;
+    let mut allowed = connect_rs_client(&rs, "127.0.0.5", 65001).await;
+    let mut other = connect_rs_client(&rs, "127.0.0.6", 65003).await;
+    let mut hidden = connect_rs_client(&rs, "127.0.0.8", 65001).await;
+    let mut sink = connect_rs_client(&rs, "127.0.0.7", 65002).await;
+
+    let to_all = Community::new(65001, 1);
+    let announce = |asn: u16, med: u32, comm: Community, third_octet: u8| {
+        build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_2byte(vec![asn]),
+                &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
+                &attr_med(med),
+                &attr_comms(&[comm.0]),
+            ],
+            &[24, 10, 0, third_octet],
+            None,
+        )
+    };
+
+    other.send_raw(&announce(65003, 5, to_all, 0)).await;
+    expect_next(&mut sink, "10.0.0.0/24", "other's path").await;
+    allowed.send_raw(&announce(65001, 10, to_all, 0)).await;
+    expect_next(&mut sink, "10.0.0.0/24", "allowed's path").await;
+
+    // Each step ends with a new prefix from the same peer as a marker.
+    hidden.send_raw(&announce(65001, 5, NO_EXPORT, 0)).await;
+    hidden.send_raw(&announce(65001, 5, to_all, 1)).await;
+    expect_next(&mut sink, "10.0.1.0/24", "hidden path added").await;
+
+    hidden
+        .send_raw(&build_raw_update(&[24, 10, 0, 0], &[], &[], None))
+        .await;
+    hidden.send_raw(&announce(65001, 5, to_all, 2)).await;
+    expect_next(&mut sink, "10.0.2.0/24", "hidden path withdrawn").await;
+}
+
 /// Connect a FakePeer at `addr` as an rs-client with accept-all policies.
 async fn connect_rs_client(rs: &TestServer, addr: &str, asn: u32) -> FakePeer {
     rs.client

@@ -236,6 +236,9 @@ flowchart TD
 
 - MED is only compared between paths from the same neighbor AS, so paths are
   ranked within each neighbor AS first, then merged.
+- A route server client without ADD-PATH gets the best of the paths it may have.
+  Paths that export policy or a community like NO_EXPORT keep from it don't
+  count, not even for MED.
 - Two sessions to the same router over two links have the same BGP ID. If the
   router is 10.0.1.1 on one link and 10.0.2.1 on the other, the path from
   10.0.1.1 wins.
