@@ -372,13 +372,17 @@ krib repeats these steps:
    2. Routes, up to 1000.
    3. Deletes of next hop groups that no route uses anymore.
 
+   If that batch was next hop groups, write one more. Otherwise a next hop that
+   moves in every round, say `10.255.0.1` between two gateways, would keep every
+   route waiting, also those that don't use it.
+
 The rib picks the batch, and the task only writes it and reports the results.
 Without next hop objects there are no groups to write: when a group's gateways
 change, its routes are written instead.
 
 Why only 1000: BGP can send a million routes at once, and writing them all
-takes a while. By stopping after each batch, krib sees new changes in
-between. If BGP changes `10.0.0.0/24` five times before its turn comes, we
+takes a while. By stopping after a batch or two, krib sees new changes
+in between. If BGP changes `10.0.0.0/24` five times before its turn comes, we
 write it once, with the last route.
 
 | Selected and resolved | In the kernel | Write |

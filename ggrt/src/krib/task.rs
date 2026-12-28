@@ -420,14 +420,21 @@ impl<B: Kernel> KribTask<B> {
             .retain(|events_tx| events_tx.send(event.clone()).is_ok());
     }
 
-    /// Resolves next hops, then writes the next batch to the kernel.
+    /// Resolves next hops, then writes the next batch to the kernel. After
+    /// groups, it writes one more, so that groups that keep changing don't hold
+    /// up routes.
     async fn write_next(&mut self) {
         self.rib.resolve_nhs();
         self.send_nh_changes();
         let RouteInstall::On { metric, .. } = self.route_install else {
             return;
         };
-        match self.rib.take_writes(WRITE_CHUNK) {
+        let mut writes = self.rib.take_writes(WRITE_CHUNK);
+        if let Some(KernelWrites::Groups(groups)) = writes {
+            self.write_groups(groups).await;
+            writes = self.rib.take_writes(WRITE_CHUNK);
+        }
+        match writes {
             Some(KernelWrites::Groups(groups)) => self.write_groups(groups).await,
             Some(KernelWrites::Routes(routes)) => self.write_routes(metric, routes).await,
             Some(KernelWrites::DeleteGroups(ids)) => self.delete_groups(ids).await,
@@ -1732,6 +1739,55 @@ mod tests {
             );
             assert_eq!(kernel.nh_groups().len(), step.groups, "{}", step.name);
             assert!(!task.rib.has_work(), "{}", step.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_changing_groups_do_not_hold_up_routes() {
+        let kernel = connect(MemoryKernel::with_nh_groups());
+        kernel.add_other_route(other_route("10.255.0.1/32", 0, "192.0.2.1"), false);
+        let (mut task, _client) = new_task_with_client(&kernel).await;
+        let recursive = KribChange::Set(ProtocolRoute {
+            protocol: RouteProtocol::Bgp,
+            prefix: net("10.0.0.0/24"),
+            nhs: BTreeMap::from([(
+                NextHop::Recursive("10.255.0.1".parse().unwrap()),
+                Weight::ONE,
+            )]),
+        });
+        let changes = vec![recursive, set("10.0.1.0/24", "192.0.2.9")];
+        task.handle_op(KribOp::BestRouteChange(changes)).await;
+        write_all(&mut task).await;
+
+        // The IGP moves 10.255.0.1 to another gateway in every round.
+        let both = vec!["10.0.0.0/24", "10.0.1.0/24"];
+        let steps = [
+            (
+                "new route",
+                "192.0.2.2",
+                set("10.0.2.0/24", "192.0.2.9"),
+                [both.clone(), vec!["10.0.2.0/24"]].concat(),
+            ),
+            ("withdrawn route", "192.0.2.3", remove("10.0.2.0/24"), both),
+            (
+                "last route of a group",
+                "192.0.2.4",
+                remove("10.0.1.0/24"),
+                vec!["10.0.0.0/24"],
+            ),
+        ];
+        for (name, gateway, change, expected) in steps {
+            kernel.add_other_route(other_route("10.255.0.1/32", 0, gateway), true);
+            handle_waiting(&mut task).await;
+            task.handle_op(KribOp::BestRouteChange(vec![change])).await;
+            task.write_next().await;
+
+            let routes = kernel.route_nhs();
+            let prefixes: HashSet<IpNetwork> = routes.keys().copied().collect();
+            let expected = expected.into_iter().map(net).collect();
+            assert_eq!(prefixes, expected, "{}", name);
+            let moved = routes[&net("10.0.0.0/24")][0].gateway.addr;
+            assert_eq!(moved, gateway.parse::<IpAddr>().unwrap(), "{}", name);
         }
     }
 
