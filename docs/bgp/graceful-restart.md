@@ -53,7 +53,7 @@ service bgp {
 | `llgr` in a peer, or in `service bgp` for every peer without its own | |
 | `enabled` | Default `true`. LLGR needs graceful restart. |
 | `stale-time` | How long to keep stale routes, in seconds. |
-| `family <afi> <safi>` | One line per address family. |
+| `family <afi> <safi>` | One line per address family: `ipv4 unicast`, `ipv6 unicast`, `ls link-state` or `ls link-state-vpn`. |
 
 ## When a peer restarts
 

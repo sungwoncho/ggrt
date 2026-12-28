@@ -14,7 +14,7 @@
 
 //! Peer config.
 
-use crate::conf::bgp_afi::{default_afi_safis, is_supported_family, Afi, AfiSafi, Safi};
+use crate::conf::bgp_afi::{check_supported_family, default_afi_safis, Afi, AfiSafi, Safi};
 use crate::conf::bgp_asn::Asn;
 use crate::conf::bgp_timer::{RestartTime, StaleTime};
 use crate::conf::lang;
@@ -94,6 +94,16 @@ pub struct LlgrConfig {
     /// AFI/SAFIs to enable LLGR for. None = use default_afi_safis().
     #[serde(default)]
     pub afi_safis: Option<Vec<AfiSafi>>,
+}
+
+impl LlgrConfig {
+    /// Validate the families.
+    pub(super) fn validate(&self) -> Result<(), String> {
+        for family in self.afi_safis.iter().flatten() {
+            check_supported_family(family.afi, family.safi).map_err(|e| format!("llgr: {}", e))?;
+        }
+        Ok(())
+    }
 }
 
 /// Resolve LLGR config from server-level and peer-level settings.
@@ -483,6 +493,7 @@ impl PeerConfig {
             );
         }
         if let Some(llgr) = &self.llgr {
+            llgr.validate()?;
             if llgr.enabled && !self.graceful_restart.enabled {
                 return Err(
                     "LLGR requires graceful-restart to be enabled (RFC 9494 Section 4.5)"
@@ -493,13 +504,7 @@ impl PeerConfig {
         // Reject duplicate and unsupported AFI/SAFI entries
         let mut seen = HashSet::new();
         for entry in &self.afi_safis {
-            if !is_supported_family(entry.afi, entry.safi) {
-                return Err(format!(
-                    "unsupported family: {} {}",
-                    entry.afi.as_config_str(),
-                    entry.safi.as_config_str()
-                ));
-            }
+            check_supported_family(entry.afi, entry.safi)?;
             if !seen.insert((entry.afi, entry.safi)) {
                 return Err(format!(
                     "duplicate afi-safis entry: {}/{}",

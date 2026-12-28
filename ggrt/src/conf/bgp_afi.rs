@@ -237,6 +237,18 @@ pub fn is_supported_family(afi: Afi, safi: Safi) -> bool {
     )
 }
 
+/// An error naming the family if it isn't supported.
+pub(super) fn check_supported_family(afi: Afi, safi: Safi) -> Result<(), String> {
+    if is_supported_family(afi, safi) {
+        return Ok(());
+    }
+    Err(format!(
+        "unsupported family: {} {}",
+        afi.as_config_str(),
+        safi.as_config_str()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

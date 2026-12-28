@@ -18,6 +18,7 @@ use ggrt::bgp::grpc::proto::bgp_service_server::BgpServiceServer;
 use ggrt::bgp::grpc::BgpGrpcService;
 use ggrt::bgp::server::BgpServer;
 use ggrt::bgp::Server as Bgp;
+use ggrt::conf::bgp::parse_log_level;
 use ggrt::conf::fs as conf_fs;
 use ggrt::conf::lang::parse;
 use ggrt::conf::lang_krib::KribServiceBody;
@@ -46,8 +47,7 @@ use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::time::{sleep, timeout, Sleep};
 use tokio_stream::Stream;
 use tonic::transport::Server;
-use tracing::{error, info, warn};
-use tracing_subscriber::filter::LevelFilter;
+use tracing::{error, info, warn, Level};
 use tracing_subscriber::fmt::format::FmtSpan;
 
 #[global_allocator]
@@ -90,19 +90,10 @@ pub fn run(config: PathBuf, grpc_socket: PathBuf, need_bgp: bool) -> Result<(), 
         return Err(format!("{}: no service blocks", config.display()).into());
     }
 
-    let level = match server
+    let level = server
         .as_ref()
-        .map(|server| server.config.log_level.to_lowercase())
-    {
-        Some(level) => match level.as_str() {
-            "error" => LevelFilter::ERROR,
-            "warn" => LevelFilter::WARN,
-            "debug" => LevelFilter::DEBUG,
-            "trace" => LevelFilter::TRACE,
-            _ => LevelFilter::INFO,
-        },
-        None => LevelFilter::INFO,
-    };
+        .and_then(|server| parse_log_level(&server.config.log_level))
+        .unwrap_or(Level::INFO);
     tracing_subscriber::fmt()
         .with_max_level(level)
         .json()

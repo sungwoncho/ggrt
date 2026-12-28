@@ -41,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::str::FromStr;
+use tracing::Level;
 
 impl From<Safi> for u8 {
     fn from(safi: Safi) -> u8 {
@@ -264,6 +265,18 @@ fn default_log_level() -> String {
     "info".to_string()
 }
 
+/// The level for a `log-level` value, in any case.
+pub fn parse_log_level(level: &str) -> Option<Level> {
+    match level.to_lowercase().as_str() {
+        "error" => Some(Level::ERROR),
+        "warn" => Some(Level::WARN),
+        "info" => Some(Level::INFO),
+        "debug" => Some(Level::DEBUG),
+        "trace" => Some(Level::TRACE),
+        _ => None,
+    }
+}
+
 impl BgpConfig {
     /// A config with defaults for everything but the local ASN and router ID:
     /// listen on 0.0.0.0:179, hold time 180s, no peers.
@@ -352,13 +365,23 @@ impl BgpConfig {
         Some(self.peers.remove(pos))
     }
 
-    /// Validate peers and the BMP, RPKI and Prometheus addresses.
+    /// Validate the log level, LLGR families, peers, and the BMP, RPKI and
+    /// Prometheus addresses.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(word) = self.words().find(|word| !is_printable_word(word)) {
             return Err(format!(
                 "{:?} can't contain '\"' or control characters",
                 word
             ));
+        }
+        if parse_log_level(&self.log_level).is_none() {
+            return Err(format!(
+                "invalid log-level '{}': must be error, warn, info, debug or trace",
+                self.log_level
+            ));
+        }
+        if let Some(llgr) = &self.llgr {
+            llgr.validate()?;
         }
         for peer in &self.peers {
             peer.validate().map_err(|e| match &peer.addr {
@@ -1237,6 +1260,11 @@ service bgp {
     #[test]
     fn test_bgp_config_validate() {
         let base = || BgpConfig::new(Asn::new(65001).unwrap(), Ipv4Addr::new(1, 1, 1, 1));
+        let multicast_llgr = LlgrConfig {
+            enabled: true,
+            stale_time: None,
+            afi_safis: Some(vec![AfiSafi::new(Afi::Ipv4, Safi::Multicast)]),
+        };
         let cases: Vec<(&str, BgpConfig, Option<&str>)> = vec![
             ("default", base(), None),
             (
@@ -1250,6 +1278,42 @@ service bgp {
                     ..base()
                 },
                 Some("peer 192.0.2.1: unsupported family"),
+            ),
+            (
+                "log level in capitals",
+                BgpConfig {
+                    log_level: "WARN".to_string(),
+                    ..base()
+                },
+                None,
+            ),
+            (
+                "unknown log level",
+                BgpConfig {
+                    log_level: "warning".to_string(),
+                    ..base()
+                },
+                Some("invalid log-level 'warning': must be error, warn, info, debug or trace"),
+            ),
+            (
+                "unsupported LLGR family",
+                BgpConfig {
+                    llgr: Some(multicast_llgr.clone()),
+                    ..base()
+                },
+                Some("llgr: unsupported family: ipv4 multicast"),
+            ),
+            (
+                "unsupported LLGR family of a peer",
+                BgpConfig {
+                    peers: vec![PeerConfig {
+                        addr: Some(Ipv4Addr::new(192, 0, 2, 1).into()),
+                        llgr: Some(multicast_llgr),
+                        ..Default::default()
+                    }],
+                    ..base()
+                },
+                Some("peer 192.0.2.1: llgr: unsupported family: ipv4 multicast"),
             ),
             (
                 "bad BMP address",

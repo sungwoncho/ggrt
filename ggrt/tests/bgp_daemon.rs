@@ -39,6 +39,51 @@ fn test_daemon_name() {
     assert!(stdout.starts_with("ggbgpd "), "{stdout}");
 }
 
+// The daemon refuses to start with a value it can't use, and says why.
+#[tokio::test]
+async fn test_daemon_refuses_unusable_values() {
+    let cases = [
+        (
+            "log-level warning",
+            "invalid log-level 'warning': must be error, warn, info, debug or trace",
+        ),
+        (
+            "llgr { family ipv4 multicast }",
+            "llgr: unsupported family: ipv4 multicast",
+        ),
+        (
+            "peer r2 {\n addr 192.0.2.1\n remote-as 65001\n llgr { family ls unicast }\n }",
+            "peer 192.0.2.1: llgr: unsupported family: ls unicast",
+        ),
+    ];
+    for (setting, want) in cases {
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("ggrt.conf");
+        fs::write(
+            &config,
+            format!("service bgp {{\n  asn 65000\n  router-id 5.5.5.5\n  listen-addr 127.0.0.1:0\n  {setting}\n}}\n"),
+        )
+        .unwrap();
+        let stderr = dir.path().join("stderr");
+        let child = Command::new(env!("CARGO_BIN_EXE_ggbgpd"))
+            .arg("--config")
+            .arg(&config)
+            .arg("--grpc-socket")
+            .arg(dir.path().join("ggbgpd.sock"))
+            .stdout(Stdio::null())
+            .stderr(File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap();
+        let mut daemon = Daemon(child);
+        poll_until(
+            || async { fs::read_to_string(&stderr).unwrap().contains(want) },
+            &format!("'{setting}' never refused"),
+        )
+        .await;
+        assert!(!daemon.0.wait().unwrap().success(), "{setting}");
+    }
+}
+
 /// A daemon child, killed when dropped.
 struct Daemon(Child);
 
