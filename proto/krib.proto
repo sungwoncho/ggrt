@@ -13,7 +13,7 @@ service KribService {
     // The running `service krib` block.
     rpc GetConfig(ggrt.config.GetConfigRequest) returns (stream ggrt.config.ConfigChunk);
     // Replace the `service krib` block. Fails with INVALID_ARGUMENT if
-    // anything but `retain-fib` changes.
+    // `metric` changes, or a block is added or removed.
     rpc ApplyConfig(stream ggrt.config.ApplyConfigRequest) returns (ggrt.config.ApplyConfigResponse);
 }
 

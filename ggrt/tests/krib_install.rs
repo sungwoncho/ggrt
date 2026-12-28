@@ -20,11 +20,14 @@ pub use utils::*;
 use ggrt::bgp::grpc::proto::{BgpState, ListRoutesRequest, RibType, Route, SessionConfig};
 use ggrt::bgp::wire::msg::{read_bgp_message_bytes, MessageType};
 use ggrt::bgp::wire::msg_notification::{BgpError, CeaseSubcode};
-use ggrt::conf::bgp::PeerConfig as ConfPeerConfig;
+use ggrt::bgp::wire::msg_update::UpdateMessage;
+use ggrt::conf::bgp::{
+    ActionsConfig, BgpConfig, PeerConfig as ConfPeerConfig, PolicyDefinitionConfig,
+};
 use ggrt::krib::{
     self, Gateway, IfaceIndex, IfaceInfo, IntendedNh, IntendedNhs, IntendedRoute, Kernel,
     KribChange, MemoryKernel, Nh, ObservedNh, ObservedRoute, ObservedRouteKind, ProtocolRoute,
-    RouteInstall, RouteProtocol, Via, Weight,
+    RouteInstall, RouteProtocol, SourceAddrs, Via, Weight,
 };
 use ggrt::net::IpNetwork;
 use ggrt::telemetry::Telemetry;
@@ -90,6 +93,7 @@ fn installed(prefixes: &[&str], gateway: &str) -> HashMap<IpNetwork, IntendedRou
                     },
                     weight: Weight::ONE,
                 }]),
+                source: None,
             };
             (prefix, route)
         })
@@ -444,6 +448,7 @@ async fn test_routes_deleted_once_every_client_is_gone() {
             metric: 20,
             retain_fib: false,
             fib_sync_interval: None,
+            source_addrs: SourceAddrs::default(),
         },
         Telemetry::default(),
     )
@@ -453,6 +458,7 @@ async fn test_routes_deleted_once_every_client_is_gone() {
         protocol: RouteProtocol::Bgp,
         prefix: "10.0.0.0/24".parse().unwrap(),
         nhs: BTreeMap::from([(Nh::Direct("127.0.0.2".parse().unwrap()), Weight::ONE)]),
+        source: None,
     })]);
     poll_kernel(&kernel, installed(&["10.0.0.0/24"], "127.0.0.2")).await;
 
@@ -665,6 +671,7 @@ fn link_local_route_on(idx: u32) -> HashMap<IpNetwork, IntendedRoute> {
             },
             weight: Weight::ONE,
         }]),
+        source: None,
     };
     HashMap::from([(prefix, route)])
 }
@@ -704,6 +711,7 @@ fn other_route(prefix: &str, gateway: Option<&str>) -> ObservedRoute {
             Weight::ONE,
         )],
         nh_id: None,
+        source: None,
         other_attrs: Box::default(),
     }
 }
@@ -767,6 +775,7 @@ async fn test_ibgp_nh_resolves_through_kernel_routes() {
                 },
                 weight: Weight::ONE,
             }]),
+            source: None,
         };
         HashMap::from([(prefix, route)])
     };
@@ -1311,4 +1320,81 @@ async fn test_routes_behind_a_loop_are_not_withdrawn() {
     assert_eq!(withdrawn, ["10.2.0.0/16", "10.4.0.0/16"]);
     assert!(announced.is_empty(), "{:?}", announced);
     assert!(!has_route(&server, "10.2.0.0/16").await);
+}
+
+/// Commits an import policy for `peer_addr` that accepts every route and sets
+/// `source_addr`.
+async fn commit_source_address(server: &TestServer, peer_addr: &str, source_addr: &str) {
+    let text = server.client.get_config().await.unwrap().text;
+    let mut candidate = BgpConfig::from_conf_str(&text).unwrap();
+    let name = "set-source";
+    candidate
+        .policy_definitions
+        .retain(|policy| policy.name != name);
+    candidate.policy_definitions.push(PolicyDefinitionConfig {
+        name: name.to_string(),
+        statements: Vec::new(),
+        default_action: Some(ActionsConfig {
+            accept: Some(true),
+            source_address: Some(source_addr.parse().unwrap()),
+            ..Default::default()
+        }),
+    });
+    let peer = candidate.find_peer_mut(peer_addr.parse().unwrap()).unwrap();
+    peer.afi_safis[0].import_policy = vec![name.to_string()];
+    server
+        .apply_config(candidate.to_conf_str().unwrap())
+        .await
+        .expect("commit");
+}
+
+/// A policy change gives the route in the kernel another source address. Other
+/// peers don't get the route again.
+#[tokio::test]
+async fn test_policy_source_address() {
+    let kernel = kernel_with_lo();
+    let addrs = ["127.0.0.1", "192.0.2.10", "192.0.2.11"];
+    kernel.set_ifaces(vec![iface(1, "lo", &addrs)]);
+    let peers = [("127.0.0.2", 65002), ("127.0.0.3", 65003)];
+    let (server, mut sessions) = setup_peers(&kernel, &peers).await;
+    let expected = |source: Option<&str>| {
+        let mut routes = installed(&["10.0.0.0/24"], "127.0.0.2");
+        for route in routes.values_mut() {
+            route.source = source.map(|addr| addr.parse().unwrap());
+        }
+        routes
+    };
+
+    announce(
+        &mut sessions[0],
+        &[24, 10, 0, 0],
+        "127.0.0.2",
+        vec![65002],
+        None,
+    )
+    .await;
+    poll_kernel(&kernel, expected(None)).await;
+    let nlri = |update: UpdateMessage| update.nlri_prefixes();
+    assert_eq!(
+        nlri(sessions[1].read_update().await),
+        ["10.0.0.0/24".parse().unwrap()]
+    );
+    for source in ["192.0.2.10", "192.0.2.11"] {
+        commit_source_address(&server, "127.0.0.2", source).await;
+        poll_kernel(&kernel, expected(Some(source))).await;
+    }
+
+    // The next UPDATE is for a new route.
+    announce(
+        &mut sessions[0],
+        &[24, 10, 0, 1],
+        "127.0.0.2",
+        vec![65002],
+        None,
+    )
+    .await;
+    assert_eq!(
+        nlri(sessions[1].read_update().await),
+        ["10.0.1.0/24".parse().unwrap()]
+    );
 }

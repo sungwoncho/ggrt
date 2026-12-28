@@ -63,7 +63,7 @@ use crate::conf::lang_bgp_rpki::parse_rpki_cache_block;
 use crate::conf::lang_bgp_telemetry::parse_telemetry_block;
 use crate::conf::lang_bgp_tunnel::parse_tunnel_block;
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 /// Body of `service bgp { ... }`.
@@ -932,6 +932,7 @@ fn parse_bgp_ls_block(tokens: &[Token], pos: &mut usize) -> Result<BgpLsBlock, P
 pub enum ValueKind {
     Asn,
     Ipv4,
+    Ipv6,
     IpAddr,
     PeerAddr,
     AddrPort,
@@ -956,6 +957,7 @@ impl ValueKind {
         match self {
             ValueKind::Asn => token.parse::<u32>().is_ok(),
             ValueKind::Ipv4 => token.parse::<std::net::Ipv4Addr>().is_ok(),
+            ValueKind::Ipv6 => token.parse::<Ipv6Addr>().is_ok(),
             ValueKind::IpAddr => token.parse::<std::net::IpAddr>().is_ok(),
             ValueKind::PeerAddr => token.parse::<PeerAddr>().is_ok(),
             ValueKind::AddrPort => token.parse::<std::net::SocketAddr>().is_ok(),
@@ -1927,6 +1929,7 @@ service bgp {
         match kind {
             ValueKind::Asn => "65001",
             ValueKind::Ipv4 => "1.2.3.4",
+            ValueKind::Ipv6 => "2001:db8::1",
             ValueKind::IpAddr => "1.2.3.4",
             ValueKind::PeerAddr => "fe80::1%eth0",
             ValueKind::AddrPort => "127.0.0.1:179",

@@ -20,6 +20,7 @@ use crate::conf::lang::{
     write_block, Item, ParseError, Token, TokenKind,
 };
 use crate::conf::lang_bgp::{check_once, expect_arg, open_block, quote_word, quoted, split_list};
+use crate::net::SourceAddr;
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -171,6 +172,7 @@ pub enum SetClause {
     LargeCommunity(CommunityOp),
     SetRpkiState(RpkiValidationKind),
     TunnelEncap(TunnelEncapSet),
+    SourceAddress(SourceAddr),
 }
 
 /// `set tunnel-encap <tunnel>[,<tunnel>]...|remove|remove-type <type>`.
@@ -417,6 +419,7 @@ impl fmt::Display for SetClause {
             SetClause::TunnelEncap(TunnelEncapSet::RemoveType(tunnel_type)) => {
                 write!(f, "set tunnel-encap remove-type {}", tunnel_type)
             }
+            SetClause::SourceAddress(addr) => write!(f, "set source-address {}", addr),
         }
     }
 }
@@ -804,6 +807,15 @@ fn parse_set_clause(
                 _ => TunnelEncapSet::Set(split_list(&value)),
             })
         }
+        "source-address" => {
+            let (value, _) = expect_word(tokens, pos)
+                .map_err(|_| parse_err(line, "source-address requires an IP address"))?;
+            SetClause::SourceAddress(
+                value
+                    .parse()
+                    .map_err(|_| parse_err(line, format!("invalid source-address '{}'", value)))?,
+            )
+        }
         other => {
             return Err(parse_err(
                 line,
@@ -1043,6 +1055,10 @@ service bgp {
                 "set med 10\n set next-hop self",
                 Some("invalid next-hop 'self'"),
             ),
+            (
+                "set source-address 192.0.2.10\n set source-address fd00::1",
+                Some("duplicate 'set source-address'"),
+            ),
         ];
         for (body, expected) in cases {
             let input = format!(
@@ -1058,6 +1074,24 @@ service bgp {
                     assert_eq!(err.line, 5, "{}", body);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_parse_source_address_errors() {
+        // (value, error)
+        let cases = [
+            ("", "source-address requires an IP address"),
+            ("127.0.0.1", "invalid source-address '127.0.0.1'"),
+            ("fe80::1", "invalid source-address 'fe80::1'"),
+        ];
+        for (value, want) in cases {
+            let input = format!(
+                "service bgp {{\n policy p {{\n default {{\n set source-address {value}\n accept\n }}\n }}\n}}"
+            );
+            let err = parse(&input).unwrap_err();
+            assert_eq!(err.message, want, "{value}");
+            assert_eq!(err.line, 4, "{value}");
         }
     }
 

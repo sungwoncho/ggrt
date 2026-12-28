@@ -38,7 +38,7 @@ use super::tbl_route::{
 };
 use super::{
     IfaceIndex, IntendedNh, IntendedNhs, IntendedRoute, Nh, NhInfo, NhUpdate, ProtocolRoute,
-    RouteFamilies, RouteInfo, RouteProtocol, RouteState, Weight, WorkQueue,
+    RouteFamilies, RouteInfo, RouteProtocol, RouteState, SourceAddrs, Weight, WorkQueue,
 };
 use crate::net::IpNetwork;
 
@@ -62,6 +62,8 @@ pub enum RouteWrite {
 pub struct RouteManager {
     /// Kernel metric of our routes. None if we install none.
     metric: Option<u32>,
+    /// For our routes without a source address of their own.
+    source_addrs: SourceAddrs,
     nh_mode: NhMode,
     routes: RouteTable,
     nhs: NhTable,
@@ -141,6 +143,49 @@ impl RouteManager {
         }
     }
 
+    /// Changes the source address of our routes that have none of their own. Those
+    /// that get another one have to be written.
+    pub fn set_source_addrs(&mut self, source_addrs: SourceAddrs) {
+        let before = mem::replace(&mut self.source_addrs, source_addrs);
+        if before == source_addrs {
+            return;
+        }
+        let changed =
+            self.prefixes(|dest| dest.selected().is_some() && dest.selected_source().is_none());
+        let changed = changed
+            .into_iter()
+            .filter(|prefix| before.for_prefix(prefix) != source_addrs.for_prefix(prefix));
+        self.to_reconcile.extend(changed);
+    }
+
+    /// An interface got `addr`, or it became usable. The kernel may now accept the
+    /// routes it refused with that source address.
+    pub fn source_addr_added(&mut self, addr: IpAddr) {
+        let refused = self.prefixes(Destination::is_refused).into_iter();
+        let refused: Vec<IpNetwork> = refused
+            .filter(|prefix| self.intended_source(prefix) == Some(addr))
+            .collect();
+        self.to_reconcile.extend(refused);
+    }
+
+    /// `addr` was deleted from an interface. Linux deletes the IPv4 routes that have it
+    /// as their source address, in older versions without an event. It takes it out of
+    /// IPv6 routes, without an event, unless they point to a group.
+    pub fn source_addr_deleted(&mut self, addr: IpAddr) {
+        for prefix in self.prefixes(|dest| dest.observed.source() == Some(addr)) {
+            let observed = self.observed(&prefix);
+            if addr.is_ipv6() && observed.nh_group().is_some() {
+                continue;
+            }
+            let stale = observed.stale().filter(|_| addr.is_ipv6());
+            let left = stale.map(|stale| ObservedRoute {
+                source: None,
+                ..stale.clone()
+            });
+            self.our_route_changed(prefix, left.as_ref());
+        }
+    }
+
     pub fn nh_mode(&self) -> NhMode {
         self.nh_mode
     }
@@ -179,24 +224,24 @@ impl RouteManager {
             protocol,
             prefix,
             nhs,
+            source,
         } = route;
         let group = self.group(nhs);
-        let (replaced, is_selected) = self.routes.update(prefix, |dest| {
-            let replaced = dest.remove_protocol(protocol);
-            dest.insert(Route::Protocol {
-                protocol,
-                metric,
-                group: Arc::clone(&group),
-            });
-            (replaced, dest.is_selected(protocol))
-        });
-        // The same route again.
-        if replaced
-            .as_ref()
-            .is_some_and(|replaced| Arc::ptr_eq(replaced, &group))
-        {
+        let route = Route::Protocol {
+            protocol,
+            metric,
+            group: Arc::clone(&group),
+            source: source.map(Box::new),
+        };
+        let known = self.routes.get(&prefix);
+        if known.is_some_and(|dest| dest.contains(&route)) {
             return;
         }
+        let (replaced, is_selected) = self.routes.update(prefix, |dest| {
+            let replaced = dest.remove_protocol(protocol);
+            dest.insert(route);
+            (replaced, dest.is_selected(protocol))
+        });
         if is_selected {
             self.selected_route_changed(prefix);
         }
@@ -677,7 +722,7 @@ impl RouteManager {
             .into_iter()
             .flat_map(|gateway| self.routes.covering(gateway))
             .filter(|(prefix, dest)| match dest.observed {
-                ObservedInstall::Unknown | ObservedInstall::Installed(_) => {
+                ObservedInstall::Unknown | ObservedInstall::Installed { .. } => {
                     dest.is_connected(&self.ifaces) || self.route_nhs(prefix).is_none()
                 }
                 ObservedInstall::Stale(_) => dest.is_connected(&self.ifaces),
@@ -885,7 +930,18 @@ impl RouteManager {
         Some(IntendedRoute {
             prefix: *prefix,
             nhs,
+            source: self.intended_source(prefix),
         })
+    }
+
+    /// The source address we intend for our route for `prefix`: its own, or else the
+    /// one for its family.
+    fn intended_source(&self, prefix: &IpNetwork) -> Option<IpAddr> {
+        let own = self
+            .routes
+            .get(prefix)
+            .and_then(Destination::selected_source);
+        own.or_else(|| self.source_addrs.for_prefix(prefix))
     }
 
     /// The gateways our route for `prefix` goes through. None if there is no
@@ -1086,6 +1142,7 @@ mod tests {
                 .iter()
                 .map(|gateway| (Nh::Direct(gateway.parse().unwrap()), Weight::ONE))
                 .collect(),
+            source: None,
         }
     }
 
@@ -1115,6 +1172,7 @@ mod tests {
             protocol,
             prefix,
             nhs: group.nhs.clone(),
+            source: None,
         })
     }
 
@@ -1172,6 +1230,7 @@ mod tests {
             )],
             nh_id: None,
             other_attrs: Box::default(),
+            source: None,
         }
     }
 
@@ -1557,6 +1616,7 @@ mod tests {
                 protocol: Bgp,
                 prefix: net(prefix),
                 nhs: BTreeMap::from([(recursive(nh), Weight::ONE)]),
+                source: None,
             })
         };
         let igp = |gateway: &str| kernel_route("10.255.0.0/16", 0, Some(gateway), 1);
@@ -1774,6 +1834,7 @@ mod tests {
             protocol,
             prefix,
             nhs,
+            source: None,
         })]);
         assert_eq!(gateway_of(&mut route_mgr), None);
         assert_consistent(&route_mgr, "sent again");
@@ -1828,6 +1889,7 @@ mod tests {
                 protocol: Bgp,
                 prefix: net("20.0.0.0/24"),
                 nhs: BTreeMap::from([(recursive("10.5.0.1"), Weight::ONE)]),
+                source: None,
             }),
         ]);
         take_to_reconcile(&mut route_mgr);
@@ -1897,6 +1959,7 @@ mod tests {
                 protocol: Bgp,
                 prefix: net("20.0.0.0/24"),
                 nhs: BTreeMap::from([(recursive("10.5.0.1"), Weight::ONE)]),
+                source: None,
             }),
         ]);
         take_to_reconcile(&mut route_mgr);
@@ -2286,6 +2349,7 @@ mod tests {
                         protocol: Bgp,
                         prefix,
                         nhs: nhs.collect(),
+                        source: None,
                     })]);
                 }
                 4 => route_mgr.apply_changes(vec![KribChange::Remove(Bgp, prefix)]),
@@ -2336,7 +2400,8 @@ mod tests {
                         2 => {
                             // Ours replaces them.
                             kernel.retain(|other| other.prefix != prefix || other.metric != 20);
-                            route_mgr.route_added(&prefix, (&intended.nhs).into());
+                            let written = ObservedRoute::from_intended(&intended, 20);
+                            route_mgr.route_added(&prefix, (&written).into());
                         }
                         _ => {
                             route_mgr.set_observed(&prefix, ObservedInstall::Missing);

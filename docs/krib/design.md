@@ -62,7 +62,7 @@ CPU. Everything else runs in other tasks and sends it messages:
 flowchart TD
   ggsh["ggsh"] <-->|gRPC| grpc["gRPC service"]
   grpc -->|ConfigOp| config["config task: service krib in ggrt.conf"]
-  config -->|"KribOp: retain-fib, fib-sync-interval"| krib["krib task: interfaces, routes"]
+  config -->|"KribOp: retain-fib, fib-sync-interval, source addresses"| krib["krib task: interfaces, routes"]
   grpc -->|"KribOp: list routes, next hops"| krib
   bgp["BGP (OSPF, static later)"] -->|"KribOp: best routes, next hops to track"| krib
   krib -->|"KribEvent: next hop states, interfaces"| bgp
@@ -149,6 +149,9 @@ How our routes look in the kernel.
 - On Linux 5.3+ our routes point to next hop objects, which are ours too:
   see [Next hop objects](#next-hop-objects).
 - An IPv4 route with an IPv6 gateway uses `RTA_VIA` (Linux 5.2+).
+- The source address from the protocol, or else from `source-ipv4` or
+  `source-ipv6`, is the route's `RTA_PREFSRC`. See
+  [Source address](#source-address).
 - On carrier loss the kernel keeps routes with their own gateway, flagged
   `linkdown`. `net.ipv4.conf.all.ignore_routes_with_linkdown=1` makes it
   skip them. Next hop objects on the link are deleted, as when it goes down.
@@ -177,6 +180,7 @@ struct ProtocolRoute {
     protocol: RouteProtocol,
     prefix: IpNetwork,
     nhs: BTreeMap<Nh, Weight>,        // several for ECMP
+    source: Option<IpAddr>,           // None: source-ipv4 or source-ipv6
 }
 
 enum RouteProtocol { Bgp }            // OSPF, static later
@@ -219,7 +223,7 @@ struct KernelRouteInfo {
     connected: bool,                  // directly on one of our links, see Connected subnets
     kind: ObservedRouteKind,
     nhs: Vec<ObservedNh>,
-    other_attrs: Box<[u8]>,           // what we don't use, e.g. the source address
+    other_attrs: Box<[u8]>,           // what we don't use of others' routes, e.g. the source address
 }
 
 struct NhGroup {                      // shared by routes with the same next hops
@@ -256,7 +260,7 @@ struct NhGroupId(NonZeroU32);         // the kernel's id of a next hop group
 enum ObservedInstall {                // our route in the kernel, as far as we know
     Missing,
     Unknown,                          // the kernel may have deleted it
-    Installed(ObservedNhs),
+    Installed { nhs: ObservedNhs, source: Option<Box<IpAddr>> },
     Stale(Box<ObservedRoute>),        // from before a restart
 }
 
@@ -265,7 +269,9 @@ enum ObservedNhs {                    // of our route in the kernel
     Inline(Arc<Vec<ObservedNh>>),      // has its own next hops
 }
 
-enum KernelError { Unreachable, Exists, NotFound, Permission, InUse, Unsupported, Io(i32) }
+enum KernelError {
+    Unreachable, Exists, NotFound, Permission, InUse, Unsupported, NoSourceAddress, Io(i32),
+}
 ```
 
 - Per prefix, a protocol gives one route. Its next hops map each next
@@ -287,7 +293,7 @@ krib follows every route in the main table, connected subnets included.
   `192.0.2.0/24` twice. We keep both, so if eth1 loses carrier, next hops
   in that subnet go through eth0.
 - Two kernel routes can have the same prefix, metric and interface, and
-  differ only in something krib doesn't use, like the source address. With
+  differ only in something krib doesn't use, like their source address. With
   `192.0.2.10/24` and `192.0.2.11/24` both on eth0, NetworkManager adds
   `192.0.2.0/24 dev eth0` twice, once with each address as `src`. We keep
   both routes, and tell them apart by the attributes we don't use, which we
@@ -603,7 +609,8 @@ subnet. For a refused group or a connected subnet, we delete a route from before
 restart right away.
 
 What the kernel has is unknown after an interface goes down: Linux deletes routes
-through it without an event. It is also unknown after
+through it without an event. It is also unknown after a route's
+[source address](#source-address) is deleted, and after
 [an event about a route at our metric](#when-someone-changes-our-route). So we write
 those again.
 
@@ -625,7 +632,8 @@ Say BGP sends `10.5.0.0/16` with next hop `192.168.1.1`, and the kernel refuses 
   second. Once the kernel accepts a write, the next failure starts at 1 second again.
 - A change doesn't wait for the backoff. If BGP sends another next hop, or the gateway
   changes to `192.168.1.7`, we write the route right away. The same goes if someone adds
-  or deletes a route for `10.5.0.0/16` at our metric, as theirs may have been in the way.
+  or deletes a route for `10.5.0.0/16` at our metric, as theirs may have been in the way,
+  and if an interface gets the route's [source address](#source-address).
 - If BGP withdraws the route, or its next hop no longer resolves, there is nothing to
   write, and the route is no longer `Failed`.
 - We store the error in the prefix's `install_err`. Next hops can't go through a
@@ -683,6 +691,43 @@ We delete other withdrawn routes only after we write the new ones.
 2. The other program deletes the `/128`.
 3. The next retry writes `2001:db8:5::/48 via 2001:db8::1`, and the kernel accepts it.
    That is at most 32 seconds later.
+
+#### Source address
+
+A protocol can give each route a source address: BGP does with
+`set source-address` in an import policy. A route without one gets `source-ipv4`
+or `source-ipv6`.
+
+- Linux has one source address per route, not one per next hop. If a prefix has
+  several paths with different ones, BGP gives us the best path's.
+- BGP sets an address only on routes of the same family. A route of the other
+  family keeps the one it has: refusing it would drop IPv6 routes only because an
+  IPv4 address is set in a policy that both families use.
+
+Linux accepts a route with a source address only if the address is on one of the
+router's interfaces. An IPv6 address doesn't count until duplicate address
+detection is done, about a second after it is added.
+
+| What happens to the address | Our IPv4 routes | Our IPv6 routes |
+|---|---|---|
+| It is missing when we write | refused | refused |
+| It is removed | Linux deletes them, in older versions without telling us | they stay, and keep the address |
+| It is removed, without next hop objects | the same | they stay, but Linux clears the address without telling us |
+| It is added, or detection is done | we write the refused ones again | we write the refused ones again |
+
+- When an address is removed, we write the routes again that Linux may have deleted or
+  changed: those with that address, but not IPv6 routes that point to a next hop
+  object. If the address is added back at once, the kernel accepts them.
+- The kernel only says that something in the route is invalid. If no interface has
+  the address, we set `Failed` with `NoSourceAddress`.
+- We don't install routes without the address instead. The router would then send
+  traffic from an address that the operator didn't want, without a sign of it.
+- We leave IPv6 routes in place when the address is removed. They still forward,
+  and Linux removes IPv6 addresses each time their link goes down. Without next
+  hop objects the route isn't what we wrote anymore, so we write it again, and it
+  fails.
+- A route in the kernel with another source address, from before a restart or a
+  config or policy change, is replaced like one with another gateway.
 
 ### Startup and shutdown
 
@@ -1201,6 +1246,8 @@ pub struct FibSnapshot {
 
 pub enum KernelEvent {
     IfaceChanged(IfaceIndex, IfaceChange), // its link or its addresses
+    AddrAdded(IpAddr),      // or it became usable
+    AddrDeleted(IpAddr),
     RouteAdded(ObservedRoute), // by another process
     RouteReplaced(ObservedRoute), // took the place of one with its prefix and metric
     RouteDeleted(ObservedRoute),
@@ -1556,6 +1603,9 @@ We log a warning when we don't use a route for this reason.
   stops, it asks krib for the value in use.
 - `fib-sync-interval <seconds>`: default 600, 0 for never, and not 1 to 59. Can
   change while the daemon runs.
+- `source-ipv4 <addr>`, `source-ipv6 <addr>`: not set by default. Can change while
+  the daemon runs: krib then writes every route of that family again that has no
+  source address of its own.
 - krib has its own `GetConfig` and `ApplyConfig` calls for its block.
 
 What comes next: [krib future work](future-work.md).

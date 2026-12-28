@@ -37,6 +37,11 @@ pub(super) const WATCH_RETRY: Duration = Duration::from_secs(1);
 pub enum KernelEvent {
     /// An interface or its addresses changed.
     IfaceChanged(IfaceIndex, IfaceChange),
+    /// An interface got this address, or it became usable, e.g. after duplicate
+    /// address detection.
+    AddrAdded(IpAddr),
+    /// This address was deleted from an interface.
+    AddrDeleted(IpAddr),
     /// Another process added or replaced a route in the main table. Our
     /// writes are filtered out.
     RouteAdded(ObservedRoute),
@@ -310,6 +315,8 @@ pub struct ObservedRoute {
     pub nhs: Vec<ObservedNh>,
     /// The next hop object it points to, if any: a group or a single next hop.
     pub nh_id: Option<NhObjectId>,
+    /// Its source address, if it is ours.
+    pub source: Option<IpAddr>,
     /// The attributes we don't use, e.g. the source address, as the kernel sent
     /// them. They tell apart others' routes that are the same in all else.
     /// Empty for ours.
@@ -332,6 +339,7 @@ impl ObservedRoute {
             kind: ObservedRouteKind::Unicast,
             nhs: nhs.iter().map(ObservedNh::from).collect(),
             nh_id: route.nhs.nh_group().map(NhObjectId::from),
+            source: route.source,
             other_attrs: Box::default(),
         }
     }
@@ -370,6 +378,8 @@ pub enum KernelError {
     InUse,
     /// Not supported on this OS.
     Unsupported,
+    /// No interface has the route's source address.
+    NoSourceAddress,
     /// Any other errno.
     Io(i32),
 }
@@ -390,6 +400,7 @@ impl KernelError {
             KernelError::Permission => "Permission",
             KernelError::InUse => "InUse",
             KernelError::Unsupported => "Unsupported",
+            KernelError::NoSourceAddress => "NoSourceAddress",
             KernelError::Io(_) => "Io",
         }
     }
@@ -404,6 +415,9 @@ impl fmt::Display for KernelError {
             KernelError::Permission => write!(f, "permission denied"),
             KernelError::InUse => write!(f, "another daemon already installs routes on this host"),
             KernelError::Unsupported => write!(f, "not supported on this OS"),
+            KernelError::NoSourceAddress => {
+                write!(f, "no interface has the source address")
+            }
             KernelError::Io(errno) => write!(f, "{}", io::Error::from_raw_os_error(*errno)),
         }
     }

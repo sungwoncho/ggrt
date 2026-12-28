@@ -123,8 +123,8 @@ The `Krib` metrics need `service krib`.
 
 `KribInstallFailureCount` `Reason` values: `Unreachable` (the kernel
 can't reach the gateway, e.g. its interface just went down), `Permission`,
-`Unsupported` (the OS can't install routes) and `Io` (any other kernel
-error). A route whose next hop can't
+`Unsupported` (the OS can't install routes), `NoSourceAddress` (no interface
+has the route's source address) and `Io` (any other kernel error). A route whose next hop can't
 be resolved isn't tried, so it doesn't count. We retry a refused route, but count it
 again only if the kernel gives another error.
 

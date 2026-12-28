@@ -186,6 +186,7 @@ fn path(peer: u8, path_id: Option<PathId>, attrs: &Attrs) -> Path {
         tunnel_encap: None,
         evpn_attrs: None,
         partial_attrs: ThinVec::new(),
+        source_addr: None,
     })
     .with_remote_path_id(path_id)
 }

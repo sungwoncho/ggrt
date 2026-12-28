@@ -340,6 +340,7 @@ pub(super) fn build_export_attrs(
             .filter(|_| ctx.tunnel_encap_send),
         evpn_attrs: path.attrs.evpn_attrs.clone(),
         partial_attrs: path.attrs.partial_attrs.clone(),
+        source_addr: None,
     })
 }
 
@@ -1447,6 +1448,7 @@ mod tests {
             tunnel_encap: None,
             evpn_attrs: None,
             partial_attrs: ThinVec::new(),
+            source_addr: None,
         });
 
         // iBGP: include LOCAL_PREF
@@ -1634,6 +1636,7 @@ mod tests {
                 tunnel_encap: None,
                 evpn_attrs: None,
                 partial_attrs: ThinVec::new(),
+                source_addr: None,
             });
 
             let ctx = make_peer_export_ctx(
@@ -1753,6 +1756,7 @@ mod tests {
                 tunnel_encap: None,
                 evpn_attrs: None,
                 partial_attrs: ThinVec::new(),
+                source_addr: None,
             })
             .with_rpki_state(test_case.rpki_state);
 
@@ -1987,6 +1991,7 @@ mod tests {
                 tunnel_encap: None,
                 evpn_attrs: None,
                 partial_attrs: ThinVec::new(),
+                source_addr: None,
             })
         };
 

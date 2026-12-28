@@ -24,6 +24,7 @@ use crate::conf::lang_bgp::{
     StatementBlock, TunnelBlock, TunnelEncapSet, TunnelLabelHandling, TunnelProtocol, TunnelStmt,
     TunnelTypeConfig,
 };
+use crate::net::SourceAddr;
 use serde::{Deserialize, Serialize};
 use std::iter;
 use std::net::IpAddr;
@@ -370,6 +371,9 @@ pub struct ActionsConfig {
     pub set_rpki_state: Option<RpkiValidationConfig>,
     #[serde(default)]
     pub tunnel_encap: Option<TunnelEncapActionConfig>,
+    /// Source address of the routes we install.
+    #[serde(default)]
+    pub source_address: Option<SourceAddr>,
 }
 
 /// Tunnel Encapsulation action (RFC 9012).
@@ -585,6 +589,10 @@ fn apply_set_clause(actions: ActionsConfig, clause: &SetClause) -> ActionsConfig
                     TunnelEncapActionConfig::RemoveType(tunnel_type.clone())
                 }
             }),
+            ..actions
+        },
+        SetClause::SourceAddress(addr) => ActionsConfig {
+            source_address: Some(*addr),
             ..actions
         },
     }
@@ -843,6 +851,9 @@ fn statement_config_to_block(stmt: &StatementConfig) -> Result<StatementBlock, S
             }
         }));
     }
+    if let Some(addr) = acts.source_address {
+        sets.push(SetClause::SourceAddress(addr));
+    }
 
     let filter_action = match (acts.accept.unwrap_or(false), acts.reject.unwrap_or(false)) {
         (true, false) => Some(FilterAction::Accept),
@@ -885,7 +896,8 @@ fn config_to_filter_action(actions: &ActionsConfig) -> Option<FilterAction> {
         || !actions.ext_community.is_empty()
         || !actions.large_community.is_empty()
         || actions.set_rpki_state.is_some()
-        || actions.tunnel_encap.is_some();
+        || actions.tunnel_encap.is_some()
+        || actions.source_address.is_some();
     if has_transform {
         return None;
     }
@@ -1511,6 +1523,7 @@ service bgp {
                     }],
                     set_rpki_state: Some(RpkiValidationConfig::Invalid),
                     tunnel_encap: Some(TunnelEncapActionConfig::RemoveType("ip-in-ip".to_string())),
+                    source_address: Some("192.0.2.10".parse().unwrap()),
                 },
             }],
         });
@@ -1568,6 +1581,7 @@ service bgp {
         assert_eq!(acts.ext_community[0].operation, "remove");
         assert_eq!(acts.large_community[0].operation, "replace");
         assert_eq!(acts.set_rpki_state, Some(RpkiValidationConfig::Invalid));
+        assert_eq!(acts.source_address, Some("192.0.2.10".parse().unwrap()));
         assert_eq!(
             acts.tunnel_encap,
             Some(TunnelEncapActionConfig::RemoveType("ip-in-ip".to_string()))

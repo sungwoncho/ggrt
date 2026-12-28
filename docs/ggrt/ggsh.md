@@ -222,7 +222,9 @@ In `(config-krib)`:
 metric <u32>
 retain-fib <bool>
 fib-sync-interval <seconds>
-unset <metric|retain-fib|fib-sync-interval>
+source-ipv4 <ipv4>
+source-ipv6 <ipv6>
+unset <metric|retain-fib|fib-sync-interval|source-ipv4|source-ipv6>
 ```
 
 See [krib](../krib/configuration.md) for what they do.

@@ -158,6 +158,7 @@ async fn serve(
             metric: body.metric(),
             retain_fib: body.retain_fib(),
             fib_sync_interval: body.fib_sync_interval(),
+            source_addrs: body.into(),
         },
         None => RouteInstall::Off,
     };

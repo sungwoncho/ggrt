@@ -36,7 +36,7 @@ use crate::conf::bgp::{
     LargeCommunityActionConfig, MatchOptionConfig, MatchSetRefConfig, MedActionConfig,
     StatementConfig, TunnelConfig, TunnelEncapActionConfig,
 };
-use crate::net::IpNetwork;
+use crate::net::{IpNetwork, SourceAddr};
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -390,6 +390,9 @@ impl Statement {
                     actions.tunnel_encap =
                         Some(TunnelEncapActionConfig::RemoveType(tunnel_type.to_string()));
                 }
+                Action::SetSourceAddr(addr) => {
+                    actions.source_address = Some(*addr);
+                }
             }
         }
 
@@ -423,6 +426,7 @@ impl Statement {
         for action in &self.actions {
             match action {
                 Action::SetRpkiState(state) => path.rpki_state = *state,
+                Action::SetSourceAddr(addr) if !fits_route(addr, route_key) => {}
                 _ => action.edit(attrs.get_or_insert_with(|| PathAttrs::clone(&path.attrs))),
             }
         }
@@ -459,6 +463,9 @@ pub enum Action {
     RemoveTunnelEncap,
     /// Remove tunnels and Encapsulation extended communities of a type.
     RemoveTunnelType(TunnelType),
+    /// Set the source address of the route in the kernel. Does nothing to
+    /// routes of the other family.
+    SetSourceAddr(SourceAddr),
 }
 
 impl Action {
@@ -469,6 +476,7 @@ impl Action {
             Action::SetLocalPref(value) => attrs.local_pref = Some(*value),
             Action::SetMed(value) => attrs.med = *value,
             Action::SetNextHop(addr) => attrs.next_hop = (*addr).into(),
+            Action::SetSourceAddr(addr) => attrs.source_addr = Some((*addr).into()),
             Action::SetCommunity(op) => match op {
                 CommunityOp::Add(to_add) => {
                     for &comm in to_add {
@@ -553,6 +561,11 @@ impl Action {
             }
         }
     }
+}
+
+/// Whether the route is for a prefix of the address's family.
+fn fits_route(addr: &SourceAddr, route_key: &RouteKey) -> bool {
+    matches!(route_key, RouteKey::Prefix(prefix) if addr.fits(prefix))
 }
 
 /// Set or clear Partial on the Tunnel Encapsulation attribute (RFC 4271
@@ -1174,6 +1187,10 @@ fn add_actions(
         stmt = stmt.then(action);
     }
 
+    if let Some(addr) = actions.source_address {
+        stmt = stmt.then(Action::SetSourceAddr(addr));
+    }
+
     if actions.reject == Some(true) {
         stmt = stmt.reject();
     } else if actions.accept == Some(true) {
@@ -1339,6 +1356,32 @@ mod tests {
             set_only.evaluate(&test_prefix_key(), &mut path),
             PolicyResult::Continue
         );
+    }
+
+    #[test]
+    fn test_set_source_addr() {
+        let ipv4: SourceAddr = "192.0.2.10".parse().unwrap();
+        let ipv6: SourceAddr = "fd00::1".parse().unwrap();
+        // A policy for both families has a statement for each.
+        let policy = Policy::new("both".to_string())
+            .with(Statement::new().then(Action::SetSourceAddr(ipv4)))
+            .with(Statement::new().then(Action::SetSourceAddr(ipv6)).accept());
+        // (route, its source address)
+        let cases = [
+            (test_prefix_key(), Some(ipv4)),
+            (prefix_key("2001:db8::/32".parse().unwrap()), Some(ipv6)),
+            (make_ls_route_key(LsNlriType::Node, 4, 0, None, None), None),
+        ];
+        for (key, expected) in cases {
+            let mut path = create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)));
+            assert!(policy.accept(&key, &mut path), "{:?}", key);
+            assert_eq!(
+                path.attrs.source_addr,
+                expected.map(IpAddr::from),
+                "{:?}",
+                key
+            );
+        }
     }
 
     #[test]

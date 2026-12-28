@@ -820,6 +820,14 @@ async fn configure_krib() {
         ),
         (
             KRIB,
+            "service krib\nsource-ipv4 192.0.2.10\nsource-ipv6 2001:db8::10\nshow diff\ncommit\n"
+                .to_string(),
+            "+ service krib source-ipv6 2001:db8::10",
+            "service krib {\n  source-ipv4 192.0.2.10\n  source-ipv6 2001:db8::10\n}\n",
+            false,
+        ),
+        (
+            KRIB,
             "service krib\nunset metric\ncommit\n".to_string(),
             "metric not set",
             KRIB,

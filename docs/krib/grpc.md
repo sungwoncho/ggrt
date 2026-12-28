@@ -84,7 +84,7 @@ Returns the running `service krib` block, or empty text without one. See [GetCon
 
 ## ApplyConfig
 
-Replaces the `service krib` block. Only `retain-fib` and `fib-sync-interval` can change while the daemon runs. See [ApplyConfig](../ggrt/grpc.md#applyconfig).
+Replaces the `service krib` block. Changing `metric`, or adding or removing the block, needs a daemon restart. See [ApplyConfig](../ggrt/grpc.md#applyconfig).
 
 ## Messages
 

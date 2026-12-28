@@ -13,13 +13,13 @@
 // limitations under the License.
 
 //! krib with a full table: load it, then change the kernel's route to its
-//! next hops.
+//! next hops, and the router's addresses.
 
 use ggrt::krib::{
     self, FibSnapshot, Gateway, IfaceChange, IfaceIndex, IfaceInfo, IntendedRoute, Kernel,
     KernelError, KernelEvent, KribChange, Nh, NhGroupId, NhId, NhObject, NhObjectId, ObservedNh,
     ObservedRoute, ObservedRouteKind, ProtocolRoute, RouteInstall, RouteOutcome, RouteProtocol,
-    Via, Weight,
+    SourceAddrs, Via, Weight,
 };
 use ggrt::net::{IpNetwork, Ipv4Net};
 use ggrt::telemetry::Telemetry;
@@ -180,6 +180,7 @@ fn kernel_route(prefix: &str, gateway: Option<&str>) -> ObservedRoute {
             Weight::ONE,
         )],
         nh_id: None,
+        source: None,
         other_attrs: Box::default(),
     }
 }
@@ -194,6 +195,7 @@ fn route(index: usize, nhs: usize) -> KribChange {
             prefix_length: 24,
         }),
         nhs: BTreeMap::from([(Nh::Recursive(IpAddr::V4(nh)), Weight::ONE)]),
+        source: None,
     })
 }
 
@@ -231,6 +233,7 @@ async fn run(nhs: usize, nh_groups: bool) {
             metric: 20,
             retain_fib: false,
             fib_sync_interval: None,
+            source_addrs: SourceAddrs::default(),
         },
         Telemetry::default(),
     )
@@ -301,6 +304,32 @@ async fn run(nhs: usize, nh_groups: bool) {
             times[times.len() / 2],
             times[times.len() - 1],
             rss_mb() - rss_before
+        );
+    }
+
+    // Addresses that no route uses as its source address are deleted.
+    for events in [1, 100] {
+        let mut times = Vec::new();
+        for _ in 0..6 {
+            let started = Instant::now();
+            for index in 0..events {
+                let addr = Ipv4Addr::new(198, 51, 100, index);
+                let changed = KernelEvent::AddrDeleted(IpAddr::V4(addr));
+                kernel_event_tx.send(changed).unwrap();
+            }
+            // Answered after the events.
+            krib.iface("eth0").await.unwrap();
+            times.push(started.elapsed().as_micros());
+        }
+        times.sort();
+        println!(
+            "RESULT krib next_hops={} nh_groups={} phase=addrs events={} min_us={} median_us={} max_us={}",
+            nhs,
+            nh_groups,
+            events,
+            times[0],
+            times[times.len() / 2],
+            times[times.len() - 1],
         );
     }
     krib.shutdown().await;

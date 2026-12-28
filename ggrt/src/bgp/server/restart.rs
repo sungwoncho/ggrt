@@ -270,7 +270,7 @@ mod tests {
     use crate::conf::bgp::{Asn, GracefulRestartConfig, RestartTime};
     use crate::krib::{
         self, Gateway, IfaceIndex, IntendedNh, IntendedNhs, IntendedRoute, Kernel, MemoryKernel,
-        RouteInstall, Weight,
+        RouteInstall, SourceAddrs, Weight,
     };
     use crate::telemetry::Telemetry;
     use std::net::Ipv4Addr;
@@ -289,6 +289,7 @@ mod tests {
                 },
                 weight: Weight::ONE,
             }]),
+            source: None,
         };
         assert_eq!(kernel.add_routes(20, &[leftover]).await, vec![Ok(())]);
         krib::start(
@@ -297,6 +298,7 @@ mod tests {
                 metric: 20,
                 retain_fib: false,
                 fib_sync_interval: None,
+                source_addrs: SourceAddrs::default(),
             },
             Telemetry::default(),
         )

@@ -45,7 +45,7 @@ IPv4 routes without telling us, and we keep resolving through them.
 ## Later
 
 - **Route model**: table, admin distance, metric and tag on a route.
-  Next hops with MPLS labels, encapsulation, source address and MTU.
+  Next hops with MPLS labels, encapsulation and MTU.
   Each comes with the feature that needs it.
 - **Admin distance**: with the second protocol. BGP sets 20 for eBGP and
   200 for iBGP; krib compares numbers.

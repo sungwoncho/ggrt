@@ -198,6 +198,7 @@ pub fn create_update_message(
         tunnel_encap: None,
         evpn_attrs: None,
         partial_attrs: ThinVec::new(),
+        source_addr: None,
     });
 
     let update = UpdateMessage::new(
@@ -341,5 +342,6 @@ pub fn proto_path_to_rib_path(proto_path: &ggrt::bgp::grpc::proto::Path) -> Resu
         tunnel_encap: None,
         evpn_attrs: None,
         partial_attrs: ThinVec::new(),
+        source_addr: None,
     }))
 }

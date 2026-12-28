@@ -68,6 +68,9 @@ pub struct PathAttrs {
     /// RFC 4271 Section 5: type codes of recognized optional transitive
     /// attributes received with Partial set.
     pub partial_attrs: ThinVec<u8>,
+    /// Source address of the route in the kernel, set by import policy. Not a
+    /// BGP attribute: never sent.
+    pub source_addr: Option<IpAddr>,
 }
 
 impl Intern for PathAttrs {
@@ -100,6 +103,7 @@ impl PathAttrs {
             tunnel_encap: None,
             evpn_attrs: None,
             partial_attrs: ThinVec::new(),
+            source_addr: None,
         }
     }
 }
@@ -276,6 +280,7 @@ impl Path {
             tunnel_encap: update_msg.tunnel_encap().map(Arc::new),
             evpn_attrs: None,
             partial_attrs: update_msg.partial_attrs().into(),
+            source_addr: None,
         }))
     }
 
@@ -684,6 +689,7 @@ mod tests {
             tunnel_encap: None,
             evpn_attrs: None,
             partial_attrs: ThinVec::new(),
+            source_addr: None,
         })
     }
 
@@ -1245,6 +1251,7 @@ mod tests {
             tunnel_encap: None,
             evpn_attrs: None,
             partial_attrs: ThinVec::new(),
+            source_addr: None,
         });
         let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
         let update = UpdateMessage::new(&path, vec![prefix], DEFAULT_FORMAT);

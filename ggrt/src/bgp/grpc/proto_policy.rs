@@ -102,6 +102,7 @@ pub(super) fn proto_to_actions_config(actions: ProtoActionsConfig) -> ActionsCon
         ext_community: Vec::new(),
         large_community: Vec::new(),
         tunnel_encap: None,
+        source_address: None,
         set_rpki_state: actions.set_rpki_state.and_then(|v| {
             match ProtoRpkiValidation::try_from(v) {
                 Ok(ProtoRpkiValidation::RpkiValid) => Some(RpkiValidationConfig::Valid),

@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::spawn_blocking;
 use tracing::{error, info};
 
-use super::KribClient;
+use super::{KribClient, SourceAddrs};
 use crate::conf::fs::{write_service_block, ConfigChange, ConfigSnapshot, WRITE_LOCK_TIMEOUT};
 use crate::conf::lang::parse;
 use crate::conf::lang_krib::KribServiceBody;
@@ -135,10 +135,13 @@ impl ConfigTask {
         info!(
             retain_fib = new.retain_fib(),
             fib_sync_interval = ?new.fib_sync_interval(),
+            source_ipv4 = ?new.source_ipv4(),
+            source_ipv6 = ?new.source_ipv6(),
             "krib config changed"
         );
         self.krib.set_retain_fib(new.retain_fib());
         self.krib.set_fib_sync_interval(new.fib_sync_interval());
+        self.krib.set_source_addrs(new.into());
         self.body = Some(new.clone());
         Ok(saved.hash)
     }
@@ -162,8 +165,17 @@ fn snapshot(body: Option<&KribServiceBody>) -> ConfigSnapshot {
     ConfigSnapshot::new(body.map_or_else(String::new, |body| format!("{}\n", body)))
 }
 
-/// Rejects changes that need a daemon restart: everything but `retain-fib`
-/// and `fib-sync-interval`.
+impl From<&KribServiceBody> for SourceAddrs {
+    fn from(body: &KribServiceBody) -> Self {
+        SourceAddrs {
+            ipv4: body.source_ipv4(),
+            ipv6: body.source_ipv6(),
+        }
+    }
+}
+
+/// Rejects changes that need a daemon restart: `metric`, and whether there is a
+/// block.
 fn validate_changes(
     old: Option<&KribServiceBody>,
     new: Option<&KribServiceBody>,
@@ -204,6 +216,7 @@ mod tests {
             metric: running.metric(),
             retain_fib: running.retain_fib(),
             fib_sync_interval: running.fib_sync_interval(),
+            source_addrs: (&running).into(),
         };
         let (task, krib) = new_task(MemoryKernel::new(), route_install, Telemetry::default())
             .await
@@ -258,6 +271,12 @@ mod tests {
             ),
             ("", "", false, Ok(false)),
             (
+                "service krib {\n  source-ipv4 192.0.2.10\n}\n",
+                "service krib {\n  source-ipv4 192.0.2.11\n  source-ipv6 2001:db8::1\n}\n",
+                false,
+                Ok(true),
+            ),
+            (
                 "service krib {\n}\n",
                 "service krib {\n  retain-fib false\n  metric 30\n}\n",
                 false,
@@ -300,6 +319,7 @@ mod tests {
                     metric: body.metric(),
                     retain_fib: body.retain_fib(),
                     fib_sync_interval: body.fib_sync_interval(),
+                    source_addrs: body.into(),
                 },
                 None => RouteInstall::Off,
             };

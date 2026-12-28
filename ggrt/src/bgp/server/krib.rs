@@ -501,7 +501,7 @@ mod tests {
     use crate::bgp::table::RoutePath;
     use crate::bgp::test_helpers::create_test_path_with;
     use crate::conf::bgp::{Asn, BgpConfig};
-    use crate::krib::{start as start_krib, MemoryKernel, RouteInstall};
+    use crate::krib::{start as start_krib, MemoryKernel, RouteInstall, SourceAddrs};
     use crate::telemetry::Telemetry;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
@@ -587,6 +587,7 @@ mod tests {
             metric: 20,
             retain_fib: false,
             fib_sync_interval: None,
+            source_addrs: SourceAddrs::default(),
         };
         // (name, installs, the next hop 10.255.0.1, route, decision)
         let cases = [
@@ -715,6 +716,7 @@ mod tests {
                 metric: 20,
                 retain_fib: false,
                 fib_sync_interval: None,
+                source_addrs: SourceAddrs::default(),
             })
             .await,
         );

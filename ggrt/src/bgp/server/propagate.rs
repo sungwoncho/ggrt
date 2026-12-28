@@ -325,14 +325,18 @@ fn krib_change(
     let RouteKey::Prefix(prefix) = *key else {
         return None;
     };
-    let nh = best.and_then(|path| forwarding_nh(path.source(), *path.nh(), iface));
-    let Some(nh) = nh else {
+    let nh_and_source = best.and_then(|path| {
+        let nh = forwarding_nh(path.source(), *path.nh(), iface)?;
+        Some((nh, path.attrs.source_addr))
+    });
+    let Some((nh, source)) = nh_and_source else {
         return Some(KribChange::Remove(RouteProtocol::Bgp, prefix));
     };
     Some(KribChange::Set(ProtocolRoute {
         protocol: RouteProtocol::Bgp,
         prefix,
         nhs: BTreeMap::from([(nh, Weight::ONE)]),
+        source,
     }))
 }
 
@@ -372,8 +376,10 @@ mod tests {
                 protocol: RouteProtocol::Bgp,
                 prefix,
                 nhs: BTreeMap::from([(nh, Weight::ONE)]),
+                source: None,
             }))
         };
+        let source: IpAddr = "192.0.2.10".parse().unwrap();
         let remove = Some(KribChange::Remove(RouteProtocol::Bgp, prefix));
         let local = Arc::new(Path::new(PathAttrs::local(NextHopAddr::Ipv4(
             Ipv4Addr::new(192, 0, 2, 1),
@@ -388,6 +394,21 @@ mod tests {
                 path(NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)), false),
                 None,
                 set(Nh::Direct("192.0.2.1".parse().unwrap())),
+            ),
+            (
+                "ipv4 with a source address",
+                path(NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)), false).map(|path| {
+                    let mut path = Path::clone(&path);
+                    path.update_attrs(|attrs| attrs.source_addr = Some(source));
+                    Arc::new(path)
+                }),
+                None,
+                Some(KribChange::Set(ProtocolRoute {
+                    protocol: RouteProtocol::Bgp,
+                    prefix,
+                    nhs: BTreeMap::from([(Nh::Direct("192.0.2.1".parse().unwrap()), Weight::ONE)]),
+                    source: Some(source),
+                })),
             ),
             (
                 "ipv6",

@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::IpNetwork;
+use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
 
 /// RFC 6890 Section 2.2.2 blocks with Forwardable or Destination false.
 const BLOCKED_V4: &[(Ipv4Addr, u8)] = &[
@@ -69,9 +73,81 @@ pub fn is_martian(addr: IpAddr) -> bool {
     }
 }
 
+/// Source address for routes in the kernel. Never unspecified, loopback,
+/// multicast, IPv4 broadcast or IPv6 link-local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "IpAddr", into = "IpAddr")]
+pub struct SourceAddr(IpAddr);
+
+impl SourceAddr {
+    /// Whether the address has the same family as `prefix`.
+    pub fn fits(&self, prefix: &IpNetwork) -> bool {
+        self.0.is_ipv4() == matches!(prefix, IpNetwork::V4(_))
+    }
+}
+
+impl TryFrom<IpAddr> for SourceAddr {
+    type Error = String;
+
+    fn try_from(addr: IpAddr) -> Result<Self, Self::Error> {
+        let unusable = match addr {
+            IpAddr::V4(addr) => addr.is_broadcast(),
+            IpAddr::V6(addr) => addr.is_unicast_link_local(),
+        };
+        if unusable || addr.is_unspecified() || addr.is_loopback() || addr.is_multicast() {
+            return Err(format!("'{}' can't be a source address", addr));
+        }
+        Ok(SourceAddr(addr))
+    }
+}
+
+impl From<SourceAddr> for IpAddr {
+    fn from(source: SourceAddr) -> Self {
+        source.0
+    }
+}
+
+impl FromStr for SourceAddr {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let addr: IpAddr = value
+            .parse()
+            .map_err(|_| format!("'{}' is not an IP address", value))?;
+        addr.try_into()
+    }
+}
+
+impl fmt::Display for SourceAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_source_addr() {
+        // (address, whether it can be a source address)
+        let cases = [
+            ("192.0.2.10", true),
+            ("fd00::1", true),
+            ("0.0.0.0", false),
+            ("127.0.0.1", false),
+            ("224.0.0.1", false),
+            ("255.255.255.255", false),
+            ("::", false),
+            ("::1", false),
+            ("ff02::1", false),
+            ("fe80::1", false),
+            ("eth0", false),
+        ];
+        for (addr, valid) in cases {
+            assert_eq!(addr.parse::<SourceAddr>().is_ok(), valid, "{}", addr);
+        }
+    }
 
     #[test]
     fn test_is_martian() {
