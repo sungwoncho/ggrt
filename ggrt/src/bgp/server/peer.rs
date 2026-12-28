@@ -139,7 +139,8 @@ impl BgpServer {
             if old_cfg == *new_cfg {
                 continue;
             }
-            let (rerun_routes, route_refresh) = match session_effect(&old_cfg, new_cfg) {
+            let effect = session_effect(&old_cfg, new_cfg, self.config.asn);
+            let (rerun_routes, route_refresh) = match effect {
                 SessionEffect::Live {
                     rerun_routes,
                     route_refresh,

@@ -370,9 +370,7 @@ impl Peer {
             bgp_id: None,
             session_type: None,
             statistics: PeerStatistics::default(),
-            mrai_interval: Duration::from_secs(
-                config.min_route_advertisement_interval_secs.unwrap_or(0),
-            ),
+            mrai_interval: config.min_route_advertisement_interval(),
             last_update_sent: None,
             send_queue: Vec::new(),
             peer_op_rx,

@@ -2071,6 +2071,71 @@ async fn commit_peer_change(server: &TestServer, addr: &str, change: fn(&mut Con
         .expect("commit");
 }
 
+/// Committing the same settings in another order, or with defaults written
+/// out, keeps the session.
+#[tokio::test]
+async fn test_commit_same_peer_settings_keep_session() {
+    let addr = "127.0.0.2";
+    let families = [Afi::Ipv4, Afi::Ipv6].map(|afi| AfiSafi::new(afi, Safi::Unicast));
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    add_passive_peer(&mut config, addr);
+    let peer = &mut config.peers[0];
+    peer.asn = Asn::new(65002);
+    peer.afi_safis = families
+        .map(|family| AfiSafiConfig::new(family.afi, family.safi))
+        .to_vec();
+    peer.llgr = Some(LlgrConfig {
+        enabled: true,
+        stale_time: None,
+        afi_safis: Some(families.to_vec()),
+    });
+    let server = start_test_server(config).await;
+    let _peer = FakePeer::connect_and_handshake(
+        Some(addr),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        None,
+    )
+    .await;
+    poll_peer_established(&server, addr).await;
+    let established_at = || async { server.client.get_peers().await.unwrap()[0].established_at_ms };
+    let before = established_at().await;
+    assert!(before.is_some());
+
+    type Change = fn(&mut ConfPeerConfig);
+    let changes: [(&str, Change); 3] = [
+        ("family order", |peer| peer.afi_safis.reverse()),
+        ("llgr family order", |peer| {
+            let llgr = peer.llgr.as_mut().unwrap();
+            llgr.afi_safis.as_mut().unwrap().reverse();
+        }),
+        ("defaults written out", |peer| {
+            peer.min_route_advertisement_interval_secs = Some(0);
+            peer.delay_open_time_secs = Some(0);
+            peer.multihop = Some(false);
+            for family in &mut peer.afi_safis {
+                family.add_path_send = Some(peer.add_path_send);
+            }
+        }),
+    ];
+    for (desc, change) in changes {
+        let text = server.client.get_config().await.unwrap().text;
+        commit_peer_change(&server, addr, change).await;
+        assert_ne!(
+            server.client.get_config().await.unwrap().text,
+            text,
+            "{desc}"
+        );
+        poll_while(
+            || async { established_at().await == before },
+            Duration::from_secs(1),
+            &format!("{desc}: session was reset"),
+        )
+        .await;
+    }
+}
+
 /// IP-in-IP tunnel to 10.0.0.10 (RFC 9012 Section 3.1).
 const TUNNEL: [u8; 16] = [0, 7, 0, 12, 6, 10, 0, 0, 0, 0, 0, 1, 10, 0, 0, 10];
 

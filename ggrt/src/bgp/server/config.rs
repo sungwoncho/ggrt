@@ -21,9 +21,10 @@ use super::Error;
 use super::{BgpServer, SERVICE_KIND};
 use crate::bgp::log::{error, info, warn};
 use crate::bgp::metrics;
+use crate::bgp::peer::is_multihop;
 use crate::bgp::policy::set_tunnel::TunnelSet;
 use crate::bgp::policy::PolicyContext;
-use crate::bgp::table::{PathAttrs, RouteKey};
+use crate::bgp::table::{PathAttrs, RouteKey, SessionType};
 use crate::bgp::wire::comm::Community;
 use crate::bgp::wire::comm_ext::{format_ext_comm, parse_ext_comm};
 use crate::bgp::wire::comm_large::parse_large_comm;
@@ -35,10 +36,12 @@ use crate::bgp::wire::ls_nlri::{
     encode_ls_nlri_body, parse_ls_nlri_list, write_ls_nlri_list, LinkDescriptor, LsDescriptors,
     LsNlri, LsNlriBody, LsNlriType, NodeDescriptor, PrefixDescriptor,
 };
-use crate::bgp::wire::mp::{Afi, Safi};
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update::{NextHopAddr, Origin};
 use crate::bgp::wire::msg_update_types::{Aggregator, AsPathSegment, AsPathSegmentType};
-use crate::conf::bgp::{AfiSafiConfig, BgpConfig, PeerConfig, TelemetrySink, TunnelSetConfig};
+use crate::conf::bgp::{
+    AfiSafiConfig, Asn, BgpConfig, LlgrConfig, PeerConfig, TelemetrySink, TunnelSetConfig,
+};
 use crate::conf::fs::{write_service_block, WRITE_LOCK_TIMEOUT};
 use crate::conf::lang::{remove_stmts, set_stmt};
 use crate::conf::lang_bgp::{
@@ -184,27 +187,58 @@ pub(super) enum SessionEffect {
     },
 }
 
-/// The peer's families without their policies. No families means IPv4
-/// unicast (RFC 4760).
+/// The peer's families in a fixed order, with the peer's settings where they
+/// have none of their own. No families means IPv4 unicast (RFC 4760).
 fn families(peer: &PeerConfig) -> Vec<AfiSafiConfig> {
-    if peer.afi_safis.is_empty() {
-        return vec![AfiSafiConfig::new(Afi::Ipv4, Safi::Unicast)];
+    let mut families = peer.afi_safis.clone();
+    if families.is_empty() {
+        families.push(AfiSafiConfig::new(Afi::Ipv4, Safi::Unicast));
     }
-    peer.afi_safis
+    for family in &mut families {
+        family.max_prefix = family.max_prefix.or(peer.max_prefix);
+        family.add_path_send = family.add_path_send.or(Some(peer.add_path_send));
+    }
+    families.sort_by_key(|family| family_order(&family.afi_safi()));
+    families
+}
+
+fn without_policies(families: &[AfiSafiConfig]) -> Vec<AfiSafiConfig> {
+    families
         .iter()
-        .map(|family| {
-            let mut family = family.clone();
-            family.import_policy.clear();
-            family.export_policy.clear();
-            family
+        .map(|family| AfiSafiConfig {
+            import_policy: Vec::new(),
+            export_policy: Vec::new(),
+            ..family.clone()
         })
         .collect()
 }
 
+/// The peer's LLGR config with its families in a fixed order.
+fn sorted_llgr(peer: &PeerConfig) -> Option<LlgrConfig> {
+    let mut llgr = peer.llgr.clone()?;
+    if let Some(afi_safis) = &mut llgr.afi_safis {
+        afi_safis.sort_by_key(family_order);
+    }
+    Some(llgr)
+}
+
+fn family_order(afi_safi: &AfiSafi) -> (u16, u8) {
+    (afi_safi.afi as u16, afi_safi.safi as u8)
+}
+
+/// The peer's `multihop`, or its default when the peer's AS tells it.
+fn multihop_in_effect(peer: &PeerConfig, local_asn: Asn) -> Option<bool> {
+    match peer.asn {
+        Some(asn) => Some(is_multihop(peer, SessionType::new(local_asn, asn))),
+        None => peer.multihop,
+    }
+}
+
 /// The effect of changing a peer's config from `old` to `new` on its
-/// running session. Destructured so that every field is listed as applied
-/// live or needing a reset.
-pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffect {
+/// running session. Values are compared as they take effect: writing out a
+/// default changes nothing. Destructured so that every field is listed as
+/// applied live or needing a reset.
+pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig, local_asn: Asn) -> SessionEffect {
     let PeerConfig {
         // Applied live
         name: _,
@@ -216,7 +250,7 @@ pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffec
         tunnel_encap_accept,
         enforce_first_as,
         // Families need a reset, their policies apply live
-        afi_safis,
+        afi_safis: _,
         // Need a session reset
         addr,
         port,
@@ -224,10 +258,10 @@ pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffec
         damp_peer_oscillations,
         allow_automatic_stop,
         passive_mode,
-        delay_open_time_secs,
+        delay_open_time_secs: _,
         max_prefix,
         send_notification_without_open,
-        min_route_advertisement_interval_secs,
+        min_route_advertisement_interval_secs: _,
         graceful_restart,
         rr_client,
         rs_client,
@@ -236,21 +270,23 @@ pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffec
         asn,
         md5_key_file,
         ttl_min,
-        multihop,
+        multihop: _,
         local_addr,
-        llgr,
+        llgr: _,
         extended_next_hop,
     } = new;
+    let old_families = families(old);
+    let new_families = families(new);
     if old.addr != *addr
         || old.port != *port
         || old.idle_hold_time_secs != *idle_hold_time_secs
         || old.damp_peer_oscillations != *damp_peer_oscillations
         || old.allow_automatic_stop != *allow_automatic_stop
         || old.passive_mode != *passive_mode
-        || old.delay_open_time_secs != *delay_open_time_secs
+        || old.delay_open_time() != new.delay_open_time()
         || old.max_prefix != *max_prefix
         || old.send_notification_without_open != *send_notification_without_open
-        || old.min_route_advertisement_interval_secs != *min_route_advertisement_interval_secs
+        || old.min_route_advertisement_interval() != new.min_route_advertisement_interval()
         || old.graceful_restart != *graceful_restart
         || old.rr_client != *rr_client
         || old.rs_client != *rs_client
@@ -259,11 +295,11 @@ pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffec
         || old.asn != *asn
         || old.md5_key_file != *md5_key_file
         || old.ttl_min != *ttl_min
-        || old.multihop != *multihop
+        || multihop_in_effect(old, local_asn) != multihop_in_effect(new, local_asn)
         || old.local_addr != *local_addr
-        || old.llgr != *llgr
+        || sorted_llgr(old) != sorted_llgr(new)
         || old.extended_next_hop != *extended_next_hop
-        || families(old) != families(new)
+        || without_policies(&old_families) != without_policies(&new_families)
     {
         return SessionEffect::Reset;
     }
@@ -275,7 +311,7 @@ pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffec
         || old.send_rpki_community != *send_rpki_community
         || old.tunnel_encap_send != *tunnel_encap_send
         || old.enforce_first_as != *enforce_first_as
-        || old.afi_safis != *afi_safis;
+        || old_families != new_families;
     SessionEffect::Live {
         rerun_routes,
         route_refresh,
@@ -985,7 +1021,7 @@ mod tests {
     use crate::bgp::wire::comm_large::LargeCommunity;
     use crate::bgp::wire::rd::RouteDistinguisher;
     use crate::bgp::wire::tunnel::{Tunnel, TunnelEndpoint, IP_IN_IP};
-    use crate::conf::bgp::{Asn, TelemetryConfig};
+    use crate::conf::bgp::{AddPathSend, MaxPrefixAction, MaxPrefixSetting, TelemetryConfig};
     use crate::conf::lang_bgp::ORIGINATE_LS_EXAMPLE;
     use std::net::Ipv4Addr;
     use thin_vec::thin_vec;
@@ -1080,11 +1116,167 @@ mod tests {
                 want: SessionEffect::Reset,
             },
         ];
+        let local_asn = Asn::new(65000).unwrap();
         let old = PeerConfig::new(Ipv4Addr::new(10, 0, 0, 1).into(), Asn::new(65001).unwrap());
         for tc in cases {
             let mut new = old.clone();
             (tc.change)(&mut new);
-            assert_eq!(session_effect(&old, &new), tc.want, "{}", tc.desc);
+            assert_eq!(
+                session_effect(&old, &new, local_asn),
+                tc.want,
+                "{}",
+                tc.desc
+            );
+        }
+    }
+
+    /// A peer changed from `old` to `new`, both starting from a default eBGP
+    /// peer.
+    #[test]
+    fn test_session_effect_same_settings() {
+        const IPV4: AfiSafi = AfiSafi {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        };
+        const IPV6: AfiSafi = AfiSafi {
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+        };
+        const LIMIT: MaxPrefixSetting = MaxPrefixSetting {
+            limit: 100,
+            action: MaxPrefixAction::Terminate,
+        };
+        fn family(afi_safi: AfiSafi, policy: &str) -> AfiSafiConfig {
+            let mut family = AfiSafiConfig::new(afi_safi.afi, afi_safi.safi);
+            family.export_policy = vec![policy.to_string()];
+            family
+        }
+        fn llgr(families: &[AfiSafi]) -> Option<LlgrConfig> {
+            Some(LlgrConfig {
+                enabled: true,
+                stale_time: None,
+                afi_safis: Some(families.to_vec()),
+            })
+        }
+        type Change = fn(&mut PeerConfig);
+        const DEFAULT: Change = |_| {};
+        const KEEP: SessionEffect = SessionEffect::Live {
+            rerun_routes: false,
+            route_refresh: false,
+        };
+        const RERUN: SessionEffect = SessionEffect::Live {
+            rerun_routes: true,
+            route_refresh: false,
+        };
+        let cases: [(&str, Change, Change, SessionEffect); 14] = [
+            (
+                "family order",
+                |peer| peer.afi_safis = vec![family(IPV4, "a"), family(IPV6, "b")],
+                |peer| peer.afi_safis = vec![family(IPV6, "b"), family(IPV4, "a")],
+                KEEP,
+            ),
+            (
+                "family order and policy",
+                |peer| peer.afi_safis = vec![family(IPV4, "a"), family(IPV6, "b")],
+                |peer| peer.afi_safis = vec![family(IPV6, "a"), family(IPV4, "a")],
+                RERUN,
+            ),
+            (
+                "family order and removed family",
+                |peer| peer.afi_safis = vec![family(IPV4, "a"), family(IPV6, "b")],
+                |peer| peer.afi_safis = vec![family(IPV6, "b")],
+                SessionEffect::Reset,
+            ),
+            (
+                "llgr family order",
+                |peer| peer.llgr = llgr(&[IPV4, IPV6]),
+                |peer| peer.llgr = llgr(&[IPV6, IPV4]),
+                KEEP,
+            ),
+            (
+                "removed llgr family",
+                |peer| peer.llgr = llgr(&[IPV4, IPV6]),
+                |peer| peer.llgr = llgr(&[IPV6]),
+                SessionEffect::Reset,
+            ),
+            (
+                "min-route-advertisement-interval-secs 0",
+                DEFAULT,
+                |peer| peer.min_route_advertisement_interval_secs = Some(0),
+                KEEP,
+            ),
+            (
+                "delay-open-time-secs 0",
+                DEFAULT,
+                |peer| peer.delay_open_time_secs = Some(0),
+                KEEP,
+            ),
+            (
+                "delay-open-time-secs 1",
+                DEFAULT,
+                |peer| peer.delay_open_time_secs = Some(1),
+                SessionEffect::Reset,
+            ),
+            (
+                "multihop false on eBGP",
+                DEFAULT,
+                |peer| peer.multihop = Some(false),
+                KEEP,
+            ),
+            (
+                "multihop true on eBGP",
+                DEFAULT,
+                |peer| peer.multihop = Some(true),
+                SessionEffect::Reset,
+            ),
+            (
+                "multihop true on iBGP",
+                |peer| peer.asn = Asn::new(65000),
+                |peer| {
+                    peer.asn = Asn::new(65000);
+                    peer.multihop = Some(true);
+                },
+                KEEP,
+            ),
+            (
+                "multihop false without a remote AS",
+                |peer| peer.asn = None,
+                |peer| {
+                    peer.asn = None;
+                    peer.multihop = Some(false);
+                },
+                SessionEffect::Reset,
+            ),
+            (
+                "family with the peer's add-path-send and max-prefix",
+                |peer| peer.max_prefix = Some(LIMIT),
+                |peer| {
+                    peer.max_prefix = Some(LIMIT);
+                    let mut ipv4 = AfiSafiConfig::new(IPV4.afi, IPV4.safi);
+                    ipv4.add_path_send = Some(AddPathSend::Disabled);
+                    ipv4.max_prefix = Some(LIMIT);
+                    peer.afi_safis = vec![ipv4];
+                },
+                KEEP,
+            ),
+            (
+                "family with its own add-path-send",
+                DEFAULT,
+                |peer| {
+                    let mut ipv4 = AfiSafiConfig::new(IPV4.afi, IPV4.safi);
+                    ipv4.add_path_send = Some(AddPathSend::All);
+                    peer.afi_safis = vec![ipv4];
+                },
+                SessionEffect::Reset,
+            ),
+        ];
+        let base = PeerConfig::new(Ipv4Addr::new(10, 0, 0, 1).into(), Asn::new(65001).unwrap());
+        for (desc, set_old, set_new, want) in cases {
+            let (mut old, mut new) = (base.clone(), base.clone());
+            set_old(&mut old);
+            set_new(&mut new);
+            let local_asn = Asn::new(65000).unwrap();
+            assert_eq!(session_effect(&old, &new, local_asn), want, "{desc}");
         }
     }
 

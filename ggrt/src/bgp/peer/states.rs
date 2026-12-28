@@ -247,7 +247,7 @@ impl Peer {
             &[],
         );
         self.fsm.timers.stop_connect_retry();
-        if self.config.delay_open_time_secs.is_some() {
+        if self.config.delay_open_time().is_some() {
             self.fsm.timers.start_delay_open_timer();
         } else if let Err(e) = self.process_event(&FsmEvent::TcpConnectionConfirmed).await {
             error!(peer_ip = %self.addr, error = %e, "failed to send OPEN");

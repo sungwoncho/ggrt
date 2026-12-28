@@ -367,9 +367,16 @@ impl PeerConfig {
         self.ip().map(|ip| SocketAddr::new(ip, self.port))
     }
 
-    /// Returns the DelayOpenTime as a Duration, or None if disabled.
+    /// Returns the DelayOpenTime as a Duration, or None if disabled or zero.
     pub fn delay_open_time(&self) -> Option<Duration> {
-        self.delay_open_time_secs.map(Duration::from_secs)
+        self.delay_open_time_secs
+            .filter(|secs| *secs > 0)
+            .map(Duration::from_secs)
+    }
+
+    /// Minimum time between route advertisements. Zero: no wait.
+    pub fn min_route_advertisement_interval(&self) -> Duration {
+        Duration::from_secs(self.min_route_advertisement_interval_secs.unwrap_or(0))
     }
 
     /// RFC 4271 8.1.2: AllowAutomaticStart is true if IdleHoldTimer is configured.

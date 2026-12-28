@@ -247,6 +247,8 @@ A commit that changes a peer's settings applies them as follows:
 | `tunnel-encap-accept`, `enforce-first-as` | Applied without a reset. ggrt asks the peer for its routes again with a ROUTE-REFRESH, and resets the session only if the peer doesn't support it |
 | Anything else | Session reset |
 
+Only a change in effect counts. Listing a peer's `family` blocks in another order, or writing out a default such as `delay-open-time-secs 0`, keeps the session.
+
 ## Scripting
 
 ggsh accepts commands as positional arguments or on stdin and exits with a non-zero status on parse or execution errors:

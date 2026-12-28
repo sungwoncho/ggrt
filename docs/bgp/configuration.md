@@ -117,7 +117,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `tunnel-encap-send` | bool | Keep them on sent routes (default `false`). |
 | `admin-down` | bool | Administratively disable the peer. |
 | `idle-hold-time-secs` | u64 | Idle hold time before retry. |
-| `delay-open-time-secs` | u64 | Delay before sending OPEN. |
+| `delay-open-time-secs` | u64 | Delay before sending OPEN (default `0`: no delay). |
 | `damp-peer-oscillations` | bool | Exponential backoff on flaps. |
 | `min-route-advertisement-interval-secs` | u64 | MRAI. |
 | `allow-automatic-stop` | bool | FSM `AutomaticStop` enabled. |

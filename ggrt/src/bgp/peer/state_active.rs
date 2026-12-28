@@ -407,31 +407,25 @@ mod tests {
 
     #[tokio::test]
     async fn test_tcp_connection_success_active() {
-        let cases = vec![(None, BgpState::OpenSent), (Some(5), BgpState::Active)];
+        let cases = [
+            (None, BgpState::OpenSent),
+            (Some(0), BgpState::OpenSent),
+            (Some(5), BgpState::Active),
+        ];
 
         for (delay_open, expected_state) in cases {
             let mut peer = create_test_peer_with_state(BgpState::Active).await;
             peer.fsm.timers.start_connect_retry();
             peer.config.delay_open_time_secs = delay_open;
 
-            if delay_open.is_none() {
-                peer.process_event(&FsmEvent::TcpConnectionConfirmed)
-                    .await
-                    .unwrap();
+            peer.connection_ready().await;
 
-                assert_eq!(peer.state(), expected_state);
-                assert!(peer.fsm.timers.connect_retry_started.is_none());
-                assert!(peer.fsm.timers.hold_timer_started.is_some());
-                assert_eq!(peer.statistics.open_sent, 1);
-            } else {
-                peer.fsm.timers.stop_connect_retry();
-                peer.fsm.timers.start_delay_open_timer();
-
-                assert_eq!(peer.state(), expected_state);
-                assert!(peer.fsm.timers.connect_retry_started.is_none());
-                assert!(peer.fsm.timers.delay_open_timer_running());
-                assert_eq!(peer.statistics.open_sent, 0);
-            }
+            assert_eq!(peer.state(), expected_state, "{delay_open:?}");
+            assert!(peer.fsm.timers.connect_retry_started.is_none());
+            let open_sent = expected_state == BgpState::OpenSent;
+            assert_eq!(peer.fsm.timers.hold_timer_started.is_some(), open_sent);
+            assert_eq!(peer.fsm.timers.delay_open_timer_running(), !open_sent);
+            assert_eq!(peer.statistics.open_sent, u64::from(open_sent));
         }
     }
 }
