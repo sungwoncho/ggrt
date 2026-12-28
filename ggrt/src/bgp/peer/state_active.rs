@@ -47,6 +47,9 @@ impl Peer {
                         Some(PeerOp::ManualStop) => {
                             self.try_process_event(&FsmEvent::ManualStop).await;
                         }
+                        Some(PeerOp::AutomaticStop(subcode)) => {
+                            self.on_automatic_stop(subcode).await;
+                        }
                         Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                             self.on_conn_accepted(tcp_tx, tcp_rx).await;
                         }
@@ -94,6 +97,9 @@ impl Peer {
                     Some(PeerOp::SetConfig(config)) => self.config = *config,
                     Some(PeerOp::ManualStop) => {
                         self.try_process_event(&FsmEvent::ManualStop).await;
+                    }
+                    Some(PeerOp::AutomaticStop(subcode)) => {
+                        self.on_automatic_stop(subcode).await;
                     }
                     Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                         self.on_conn_accepted(tcp_tx, tcp_rx).await;

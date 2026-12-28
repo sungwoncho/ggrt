@@ -166,9 +166,7 @@ impl Peer {
                             return true;
                         }
                         PeerOp::AutomaticStop(subcode) => {
-                            self.try_process_event(&FsmEvent::AutomaticStop(subcode)).await;
-                            // After disconnect, so a GR restart timer is cancelled too
-                            self.set_manually_stopped();
+                            self.on_automatic_stop(subcode).await;
                             return false;
                         }
                         PeerOp::SetConfig(config) => self.config = *config,
@@ -295,6 +293,14 @@ impl Peer {
                 error = %e,
                 "failed to process event");
         }
+    }
+
+    /// Handle PeerOp::AutomaticStop: go to Idle and stay there until a manual start.
+    pub(super) async fn on_automatic_stop(&mut self, subcode: CeaseSubcode) {
+        self.try_process_event(&FsmEvent::AutomaticStop(subcode))
+            .await;
+        // After disconnect, so a GR restart timer is cancelled too
+        self.set_manually_stopped();
     }
 
     /// Stop session timers (hold timer and keepalive timer)
@@ -596,6 +602,53 @@ pub(super) mod tests {
                 peer.statistics.notification_sent, 1,
                 "NOTIFICATION with Cease should be sent"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_automatic_stop_op_before_open() {
+        // (state, DelayOpen running on a connection)
+        let cases = [
+            (BgpState::Connect, false),
+            (BgpState::Connect, true),
+            (BgpState::Active, false),
+            (BgpState::Active, true),
+        ];
+
+        for (state, delay_open) in cases {
+            let mut peer = create_test_peer_with_state(state).await;
+            let (peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
+            peer.peer_op_rx = peer_op_rx;
+            peer.fsm.timers.start_connect_retry();
+            if delay_open {
+                peer.fsm.timers.delay_open_time = Some(Duration::from_secs(300));
+                peer.fsm.timers.start_delay_open_timer();
+            } else {
+                peer.conn = None;
+            }
+
+            peer_op_tx
+                .send(PeerOp::AutomaticStop(CeaseSubcode::MaxPrefixesReached))
+                .unwrap();
+            while !peer.peer_op_rx.is_empty() {
+                let stopped = match state {
+                    BgpState::Connect => peer.handle_connect_state().await,
+                    _ => peer.handle_active_state().await,
+                };
+                assert!(!stopped, "{state:?}, delay_open {delay_open}");
+            }
+
+            assert_eq!(
+                peer.state(),
+                BgpState::Idle,
+                "{state:?}, delay_open {delay_open}"
+            );
+            assert!(peer.manually_stopped);
+            assert!(peer.conn.is_none());
+            assert!(!peer.fsm.timers.delay_open_timer_running());
+            assert!(peer.fsm.timers.connect_retry_started.is_none());
+            assert_eq!(peer.statistics.open_sent, 0);
+            assert_eq!(peer.statistics.notification_sent, 0);
         }
     }
 

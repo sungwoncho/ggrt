@@ -317,9 +317,7 @@ impl Peer {
                             return true;
                         }
                         PeerOp::AutomaticStop(subcode) => {
-                            self.try_process_event(&FsmEvent::AutomaticStop(subcode)).await;
-                            // After disconnect, so a GR restart timer is cancelled too
-                            self.set_manually_stopped();
+                            self.on_automatic_stop(subcode).await;
                             return false;
                         }
                         PeerOp::SetConfig(config) => self.config = *config,

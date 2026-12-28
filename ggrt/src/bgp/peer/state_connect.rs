@@ -50,6 +50,10 @@ impl Peer {
                         self.try_process_event(&FsmEvent::ManualStop).await;
                         return false;
                     }
+                    PeerOp::AutomaticStop(subcode) => {
+                        self.on_automatic_stop(subcode).await;
+                        return false;
+                    }
                     PeerOp::Shutdown(_) => return true,
                     _ => {}
                 }
@@ -111,6 +115,10 @@ impl Peer {
                             self.try_process_event(&FsmEvent::ManualStop).await;
                             return false;
                         }
+                        Some(PeerOp::AutomaticStop(subcode)) => {
+                            self.on_automatic_stop(subcode).await;
+                            return false;
+                        }
                         // RFC 4271 Section 6.8: keep dialing. The peer may already
                         // see our dial and resolve the collision on it.
                         Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx })
@@ -166,6 +174,9 @@ impl Peer {
                     Some(PeerOp::SetConfig(config)) => self.config = *config,
                     Some(PeerOp::ManualStop) => {
                         self.try_process_event(&FsmEvent::ManualStop).await;
+                    }
+                    Some(PeerOp::AutomaticStop(subcode)) => {
+                        self.on_automatic_stop(subcode).await;
                     }
                     Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                         self.on_conn_accepted(tcp_tx, tcp_rx).await;
