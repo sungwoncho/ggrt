@@ -25,6 +25,39 @@ def test_link_local_peering(topo: Topo) -> None:
     poll_until(lambda: r2.has_bgp_route(PREFIX), "route not received")
 
 
+@pytest.mark.parametrize("by_index", [False, True])
+def test_link_local_listen(topo: Topo, by_index: bool) -> None:
+    """r1 listens only on its link-local address and never dials. The config
+    names the interface by its name or its index. r1 has the same address on
+    another link, where it must not listen.
+
+    r1's link   r1's address   neighbor
+    to-r2       fe80::1        r2, fe80::2
+    to-r3       fe80::1        r3, fe80::2
+    """
+    r1, r2, r3 = topo.router("r1"), topo.router("r2"), topo.router("r3")
+    topo.add_link(r1, r2, link_local_only=True)
+    topo.add_link(r1, r3, link_local_only=True)
+    iface = r1.ip_json(f"link show {r1.iface}")[0]["ifindex"] if by_index else r1.iface
+
+    r1.start("ggbgpd", bgp_conf(
+        "1.1.1.1",
+        peer_conf("r2", f"{r2.addr}%{r1.iface}", "passive true"),
+        listen=f"[{r1.addr}%{iface}]:{BGP_PORT}",
+    ))
+    r2.start("ggbgpd", bgp_conf(
+        "2.2.2.2", peer_conf("r1", f"{r1.addr}%{r2.iface}"), listen=LISTEN_V6,
+    ))
+    poll_until(r1.is_established, "session did not establish")
+
+    def connects(router: Router) -> bool:
+        connect = f"import socket; socket.create_connection(('{r1.addr}%{router.iface}', {BGP_PORT}), 5)"
+        return router.run("python3", "-c", connect, check=False).returncode == 0
+
+    assert connects(r2), "r1 does not listen on its link to r2"
+    assert not connects(r3), "r1 listens on its link to r3"
+
+
 def test_link_local_other_link(topo: Topo) -> None:
     """r1 peers with r2. r3, on another link, has the same address as r2 and
     dials r1 first. r1 refuses it, then establishes with r2."""

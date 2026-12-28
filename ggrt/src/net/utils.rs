@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ffi::CString;
 use std::io;
 use std::mem;
 use std::os::unix::io::RawFd;
@@ -48,6 +49,14 @@ pub fn set_outgoing_ttl(fd: RawFd, ttl: u8) -> io::Result<()> {
         setsockopt(fd, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS, ttl)?;
     }
     setsockopt(fd, libc::IPPROTO_IP, libc::IP_TTL, ttl)
+}
+
+/// The index of the interface with this name.
+pub fn iface_index(name: &str) -> Option<u32> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: `name` is a NUL-terminated string.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (index != 0).then_some(index)
 }
 
 /// Whether the socket is an IPv6 socket.

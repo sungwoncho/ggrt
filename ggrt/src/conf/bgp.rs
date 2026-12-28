@@ -37,8 +37,9 @@ use crate::conf::lang_bgp::{
     RpkiCacheStmt, ServerGracefulRestartBlock, ServerGracefulRestartStmt, Setting, TelemetryBlock,
     TelemetryStmt,
 };
+use crate::net::iface_index;
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -191,6 +192,69 @@ fn default_prometheus_idle_timeout() -> u64 {
 
 fn default_prometheus_max_connection_age() -> u64 {
     60
+}
+
+/// A `listen-addr`: `10.0.0.1:179`, or `[fe80::1%eth0]:179` for a link-local
+/// address, which needs its interface (RFC 4007 Section 11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenAddr {
+    addr: SocketAddr,
+    interface: Option<String>,
+}
+
+impl ListenAddr {
+    /// The address to bind to, with the interface's index as its scope.
+    pub fn resolve(&self) -> Result<SocketAddr, String> {
+        let (SocketAddr::V6(addr), Some(interface)) = (self.addr, &self.interface) else {
+            return Ok(self.addr);
+        };
+        let index = iface_index(interface)
+            .or_else(|| interface.parse().ok().filter(|index| *index != 0))
+            .ok_or_else(|| {
+                format!(
+                    "listen address [{}%{}]:{}: interface not found",
+                    addr.ip(),
+                    interface,
+                    addr.port()
+                )
+            })?;
+        Ok(SocketAddrV6::new(*addr.ip(), addr.port(), addr.flowinfo(), index).into())
+    }
+}
+
+impl FromStr for ListenAddr {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, String> {
+        let invalid = || format!("invalid listen address {}", value);
+        let (addr, interface) = match value.split_once('%') {
+            Some((ip, rest)) => {
+                let (interface, port) = rest.rsplit_once("]:").ok_or_else(invalid)?;
+                (format!("{}]:{}", ip, port), Some(interface))
+            }
+            None => (value.to_string(), None),
+        };
+        let addr: SocketAddr = addr.parse().map_err(|_| invalid())?;
+        let link_local = matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unicast_link_local());
+        match interface {
+            None if link_local => Err(format!(
+                "link-local listen address {} needs an interface, e.g. [{}%eth0]:{}",
+                addr,
+                addr.ip(),
+                addr.port()
+            )),
+            Some("") => Err(format!("empty interface in listen address {}", value)),
+            // An index on another address has no effect.
+            Some(interface) if !link_local && interface.parse::<u32>().is_err() => Err(format!(
+                "listen address {}: only link-local IPv6 addresses take an interface",
+                value
+            )),
+            _ => Ok(ListenAddr {
+                addr,
+                interface: interface.filter(|_| link_local).map(str::to_string),
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -864,6 +928,43 @@ mod tests {
     use super::*;
     use crate::conf::bgp::Asn;
     use crate::conf::lang_bgp::{AsSegment, AsSegmentType, RouteOrigin};
+
+    #[test]
+    fn test_listen_addr() {
+        // Its name on Linux and on BSD.
+        let (name, index) = ["lo", "lo0"]
+            .into_iter()
+            .find_map(|name| iface_index(name).map(|index| (name, index)))
+            .unwrap();
+        let by_name = format!("[fe80::1%{name}]:179");
+        let by_index = format!("[fe80::1%{index}]:179");
+        // (listen address, address to bind to or error)
+        let cases = [
+            ("10.0.0.1:179", Ok("10.0.0.1:179")),
+            ("[::]:179", Ok("[::]:179")),
+            ("[::ffff:10.0.0.1]:179", Ok("[::ffff:10.0.0.1]:179")),
+            ("[2001:db8::1%5]:179", Ok("[2001:db8::1]:179")),
+            (&by_index, Ok(&by_index)),
+            (&by_name, Ok(&by_index)),
+            ("[fe80::1]:179", Err("needs an interface")),
+            ("[fe80::1%]:179", Err("empty interface")),
+            ("[fe80::1%0]:179", Err("interface not found")),
+            ("[fe80::1%no-such-iface]:179", Err("interface not found")),
+            ("[2001:db8::1%eth0]:179", Err("only link-local")),
+            ("fe80::1%eth0", Err("invalid listen address")),
+            ("[fe80::1%eth0]", Err("invalid listen address")),
+            ("[fe80::1%eth0]:x", Err("invalid listen address")),
+            ("10.0.0.1%eth0:179", Err("invalid listen address")),
+        ];
+        for (value, expected) in cases {
+            let resolved = value.parse::<ListenAddr>().and_then(|addr| addr.resolve());
+            match (resolved, expected) {
+                (Ok(addr), Ok(want)) => assert_eq!(addr, want.parse().unwrap(), "{value}"),
+                (Err(err), Err(want)) => assert!(err.contains(want), "{value}: {err}"),
+                (resolved, _) => panic!("{value}: got {resolved:?}"),
+            }
+        }
+    }
 
     #[test]
     fn test_to_conf_str_round_trip() {

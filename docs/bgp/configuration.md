@@ -42,6 +42,8 @@ service bgp {
 
 `listen-addr` is only where we accept connections. A `listen-addr` of `[::]` accepts both IPv4 and IPv6 peers. To set the source IP of the connections we open, use `local-addr` on the peer.
 
+To listen on an IPv6 link-local address, add its interface after a `%`, as in `[fe80::1%eth0]:179`. We then accept connections only on eth0. The interface must exist when the daemon starts.
+
 `asn`, `router-id` and `listen-addr` can't change while the daemon runs, since they affect every session. To change them, stop the daemon, edit `ggrt.conf` and start it again. Everything else can change at runtime.
 
 ## Peer Block

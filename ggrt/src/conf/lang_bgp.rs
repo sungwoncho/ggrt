@@ -45,7 +45,7 @@ pub use crate::conf::lang_bgp_rpki::*;
 pub use crate::conf::lang_bgp_telemetry::*;
 pub use crate::conf::lang_bgp_tunnel::*;
 
-use crate::conf::bgp::PeerAddr;
+use crate::conf::bgp::{ListenAddr, PeerAddr};
 use crate::conf::bgp_asn::Asn;
 use crate::conf::bgp_timer::HoldTime;
 use crate::conf::lang::{
@@ -876,6 +876,7 @@ pub enum ValueKind {
     IpAddr,
     PeerAddr,
     AddrPort,
+    ListenAddr,
     Prefix,
     Afi,
     Safi,
@@ -900,6 +901,7 @@ impl ValueKind {
             ValueKind::IpAddr => token.parse::<std::net::IpAddr>().is_ok(),
             ValueKind::PeerAddr => token.parse::<PeerAddr>().is_ok(),
             ValueKind::AddrPort => token.parse::<std::net::SocketAddr>().is_ok(),
+            ValueKind::ListenAddr => token.parse::<ListenAddr>().is_ok(),
             ValueKind::Prefix => token.contains('/'),
             ValueKind::Afi => matches!(token, "ipv4" | "ipv6" | "ls"),
             ValueKind::Safi => matches!(token, "unicast" | "multicast"),
@@ -986,7 +988,7 @@ impl BgpKey {
         match self {
             BgpKey::Asn => ValueKind::Asn,
             BgpKey::RouterId => ValueKind::Ipv4,
-            BgpKey::ListenAddr => ValueKind::AddrPort,
+            BgpKey::ListenAddr => ValueKind::ListenAddr,
             BgpKey::LogLevel => ValueKind::LogLevel,
             BgpKey::HoldTime => ValueKind::U64,
             BgpKey::ConnectRetry => ValueKind::U64,
@@ -1760,6 +1762,7 @@ service bgp {
             ValueKind::IpAddr => "1.2.3.4",
             ValueKind::PeerAddr => "fe80::1%eth0",
             ValueKind::AddrPort => "127.0.0.1:179",
+            ValueKind::ListenAddr => "[fe80::1%eth0]:179",
             ValueKind::LogLevel => "debug",
             ValueKind::String => "value",
             ValueKind::Prefix => "10.0.0.0/24",

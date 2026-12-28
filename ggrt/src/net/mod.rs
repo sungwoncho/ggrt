@@ -49,6 +49,7 @@ pub use prefix_map::PrefixMap;
 pub use special::is_martian;
 pub use trie::Prefix;
 pub(crate) use trie::PrefixTrie;
+pub use utils::iface_index;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use utils::set_outgoing_ttl;
 pub use utils::set_tcp_keepalive;

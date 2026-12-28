@@ -88,7 +88,7 @@ impl BgpServer {
 
         let local_asn = self.config.asn;
         let cluster_id = self.config.cluster_id();
-        let local_addr = self.local_addr;
+        let listen_ip = self.listen_addr.ip();
         let peer_cfg_by_ip: HashMap<IpAddr, &PeerConfig> = self
             .config
             .peers
@@ -111,7 +111,7 @@ impl BgpServer {
 
             let peer_asn = conn.asn.unwrap_or(local_asn);
             let nhs = conn.next_hops.as_ref();
-            let (local_ipv4, local_ipv6) = local_nhs(nhs, local_addr);
+            let (local_ipv4, local_ipv6) = local_nhs(nhs, listen_ip);
             let local_link_local = nhs.and_then(|nhs| nhs.link_local);
             let send_format = conn.send_format();
             let negotiated_afi_safis = conn.negotiated_afi_safis();
@@ -180,7 +180,7 @@ impl BgpServer {
             };
             let send_format = conn.send_format();
             let nhs = conn.next_hops.as_ref();
-            let (local_ipv4, local_ipv6) = local_nhs(nhs, self.local_addr);
+            let (local_ipv4, local_ipv6) = local_nhs(nhs, self.listen_addr.ip());
             let local_link_local = nhs.and_then(|nhs| nhs.link_local);
             let negotiated_afi_safis = conn.negotiated_afi_safis();
             (

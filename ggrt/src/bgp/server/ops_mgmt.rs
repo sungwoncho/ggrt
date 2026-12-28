@@ -319,8 +319,8 @@ impl BgpServer {
                 let num_routes = self.rib.loc().len() as u64;
                 let num_paths = self.rib.loc().paths_len() as u64;
                 let _ = response.send(Ok((
-                    self.local_addr,
-                    self.local_port,
+                    self.listen_addr.ip(),
+                    self.listen_addr.port(),
                     num_routes,
                     num_paths,
                 )));

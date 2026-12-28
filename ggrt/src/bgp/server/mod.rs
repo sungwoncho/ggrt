@@ -53,7 +53,7 @@ use crate::bgp::table::{PathAttrs, Rib, RouteKey};
 use crate::bgp::wire::msg_notification::CeaseSubcode;
 use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::channel::{BoundedChannel, UnboundedChannel};
-use crate::conf::bgp::{Asn, BgpConfig, PeerConfig, PrometheusConfig};
+use crate::conf::bgp::{Asn, BgpConfig, ListenAddr, PeerConfig, PrometheusConfig};
 use crate::conf::fs::read_service_block;
 use crate::conf::lang::parse;
 use crate::conf::lang_bgp::BgpServiceBody;
@@ -160,8 +160,9 @@ pub struct BgpServer {
     pub config: BgpConfig,
     pub(crate) policy_ctx: PolicyContext,
     local_bgp_id: u32,
-    pub(crate) local_addr: IpAddr,
-    pub(crate) local_port: u16,
+    /// Where we accept connections. A link-local address has its interface
+    /// as scope.
+    pub(crate) listen_addr: SocketAddr,
     mgmt_ops: BoundedChannel<MgmtOp>,
     server_ops: UnboundedChannel<ServerOp>,
     peer_events: UnboundedChannel<PeerEvent>,
@@ -230,10 +231,11 @@ impl BgpServer {
         let config = BgpConfig::from_body(&config_body).map_err(Error::InvalidConfig)?;
         let policy_ctx = validate_values(&config).map_err(Error::InvalidConfig)?;
         let local_bgp_id = u32::from(config.router_id);
-        let sock_addr: SocketAddr = config.listen_addr.parse().map_err(|_| {
-            Error::InvalidConfig(format!("invalid listen address {}", config.listen_addr))
-        })?;
-        let local_addr = sock_addr.ip();
+        let listen_addr = config
+            .listen_addr
+            .parse::<ListenAddr>()
+            .and_then(|addr| addr.resolve())
+            .map_err(Error::InvalidConfig)?;
 
         let telemetry = Telemetry::new(config.router_id.to_string());
         telemetry.set_sink(build_telemetry_sink(&config));
@@ -247,8 +249,7 @@ impl BgpServer {
             config,
             policy_ctx,
             local_bgp_id,
-            local_addr,
-            local_port: sock_addr.port(),
+            listen_addr,
             mgmt_ops: BoundedChannel::new(100),
             server_ops: UnboundedChannel::new(),
             peer_events: UnboundedChannel::new(),
@@ -333,12 +334,11 @@ impl BgpServer {
     fn bind(&mut self) -> Result<TcpListener, Error> {
         info!(listen_addr = %self.config.listen_addr, "BGP server starting");
 
-        let listener = create_tcp_listener(SocketAddr::new(self.local_addr, self.local_port))
+        let listener = create_tcp_listener(self.listen_addr)
             .map_err(|e| Error::Bind(self.config.listen_addr.clone(), e.kind()))?;
-        self.local_port = listener
+        self.listen_addr = listener
             .local_addr()
-            .map_err(|e| Error::Internal(format!("listener address: {}", e)))?
-            .port();
+            .map_err(|e| Error::Internal(format!("listener address: {}", e)))?;
 
         // Set outgoing TTL=255 on the listener so SYN-ACKs are sent with TTL=255.
         // Remote peers that enforce GTSM by setting IP_MINTTL before connect() will
