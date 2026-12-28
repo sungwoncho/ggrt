@@ -79,10 +79,7 @@ impl Peer {
 
             (BgpState::Idle, FsmEvent::BgpHeaderErr(ref notif))
             | (BgpState::Idle, FsmEvent::BgpOpenMsgErr(ref notif)) => {
-                let _ = self.send_notification(notif.clone());
-                self.disconnect(true, PeerDownReason::RemoteNoNotification);
-                self.fsm.timers.stop_connect_retry();
-                self.fsm.increment_connect_retry_counter();
+                self.handle_bgp_message_error(notif, true).await?;
             }
 
             (BgpState::Idle, FsmEvent::NotifMsgVerErr(ref notif)) => {
@@ -118,7 +115,7 @@ impl Peer {
 
             (BgpState::Idle, FsmEvent::BgpUpdateMsgErr(ref notif)) => {
                 let _ = self.send_notification(notif.clone());
-                self.disconnect(true, PeerDownReason::RemoteNoNotification);
+                self.disconnect(true, PeerDownReason::LocalNotification(notif.clone()));
                 self.fsm.timers.stop_hold_timer();
                 self.fsm.timers.stop_keepalive_timer();
                 return Err(PeerError::UpdateError);

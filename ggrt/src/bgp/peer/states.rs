@@ -75,14 +75,9 @@ impl Peer {
                                     }
                                 }
                                 Err(e) => {
-                                    // Parse error - convert to NOTIFICATION if possible
                                     error!(peer_ip = %peer_ip, error = ?e, "error parsing message");
-                                    if let Some(notif) = NotificationMessage::from_parser_error(&e) {
-                                        let _ = self.send_notification(notif.clone());
-                                        self.disconnect(true, PeerDownReason::LocalNotification(notif));
-                                    } else {
-                                        self.disconnect(true, PeerDownReason::RemoteNoNotification);
-                                    }
+                                    let event = Self::parse_error_to_fsm_event(&e);
+                                    self.try_process_event(&event).await;
                                     return false;
                                 }
                             }
@@ -93,12 +88,8 @@ impl Peer {
                         Some(Err(e)) => {
                             // Header validation error from read task
                             error!(peer_ip = %peer_ip, error = ?e, "error reading message");
-                            if let Some(notif) = NotificationMessage::from_parser_error(&e) {
-                                let _ = self.send_notification(notif.clone());
-                                self.disconnect(true, PeerDownReason::LocalNotification(notif));
-                            } else {
-                                self.disconnect(true, PeerDownReason::RemoteNoNotification);
-                            }
+                            let event = Self::parse_error_to_fsm_event(&e);
+                            self.try_process_event(&event).await;
                             return false;
                         }
                         None => {

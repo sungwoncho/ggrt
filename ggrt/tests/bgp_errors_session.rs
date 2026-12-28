@@ -17,8 +17,10 @@
 mod utils;
 pub use utils::*;
 
-use ggrt::bgp::grpc::proto::BgpState;
-use ggrt::bgp::wire::msg_notification::BgpError;
+use ggrt::bgp::grpc::proto::{BgpState, SessionConfig};
+use ggrt::bgp::wire::msg_notification::{
+    BgpError, MessageHeaderError, OpenMessageError, UpdateMessageError,
+};
 use std::net::Ipv4Addr;
 
 #[tokio::test]
@@ -145,4 +147,103 @@ async fn test_fsm_error_update_in_openconfirm() {
 
     let notif = peer.read_notification().await;
     assert_eq!(notif.error(), &BgpError::FiniteStateMachineError);
+}
+
+/// A message we can't decode ends the session attempt in Idle, not Active
+/// (RFC 4271 Section 8.2.2), so the next dial waits for the idle hold time.
+#[tokio::test]
+async fn test_undecodable_message_goes_idle() {
+    let open = |hold_time, options| build_raw_open(65002, hold_time, 0x02020202, options);
+    let bad_update = build_raw_update(&[], &[], &[], Some(100));
+    let malformed_attrs = BgpError::UpdateMessageError(UpdateMessageError::MalformedAttributeList);
+    let cases = [
+        // (name, delay_open_time_secs, message, expected NOTIFICATION)
+        (
+            "OPEN version 3",
+            None,
+            open(
+                90,
+                RawOpenOptions {
+                    version_override: Some(3),
+                    ..Default::default()
+                },
+            ),
+            Some(BgpError::OpenMessageError(
+                OpenMessageError::UnsupportedVersionNumber,
+            )),
+        ),
+        (
+            "OPEN hold time 2",
+            None,
+            open(2, RawOpenOptions::default()),
+            Some(BgpError::OpenMessageError(
+                OpenMessageError::UnacceptedHoldTime,
+            )),
+        ),
+        (
+            "header length 18",
+            None,
+            build_raw_keepalive(Some(18)),
+            Some(BgpError::MessageHeaderError(
+                MessageHeaderError::BadMessageLength,
+            )),
+        ),
+        (
+            "UPDATE in OpenSent",
+            None,
+            bad_update.clone(),
+            Some(malformed_attrs),
+        ),
+        (
+            "UPDATE in OpenConfirm",
+            None,
+            [open(90, RawOpenOptions::default()), bad_update.clone()].concat(),
+            Some(BgpError::FiniteStateMachineError),
+        ),
+        ("UPDATE during DelayOpen", Some(60), bad_update, None),
+    ];
+
+    for (name, delay_open_time_secs, msg, expected) in cases {
+        let server = start_test_server(bgp_config(
+            65001,
+            "127.0.0.1:0",
+            Ipv4Addr::new(1, 1, 1, 1),
+            90,
+        ))
+        .await;
+        let mut peer = FakePeer::new("127.0.0.2:0", 65002).await;
+        server
+            .client
+            .add_peer(
+                "127.0.0.2".to_string(),
+                Some(SessionConfig {
+                    port: Some(peer.port() as u32),
+                    delay_open_time_secs,
+                    idle_hold_time_secs: Some(60),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        peer.accept().await;
+        if delay_open_time_secs.is_none() {
+            peer.read_open().await;
+        }
+        peer.send_raw(&msg).await;
+        if let Some(expected) = expected {
+            assert_eq!(peer.read_notification().await.error(), &expected, "{name}");
+        }
+        assert_conn_closed(peer.stream.as_mut().unwrap()).await;
+
+        poll_until_with_timeout(
+            || async {
+                let peers = server.client.get_peers().await.unwrap();
+                peers.len() == 1 && peers[0].state == BgpState::Idle as i32
+            },
+            &format!("{name}: peer did not go Idle"),
+            Duration::from_secs(20),
+        )
+        .await;
+    }
 }

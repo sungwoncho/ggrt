@@ -597,13 +597,14 @@ impl Peer {
 
     /// Convert BGP parse error to FSM event for error handling.
     ///
-    /// RFC 4271 Events 21, 22: Different error types trigger different FSM events.
+    /// RFC 4271 Events 21, 22, 28: Different error types trigger different FSM
+    /// events. ROUTE-REFRESH has no event, so we handle it like an UPDATE.
     fn parse_error_to_fsm_event(error: &ParserError) -> FsmEvent {
         if let Some(notif) = NotificationMessage::from_parser_error(error) {
             match notif.error() {
                 BgpError::MessageHeaderError(_) => FsmEvent::BgpHeaderErr(notif),
                 BgpError::OpenMessageError(_) => FsmEvent::BgpOpenMsgErr(notif),
-                _ => FsmEvent::TcpConnectionFails,
+                _ => FsmEvent::BgpUpdateMsgErr(notif),
             }
         } else {
             FsmEvent::TcpConnectionFails
