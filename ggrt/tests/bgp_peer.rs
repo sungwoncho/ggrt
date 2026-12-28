@@ -667,6 +667,9 @@ async fn test_passive_mode() {
     ))
     .await;
 
+    // The peer listens, so a dial from the server would leave Active
+    let listener = FakePeer::new("127.0.0.2:0", 65002).await;
+
     // Add peer with passive_mode=true
     // idle_hold_time_secs enables allow_automatic_start which triggers AutomaticStartPassive
     server
@@ -674,6 +677,7 @@ async fn test_passive_mode() {
         .add_peer(
             "127.0.0.2".to_string(),
             Some(SessionConfig {
+                port: Some(listener.port() as u32),
                 passive_mode: Some(true),
                 idle_hold_time_secs: Some(0),
                 ..Default::default()
@@ -683,7 +687,7 @@ async fn test_passive_mode() {
         .unwrap();
 
     // Verify server does NOT initiate connection (stays in Active waiting for incoming)
-    poll_while(
+    poll_until_stable(
         || async {
             let peers = server.client.get_peers().await.unwrap();
             peers.len() == 1 && peers[0].state == BgpState::Active as i32
