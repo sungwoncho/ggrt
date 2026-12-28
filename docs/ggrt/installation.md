@@ -62,6 +62,7 @@ After=network-online.target
 [Service]
 ExecStart=/usr/local/bin/ggrtd
 Restart=on-failure
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
@@ -75,6 +76,7 @@ sudo systemctl enable --now ggrtd
 sudo ggsh show bgp summary
 ```
 
+- If the daemon can't start, for example because its `listen-addr` comes from DHCP and isn't there yet, systemd tries again every 5 seconds until it can. Without `RestartSec=5`, systemd tries again after 0.1 seconds and gives up after 5 tries.
 - The daemon runs as root, to listen on port 179 and to change the kernel's routes. Only root can use its socket, so ggsh needs `sudo`.
 - `ggrtd` is the only daemon you need. If you only want BGP, you can run `ggbgpd` instead, with the same `ggrt.conf`. Don't run both.
 - Logs are JSON, one message per line: `journalctl -u ggrtd`. Set how much is logged with [`log-level`](../bgp/configuration.md#server-settings).
