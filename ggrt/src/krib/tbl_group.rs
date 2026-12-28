@@ -383,6 +383,13 @@ impl GroupTable {
         !self.unreachable.is_empty()
     }
 
+    /// The gateways of what the kernel refused because it couldn't reach one.
+    pub fn unreachable_gateways(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.unreachable
+            .values()
+            .flat_map(ResolvedGroup::gateway_addrs)
+    }
+
     /// The kernel may now reach gateways inside `prefix`: refused groups with one
     /// have to be written. Returns the groups that only had routes refused.
     pub fn retry_unreachable(&mut self, prefix: &IpNetwork) -> Vec<Arc<NextHopGroup>> {

@@ -481,14 +481,14 @@ impl<B: Kernel> KribTask<B> {
         deletes.retain(|(prefix, _)| self.rib.install_state(prefix).is_installed());
 
         let results = self.kernel.add_routes(metric, &adds).await;
-        let written = adds.iter().zip(results).map(|(route, result)| {
-            let installed = InstallState::Installed(route.nhs.nh_group());
-            (route.prefix, result.map(|()| installed))
-        });
+        let written = adds
+            .iter()
+            .zip(results)
+            .map(|(route, result)| (route.prefix, result.map(|()| route.nhs.nh_group())));
         let mut failed_installs = FailedInstalls::default();
         for (prefix, result) in written.chain(refused) {
             match result {
-                Ok(installed) => self.rib.set_install_state(&prefix, installed),
+                Ok(nh_group) => self.rib.route_written(&prefix, nh_group),
                 Err(err) => {
                     failed_installs.add(prefix, &err);
                     // Before the deletes below: one may let the kernel accept it.
@@ -752,6 +752,12 @@ mod tests {
 
     /// Another program's route through `gateway` on eth0.
     fn other_route(prefix: &str, metric: u32, gateway: &str) -> FibRoute {
+        other_route_on(prefix, metric, gateway, 2)
+    }
+
+    /// Another program's route through `gateway` on the interface with index
+    /// `ifindex`.
+    fn other_route_on(prefix: &str, metric: u32, gateway: &str, ifindex: u32) -> FibRoute {
         FibRoute {
             prefix: net(prefix),
             metric,
@@ -761,7 +767,7 @@ mod tests {
             nhs: vec![FibNextHop {
                 via: Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
-                    ifindex: iface_index(2),
+                    ifindex: iface_index(ifindex),
                     onlink: false,
                 }),
                 weight: Weight::ONE,
@@ -2076,6 +2082,9 @@ mod tests {
         const ROUTER2: &str = "2001:db8:1::2";
         const ROUTER2_HOST: &str = "2001:db8:1::2/128";
         const ROUTER3: &str = "2001:db8:1:0:8000::1";
+        const ETH1_ROUTER: &str = "2001:db8:2::1";
+        const REMOTE: &str = "2001:db8:3::1";
+        const REMOTE_HOST: &str = "2001:db8:3::1/128";
 
         #[derive(Clone)]
         enum Step {
@@ -2091,6 +2100,14 @@ mod tests {
             "2001:db8:102::/48",
             "2001:db8:103::/48",
         ];
+        let set_recursive = |prefix, nh: &str| {
+            let nh = NextHop::Recursive(nh.parse().unwrap());
+            KribChange::Set(ProtocolRoute {
+                protocol: RouteProtocol::Bgp,
+                prefix: net(prefix),
+                nhs: BTreeMap::from([(nh, Weight::ONE)]),
+            })
+        };
         let set_leaves = |gateway| leaves.map(|prefix| set(prefix, gateway)).to_vec();
         let leaves_via = |gateway| leaves.map(|prefix| (prefix, gateway)).to_vec();
         // (name, steps and the gateways in the kernel after each, failed
@@ -2103,6 +2120,49 @@ mod tests {
                     (Step::Bgp(vec![set(COVER, ROUTER2)]), vec![(COVER, ROUTER2)]),
                     (Step::Bgp(vec![set(LEAF, ROUTER1)]), vec![(COVER, ROUTER2)]),
                     (Step::Bgp(vec![remove(COVER)]), vec![(LEAF, ROUTER1)]),
+                ],
+                [1, 1],
+            ),
+            (
+                "ours moves to eth1",
+                vec![
+                    (Step::Bgp(vec![set(COVER, ROUTER2)]), vec![(COVER, ROUTER2)]),
+                    (Step::Bgp(vec![set(LEAF, ROUTER1)]), vec![(COVER, ROUTER2)]),
+                    (
+                        Step::Bgp(vec![set(COVER, ETH1_ROUTER)]),
+                        vec![(COVER, ETH1_ROUTER), (LEAF, ROUTER1)],
+                    ),
+                ],
+                [1, 1],
+            ),
+            (
+                "the route to the next hop of ours moves to eth1",
+                vec![
+                    (Step::AddOther(other_route(REMOTE_HOST, 0, ROUTER2)), vec![]),
+                    (
+                        Step::Bgp(vec![set_recursive(COVER, REMOTE)]),
+                        vec![(COVER, ROUTER2)],
+                    ),
+                    (Step::Bgp(vec![set(LEAF, ROUTER1)]), vec![(COVER, ROUTER2)]),
+                    (
+                        Step::AddOther(other_route_on(REMOTE_HOST, 0, ETH1_ROUTER, 3)),
+                        vec![(COVER, ETH1_ROUTER), (LEAF, ROUTER1)],
+                    ),
+                ],
+                [1, 1],
+            ),
+            (
+                "ours on eth1 replaces another program's",
+                vec![
+                    (
+                        Step::AddOther(other_route(COVER, INSTALL.metric().unwrap(), ROUTER2)),
+                        vec![],
+                    ),
+                    (Step::Bgp(vec![set(LEAF, ROUTER1)]), vec![]),
+                    (
+                        Step::Bgp(vec![set(COVER, ETH1_ROUTER)]),
+                        vec![(COVER, ETH1_ROUTER), (LEAF, ROUTER1)],
+                    ),
                 ],
                 [1, 1],
             ),
@@ -2166,7 +2226,9 @@ mod tests {
         for (name, steps, failed_installs) in cases {
             for (new_kernel, expected_failures) in kernels.into_iter().zip(failed_installs) {
                 let kernel = connect(new_kernel());
+                kernel.set_ifaces(vec![iface(2, "eth0", &[]), iface(3, "eth1", &[])]);
                 kernel.add_other_route(connected_route("2001:db8:1::/64", 2), false);
+                kernel.add_other_route(connected_route("2001:db8:2::/64", 3), false);
                 let (mut task, _client) = new_task_with_client(&kernel).await;
                 for (idx, (step, gateways)) in steps.clone().into_iter().enumerate() {
                     match step {

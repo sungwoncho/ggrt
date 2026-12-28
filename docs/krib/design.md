@@ -450,8 +450,13 @@ program has added `2001:db8::1/128 via 2001:db8::2`:
 2. The other program deletes the `/128`. The kernel would accept our route now.
 3. We write `2001:db8:5::/48 via 2001:db8::1` again.
 
-We do this whenever another program adds, changes or deletes a route that covers
-the gateway, or we delete one of ours that covers it.
+We do this whenever a route that covers the gateway changes:
+
+- another program adds, changes or deletes it
+- we delete one of ours
+- one of ours gets another gateway. Linux only looks at routes out of the
+  gateway's own interface, so router 1 is accepted again once the `/128` moves
+  from eth0 to a router on eth1
 
 ### Startup and shutdown
 

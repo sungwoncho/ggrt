@@ -531,6 +531,18 @@ impl Rib {
         }
     }
 
+    /// Our routes that use this installed group have other gateways now. Looks
+    /// only at those that cover a refused gateway: a group can have a full table.
+    fn retry_inside_routes_of(&mut self, id: NextHopGroupId) {
+        let covering = self
+            .groups
+            .unreachable_gateways()
+            .flat_map(|gateway| self.routes.covering(gateway))
+            .filter(|(_, dest)| dest.install_state.nh_group() == Some(id))
+            .map(|(prefix, _)| prefix);
+        self.to_retry.extend(covering);
+    }
+
     /// Finds the refused groups and routes that have to be written again.
     fn retry_unreachable(&mut self) {
         for changed in mem::take(&mut self.to_retry) {
@@ -541,6 +553,16 @@ impl Rib {
                 });
                 self.changed_prefixes.extend(refused);
             }
+        }
+    }
+
+    /// The kernel has our route for `prefix` now, instead of any with its metric.
+    pub fn route_written(&mut self, prefix: &IpNetwork, nh_group: Option<NextHopGroupId>) {
+        let replaced = self.install_state(prefix).is_installed()
+            || !self.kernel_routes_at(prefix, self.metric).is_empty();
+        self.set_install_state(prefix, InstallState::Installed(nh_group));
+        if replaced {
+            self.retry_inside(*prefix);
         }
     }
 
@@ -671,8 +693,15 @@ impl Rib {
         write: GroupWrite,
         result: Result<NextHopGroupId, KernelError>,
     ) {
+        let replaced = match (&write, &result) {
+            (GroupWrite::Replace { id, .. }, Ok(_)) => Some(*id),
+            (GroupWrite::Create { .. }, _) | (_, Err(_)) => None,
+        };
         let groups = self.groups.written(write, result);
         self.write_routes_of(&groups);
+        if let Some(id) = replaced {
+            self.retry_inside_routes_of(id);
+        }
     }
 
     /// Selected routes of these groups have to be written, unless they use the

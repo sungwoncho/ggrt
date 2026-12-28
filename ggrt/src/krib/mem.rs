@@ -77,18 +77,9 @@ impl MemoryKernel {
     /// The next hop groups we wrote.
     pub fn nh_groups(&self) -> HashMap<NextHopGroupId, Vec<KernelNextHop>> {
         let state = self.lock();
-        let Some(MemoryNextHops { nhs, groups }) = &state.nh_objects else {
-            return HashMap::new();
-        };
-        let groups = groups.iter().map(|(id, members)| {
-            let members = members.iter().filter_map(|(nh_id, weight)| {
-                let gateway = *nhs.get(nh_id)?;
-                let weight = *weight;
-                Some(KernelNextHop { gateway, weight })
-            });
-            (*id, members.collect())
-        });
-        groups.collect()
+        let objects = state.nh_objects.iter();
+        let ids = objects.flat_map(|objects| objects.groups.keys());
+        ids.map(|id| (*id, state.group_nhs(id))).collect()
     }
 
     /// The gateway of each next hop we wrote.
@@ -141,13 +132,10 @@ impl MemoryKernel {
 
     /// The next hops of each installed route, from its group if it has one.
     pub fn route_nhs(&self) -> HashMap<IpNetwork, Vec<KernelNextHop>> {
-        let groups = self.nh_groups();
-        let routes = self.routes().into_iter();
+        let state = self.lock();
+        let routes = state.routes.iter();
         routes
-            .map(|(prefix, route)| match route.nhs {
-                KernelNextHops::Group(id) => (prefix, groups.get(&id).cloned().unwrap_or_default()),
-                KernelNextHops::Inline(nhs) => (prefix, nhs),
-            })
+            .map(|(prefix, (route, _))| (*prefix, state.route_nhs(route)))
             .collect()
     }
 
@@ -228,8 +216,31 @@ impl MemoryKernel {
 }
 
 impl MemoryState {
-    /// Fails for an IPv6 gateway that is itself reached through a gateway, like
-    /// Linux.
+    /// The next hops of a group we wrote.
+    fn group_nhs(&self, id: &NextHopGroupId) -> Vec<KernelNextHop> {
+        let Some(MemoryNextHops { nhs, groups }) = &self.nh_objects else {
+            return Vec::new();
+        };
+        let members = groups.get(id).into_iter().flatten();
+        members
+            .filter_map(|(nh_id, weight)| {
+                let gateway = *nhs.get(nh_id)?;
+                let weight = *weight;
+                Some(KernelNextHop { gateway, weight })
+            })
+            .collect()
+    }
+
+    /// The next hops of one of our routes, from its group if it has one.
+    fn route_nhs(&self, route: &KernelRoute) -> Vec<KernelNextHop> {
+        match &route.nhs {
+            KernelNextHops::Group(id) => self.group_nhs(id),
+            KernelNextHops::Inline(nhs) => nhs.clone(),
+        }
+    }
+
+    /// Fails for an IPv6 gateway that is itself reached through a gateway on
+    /// its interface, like Linux. Routes through other interfaces don't count.
     fn check_gateway(&self, gateway: &Gateway) -> Result<(), KernelError> {
         let IpAddr::V6(addr) = gateway.addr else {
             return Ok(());
@@ -237,20 +248,25 @@ impl MemoryState {
         if gateway.onlink || addr.is_unicast_link_local() {
             return Ok(());
         }
-        // Ours always have a gateway.
-        let ours = self
-            .routes
-            .iter()
-            .map(|(prefix, (_, metric))| (*prefix, *metric, true));
+        let ours = self.routes.iter().map(|(prefix, (route, metric))| {
+            let nhs = self.route_nhs(route);
+            let vias: Vec<Via> = nhs.iter().map(|nh| Via::Gateway(nh.gateway)).collect();
+            (*prefix, *metric, vias)
+        });
         let others = self.others.values().map(|route| {
-            let mut nhs = route.nhs.iter();
-            let via_gateway = nhs.any(|nh| matches!(nh.via, Via::Gateway(_)));
-            (route.prefix, route.metric, via_gateway)
+            let vias = route.nhs.iter().map(|nh| nh.via).collect();
+            (route.prefix, route.metric, vias)
         });
         let host = IpNetwork::host(gateway.addr);
         let route = ours
             .chain(others)
             .filter(|(prefix, ..)| prefix.contains(&host))
+            .filter_map(|(prefix, metric, vias)| {
+                let via = vias
+                    .into_iter()
+                    .find(|via| via.ifindex() == gateway.ifindex)?;
+                Some((prefix, metric, matches!(via, Via::Gateway(_))))
+            })
             .max_by_key(|(prefix, metric, _)| (prefix.prefix_len(), Reverse(*metric)));
         match route {
             Some((_, _, true)) => Err(KernelError::Unreachable),
@@ -348,6 +364,7 @@ impl Kernel for MemoryKernel {
                     }
                 }
                 state.route_writes += 1;
+                state.others.remove(&(route.prefix, metric));
                 state.routes.insert(route.prefix, (route.clone(), metric));
                 Ok(())
             })
