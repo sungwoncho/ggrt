@@ -385,7 +385,7 @@ write it once, with the last route.
 |---|---|---|
 | yes | no | add |
 | yes | yes | replace |
-| no, or a connected subnet | yes | delete |
+| no, or a connected subnet | yes | delete. If its next hop became unreachable, only [once BGP has handled that](#a-route-that-covers-next-hops-moves-to-another-path) |
 
 **When the kernel refuses a new route**, we log it and set the prefix's
 `install_state` to `Failed`. While it is `Failed`, next hops can't go through
@@ -1134,6 +1134,8 @@ pub enum KribEvent {
 impl KribClient {
     pub fn track_nhs(&self, nhs: Vec<NextHop>);
     pub fn untrack_nhs(&self, nhs: Vec<NextHop>);
+    /// BGP has handled this many `NextHopUpdates`, and sent what changed.
+    pub fn nh_updates_handled(&self, count: usize);
     pub fn watch(&self) -> mpsc::UnboundedReceiver<KribEvent>;
 }
 ```
@@ -1260,6 +1262,46 @@ but there are two reasons to keep one:
   would add both back, and this would repeat forever.
 
 We log a warning when we don't use a route for this reason.
+
+#### A route that covers next hops moves to another path
+
+Two edge routers announce the subnet of a provider link over iBGP, and a third
+route has its next hop in that subnet:
+
+| Route | From | Next hop |
+|---|---|---|
+| `203.0.113.0/30`, best path | edge router 1 | `10.255.0.1` |
+| `203.0.113.0/30` | edge router 2 | `10.255.0.2` |
+| `198.51.100.0/24` | edge router 1 | `203.0.113.2` |
+
+Edge router 1 goes down, and OSPF deletes its route to `10.255.0.1`. krib finds
+that `10.255.0.1` and `203.0.113.2` are both unreachable, because the route to
+`203.0.113.2` still goes through edge router 1. But BGP can move
+`203.0.113.0/30` to edge router 2, and then `203.0.113.2` is reachable again. If
+we used both states at once, we would withdraw `198.51.100.0/24` from our peers,
+delete it from the kernel, and add it back right after. With a full table behind
+the link, that is a long time without routes. So we go one step at a time:
+
+1. BGP uses the state of `10.255.0.1` first, and sends krib the new path for
+   `203.0.113.0/30`.
+2. `203.0.113.2` was reached through that route, so BGP doesn't use its state
+   yet. It subscribes to it again, and krib sends the state that it has with the
+   new path: `Reachable`. If there is no other path, it is still `Unreachable`,
+   and now BGP withdraws `198.51.100.0/24`.
+3. BGP tells krib that it has handled the event. Until then, krib keeps routes
+   that lost their next hop in the kernel. If they have a new gateway by now, krib
+   replaces the old one. If not, it deletes them.
+
+krib waits like this for every route that loses its next hop, also if no BGP route
+covers it: BGP may have another path for the route itself. The old gateway is
+often gone, but deleting the route first wouldn't help its traffic unless a less
+specific route covers it. BGP normally answers within milliseconds. With many
+routes to move, it takes longer.
+
+Other routes don't wait. Say `10.255.0.1` and `10.255.0.3` are both reached through
+`192.0.2.1`, so their routes share a group in the kernel. OSPF deletes the route to
+`10.255.0.1` and moves `10.255.0.3` to `192.0.2.9`. The routes of `10.255.0.3` move to
+another group at once, and those of `10.255.0.1` keep theirs until BGP has answered.
 
 ### Config
 

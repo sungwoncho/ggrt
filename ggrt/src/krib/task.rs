@@ -62,6 +62,8 @@ struct KribTask<B: Kernel> {
     kernel_events: UnboundedChannel<KernelEvent>,
     ifaces: Vec<InterfaceInfo>,
     watchers: Vec<mpsc::UnboundedSender<KribEvent>>,
+    /// `NextHopUpdates` events sent that watchers haven't handled yet.
+    unhandled_nh_updates: usize,
     /// Failed installs since start, per error reason.
     install_failures: BTreeMap<&'static str, u64>,
 }
@@ -81,6 +83,7 @@ impl<B: Kernel> KribTask<B> {
             kernel_events: UnboundedChannel::new(),
             ifaces: Vec::new(),
             watchers: Vec::new(),
+            unhandled_nh_updates: 0,
             install_failures: BTreeMap::new(),
         }
     }
@@ -201,6 +204,10 @@ impl<B: Kernel> KribTask<B> {
                 self.send_nh_changes();
             }
             KribOp::UntrackNextHops(nhs) => self.rib.untrack_nhs(&nhs),
+            KribOp::NextHopUpdatesHandled(count) => {
+                self.unhandled_nh_updates = self.unhandled_nh_updates.saturating_sub(count);
+                self.release_unreachable();
+            }
             KribOp::Watch(events_tx) => self.watchers.push(events_tx),
             KribOp::ListInterfaces(reply) => {
                 let _ = reply.send(self.ifaces.clone());
@@ -408,10 +415,26 @@ impl<B: Kernel> KribTask<B> {
         }
     }
 
+    /// Sends the next hop states that changed. Routes that lost their next hop
+    /// wait for the answer: the protocol may have another path for them, or for
+    /// the route that their next hop is reached through.
     fn send_nh_changes(&mut self) {
         let changed = self.rib.take_changed_nhs();
         if !changed.is_empty() {
             self.send_event(KribEvent::NextHopUpdates(changed));
+            self.unhandled_nh_updates += self.watchers.len();
+        }
+        self.release_unreachable();
+    }
+
+    /// Lets the routes that lost their next hop be deleted, once nobody has an
+    /// event left to handle.
+    fn release_unreachable(&mut self) {
+        if self.watchers.is_empty() {
+            self.unhandled_nh_updates = 0;
+        }
+        if self.unhandled_nh_updates == 0 {
+            self.rib.release_unreachable();
         }
     }
 
@@ -1153,6 +1176,99 @@ mod tests {
                 .into_iter()
                 .collect();
             assert_eq!(kernel.routes(), expected, "{}", name);
+        }
+    }
+
+    /// The next hops of two routes are reached through the same gateway:
+    ///
+    /// route          next hop      its gateway, before -> after
+    /// 10.0.0.0/24    10.255.0.1    192.0.2.1 -> none
+    /// 10.1.0.0/24    10.255.0.2    192.0.2.1 -> 192.0.2.2
+    ///
+    /// 10.1.0.0/24 moves at once. 10.0.0.0/24 stays in the kernel until the protocol
+    /// has handled that it lost its next hop.
+    #[tokio::test]
+    async fn test_unreachable_route_waits_for_protocol() {
+        let igp_route = |prefix, gateway| other_route(prefix, 0, gateway);
+        let nh = |addr: &str| NextHop::Recursive(addr.parse().unwrap());
+        let set = move |prefix: &str, addr: &str| {
+            KribOp::BestRouteChange(vec![KribChange::Set(ProtocolRoute {
+                protocol: RouteProtocol::Bgp,
+                prefix: net(prefix),
+                nhs: BTreeMap::from([(nh(addr), Weight::ONE)]),
+            })])
+        };
+        type Answer = Box<dyn Fn(&KribClient, &mut Option<mpsc::UnboundedReceiver<KribEvent>>)>;
+        // (name, what the protocol does, the gateway of 10.0.0.0/24 in the kernel then)
+        let cases: Vec<(&str, Answer, Option<&str>)> = vec![
+            ("nothing yet", Box::new(|_, _| {}), Some("192.0.2.1")),
+            (
+                "handled one of two events",
+                Box::new(move |krib, _| {
+                    krib.track_nhs(vec![nh("10.255.0.1")]);
+                    krib.nh_updates_handled(1);
+                }),
+                Some("192.0.2.1"),
+            ),
+            (
+                "no other path",
+                Box::new(|krib, _| krib.nh_updates_handled(1)),
+                None,
+            ),
+            (
+                "another path",
+                Box::new(move |krib, _| {
+                    let _ = krib.tx.send(set("10.0.0.0/24", "10.254.0.1"));
+                    krib.nh_updates_handled(1);
+                }),
+                Some("192.0.2.2"),
+            ),
+            (
+                "stopped",
+                Box::new(|krib, events_rx| {
+                    *events_rx = None;
+                    // Makes krib send an event.
+                    krib.track_nhs(vec![NextHop::Direct("192.0.2.9".parse().unwrap())]);
+                }),
+                None,
+            ),
+        ];
+        for kernel in [MemoryKernel::new(), MemoryKernel::with_nh_groups()] {
+            for (name, answer, expected) in &cases {
+                let kernel = connect(kernel.clone());
+                kernel.add_other_route(igp_route("10.255.0.1/32", "192.0.2.1"), false);
+                kernel.add_other_route(igp_route("10.255.0.2/32", "192.0.2.1"), false);
+                kernel.add_other_route(igp_route("10.254.0.0/16", "192.0.2.2"), false);
+                let (mut task, krib) = new_task_with_client(&kernel).await;
+                let mut events_rx = Some(krib.watch());
+                krib.track_nhs(vec![nh("10.255.0.1"), nh("10.254.0.1")]);
+                krib.nh_updates_handled(1);
+                task.handle_op(set("10.0.0.0/24", "10.255.0.1")).await;
+                task.handle_op(set("10.1.0.0/24", "10.255.0.2")).await;
+                handle_waiting(&mut task).await;
+                write_all(&mut task).await;
+
+                kernel.delete_other_route(net("10.255.0.1/32"), 0, true);
+                kernel.add_other_route(igp_route("10.255.0.2/32", "192.0.2.2"), true);
+                handle_waiting(&mut task).await;
+                write_all(&mut task).await;
+                // krib compares all routes with the kernel's.
+                kernel.lose_route_events();
+                handle_waiting(&mut task).await;
+                write_all(&mut task).await;
+                answer(&krib, &mut events_rx);
+                handle_waiting(&mut task).await;
+                write_all(&mut task).await;
+                let mut expected_routes = vec![("10.1.0.0/24", "192.0.2.2")];
+                expected_routes.extend(expected.map(|gateway| ("10.0.0.0/24", gateway)));
+                assert_eq!(
+                    route_gateways(&kernel),
+                    one_gateway_each(&expected_routes),
+                    "{}",
+                    name
+                );
+                task.clean_up().await;
+            }
         }
     }
 
@@ -2006,6 +2122,52 @@ mod tests {
                 assert_eq!(route_gateways(&kernel), one_gateway_each(&gateways));
             }
             assert!(task.install_failures.is_empty());
+        }
+    }
+
+    /// A route that lost its next hop covers a gateway, so it is deleted early. Its
+    /// next hop comes back before the protocol has handled the loss.
+    #[tokio::test]
+    async fn test_waiting_route_covers_gateway() {
+        const COVER: &str = "2001:db8:1::1/128";
+        const LEAF: &str = "2001:db8:100::/48";
+        const IGP: &str = "2001:db8:ff::1/128";
+        for kernel in [MemoryKernel::new(), MemoryKernel::with_nh_groups()] {
+            let kernel = connect(kernel);
+            kernel.add_other_route(connected_route("2001:db8:1::/64", 2), false);
+            let igp_route = other_route(IGP, 0, "2001:db8:1::2");
+            kernel.add_other_route(igp_route.clone(), false);
+            let (mut task, krib) = new_task_with_client(&kernel).await;
+            let _events_rx = krib.watch();
+            let nh = NextHop::Recursive("2001:db8:ff::1".parse().unwrap());
+            krib.track_nhs(vec![nh]);
+            krib.nh_updates_handled(1);
+            let cover = KribChange::Set(ProtocolRoute {
+                protocol: RouteProtocol::Bgp,
+                prefix: net(COVER),
+                nhs: BTreeMap::from([(nh, Weight::ONE)]),
+            });
+            task.handle_op(KribOp::BestRouteChange(vec![cover])).await;
+            handle_waiting(&mut task).await;
+            write_all(&mut task).await;
+
+            kernel.delete_other_route(net(IGP), 0, true);
+            handle_waiting(&mut task).await;
+            let leaf = KribOp::BestRouteChange(vec![set(LEAF, "2001:db8:1::1")]);
+            task.handle_op(leaf).await;
+            write_all(&mut task).await;
+            assert!(!route_gateways(&kernel).contains_key(COVER));
+
+            kernel.add_other_route(igp_route, true);
+            handle_waiting(&mut task).await;
+            write_all(&mut task).await;
+            krib.nh_updates_handled(2);
+            handle_waiting(&mut task).await;
+            write_all(&mut task).await;
+            assert_eq!(
+                route_gateways(&kernel).get(COVER),
+                Some(&vec!["2001:db8:1::2".to_string()])
+            );
         }
     }
 

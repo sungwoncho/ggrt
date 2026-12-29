@@ -1124,3 +1124,99 @@ async fn test_routes_that_need_each_other_settle() {
     )
     .await;
 }
+
+/// Routes whose next hops are inside another BGP route, 10.9.0.0/16, stay in use
+/// when that one moves to its second path.
+///
+/// | Route | From | Next hop |
+/// |---|---|---|
+/// | 10.255.0.1/32, metric 10 | kernel | 127.0.0.8 |
+/// | 10.255.0.2/32, metric 30 | kernel | 127.0.0.9 |
+/// | 10.9.0.0/16, best path | 127.0.0.2 | 10.255.0.1 |
+/// | 10.9.0.0/16 | 127.0.0.3 | 10.255.0.2 |
+/// | 10.8.0.0/16 | 127.0.0.2 | 10.9.0.1 |
+/// | 10.0.0.0/24, 10.0.1.0/24 | 127.0.0.2 | 10.8.0.1 |
+///
+/// 10.255.0.1/32 goes away. 127.0.0.4 must get the new path for 10.9.0.0/16, and
+/// no withdrawal.
+#[tokio::test]
+async fn test_covering_route_moves_to_second_path() {
+    let kernel = MemoryKernel::with_nh_groups();
+    kernel.set_ifaces(vec![iface(1, "lo", &["127.0.0.1"])]);
+    kernel.add_other_route(other_route("127.0.0.0/8", None), false);
+    for (prefix, metric, gateway) in [
+        ("10.255.0.1/32", 10, "127.0.0.8"),
+        ("10.255.0.2/32", 30, "127.0.0.9"),
+    ] {
+        let route = FibRoute {
+            metric,
+            ..other_route(prefix, Some(gateway))
+        };
+        kernel.add_other_route(route, false);
+    }
+    let peers = [
+        ("127.0.0.2", 65001),
+        ("127.0.0.3", 65001),
+        ("127.0.0.4", 65004),
+    ];
+    let (server, mut sessions) = setup_peers(&kernel, &peers).await;
+    let covering = [16, 10, 9];
+    for (idx, nlri, nh, origin) in [
+        (0, &covering[..], "10.255.0.1", 65010),
+        (1, &covering, "10.255.0.2", 65011),
+        (0, &[16, 10, 8], "10.9.0.1", 65010),
+        (0, &[24, 10, 0, 0, 24, 10, 0, 1], "10.8.0.1", 65010),
+    ] {
+        announce(&mut sessions[idx], nlri, nh, vec![origin], Some(100)).await;
+    }
+    let prefixes = ["10.9.0.0/16", "10.8.0.0/16", "10.0.0.0/24", "10.0.1.0/24"];
+    let all_via = |gateway: &str| {
+        let routes = installed(&prefixes, gateway).into_iter();
+        let routes = routes.map(|(prefix, route)| match route.nhs {
+            KernelNextHops::Inline(nhs) => (prefix, nhs),
+            KernelNextHops::Group(id) => panic!("group {:?}", id),
+        });
+        routes.collect::<HashMap<_, _>>()
+    };
+    let before = all_via("127.0.0.8");
+    poll_until(
+        || async { kernel.route_nhs() == before },
+        "routes installed",
+    )
+    .await;
+    for prefix in prefixes {
+        poll_best(&server, "127.0.0.4", prefix, Some(65010), "first path").await;
+    }
+    let received = routes_of(&server, RibType::AdjIn, "127.0.0.3").await;
+    assert_eq!(origin_as(&received, "10.9.0.0/16"), Some(65011));
+    let writes = kernel.route_writes();
+
+    kernel.delete_other_route("10.255.0.1/32".parse().unwrap(), 10, true);
+    let after = all_via("127.0.0.9");
+    poll_until(|| async { kernel.route_nhs() == after }, "routes moved").await;
+    // The other routes stay in their next hop group.
+    assert!(kernel.route_writes() - writes <= 1);
+
+    // Sent last, so everything else is before it.
+    announce(
+        &mut sessions[1],
+        &[24, 10, 1, 0],
+        "10.255.0.2",
+        vec![65012],
+        Some(100),
+    )
+    .await;
+    let mut moved = false;
+    loop {
+        let update = sessions[2].read_update().await;
+        assert!(update.withdrawn_routes().is_empty(), "routes withdrawn");
+        let as_path = update.as_path().unwrap_or_default();
+        let origin = as_path.last().and_then(|segment| segment.asn_list.last());
+        let origin = origin.map(|asn| u32::from(*asn));
+        moved |= origin == Some(65011);
+        if origin == Some(65012) {
+            break;
+        }
+    }
+    assert!(moved, "no new path for 10.9.0.0/16");
+}

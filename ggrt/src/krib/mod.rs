@@ -296,6 +296,8 @@ pub enum KribOp {
     /// Tracks next hops, and sends their states as an event.
     TrackNextHops(Vec<NextHop>),
     UntrackNextHops(Vec<NextHop>),
+    /// See `KribClient::nh_updates_handled`.
+    NextHopUpdatesHandled(usize),
     /// Send events to this channel.
     Watch(mpsc::UnboundedSender<KribEvent>),
     /// Every interface.
@@ -511,7 +513,15 @@ impl KribClient {
         let _ = self.tx.send(KribOp::UntrackNextHops(nhs));
     }
 
-    /// Receives what changes in krib from now on.
+    /// Tells krib that the protocol has handled this many `NextHopUpdates` events,
+    /// and has sent the routes that changed. Until it has handled all of them,
+    /// routes that lost their next hop stay in the kernel.
+    pub fn nh_updates_handled(&self, count: usize) {
+        let _ = self.tx.send(KribOp::NextHopUpdatesHandled(count));
+    }
+
+    /// Receives what changes in krib from now on. The receiver has to answer
+    /// `NextHopUpdates` with `nh_updates_handled`.
     pub fn watch(&self) -> mpsc::UnboundedReceiver<KribEvent> {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let _ = self.tx.send(KribOp::Watch(events_tx));

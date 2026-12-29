@@ -327,16 +327,21 @@ impl BgpServer {
     /// moved off the one its next hops went down with.
     pub(super) async fn handle_krib_event(&mut self, event: KribEvent) {
         let mut updates = Vec::new();
+        let mut handled = 0;
         let mut next = Some(event);
         while let Some(event) = next {
             match event {
-                KribEvent::NextHopUpdates(changed) => updates.extend(changed),
+                KribEvent::NextHopUpdates(changed) => {
+                    updates.extend(changed);
+                    handled += 1;
+                }
                 KribEvent::InterfacesChanged(ifaces) => self.handle_iface_changes(&ifaces).await,
             }
             next = self.krib.krib_event_rx.try_recv().ok();
         }
-        if !updates.is_empty() {
+        if handled > 0 {
             self.handle_nh_changes(updates).await;
+            self.krib.nh_updates_handled(handled);
         }
     }
 
@@ -349,6 +354,9 @@ impl BgpServer {
     ///
     /// If we dropped both, both would look usable again. We would add them
     /// back, and the loop with them.
+    ///
+    /// A next hop that was reached through a BGP route waits if that route loses
+    /// its next hop too: the route may have another path.
     async fn handle_nh_changes(&mut self, updates: Vec<NextHopUpdate>) {
         // The last state of each is the current one.
         let latest: HashMap<NextHop, NextHopState> = updates
@@ -356,21 +364,42 @@ impl BgpServer {
             .map(|update| (update.nh, update.state))
             .collect();
         let mut looping = BTreeSet::new();
+        let mut lost = Vec::new();
         let mut changed = HashSet::new();
         for (nh, state) in latest {
-            let used = match self.krib.nhs.get(&nh) {
+            let lookups = match self.krib.nhs.get(&nh) {
                 None => continue,
                 Some(TrackedNextHop::Resolved(known)) if *known == state => continue,
-                Some(TrackedNextHop::Resolved(NextHopState::Reachable { .. })) => true,
-                Some(_) => false,
+                Some(TrackedNextHop::Resolved(NextHopState::Reachable { lookups, .. })) => {
+                    Some(lookups)
+                }
+                Some(_) => None,
             };
-            if used && state == NextHopState::Loop {
-                looping.insert(nh);
-                continue;
+            match (lookups, &state) {
+                (Some(_), NextHopState::Loop) => {
+                    looping.insert(nh);
+                }
+                (Some(lookups), NextHopState::Unreachable) => lost.push((nh, lookups.clone())),
+                _ => {
+                    self.krib.set_nh_state(nh, state);
+                    changed.insert(nh);
+                }
             }
-            self.krib.set_nh_state(nh, state);
-            changed.insert(nh);
         }
+        // One reached through a BGP route has more lookups than the route's own
+        // next hop, so it comes after it.
+        lost.sort_by_key(|(_, lookups)| lookups.len());
+        let mut waiting = Vec::new();
+        let mut unreachable = HashSet::new();
+        for (nh, lookups) in lost {
+            if self.is_reached_through(&lookups, &unreachable) {
+                waiting.push(nh);
+            } else {
+                self.krib.set_nh_state(nh, NextHopState::Unreachable);
+                unreachable.insert(nh);
+            }
+        }
+        changed.extend(unreachable);
         // A BTreeSet is sorted.
         if let Some(lowest) = looping.pop_first() {
             self.krib.set_nh_state(lowest, NextHopState::Loop);
@@ -378,10 +407,25 @@ impl BgpServer {
         }
         let delta = self.reimport_routes(&changed);
         self.apply_delta(delta).await;
-        if !looping.is_empty() {
-            // Dropping the lowest may have ended their loop.
-            self.krib.client.track_nhs(looping.into_iter().collect());
+        // Dropping the lowest may have ended their loop.
+        waiting.extend(looping);
+        if !waiting.is_empty() {
+            // krib sends their states again, with the routes we just changed.
+            self.krib.client.track_nhs(waiting);
         }
+    }
+
+    /// Whether one of `lookups` matched a BGP route whose best path has one of
+    /// these next hops.
+    fn is_reached_through(&self, lookups: &[RouteLookup], nhs: &HashSet<NextHop>) -> bool {
+        lookups.iter().any(|lookup| {
+            let key = RouteKey::Prefix(lookup.prefix);
+            let best_nh = self.rib.loc().get_best_path(&key).and_then(|path| {
+                let peer_ip = path.source().peer_ip()?;
+                forwarding_nh(path.source(), *path.nh(), self.session_iface(peer_ip))
+            });
+            best_nh.is_some_and(|nh| nhs.contains(&nh))
+        })
     }
 
     /// Stops waiting for next hops that krib didn't answer for in time: they
