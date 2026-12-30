@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::utils::{setsockopt, socket_is_ipv6};
+use super::utils::{getsockopt, setsockopt, socket_is_ipv6};
 use super::TTL_MAX;
 use std::io;
 use std::mem;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::os::unix::io::RawFd;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+use std::ops::Range;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::ptr::{addr_of, addr_of_mut};
+use std::sync::atomic::{AtomicU32, Ordering};
 use tracing::warn;
 
 // IP_MINTTL is not exported by libc for FreeBSD (sys/netinet/in.h: IP_MINTTL = 66).
@@ -88,6 +90,9 @@ const IPSEC_MODE_ANY: u8 = 0;
 // Maximum key length in bytes (tcp(4)). Same limit as Linux TCP_MD5SIG_MAXKEYLEN.
 const TCP_MD5_MAXKEYLEN: usize = 80;
 
+// Sequence number of the next SADB message, to match it with its reply.
+static NEXT_SADB_SEQ: AtomicU32 = AtomicU32::new(1);
+
 // SADB message header (RFC 2367 section 2.2, sys/net/pfkeyv2.h: sadb_msg). All len fields are in 64-bit units.
 #[repr(C)]
 struct SadbMsg {
@@ -148,6 +153,9 @@ struct SadbXSa2 {
     reqid: u32,
 }
 
+// Bytes of SadbMsg that identify a message: seq and pid.
+const SADB_MSG_ID: Range<usize> = 8..16;
+
 // Round up to 8-byte alignment (SADB extension boundary requirement)
 fn pfkey_align8(n: usize) -> usize {
     (n + 7) & !7
@@ -173,28 +181,30 @@ unsafe fn push_struct<T: Sized>(buf: &mut Vec<u8>, val: T) {
     pad_to_8(buf);
 }
 
-// Append a sockaddr_in or sockaddr_in6 to buf, padded to 8 bytes.
-unsafe fn push_sockaddr(buf: &mut Vec<u8>, addr: IpAddr) {
+// Append a sockaddr_in or sockaddr_in6 to buf, padded to 8 bytes. The port is
+// left zero.
+unsafe fn push_sockaddr(buf: &mut Vec<u8>, addr: SocketAddr) {
     match addr {
-        IpAddr::V4(v4) => {
+        SocketAddr::V4(v4) => {
             let mut sa: libc::sockaddr_in = mem::zeroed();
             sa.sin_len = mem::size_of::<libc::sockaddr_in>() as u8;
             sa.sin_family = libc::AF_INET as u8;
-            sa.sin_addr.s_addr = u32::from_ne_bytes(v4.octets());
+            sa.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
             push_struct(buf, sa);
         }
-        IpAddr::V6(v6) => {
+        SocketAddr::V6(v6) => {
             let mut sa: libc::sockaddr_in6 = mem::zeroed();
             sa.sin6_len = mem::size_of::<libc::sockaddr_in6>() as u8;
             sa.sin6_family = libc::AF_INET6 as u8;
-            sa.sin6_addr.s6_addr = v6.octets();
+            sa.sin6_addr.s6_addr = v6.ip().octets();
+            sa.sin6_scope_id = v6.scope_id();
             push_struct(buf, sa);
         }
     }
 }
 
 // Prefix length for an exact host match (32 for IPv4, 128 for IPv6).
-fn exact_prefixlen(addr: IpAddr) -> u8 {
+fn exact_prefixlen(addr: SocketAddr) -> u8 {
     if addr.is_ipv4() {
         32
     } else {
@@ -203,17 +213,17 @@ fn exact_prefixlen(addr: IpAddr) -> u8 {
 }
 
 // Total size of an SADB address extension (header + padded sockaddr), in bytes.
-fn addr_ext_size(addr: IpAddr) -> usize {
+fn addr_ext_size(addr: SocketAddr) -> usize {
     let sockaddr_size = match addr {
-        IpAddr::V4(_) => mem::size_of::<libc::sockaddr_in>(),
-        IpAddr::V6(_) => mem::size_of::<libc::sockaddr_in6>(),
+        SocketAddr::V4(_) => mem::size_of::<libc::sockaddr_in>(),
+        SocketAddr::V6(_) => mem::size_of::<libc::sockaddr_in6>(),
     };
     mem::size_of::<SadbAddress>() + pfkey_align8(sockaddr_size)
 }
 
 // Append SA identity + src/dst address selectors and patches
 // the total length into the SadbMsg header at offset 4.
-unsafe fn push_sa_and_addrs(buf: &mut Vec<u8>, src: IpAddr, dst: IpAddr) {
+unsafe fn push_sa_and_addrs(buf: &mut Vec<u8>, src: SocketAddr, dst: SocketAddr) {
     push_struct(
         buf,
         SadbSa {
@@ -266,7 +276,7 @@ unsafe fn push_sa_and_addrs(buf: &mut Vec<u8>, src: IpAddr, dst: IpAddr) {
 }
 
 // Build SADB_ADD message: <base, key, SA, address(SD)> (RFC 2367 §3.1.3).
-fn build_sadb_add_buf(src: IpAddr, dst: IpAddr, key: &[u8]) -> Vec<u8> {
+fn build_sadb_add_buf(src: SocketAddr, dst: SocketAddr, key: &[u8]) -> Vec<u8> {
     let mut buf: Vec<u8> = Vec::new();
     unsafe {
         push_struct(
@@ -278,7 +288,7 @@ fn build_sadb_add_buf(src: IpAddr, dst: IpAddr, key: &[u8]) -> Vec<u8> {
                 satype: SADB_X_SATYPE_TCPSIGNATURE,
                 len: 0,
                 reserved: 0,
-                seq: 0,
+                seq: NEXT_SADB_SEQ.fetch_add(1, Ordering::Relaxed),
                 pid: libc::getpid() as u32,
             },
         );
@@ -302,7 +312,7 @@ fn build_sadb_add_buf(src: IpAddr, dst: IpAddr, key: &[u8]) -> Vec<u8> {
 
 // Build SADB_DELETE message: <base, SA, address(SD)> (RFC 2367 section 3.1.4).
 // No key extension needed: DELETE identifies the SA by SPI and address pair.
-fn build_sadb_del_buf(src: IpAddr, dst: IpAddr) -> Vec<u8> {
+fn build_sadb_del_buf(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
     let mut buf: Vec<u8> = Vec::new();
     unsafe {
         push_struct(
@@ -314,7 +324,7 @@ fn build_sadb_del_buf(src: IpAddr, dst: IpAddr) -> Vec<u8> {
                 satype: SADB_X_SATYPE_TCPSIGNATURE,
                 len: 0,
                 reserved: 0,
-                seq: 0,
+                seq: NEXT_SADB_SEQ.fetch_add(1, Ordering::Relaxed),
                 pid: libc::getpid() as u32,
             },
         );
@@ -323,8 +333,8 @@ fn build_sadb_del_buf(src: IpAddr, dst: IpAddr) -> Vec<u8> {
     buf
 }
 
-// Get local address from a socket using getsockname.
-fn get_local_addr(fd: RawFd) -> io::Result<IpAddr> {
+// Get local address from a socket using getsockname, with port 0.
+fn get_local_addr(fd: RawFd) -> io::Result<SocketAddr> {
     let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
     let mut len = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
 
@@ -338,12 +348,12 @@ fn get_local_addr(fd: RawFd) -> io::Result<IpAddr> {
         libc::AF_INET => {
             let sa = addr_of!(storage) as *const libc::sockaddr_in;
             let octets = unsafe { (*sa).sin_addr.s_addr }.to_ne_bytes();
-            Ok(IpAddr::V4(Ipv4Addr::from(octets)))
+            Ok(SocketAddrV4::new(Ipv4Addr::from(octets), 0).into())
         }
         libc::AF_INET6 => {
             let sa = addr_of!(storage) as *const libc::sockaddr_in6;
-            let octets = unsafe { (*sa).sin6_addr.s6_addr };
-            Ok(IpAddr::V6(Ipv6Addr::from(octets)))
+            let (octets, scope_id) = unsafe { ((*sa).sin6_addr.s6_addr, (*sa).sin6_scope_id) };
+            Ok(SocketAddrV6::new(Ipv6Addr::from(octets), 0, 0, scope_id).into())
         }
         _ => Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -352,23 +362,22 @@ fn get_local_addr(fd: RawFd) -> io::Result<IpAddr> {
     }
 }
 
-/// Local address of the SADB entries for `peer_addr`. SADB entries need an
-/// exact address of the peer's family, so for a wildcard socket (a listener
-/// on `0.0.0.0` or `[::]`) we use the source address the kernel picks to reach
-/// the peer.
-fn sadb_local_addr(fd: RawFd, peer_addr: IpAddr) -> io::Result<IpAddr> {
-    let local_addr = get_local_addr(fd)?.to_canonical();
-    if !local_addr.is_unspecified() && local_addr.is_ipv4() == peer_addr.is_ipv4() {
-        return Ok(local_addr);
+/// Local address of the SADB entries for a socket that will connect to
+/// `peer`. If it isn't bound, the source address the kernel picks to reach the
+/// peer.
+fn sadb_local_addr(fd: RawFd, peer: SocketAddr) -> io::Result<SocketAddr> {
+    let local = get_local_addr(fd)?;
+    if !local.ip().is_unspecified() {
+        return Ok(local);
     }
-    let unspecified = match peer_addr {
-        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    let unspecified = match peer {
+        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
     // Connecting a UDP socket sends nothing; it only selects the route.
     let probe = UdpSocket::bind(SocketAddr::new(unspecified, 0))?;
-    probe.connect(SocketAddr::new(peer_addr, 179))?;
-    Ok(probe.local_addr()?.ip())
+    probe.connect(peer)?;
+    get_local_addr(probe.as_raw_fd())
 }
 
 // Send an SADB message via a PF_KEY socket and read the kernel's reply.
@@ -380,22 +389,30 @@ fn sadb_send_one(sock: libc::c_int, buf: &[u8]) -> io::Result<()> {
 
     // Read the reply into a buffer large enough to avoid truncation; RFC 2367
     // guarantees the reply starts with an sadb_msg header, and we only inspect
-    // the errno field (byte 2) in that header.
+    // that header. The kernel sends successful replies to every PF_KEY socket,
+    // so skip those to other messages.
     let mut reply = [0u8; 512];
-    let recv_ret = unsafe {
-        libc::recv(
-            sock,
-            reply.as_mut_ptr() as *mut libc::c_void,
-            reply.len(),
-            0,
-        )
-    };
-
-    if recv_ret < mem::size_of::<SadbMsg>() as isize {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "SADB reply too short",
-        ));
+    loop {
+        let recv_ret = unsafe {
+            libc::recv(
+                sock,
+                reply.as_mut_ptr() as *mut libc::c_void,
+                reply.len(),
+                0,
+            )
+        };
+        if recv_ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if recv_ret < mem::size_of::<SadbMsg>() as isize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SADB reply too short",
+            ));
+        }
+        if reply[SADB_MSG_ID] == buf[SADB_MSG_ID] {
+            break;
+        }
     }
 
     // Check errno field in reply header (byte 2 of SadbMsg)
@@ -408,7 +425,7 @@ fn sadb_send_one(sock: libc::c_int, buf: &[u8]) -> io::Result<()> {
 }
 
 // Add an SA, replacing any existing one (DELETE then ADD, like BIRD).
-fn sadb_add(src: IpAddr, dst: IpAddr, key: &[u8]) -> io::Result<()> {
+fn sadb_add(src: SocketAddr, dst: SocketAddr, key: &[u8]) -> io::Result<()> {
     // PF_KEY is a kernel key management socket. Sending to it writes into the kernel SADB.
     let sock = unsafe { libc::socket(libc::PF_KEY, libc::SOCK_RAW, PF_KEY_V2) };
     if sock < 0 {
@@ -432,29 +449,39 @@ fn sadb_add(src: IpAddr, dst: IpAddr, key: &[u8]) -> io::Result<()> {
     result
 }
 
-/// Set TCP MD5 signature key on a socket for the given peer address (RFC 2385).
-///
-/// On FreeBSD, keys are registered in the kernel SADB via PF_KEY, then the
-/// socket is enabled for TCP MD5 with TCP_MD5SIG setsockopt.
-pub fn apply_tcp_md5(fd: RawFd, peer_addr: IpAddr, key: &[u8]) -> io::Result<()> {
+/// Set the TCP MD5 signature key of a socket that will connect to `peer`
+/// (RFC 2385).
+pub fn apply_tcp_md5(fd: RawFd, peer: SocketAddr, key: &[u8]) -> io::Result<()> {
+    add_tcp_md5_key(sadb_local_addr(fd, peer)?, peer, key)?;
+    enable_tcp_md5(fd)
+}
+
+/// Turn on TCP MD5 for a socket. Its keys are in the SADB. A listener still
+/// accepts unsigned connections between addresses without a key.
+pub fn enable_tcp_md5(fd: RawFd) -> io::Result<()> {
+    setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_MD5SIG, 1i32)
+}
+
+/// Whether the connection is signed.
+pub fn is_tcp_md5_signed(fd: RawFd) -> io::Result<bool> {
+    getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_MD5SIG).map(|signed| signed != 0)
+}
+
+/// Store the key for connections between `local` and `peer` in the SADB, in
+/// both directions. Replaces the one that is there. Ports are ignored.
+pub fn add_tcp_md5_key(local: SocketAddr, peer: SocketAddr, key: &[u8]) -> io::Result<()> {
     if key.len() > TCP_MD5_MAXKEYLEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "MD5 key too long (max 80 bytes)",
         ));
     }
-
-    let local_addr = sadb_local_addr(fd, peer_addr)?;
-
-    // Register the key in SADB in both directions.
-    sadb_add(local_addr, peer_addr, key)?;
-    sadb_add(peer_addr, local_addr, key)?;
-
-    setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_MD5SIG, 1i32)
+    sadb_add(local, peer, key)?;
+    sadb_add(peer, local, key)
 }
 
 // Delete a single SADB entry identified by src/dst address pair.
-fn sadb_del(src: IpAddr, dst: IpAddr) -> io::Result<()> {
+fn sadb_del(src: SocketAddr, dst: SocketAddr) -> io::Result<()> {
     let sock = unsafe { libc::socket(libc::PF_KEY, libc::SOCK_RAW, PF_KEY_V2) };
     if sock < 0 {
         return Err(io::Error::last_os_error());
@@ -464,13 +491,10 @@ fn sadb_del(src: IpAddr, dst: IpAddr) -> io::Result<()> {
     result
 }
 
-/// Remove TCP MD5 SADB entries for the given peer address (RFC 2385).
-///
-/// Deletes both directions registered by apply_tcp_md5. ESRCH (entry not found)
-/// is silently ignored since the entry may have already been removed.
-pub fn remove_tcp_md5(fd: RawFd, peer_addr: IpAddr) -> io::Result<()> {
-    let local_addr = sadb_local_addr(fd, peer_addr)?;
-    for (src, dst) in [(local_addr, peer_addr), (peer_addr, local_addr)] {
+/// Remove what `add_tcp_md5_key` stored. ESRCH (entry not found) is silently
+/// ignored since the entry may have already been removed.
+pub fn remove_tcp_md5_key(local: SocketAddr, peer: SocketAddr) -> io::Result<()> {
+    for (src, dst) in [(local, peer), (peer, local)] {
         if let Err(e) = sadb_del(src, dst) {
             if e.raw_os_error() != Some(libc::ESRCH) {
                 return Err(e);
@@ -483,11 +507,13 @@ pub fn remove_tcp_md5(fd: RawFd, peer_addr: IpAddr) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::create_tcp_listener;
     use crate::net::utils::getsockopt_int;
     use std::net::TcpListener;
-    use std::os::unix::io::AsRawFd;
     use tokio::net::TcpSocket;
+
+    fn sockaddr(ip: &str) -> SocketAddr {
+        SocketAddr::new(ip.parse().unwrap(), 0)
+    }
 
     #[test]
     fn test_pfkey_helpers() {
@@ -504,8 +530,8 @@ mod tests {
 
     #[test]
     fn test_build_sadb_add_buf() {
-        let src: IpAddr = "127.0.0.1".parse().unwrap();
-        let dst: IpAddr = "127.0.0.2".parse().unwrap();
+        let src = sockaddr("127.0.0.1");
+        let dst = sockaddr("127.0.0.2");
         let key = b"bgpsecret"; // 9 bytes
 
         let buf = build_sadb_add_buf(src, dst, key);
@@ -527,8 +553,8 @@ mod tests {
 
     #[test]
     fn test_build_sadb_del_buf() {
-        let src: IpAddr = "127.0.0.1".parse().unwrap();
-        let dst: IpAddr = "127.0.0.2".parse().unwrap();
+        let src = sockaddr("127.0.0.1");
+        let dst = sockaddr("127.0.0.2");
         let key = b"bgpsecret";
 
         let buf = build_sadb_del_buf(src, dst);
@@ -545,14 +571,14 @@ mod tests {
 
     #[test]
     fn test_exact_prefixlen() {
-        assert_eq!(exact_prefixlen("1.2.3.4".parse().unwrap()), 32);
-        assert_eq!(exact_prefixlen("::1".parse().unwrap()), 128);
+        assert_eq!(exact_prefixlen(sockaddr("1.2.3.4")), 32);
+        assert_eq!(exact_prefixlen(sockaddr("::1")), 128);
     }
 
     #[test]
     fn test_addr_ext_size() {
-        let v4: IpAddr = "1.2.3.4".parse().unwrap();
-        let v6: IpAddr = "::1".parse().unwrap();
+        let v4 = sockaddr("1.2.3.4");
+        let v6 = sockaddr("::1");
         assert_eq!(addr_ext_size(v4) % 8, 0);
         assert_eq!(addr_ext_size(v6) % 8, 0);
         assert!(addr_ext_size(v6) > addr_ext_size(v4));
@@ -560,8 +586,8 @@ mod tests {
 
     #[test]
     fn test_build_sadb_add_buf_v6() {
-        let src: IpAddr = "::1".parse().unwrap();
-        let dst: IpAddr = "::2".parse().unwrap();
+        let src = sockaddr("::1");
+        let dst = sockaddr("::2");
         let key = b"bgpsecret";
 
         let buf = build_sadb_add_buf(src, dst, key);
@@ -577,29 +603,42 @@ mod tests {
     fn test_get_local_addr_v4() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = get_local_addr(listener.as_raw_fd()).unwrap();
-        assert_eq!(addr, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(addr, sockaddr("127.0.0.1"));
     }
 
     #[test]
     fn test_get_local_addr_v6() {
         let listener = TcpListener::bind("[::1]:0").unwrap();
         let addr = get_local_addr(listener.as_raw_fd()).unwrap();
-        assert_eq!(addr, IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)));
+        assert_eq!(addr, sockaddr("::1"));
     }
 
-    #[tokio::test]
-    async fn test_sadb_local_addr_resolves_wildcard_to_peer_family() {
+    // lo0 has fe80::1, the only link-local address every host has.
+    #[test]
+    fn test_sadb_local_addr() {
+        let lo0 = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+        let link_local = SocketAddrV6::new("fe80::1".parse().unwrap(), 0, 0, lo0).into();
         let cases = [
-            ("127.0.0.1:0", "127.0.0.1", "127.0.0.1"),
-            ("0.0.0.0:0", "127.0.0.1", "127.0.0.1"),
-            ("[::]:0", "127.0.0.1", "127.0.0.1"),
-            ("[::]:0", "::1", "::1"),
-            ("[::1]:0", "::1", "::1"),
+            (
+                Some("127.0.0.1"),
+                sockaddr("127.0.0.1"),
+                sockaddr("127.0.0.1"),
+            ),
+            (None, sockaddr("127.0.0.1"), sockaddr("127.0.0.1")),
+            (None, sockaddr("::1"), sockaddr("::1")),
+            (None, link_local, link_local),
         ];
-        for (listen, peer, want) in cases {
-            let listener = create_tcp_listener(listen.parse().unwrap()).unwrap();
-            let got = sadb_local_addr(listener.as_raw_fd(), peer.parse().unwrap()).unwrap();
-            assert_eq!(got, want.parse::<IpAddr>().unwrap(), "{listen} -> {peer}");
+        for (bind, mut peer, want) in cases {
+            let socket = match peer {
+                SocketAddr::V4(_) => TcpSocket::new_v4().unwrap(),
+                SocketAddr::V6(_) => TcpSocket::new_v6().unwrap(),
+            };
+            if let Some(ip) = bind {
+                socket.bind(sockaddr(ip)).unwrap();
+            }
+            peer.set_port(179);
+            let got = sadb_local_addr(socket.as_raw_fd(), peer).unwrap();
+            assert_eq!(got, want, "{:?} -> {}", bind, peer);
         }
     }
 
@@ -639,7 +678,7 @@ mod tests {
     #[test]
     fn test_apply_tcp_md5_v4() {
         let socket = TcpSocket::new_v4().unwrap();
-        let peer_addr: IpAddr = "127.0.0.1".parse().unwrap();
+        let peer_addr = SocketAddr::new("127.0.0.1".parse().unwrap(), 179);
         let key = b"test-bgp-md5-key";
         let result = apply_tcp_md5(socket.as_raw_fd(), peer_addr, key);
         assert!(result.is_ok(), "apply_tcp_md5 failed: {:?}", result.err());
@@ -648,7 +687,7 @@ mod tests {
     #[test]
     fn test_apply_tcp_md5_key_too_long() {
         let socket = TcpSocket::new_v4().unwrap();
-        let peer_addr: IpAddr = "127.0.0.1".parse().unwrap();
+        let peer_addr = SocketAddr::new("127.0.0.1".parse().unwrap(), 179);
         let key = vec![0u8; 81]; // exceeds TCP_MD5_MAXKEYLEN
         let result = apply_tcp_md5(socket.as_raw_fd(), peer_addr, &key);
         assert!(result.is_err());

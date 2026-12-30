@@ -44,7 +44,7 @@ An `Op` is a request: "do this". An `Event` is a fact: "this happened".
 | `ServerOp` | BMP and Prometheus tasks | server | Requests for statistics, and BMP metrics. |
 | `PeerOp` | server | one peer task | UPDATEs to send, start and stop, config changes, and accepted connections. |
 | `KribOp` | server | krib | Best routes, and next hops to track. |
-| `KribEvent` | krib | server | New states of next hops, and interface changes. Only with `service krib`. |
+| `KribEvent` | krib | server | New states of next hops, and interface changes. Only with `service krib`, or on FreeBSD once a peer has an `md5-key-file`. |
 | `BmpOp` | server | every BMP task | Peer Up, Peer Down and received routes. |
 | `RpkiOp` | server | RPKI manager | Caches to add and remove, and requests for their state. |
 | `RpkiEvent` | RPKI manager | server | VRP changes. |

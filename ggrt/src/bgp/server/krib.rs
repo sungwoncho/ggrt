@@ -69,7 +69,7 @@ impl Krib {
             client: KribClient::disconnected(),
             nhs: HashMap::new(),
             deadlines: VecDeque::new(),
-            // Closed until next hops are tracked.
+            // Closed until we watch krib.
             krib_event_rx: mpsc::unbounded_channel().1,
         }
     }
@@ -240,12 +240,19 @@ fn log_state(nh: &NextHop, state: &NextHopState) {
 }
 
 impl BgpServer {
+    /// Starts receiving krib's events. Does nothing if we already do.
+    pub(super) fn watch_krib(&mut self) {
+        if self.krib.krib_event_rx.is_closed() {
+            self.krib.krib_event_rx = self.krib.watch();
+        }
+    }
+
     /// Tracks the next hops of received paths if krib installs routes.
     pub(super) fn start_nh_tracking(&mut self) {
         if !self.krib.installs_routes() {
             return;
         }
-        self.krib.krib_event_rx = self.krib.watch();
+        self.watch_krib();
         self.rib.set_track_nhs(true);
     }
 
@@ -331,7 +338,13 @@ impl BgpServer {
         while let Some(event) = next {
             match event {
                 KribEvent::NextHopUpdates(changed) => updates.extend(changed),
-                KribEvent::InterfacesChanged(ifaces) => self.handle_iface_changes(&ifaces).await,
+                KribEvent::InterfacesChanged(ifaces) => {
+                    #[cfg(target_os = "freebsd")]
+                    self.update_listener_md5_keys(&ifaces);
+                    if self.krib.installs_routes() {
+                        self.handle_iface_changes(&ifaces).await;
+                    }
+                }
             }
             next = self.krib.krib_event_rx.try_recv().ok();
         }
@@ -518,6 +531,7 @@ mod tests {
     use crate::krib::{start as start_krib, MemoryKernel, RouteInstall};
     use std::net::Ipv4Addr;
     use std::sync::Arc;
+    use tokio::time::timeout;
 
     const PEER_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
 
@@ -783,7 +797,7 @@ mod tests {
             assert_eq!(tracked, expected, "{}", name);
         }
 
-        // krib's answers are never read here.
+        // krib's answers aren't read here.
         let second = nh("10.255.0.3");
         let answered = NextHopState::Loop;
         server.krib.set_nh_state(second, answered.clone());
@@ -797,5 +811,10 @@ mod tests {
             assert_eq!(server.krib.nhs[&second], answered);
         }
         assert_eq!(server.krib.pending_nh_deadline(), None);
+
+        // Watching krib again keeps the answers that wait.
+        server.watch_krib();
+        let event = timeout(Duration::from_secs(60), server.krib.krib_event_rx.recv()).await;
+        assert!(matches!(event, Ok(Some(KribEvent::NextHopUpdates(_)))));
     }
 }

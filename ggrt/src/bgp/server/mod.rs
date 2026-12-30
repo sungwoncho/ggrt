@@ -16,6 +16,7 @@ mod bmp;
 pub(crate) mod config;
 mod handle;
 mod krib;
+mod md5;
 pub(crate) mod metrics;
 mod peer;
 mod peer_info;
@@ -176,7 +177,11 @@ pub struct BgpServer {
     /// Raw fd of the listener socket, stored for TCP MD5 setup on new peers
     pub(crate) listener_fd: Option<i32>,
     /// Peers with a TCP MD5 key on the listener
+    #[cfg(not(target_os = "freebsd"))]
     listener_md5_peers: HashSet<IpAddr>,
+    /// Address pairs with a TCP MD5 key in the kernel, per peer.
+    #[cfg(target_os = "freebsd")]
+    md5_pairs: HashMap<IpAddr, HashSet<md5::AddrPair>>,
     /// Path to ggrt.conf. Config changes write the `service bgp` block
     /// here. `None` when started from a `BgpConfig` value: changes stay in
     /// memory.
@@ -261,7 +266,10 @@ impl BgpServer {
             rpki_op_tx: None,
             vrp_table: VrpTable::new(),
             listener_fd: None,
+            #[cfg(not(target_os = "freebsd"))]
             listener_md5_peers: HashSet::new(),
+            #[cfg(target_os = "freebsd")]
+            md5_pairs: HashMap::new(),
             config_path: None,
             telemetry,
             prometheus_listener: None,
@@ -367,6 +375,11 @@ impl BgpServer {
                 .map_err(krib_error)?;
         }
         self.start_nh_tracking();
+        // Again after bind, now that krib is connected and tells us new addresses.
+        #[cfg(target_os = "freebsd")]
+        for peer_cfg in self.config.peers.clone() {
+            self.set_listener_md5_key(&peer_cfg);
+        }
         self.start_deferral().await;
         self.init_configured_peers();
         self.init_configured_bmp_servers();
