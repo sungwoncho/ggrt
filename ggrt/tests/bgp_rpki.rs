@@ -30,6 +30,7 @@ use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::future::pending;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpSocket;
 use utils::rtr::{FakeCache, FakeSshCache, FakeTcpCache};
 
 fn vrp4(a: u8, b: u8, c: u8, d: u8, prefix_length: u8, max_length: u8, origin_as: u32) -> Vrp {
@@ -930,16 +931,27 @@ async fn test_rpki_cache_tiers() {
     for case in cases {
         let mut addrs = Vec::new();
         let mut rpki_caches = Vec::new();
+        // Bound but not listening, so that no other cache gets their ports.
+        let mut down_sockets = Vec::new();
         for (idx, (preference, mode)) in case.caches.iter().copied().enumerate() {
-            let mut cache = FakeTcpCache::listen().await;
-            let addr = cache.addr();
             let vrp = vrp4(10, idx as u8, 0, 0, 16, 24, 65003);
-            match mode {
+            let addr = match mode {
                 Mode::Up => {
+                    let cache = FakeTcpCache::listen().await;
+                    let addr = cache.addr();
                     tokio::spawn(cache.serve_vrps(vec![vrp]));
+                    addr
                 }
-                Mode::Down => {}
+                Mode::Down => {
+                    let socket = TcpSocket::new_v4().unwrap();
+                    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                    let addr = socket.local_addr().unwrap().to_string();
+                    down_sockets.push(socket);
+                    addr
+                }
                 Mode::Silent | Mode::NoData | Mode::Expires => {
+                    let mut cache = FakeTcpCache::listen().await;
+                    let addr = cache.addr();
                     tokio::spawn(async move {
                         cache.accept().await;
                         cache.read_reset_query().await;
@@ -950,8 +962,9 @@ async fn test_rpki_cache_tiers() {
                         }
                         pending::<()>().await;
                     });
+                    addr
                 }
-            }
+            };
             rpki_caches.push(RpkiCacheConfig {
                 addr: addr.clone(),
                 preference,
