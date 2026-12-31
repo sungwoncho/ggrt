@@ -111,13 +111,7 @@ impl<B: Kernel> KribTask<B> {
     async fn init(&mut self) -> Result<(), KernelError> {
         // Before the first read, so that we miss no change.
         self.kernel.subscribe(self.kernel_events.tx.clone()).await?;
-        let ifaces = self.kernel.ifaces().await?;
-        if let RouteInstall::On { metric, .. } = self.route_install {
-            let (mode, groups) = self.nh_mgr.init(&mut self.kernel).await;
-            self.rib = Rib::new(metric, mode);
-            self.rib.add_stale_groups(groups);
-        }
-        self.rib.replace_ifaces(ifaces);
+        self.rib = self.create_rib().await?;
         match self.kernel.fib_snapshot().await {
             Ok(snapshot) => {
                 self.apply_snapshot(snapshot).await?;
@@ -126,6 +120,27 @@ impl<B: Kernel> KribTask<B> {
             Err(err) => self.read_failed(err),
         }
         Ok(())
+    }
+
+    /// A rib with the kernel's interfaces. With installs, it writes next hop groups
+    /// if this kernel has them, and keeps those left from the last run.
+    async fn create_rib(&mut self) -> Result<Rib, KernelError> {
+        let ifaces = self.kernel.ifaces().await?;
+        let metric = self.route_install.metric().unwrap_or(0);
+        let mut rib = Rib::new(metric, NextHopMode::Inline);
+        if self.route_install != RouteInstall::Off {
+            match self.nh_mgr.load_stale_groups(&mut self.kernel).await {
+                Ok(groups) => {
+                    rib = Rib::new(metric, NextHopMode::Group);
+                    rib.add_stale_groups(groups);
+                }
+                Err(err) => {
+                    info!(%err, "no next hop groups in this kernel, writing plain routes");
+                }
+            }
+        }
+        rib.replace_ifaces(ifaces);
+        Ok(rib)
     }
 
     /// Keeps our routes in the kernel that we don't know: from the last run, or

@@ -20,10 +20,10 @@ use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 
-use tracing::{info, warn};
+use tracing::warn;
 
 use super::kernel::{Gateway, Kernel, KernelError, NextHopGroupId, NextHopId, NextHopObject};
-use super::tbl_group::{GroupWrite, NextHopMode, ResolvedGroup};
+use super::tbl_group::{GroupWrite, ResolvedGroup};
 use super::Weight;
 
 /// Ids of our next hops and groups. All programs on the host share the ids, so
@@ -52,24 +52,17 @@ impl NextHopManager {
         }
     }
 
-    /// Loads the groups left in the kernel from the last run. Returns how to
-    /// write routes to this kernel, and the groups.
-    pub async fn init(
+    /// Loads the groups left in the kernel from the last run. Fails if this kernel
+    /// has no next hop groups.
+    pub async fn load_stale_groups(
         &mut self,
         kernel: &mut impl Kernel,
-    ) -> (NextHopMode, HashMap<NextHopGroupId, ResolvedGroup>) {
-        match self.load_groups(kernel).await {
-            Ok(groups) => {
-                if let Some(id) = self.installed.highest_id() {
-                    self.ids.start_after(id);
-                }
-                (NextHopMode::Group, groups)
-            }
-            Err(err) => {
-                info!(%err, "no next hop groups in this kernel, writing plain routes");
-                (NextHopMode::Inline, HashMap::new())
-            }
+    ) -> Result<HashMap<NextHopGroupId, ResolvedGroup>, KernelError> {
+        let groups = self.load_groups(kernel).await?;
+        if let Some(id) = self.installed.highest_id() {
+            self.ids.start_after(id);
         }
+        Ok(groups)
     }
 
     /// Deletes every next hop and group of ours.
@@ -495,10 +488,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_init() {
+    async fn test_load_stale_groups() {
         let mut kernel = MemoryKernel::new();
-        let loaded = NextHopManager::new().init(&mut kernel).await;
-        assert_eq!(loaded, (NextHopMode::Inline, HashMap::new()));
+        let loaded = NextHopManager::new().load_stale_groups(&mut kernel).await;
+        assert_eq!(loaded, Err(KernelError::Unsupported));
 
         let (first, second, third) = ("192.0.2.1", "192.0.2.2", "192.0.2.3");
         let mut kernel = MemoryKernel::with_nh_groups();
@@ -512,9 +505,9 @@ mod tests {
         kernel.create_nh(unused, &nh).await.unwrap();
 
         let mut nh_mgr = NextHopManager::new();
-        let loaded = nh_mgr.init(&mut kernel).await;
+        let loaded = nh_mgr.load_stale_groups(&mut kernel).await;
         let groups = HashMap::from([(both, resolved(&[first, second]))]);
-        assert_eq!(loaded, (NextHopMode::Group, groups));
+        assert_eq!(loaded, Ok(groups));
         assert_kernel(&kernel, &[(both, &[first, second])], "loaded");
 
         let one = nh_mgr
