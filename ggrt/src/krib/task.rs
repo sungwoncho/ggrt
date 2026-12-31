@@ -96,7 +96,7 @@ impl<B: Kernel> KribTask<B> {
             kernel,
             nh_mgr: NextHopManager::new(),
             route_install,
-            metrics: KribMetrics::new(telemetry, route_install != RouteInstall::Off),
+            metrics: KribMetrics::new(telemetry, route_install.is_on()),
             krib_op_rx,
             kernel_events: UnboundedChannel::new(),
             watchers: Vec::new(),
@@ -116,7 +116,7 @@ impl<B: Kernel> KribTask<B> {
             Ok(snapshot) => {
                 self.apply_snapshot(snapshot).await?;
             }
-            Err(err) if self.route_install != RouteInstall::Off => return Err(err),
+            Err(err) if self.route_install.is_on() => return Err(err),
             Err(err) => self.read_failed(err),
         }
         Ok(())
@@ -128,7 +128,7 @@ impl<B: Kernel> KribTask<B> {
         let ifaces = self.kernel.ifaces().await?;
         let metric = self.route_install.metric().unwrap_or(0);
         let mut rib = Rib::new(metric, NextHopMode::Inline);
-        if self.route_install != RouteInstall::Off {
+        if self.route_install.is_on() {
             match self.nh_mgr.load_stale_groups(&mut self.kernel).await {
                 Ok(groups) => {
                     rib = Rib::new(metric, NextHopMode::Group);
@@ -305,7 +305,7 @@ impl<B: Kernel> KribTask<B> {
             }
             // We install nothing, so we keep no routes.
             KribOp::BestRouteChange(_) | KribOp::RemoveProtocol(_)
-                if self.route_install == RouteInstall::Off => {}
+                if !self.route_install.is_on() => {}
             KribOp::BestRouteChange(changes) => self.rib.apply(changes),
             KribOp::RemoveProtocol(protocol) => self.rib.remove_protocol(protocol),
             KribOp::StaleFamilies(reply) => {

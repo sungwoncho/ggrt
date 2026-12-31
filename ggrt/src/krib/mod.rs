@@ -265,6 +265,11 @@ pub enum RouteInstall {
 }
 
 impl RouteInstall {
+    /// Whether we install routes.
+    fn is_on(self) -> bool {
+        self != RouteInstall::Off
+    }
+
     /// Kernel metric of our routes. None if we install none.
     fn metric(self) -> Option<u32> {
         match self {
