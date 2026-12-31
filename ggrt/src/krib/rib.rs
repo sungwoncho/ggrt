@@ -34,7 +34,7 @@ use super::tbl_route::{
     Destination, InstallState, KernelRouteInfo, NextHopGroup, Route, RouteTable,
 };
 use super::{
-    IfaceIndex, IntendedNextHop, IntendedNextHops, IntendedRoute, NextHop, NextHopInfo,
+    IfaceIndex, IfaceInfo, IntendedNextHop, IntendedNextHops, IntendedRoute, NextHop, NextHopInfo,
     NextHopUpdate, ProtocolRoute, RouteFamilies, RouteInfo, RouteProtocol, RouteState, Weight,
 };
 use crate::net::IpNetwork;
@@ -74,6 +74,8 @@ pub struct Rib {
     /// By interface index, prefixes of the kernel's routes and our stale ones
     /// through it.
     iface_routes: HashMap<IfaceIndex, HashSet<IpNetwork>>,
+    ifaces: Vec<IfaceInfo>,
+    /// Those of `ifaces` that are up.
     up_ifaces: HashSet<IfaceIndex>,
     /// Prefixes whose routes changed, ours or others': next hops inside them
     /// have to be resolved again.
@@ -333,9 +335,20 @@ impl Rib {
         self.next_hops.take_changed()
     }
 
+    /// The kernel's interfaces.
+    pub fn ifaces(&self) -> &[IfaceInfo] {
+        &self.ifaces
+    }
+
+    pub fn replace_ifaces(&mut self, ifaces: Vec<IfaceInfo>) {
+        let up = ifaces.iter().filter(|iface| iface.up);
+        self.replace_up_ifaces(up.map(|iface| iface.index).collect());
+        self.ifaces = ifaces;
+    }
+
     /// Replaces the set of interfaces that are up. Our routes whose prefix
     /// becomes or stops being a connected subnet have to be written.
-    pub fn replace_up_ifaces(&mut self, up_ifaces: HashSet<IfaceIndex>) {
+    fn replace_up_ifaces(&mut self, up_ifaces: HashSet<IfaceIndex>) {
         let before = mem::replace(&mut self.up_ifaces, up_ifaces);
         for ifindex in &before ^ &self.up_ifaces {
             if let Some(routes) = self.iface_routes.get(&ifindex) {

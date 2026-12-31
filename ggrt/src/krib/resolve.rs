@@ -410,7 +410,7 @@ fn connected_iface(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::krib::iface::iface_index;
+    use crate::krib::iface::{iface_index, IfaceInfo};
     use crate::krib::kernel::{KernelError, ObservedRoute};
     use crate::krib::rib::Rib;
     use crate::krib::tbl_group::NextHopMode;
@@ -457,7 +457,13 @@ mod tests {
     /// A rib with these routes in the kernel, and interfaces 1 and 3 up.
     fn rib(kernel_routes: Vec<ObservedRoute>) -> Rib {
         let mut rib = Rib::new(20, NextHopMode::Inline);
-        rib.replace_up_ifaces(HashSet::from([1, 3].map(iface_index)));
+        let ifaces = [1, 3].map(|index| IfaceInfo {
+            index: iface_index(index),
+            name: format!("eth{}", index),
+            addrs: Vec::new(),
+            up: true,
+        });
+        rib.replace_ifaces(ifaces.to_vec());
         let snapshot = FibSnapshot {
             routes: kernel_routes,
             complete: true,

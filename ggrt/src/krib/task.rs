@@ -72,7 +72,6 @@ struct KribTask<B: Kernel> {
     /// From clients.
     krib_op_rx: mpsc::UnboundedReceiver<KribOp>,
     kernel_events: UnboundedChannel<KernelEvent>,
-    ifaces: Vec<IfaceInfo>,
     watchers: Vec<mpsc::UnboundedSender<KribEvent>>,
     /// Failed installs since start, per error reason.
     install_failures: BTreeMap<&'static str, u64>,
@@ -96,7 +95,6 @@ impl<B: Kernel> KribTask<B> {
             telemetry,
             krib_op_rx,
             kernel_events: UnboundedChannel::new(),
-            ifaces: Vec::new(),
             watchers: Vec::new(),
             install_failures: BTreeMap::new(),
             route_reads: RouteReads::new(),
@@ -109,13 +107,13 @@ impl<B: Kernel> KribTask<B> {
     async fn init(&mut self) -> Result<(), KernelError> {
         // Before the first read, so that we miss no change.
         self.kernel.subscribe(self.kernel_events.tx.clone()).await?;
-        self.ifaces = self.kernel.ifaces().await?;
+        let ifaces = self.kernel.ifaces().await?;
         if let RouteInstall::On { metric, .. } = self.route_install {
             let (mode, groups) = self.nh_mgr.init(&mut self.kernel).await;
             self.rib = Rib::new(metric, mode);
             self.rib.add_stale_groups(groups);
         }
-        self.rib.replace_up_ifaces(up_ifaces(&self.ifaces));
+        self.rib.replace_ifaces(ifaces);
         match self.kernel.fib_snapshot().await {
             Ok(snapshot) => {
                 self.apply_snapshot(snapshot).await?;
@@ -220,7 +218,7 @@ impl<B: Kernel> KribTask<B> {
     async fn handle_op(&mut self, op: KribOp) -> bool {
         match op {
             KribOp::IfaceByName(name, reply) => {
-                let found = self.ifaces.iter().find(|iface| iface.name == name);
+                let found = self.rib.ifaces().iter().find(|iface| iface.name == name);
                 let _ = reply.send(found.cloned());
             }
             KribOp::GetSessionIface(addrs, reply) => {
@@ -239,7 +237,7 @@ impl<B: Kernel> KribTask<B> {
             KribOp::UntrackNextHops(nhs) => self.rib.untrack_nhs(&nhs),
             KribOp::Watch(events_tx) => self.watchers.push(events_tx),
             KribOp::ListIfaces(reply) => {
-                let _ = reply.send(self.ifaces.clone());
+                let _ = reply.send(self.rib.ifaces().to_vec());
             }
             KribOp::ListPrefixes(reply) => {
                 let _ = reply.send(self.rib.all_prefixes());
@@ -343,7 +341,8 @@ impl<B: Kernel> KribTask<B> {
     }
 
     fn ifaces_with_addr(&self, addr: IpAddr) -> Vec<&IfaceInfo> {
-        self.ifaces
+        self.rib
+            .ifaces()
             .iter()
             .filter(|iface| iface.addrs.contains(&addr))
             .collect()
@@ -407,7 +406,7 @@ impl<B: Kernel> KribTask<B> {
     /// Reads the kernel's interfaces again. On failure, keeps the old ones.
     async fn read_ifaces(&mut self) -> Result<(), KernelError> {
         let ifaces = self.kernel.ifaces().await?;
-        if self.ifaces != ifaces {
+        if self.rib.ifaces() != ifaces {
             self.replace_ifaces(ifaces);
         }
         Ok(())
@@ -416,17 +415,16 @@ impl<B: Kernel> KribTask<B> {
     /// Drops a deleted interface, so that clients see it go even if another
     /// one has its index when we read them again.
     fn drop_iface(&mut self, index: IfaceIndex) {
-        let mut ifaces = self.ifaces.clone();
+        let mut ifaces = self.rib.ifaces().to_vec();
         ifaces.retain(|iface| iface.index != index);
-        if ifaces.len() != self.ifaces.len() {
+        if ifaces.len() != self.rib.ifaces().len() {
             self.replace_ifaces(ifaces);
         }
     }
 
     fn replace_ifaces(&mut self, ifaces: Vec<IfaceInfo>) {
-        self.ifaces = ifaces;
-        self.rib.replace_up_ifaces(up_ifaces(&self.ifaces));
-        self.send_event(KribEvent::IfacesChanged(self.ifaces.clone()));
+        self.rib.replace_ifaces(ifaces.clone());
+        self.send_event(KribEvent::IfacesChanged(ifaces));
     }
 
     /// When to read the kernel's routes again. None if never.
@@ -770,15 +768,6 @@ fn take_waiting<T>(rx: &mut mpsc::UnboundedReceiver<T>, messages: &mut Vec<T>) {
     for _ in 0..rx.len() {
         messages.extend(rx.try_recv().ok());
     }
-}
-
-/// Indexes of the interfaces that are up.
-fn up_ifaces(ifaces: &[IfaceInfo]) -> HashSet<IfaceIndex> {
-    ifaces
-        .iter()
-        .filter(|iface| iface.up)
-        .map(|iface| iface.index)
-        .collect()
 }
 
 #[cfg(test)]
@@ -2936,10 +2925,10 @@ mod tests {
 
                 let mut task = new_task(&kernel).await;
                 assert!(is_reachable(&mut task), "{}: started", name);
-                let up_ifaces = up_ifaces(&task.ifaces);
-                task.rib.replace_up_ifaces(HashSet::new());
+                let ifaces = task.rib.ifaces().to_vec();
+                task.rib.replace_ifaces(Vec::new());
                 assert!(!is_reachable(&mut task), "{}: interface down", name);
-                task.rib.replace_up_ifaces(up_ifaces);
+                task.rib.replace_ifaces(ifaces);
                 assert!(is_reachable(&mut task), "{}: interface up", name);
 
                 task.handle_op(KribOp::BestRouteChange(vec![via_nh("20.0.0.0/24")]))
