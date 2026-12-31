@@ -327,9 +327,9 @@ read once, at 10:01:00.
 **When we read all routes again**, every 10 minutes (`fib-sync-interval`) or after
 lost events, we compare them with our copy and correct it. If something was wrong, we
 log a warning and count it in `KribRouteRepairCount` (see
-[metrics](../ggrt/metrics.md)). A difference doesn't count if an event that we
-haven't handled yet explains it. Until the next complete read, we may use a wrong
-route.
+[metrics](../ggrt/metrics.md)). We don't count a prefix if we have yet to handle an
+event about it. If that event is an interface change that can affect next hops, we
+count nothing for this read. Until the next complete read, we may use a wrong route.
 
 #### Incomplete reads
 

@@ -24,8 +24,8 @@ use std::sync::Arc;
 use tracing::{debug, info};
 
 use super::kernel::{
-    FibSnapshot, IfaceChange, Kernel, KernelError, KernelEvent, NextHopGroupId, ObservedNextHop,
-    ObservedRoute, ObservedRouteKind, RouteOutcome, Via,
+    FibSnapshot, IfaceChange, Kernel, KernelError, NextHopGroupId, ObservedNextHop, ObservedRoute,
+    ObservedRouteKind, RouteOutcome, Via,
 };
 use super::resolve::{split_weights, Gateways, ResolvedNextHop, Resolver};
 use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, ResolvedGroup};
@@ -45,40 +45,6 @@ pub enum KribChange {
     Set(ProtocolRoute),
     /// Removes a protocol's route for a prefix.
     Remove(RouteProtocol, IpNetwork),
-}
-
-/// What events that we haven't handled yet are about.
-#[derive(Default)]
-pub struct WaitingEvents {
-    prefixes: HashSet<IpNetwork>,
-    ifaces: HashSet<IfaceIndex>,
-}
-
-impl WaitingEvents {
-    pub fn new(events: &[KernelEvent]) -> Self {
-        let mut waiting = Self::default();
-        for event in events {
-            match event {
-                KernelEvent::RouteAdded(route)
-                | KernelEvent::RouteReplaced(route)
-                | KernelEvent::RouteDeleted(route) => {
-                    waiting.prefixes.insert(route.prefix);
-                }
-                KernelEvent::IfaceChanged(ifindex, change) => {
-                    if change.needs_nh_update() {
-                        waiting.ifaces.insert(*ifindex);
-                    }
-                }
-                KernelEvent::EventsLost | KernelEvent::NextHopGroupsChanged => {}
-            }
-        }
-        waiting
-    }
-
-    /// Whether a route for `prefix` through `ifaces` may have changed.
-    pub fn explain(&self, prefix: &IpNetwork, ifaces: &HashSet<IfaceIndex>) -> bool {
-        self.prefixes.contains(prefix) || !self.ifaces.is_disjoint(ifaces)
-    }
 }
 
 /// What to write to the kernel next.
@@ -526,12 +492,8 @@ impl Rib {
     /// Applies a fresh read of the kernel's routes. Ours that are different or
     /// refused have to be written. A route missing from a complete read is gone,
     /// but we keep one missing from an incomplete read. Returns the prefixes
-    /// where we were wrong: they differ, and no event in `waiting` tells why.
-    pub fn apply_snapshot(
-        &mut self,
-        snapshot: FibSnapshot,
-        waiting: &WaitingEvents,
-    ) -> Vec<IpNetwork> {
+    /// where the kernel had other routes than we thought.
+    pub fn apply_snapshot(&mut self, snapshot: FibSnapshot) -> Vec<IpNetwork> {
         let FibSnapshot { routes, complete } = snapshot;
         let mut wrong = Vec::new();
         let mut ours = HashSet::new();
@@ -554,7 +516,6 @@ impl Rib {
                 }
             }
         }
-        wrong.retain(|prefix| !waiting.explain(prefix, &self.route_ifaces(prefix)));
         // Still refused until the kernel accepts them.
         self.changed_prefixes
             .extend(self.prefixes(Destination::is_refused));
@@ -571,21 +532,11 @@ impl Rib {
                 read.keep_dead_nhs(dest);
             }
             if !dest.has_same_kernel_routes(&read) {
-                let mut ifaces = dest.ifaces();
-                ifaces.extend(read.ifaces());
-                if !waiting.explain(&prefix, &ifaces) {
-                    wrong.push(prefix);
-                }
+                wrong.push(prefix);
             }
             self.update_kernel_routes(prefix, |dest| dest.replace_kernel(read));
         }
         wrong
-    }
-
-    /// The interfaces that our route for `prefix` goes through.
-    fn route_ifaces(&self, prefix: &IpNetwork) -> HashSet<IfaceIndex> {
-        let nhs = self.route_nhs(prefix).unwrap_or_default();
-        nhs.iter().map(|nh| nh.gateway.ifindex).collect()
     }
 
     /// Changes the kernel's routes for a prefix with `update`, which returns
@@ -1143,7 +1094,7 @@ mod tests {
             routes,
             complete: true,
         };
-        rib.apply_snapshot(snapshot, &WaitingEvents::default());
+        rib.apply_snapshot(snapshot);
     }
 
     /// A rib with interfaces 1 and 2 up, and 192.0.2.0/24 on 1.

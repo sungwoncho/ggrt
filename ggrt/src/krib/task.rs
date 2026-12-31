@@ -30,7 +30,7 @@ use super::kernel::{
 };
 use super::metrics;
 use super::nh::NextHopManager;
-use super::rib::{KernelWrites, Rib, RouteWrite, WaitingEvents};
+use super::rib::{KernelWrites, Rib, RouteWrite};
 use super::route_reads::{ReadResult, RouteReads};
 use super::tbl_group::{GroupWrite, NextHopMode};
 use super::tbl_route::InstallState;
@@ -118,8 +118,7 @@ impl<B: Kernel> KribTask<B> {
         self.rib.replace_up_ifaces(up_ifaces(&self.ifaces));
         match self.kernel.fib_snapshot().await {
             Ok(snapshot) => {
-                self.apply_snapshot(snapshot, &WaitingEvents::default())
-                    .await?;
+                self.apply_snapshot(snapshot).await?;
             }
             Err(err) if self.route_install != RouteInstall::Off => return Err(err),
             Err(err) => self.read_failed(err),
@@ -451,23 +450,40 @@ impl<B: Kernel> KribTask<B> {
         let mut events = Vec::new();
         take_waiting(&mut self.kernel_events.rx, &mut events);
         let wrong = match read {
-            Ok(snapshot) => {
-                let waiting = WaitingEvents::new(&events);
-                self.apply_snapshot(snapshot, &waiting).await
-            }
+            Ok(snapshot) => self.apply_snapshot(snapshot).await,
             Err(err) => {
                 self.read_failed(err);
                 Ok(Vec::new())
             }
         };
         match wrong {
-            Ok(wrong) => self.count_repairs(&wrong),
+            Ok(wrong) => self.count_repairs(wrong, &events),
             Err(err) => warn!(%err, "failed to delete stale routes"),
         }
         self.handle_kernel_events(events).await;
     }
 
-    fn count_repairs(&mut self, wrong: &[IpNetwork]) {
+    /// Counts the prefixes in `wrong`, but not those that `events`, not handled
+    /// yet, may have changed.
+    fn count_repairs(&mut self, mut wrong: Vec<IpNetwork>, events: &[KernelEvent]) {
+        let mut iface_changed = false;
+        let mut changed_prefixes = HashSet::new();
+        for event in events {
+            match event {
+                KernelEvent::RouteAdded(route)
+                | KernelEvent::RouteReplaced(route)
+                | KernelEvent::RouteDeleted(route) => {
+                    changed_prefixes.insert(route.prefix);
+                }
+                KernelEvent::IfaceChanged(_, change) => {
+                    iface_changed |= change.needs_nh_update();
+                }
+                KernelEvent::EventsLost | KernelEvent::NextHopGroupsChanged => {}
+            }
+        }
+        let has_pending_change =
+            |prefix: &IpNetwork| iface_changed || changed_prefixes.contains(prefix);
+        wrong.retain(|prefix| !has_pending_change(prefix));
         let Some(first) = wrong.first() else {
             return;
         };
@@ -515,12 +531,10 @@ impl<B: Kernel> KribTask<B> {
             .metric(name, count, Unit::Count, dimensions, dimension_sets, &[]);
     }
 
-    /// Returns the prefixes where we were wrong, and no event in `waiting` tells
-    /// why.
+    /// Returns the prefixes where the kernel had other routes than we thought.
     async fn apply_snapshot(
         &mut self,
         snapshot: FibSnapshot,
-        waiting: &WaitingEvents,
     ) -> Result<Vec<IpNetwork>, KernelError> {
         self.record_read(if snapshot.complete {
             ReadResult::Complete
@@ -530,9 +544,8 @@ impl<B: Kernel> KribTask<B> {
         let mut wrong = Vec::new();
         if let RouteInstall::On { metric, .. } = self.route_install {
             wrong = self.add_stale_routes(metric, &snapshot.routes).await?;
-            wrong.retain(|prefix| !waiting.explain(prefix, &HashSet::new()));
         }
-        wrong.extend(self.rib.apply_snapshot(snapshot, waiting));
+        wrong.extend(self.rib.apply_snapshot(snapshot));
         // Now that the snapshot is applied: it may have others' routes that ours
         // need.
         if self.converged && self.rib.has_stale_routes() {

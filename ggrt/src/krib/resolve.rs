@@ -412,7 +412,7 @@ mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::{KernelError, ObservedRoute};
-    use crate::krib::rib::{Rib, WaitingEvents};
+    use crate::krib::rib::Rib;
     use crate::krib::tbl_group::NextHopMode;
     use crate::krib::tbl_route::InstallState;
     use crate::krib::{FibSnapshot, KribChange, ProtocolRoute, RouteProtocol};
@@ -462,7 +462,7 @@ mod tests {
             routes: kernel_routes,
             complete: true,
         };
-        rib.apply_snapshot(snapshot, &WaitingEvents::default());
+        rib.apply_snapshot(snapshot);
         rib
     }
 
