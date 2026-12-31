@@ -27,7 +27,7 @@ use ggrt::krib::{
     RouteInstall, RouteProtocol, Via, Weight,
 };
 use ggrt::net::IpNetwork;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
@@ -43,6 +43,7 @@ fn kernel_with_lo() -> MemoryKernel {
         index: lo_index(),
         name: "lo".to_string(),
         addrs: vec!["127.0.0.1".parse().unwrap()],
+        subnets: HashSet::new(),
         up: true,
     }]);
     kernel.add_other_route(other_route("127.0.0.0/8", None), false);
@@ -463,6 +464,7 @@ fn iface(idx: u32, name: &str, addrs: &[&str]) -> InterfaceInfo {
         index: InterfaceIndex::new(idx).unwrap(),
         name: name.to_string(),
         addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
+        subnets: HashSet::new(),
         up: true,
     }
 }

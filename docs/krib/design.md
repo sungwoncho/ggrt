@@ -160,7 +160,7 @@ enum Route {
 
 struct KernelRouteInfo {
     metric: u32,
-    connected: bool,                  // directly on one of our links, see Connected subnets
+    connected: bool,                  // the kernel or an RA added it, see Connected subnets
     kind: FibRouteKind,
     nhs: Vec<FibNextHop>,
     other_attrs: Box<[u8]>,           // what we don't use, e.g. the source address
@@ -281,18 +281,25 @@ other host on the LAN, like `2001:db8:1::12`, would go to `2001:db8:1::11`
 first, although we can reach that host directly. If `2001:db8:1::11` goes down,
 we would lose the whole LAN until BGP removes the route.
 
-- A route is connected when the kernel or a router advertisement added it,
-  with no gateway:
+- A subnet is connected when the kernel has a route for it with no gateway, and
+  one of these is true:
+  - the kernel or a router advertisement added the route,
+  - the route's interface has an address with that subnet, whoever added the
+    route. The DHCP client dhcpcd adds the route itself, for example.
+
+  Say eth0 has the addresses `192.0.2.10/24` and `2001:db8:1::10/64`:
 
   | Route | Connected? |
   |---|---|
-  | `2001:db8:1::/64 dev eth0 proto kernel` | yes, eth0 has an address in it |
-  | `2001:db8:1::/64 dev eth0 proto ra` | yes, a router on the LAN announced the subnet in a router advertisement (RA) |
-  | `10.5.0.0/16 dev eth0 proto static` | no, someone added it by hand |
+  | `2001:db8:1::/64 dev eth0 proto kernel` | yes, the kernel added it for the address |
+  | `2001:db8:3::/64 dev eth0 proto ra` | yes, a router on the LAN announced the subnet in a router advertisement (RA) |
+  | `192.0.2.0/24 dev eth0 proto dhcp` | yes, it is the subnet of `192.0.2.10/24` |
+  | `10.5.0.0/16 dev eth0 proto static` | no, someone added it by hand, and eth0 has no address in it |
   | `10.6.0.0/16 via 192.0.2.1 dev eth0` | no, it has a gateway |
 
 - When a prefix becomes a connected subnet, we delete our route for it.
-  When it stops being one, or its interface goes down, we install ours.
+  When it stops being one, or its interface goes down, we install ours. An
+  address that is added or removed can change this too.
 - After a restart, we normally keep our old routes until BGP has sent its routes
   again. If the subnet became connected while we were stopped, we delete our old
   route for it right away.

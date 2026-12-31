@@ -286,6 +286,7 @@ fn nh_info_to_proto(info: &NextHopInfo, iface_names: &InterfaceNames) -> proto::
 mod tests {
     use super::*;
     use proto::RouteState;
+    use std::collections::HashSet;
     use std::path::PathBuf;
 
     use tokio_stream::StreamExt;
@@ -345,6 +346,7 @@ mod tests {
             index: iface_index(2),
             name: "eth0".to_string(),
             addrs: vec![addr("192.0.2.10")],
+            subnets: HashSet::new(),
             up: true,
         }]);
         for route in [

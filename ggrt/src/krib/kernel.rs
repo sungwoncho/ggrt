@@ -162,7 +162,8 @@ pub struct FibRoute {
     /// Installed by us, with our marking.
     pub ours: bool,
     /// The subnet is directly on one of our links: the kernel or a router
-    /// advertisement added the route, and it has no gateway.
+    /// advertisement added the route, and it has no gateway. False for other
+    /// programs' routes, even for a subnet in `InterfaceInfo::subnets`.
     pub connected: bool,
     pub kind: FibRouteKind,
     /// Several with ECMP. None unless unicast.

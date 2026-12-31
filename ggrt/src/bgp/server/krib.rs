@@ -676,6 +676,7 @@ mod tests {
             index: InterfaceIndex::new(idx).unwrap(),
             name: name.to_string(),
             addrs: addrs.to_vec(),
+            subnets: HashSet::new(),
             up: true,
         };
         // The last session was on eth0, with index 3.

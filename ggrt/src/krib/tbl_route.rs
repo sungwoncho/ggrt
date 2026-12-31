@@ -19,7 +19,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use super::kernel::{FibNextHop, FibRoute, FibRouteKind, KernelError, NextHopGroupId};
+use super::iface::UpInterfaces;
+use super::kernel::{FibNextHop, FibRoute, FibRouteKind, KernelError, NextHopGroupId, Via};
 use super::{InterfaceIndex, NextHop, RouteProtocol, Weight};
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net, PrefixMap};
 
@@ -252,15 +253,19 @@ impl Destination {
         matches!(self.install_state, InstallState::Failed(_))
     }
 
-    /// Whether the prefix is the subnet of an interface that is up.
-    pub fn is_connected(&self, up_ifaces: &HashSet<InterfaceIndex>) -> bool {
-        self.routes
-            .iter()
-            .flat_map(|route| match route {
-                Route::Kernel(info) if info.connected => info.nhs.as_slice(),
-                Route::Kernel(_) | Route::Protocol { .. } => &[],
-            })
-            .any(|nh| up_ifaces.contains(&nh.via.ifindex()))
+    /// Whether `prefix`, our own, is the subnet of an interface that is up: the
+    /// kernel has a route for it straight out of the interface, and either added
+    /// the route itself or the interface has an address with that subnet.
+    pub fn is_connected(&self, prefix: &IpNetwork, up_ifaces: &UpInterfaces) -> bool {
+        self.routes.iter().any(|route| match route {
+            Route::Kernel(info) => info.nhs.iter().any(|nh| match nh.via {
+                Via::Interface(ifindex) => up_ifaces
+                    .get(&ifindex)
+                    .is_some_and(|subnets| info.connected || subnets.contains(prefix)),
+                Via::Gateway(_) => false,
+            }),
+            Route::Protocol { .. } => false,
+        })
     }
 
     /// Interfaces the kernel's routes and our stale one go through.
@@ -381,7 +386,7 @@ impl RouteTable {
 mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
-    use crate::krib::kernel::{Gateway, Via};
+    use crate::krib::kernel::Gateway;
 
     fn kernel_route(metric: u32, gateway: &str) -> Route {
         Route::Kernel(Box::new(KernelRouteInfo {
