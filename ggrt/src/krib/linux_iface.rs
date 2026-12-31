@@ -87,14 +87,24 @@ pub(super) struct IfaceTracker {
 }
 
 impl IfaceTracker {
-    /// Reads the interfaces and their IPv4 addresses.
-    pub(super) async fn read(netlink: &mut NetlinkClient) -> Result<Self, KernelError> {
-        let ifaces = netlink.links().await?;
-        let addrs = netlink.ipv4_addrs().await?;
-        Ok(Self::new(ifaces, addrs))
+    /// A tracker that starts with the interfaces as they are now.
+    pub(super) async fn new() -> Result<Self, KernelError> {
+        let mut tracker = Self::default();
+        tracker.reload().await?;
+        Ok(tracker)
     }
 
-    fn new(ifaces: Vec<IfaceState>, addrs: Vec<(IfaceIndex, Ipv4IfaceAddr)>) -> Self {
+    /// Starts over with the interfaces as they are now. Reads them on a socket of its
+    /// own. If that fails, the tracker stays as it was.
+    pub(super) async fn reload(&mut self) -> Result<(), KernelError> {
+        let mut netlink = NetlinkClient::new()?;
+        let ifaces = netlink.links().await?;
+        let addrs = netlink.ipv4_addrs().await?;
+        *self = Self::from_ifaces(ifaces, addrs);
+        Ok(())
+    }
+
+    fn from_ifaces(ifaces: Vec<IfaceState>, addrs: Vec<(IfaceIndex, Ipv4IfaceAddr)>) -> Self {
         let mut tracker = Self::default();
         for iface in ifaces {
             tracker.link_updated(iface);
@@ -105,8 +115,8 @@ impl IfaceTracker {
         tracker
     }
 
-    /// Sets the state of each next hop of a route that Linux sent us. Say it goes via
-    /// 192.168.2.1 on eth1:
+    /// A route that Linux sent us, with the state of each next hop set. An IPv6 route
+    /// loses its dead ones. Say it goes via 192.168.2.1 on eth1:
     ///
     /// 1. eth1's cable is unplugged. If `ignore_routes_with_linkdown` is 1, Linux says
     ///    that 192.168.2.1 is dead. If it is 0, Linux says that it isn't, and still
@@ -115,20 +125,22 @@ impl IfaceTracker {
     ///    `update` returns `CarrierUp`, and the rib sets 192.168.2.1 to `Live`.
     /// 3. eth1 is set down. Linux says that 192.168.2.1 is dead, and we set `Dead`. The
     ///    same goes for an IPv4 route if eth1 has no IPv4 address.
-    pub(super) fn set_nh_states(&self, route: &mut ObservedRoute) {
-        for idx in 0..route.nhs.len() {
-            let nh = &route.nhs[idx];
-            let state = if self.check_dead(route, nh) {
-                ObservedNextHopState::Dead
-            } else if self.no_carrier.contains(&nh.via.ifindex()) {
-                ObservedNextHopState::NoCarrier
-            } else {
-                ObservedNextHopState::Live
-            };
-            route.nhs[idx].state = state;
-        }
-        if !route.is_ipv4() {
-            route.nhs.retain(|nh| !nh.is_dead());
+    pub(super) fn with_nh_states(&self, route: ObservedRoute) -> ObservedRoute {
+        let nhs = route.nhs.iter().map(|nh| ObservedNextHop {
+            state: self.nh_state(&route, nh),
+            ..nh.clone()
+        });
+        let nhs = nhs.filter(|nh| route.is_ipv4() || !nh.is_dead()).collect();
+        ObservedRoute { nhs, ..route }
+    }
+
+    fn nh_state(&self, route: &ObservedRoute, nh: &ObservedNextHop) -> ObservedNextHopState {
+        if self.check_dead(route, nh) {
+            ObservedNextHopState::Dead
+        } else if self.no_carrier.contains(&nh.via.ifindex()) {
+            ObservedNextHopState::NoCarrier
+        } else {
+            ObservedNextHopState::Live
         }
     }
 
@@ -470,7 +482,7 @@ mod tests {
         for (name, messages) in cases {
             let ifaces = vec![decode_iface_state(&link(AF_UNSPEC, running)).unwrap()];
             let addrs = vec![decode_ipv4_addr(&addr1()).unwrap()];
-            let mut tracker = IfaceTracker::new(ifaces, addrs);
+            let mut tracker = IfaceTracker::from_ifaces(ifaces, addrs);
             for (step, (msg_type, payload, expected)) in messages.into_iter().enumerate() {
                 let (ifindex, event) = decode_iface_event(msg_type, &payload).unwrap();
                 let found = tracker.update(ifindex, event);
@@ -479,7 +491,7 @@ mod tests {
         }
 
         // Down from the start.
-        let mut tracker = IfaceTracker::new(vec![iface_state(3, false)], vec![]);
+        let mut tracker = IfaceTracker::from_ifaces(vec![iface_state(3, false)], vec![]);
         let (ifindex, event) = decode_iface_event(RTM_NEWADDR, &addr1()).unwrap();
         assert_eq!(tracker.update(ifindex, event), [Addr(AddrChange::Other)]);
     }
@@ -490,7 +502,7 @@ mod tests {
     /// 3          down         yes
     /// 4          no carrier   yes
     #[test]
-    fn test_set_nh_states() {
+    fn test_with_nh_states() {
         const V4: &str = "10.0.0.0/8";
         const V6: &str = "2001:db8::/32";
         let nhs = |states: &[(u32, ObservedNextHopState)]| -> Vec<ObservedNextHop> {
@@ -502,7 +514,7 @@ mod tests {
             nhs.collect()
         };
         let (_, addr) = decode_ipv4_addr(&addr(AF_INET, [192, 0, 2, 1], 24)).unwrap();
-        let tracker = IfaceTracker::new(
+        let tracker = IfaceTracker::from_ifaces(
             vec![
                 iface_state(1, true),
                 iface_state(2, true),
@@ -545,7 +557,7 @@ mod tests {
             ),
         ];
         for (prefix, in_linux, expected) in cases {
-            let mut route = ObservedRoute {
+            let route = ObservedRoute {
                 prefix: prefix.parse().unwrap(),
                 metric: 0,
                 ours: false,
@@ -555,8 +567,8 @@ mod tests {
                 nh_id: None,
                 other_attrs: Box::default(),
             };
-            tracker.set_nh_states(&mut route);
-            assert_eq!(route.nhs, nhs(&expected), "{} {:?}", prefix, in_linux);
+            let observed = tracker.with_nh_states(route);
+            assert_eq!(observed.nhs, nhs(&expected), "{} {:?}", prefix, in_linux);
         }
     }
 }

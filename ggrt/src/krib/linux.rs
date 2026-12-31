@@ -15,18 +15,17 @@
 //! Linux kernel: routes and interface events over rtnetlink.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::pin::pin;
 
 use libc::{
     AF_INET, AF_INET6, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
     RTA_CACHEINFO, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY, RTA_TABLE,
-    RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE, RTMGRP_LINK,
     RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE,
     RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE, RTPROT_KERNEL, RT_SCOPE_NOWHERE,
     RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
-use tokio::sync::mpsc;
+use tokio::select;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep;
 use tracing::warn;
 
@@ -36,15 +35,17 @@ use super::kernel::{
     NextHopGroupId, NextHopId, NextHopObject, NextHopObjectId, ObservedNextHop,
     ObservedNextHopState, ObservedRoute, ObservedRouteKind, RouteOutcome, Via, WATCH_RETRY,
 };
+use super::linux_bpf::{port_filter, route_loss_filter};
 use super::linux_iface::{decode_iface_event, IfaceTracker};
 use super::linux_netlink::{
     align, io_error, parse_nlmsgs, parse_rtattrs, push_attr, read_u16, read_u32, write_header,
-    NetlinkClient, NetlinkSocket, NLMSG_HDRLEN, RECV_BUF_LEN,
+    NetlinkClient, NetlinkEventHandle, Received, NLMSG_HDRLEN,
 };
 use super::linux_nh::{
     encode_delete_nh, encode_group, encode_nh, is_ours, RTM_DELNEXTHOP, RTM_NEWNEXTHOP,
 };
 use super::{IntendedNextHop, IntendedNextHops, IntendedRoute, Weight};
+use crate::channel::UnboundedChannel;
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 
 /// Kernel protocol ID of our routes (`proto ggrt`).
@@ -66,34 +67,49 @@ const RTA_NH_ID: u16 = 30;
 /// The kernel doesn't use the next hop, e.g. its interface has no IPv4 address.
 const RTNH_F_DEAD: u8 = 1;
 pub(super) const RTNH_F_ONLINK: u8 = 4;
-/// Changes to next hops and their groups.
-const RTMGRP_NEXTHOP: u32 = 1 << 31;
 
 /// Creates a next hop or group. Fails if the id is taken.
 const CREATE_FLAGS: u16 = (NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL) as u16;
 /// Replaces a next hop group. Fails if it is gone.
 const REPLACE_FLAGS: u16 = (NLM_F_REQUEST | NLM_F_ACK | NLM_F_REPLACE) as u16;
 
-/// Kernel receive buffer of the event socket, so a burst of others' route
-/// changes fits.
-const EVENT_SOCKET_BUF_LEN: usize = 32 * 1024 * 1024;
-
-/// Netlink groups of link, address, route and next hop changes.
-const EVENT_GROUPS: u32 =
-    (RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE)
-        as u32
-        | RTMGRP_NEXTHOP;
-
 /// Routes in the main table over netlink, and interfaces.
 pub struct LinuxKernel {
     netlink: NetlinkClient,
+    monitor_op_tx: mpsc::UnboundedSender<KernelMonitorOp>,
 }
 
 impl LinuxKernel {
-    pub fn new() -> Result<Self, KernelError> {
+    /// Starts to follow the interfaces.
+    pub async fn new() -> Result<Self, KernelError> {
+        let netlink = NetlinkClient::new()?;
+        let events = netlink.subscribe(port_filter(netlink.port_id()))?;
+        // After subscribing, so that we miss no change.
+        let tracker = IfaceTracker::new().await?;
         Ok(LinuxKernel {
-            netlink: NetlinkClient::open()?,
+            netlink,
+            monitor_op_tx: KernelMonitor::spawn(events, tracker),
         })
+    }
+
+    /// The routes in the main table, with the state of each next hop.
+    async fn read_routes(&mut self) -> Result<Vec<ObservedRoute>, KernelError> {
+        let routes = self.netlink.routes().await?;
+        // The routes alone don't tell whether a next hop works: if eth1's cable is
+        // unplugged, Linux can still say that 192.168.2.1 on eth1 is fine. The
+        // tracker knows that it isn't, and marks next hops on eth1 as `NoCarrier`.
+        self.monitor_request(|reply_tx| KernelMonitorOp::SetNextHopStates(routes, reply_tx))
+            .await
+    }
+
+    /// Asks the `KernelMonitor`. Fails if it has stopped.
+    async fn monitor_request<T>(
+        &self,
+        op: impl FnOnce(oneshot::Sender<T>) -> KernelMonitorOp,
+    ) -> Result<T, KernelError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = self.monitor_op_tx.send(op(reply_tx));
+        reply_rx.await.map_err(|_| KernelError::Io(libc::ENOTCONN))
     }
 }
 
@@ -125,17 +141,12 @@ impl Kernel for LinuxKernel {
     /// the snapshot is incomplete if there was one.
     async fn fib_snapshot(&mut self) -> Result<FibSnapshot, KernelError> {
         // Gets the event of every change from here on.
-        let listener = NetlinkSocket::open(EVENT_GROUPS)?;
-        listener.set_route_loss_filter()?;
+        let listener = self.netlink.subscribe(route_loss_filter())?;
         // We missed the event of a change that began earlier, and it can still be
         // deleting routes. Let it finish before we read.
         self.netlink.wait_for_kernel_changes().await?;
 
-        let mut routes = self.netlink.routes().await?;
-        let tracker = IfaceTracker::read(&mut self.netlink).await?;
-        for route in &mut routes {
-            tracker.set_nh_states(route);
-        }
+        let routes = self.read_routes().await?;
 
         // A change can delete routes before it sends its event. Let it finish, so
         // that the event is there when we check.
@@ -199,138 +210,134 @@ impl Kernel for LinuxKernel {
         &mut self,
         kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
     ) -> Result<(), KernelError> {
-        let own = self.netlink.port_id();
-        let socket = open_event_socket(own.load(Ordering::Relaxed))?;
-        // After opening the socket, so that we miss no change.
-        let tracker = IfaceTracker::read(&mut self.netlink).await?;
-        let watcher = Watcher {
-            socket,
-            tracker,
-            own,
-            kernel_event_tx,
-        };
-        tokio::spawn(watcher.run());
-        Ok(())
+        self.monitor_request(|reply_tx| KernelMonitorOp::Subscribe(kernel_event_tx, reply_tx))
+            .await
     }
 }
 
-/// A socket for link, address, route and next hop events, without those of
-/// writes on the socket with port ID `own`.
-fn open_event_socket(own: u32) -> Result<NetlinkSocket, KernelError> {
-    let socket = NetlinkSocket::open(EVENT_GROUPS)?;
-    socket.set_receive_buffer(EVENT_SOCKET_BUF_LEN);
-    socket.set_port_filter(own)?;
-    Ok(socket)
+/// A request to the `KernelMonitor`.
+enum KernelMonitorOp {
+    /// Send every event from here on, and reply once that is set up.
+    Subscribe(mpsc::UnboundedSender<KernelEvent>, oneshot::Sender<()>),
+    /// Set the state of each next hop, and send the routes back.
+    SetNextHopStates(Vec<ObservedRoute>, oneshot::Sender<Vec<ObservedRoute>>),
 }
 
-/// Tells krib about each change to interfaces and each route change others
-/// make, until krib is gone.
-struct Watcher {
-    socket: NetlinkSocket,
+/// Follows each change to interfaces and each route change others make, and tells
+/// the subscribers. Runs until the sender of its ops is dropped.
+struct KernelMonitor {
+    events: NetlinkEventHandle,
     tracker: IfaceTracker,
-    /// The write socket's port ID.
-    own: Arc<AtomicU32>,
-    kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
+    monitor_op_rx: mpsc::UnboundedReceiver<KernelMonitorOp>,
+    subscribers: Vec<mpsc::UnboundedSender<KernelEvent>>,
 }
 
-impl Watcher {
+impl KernelMonitor {
+    fn spawn(
+        events: NetlinkEventHandle,
+        tracker: IfaceTracker,
+    ) -> mpsc::UnboundedSender<KernelMonitorOp> {
+        let monitor_ops = UnboundedChannel::new();
+        let monitor = KernelMonitor {
+            events,
+            tracker,
+            monitor_op_rx: monitor_ops.rx,
+            subscribers: Vec::new(),
+        };
+        tokio::spawn(monitor.run());
+        monitor_ops.tx
+    }
+
     async fn run(mut self) {
-        let mut filtered = self.own.load(Ordering::Relaxed);
-        let mut buf = vec![0u8; RECV_BUF_LEN];
-        while !self.kernel_event_tx.is_closed() {
-            // Our write socket was opened again, with a new port ID.
-            let current = self.own.load(Ordering::Relaxed);
-            if current != filtered {
-                match self.socket.set_port_filter(current) {
-                    Ok(()) => filtered = current,
-                    Err(err) => warn!(%err, "failed to filter route events"),
+        loop {
+            let received = {
+                // An op doesn't cancel it: it may be opening a new socket.
+                let mut recv = pin!(self.events.recv());
+                loop {
+                    select! {
+                        received = &mut recv => break received,
+                        op = self.monitor_op_rx.recv() => match op {
+                            Some(KernelMonitorOp::Subscribe(kernel_event_tx, reply_tx)) => {
+                                self.subscribers.push(kernel_event_tx);
+                                let _ = reply_tx.send(());
+                            }
+                            Some(KernelMonitorOp::SetNextHopStates(routes, reply_tx)) => {
+                                let routes = routes.into_iter();
+                                let routes = routes.map(|route| self.tracker.with_nh_states(route));
+                                let _ = reply_tx.send(routes.collect());
+                            }
+                            None => return,
+                        },
+                    }
                 }
-            }
-            match self.socket.recv(&mut buf).await {
-                Ok(len) => self.send_events(&buf[..len]),
-                Err(KernelError::Io(libc::ENOBUFS)) => self.events_lost().await,
-                Err(err) => {
-                    warn!(%err, "failed to watch the kernel, opening a new socket");
-                    self.reopen().await;
-                    filtered = self.own.load(Ordering::Relaxed);
+            };
+            match received {
+                Received::Messages(buf) => {
+                    for event in Self::decode_events(buf, &mut self.tracker) {
+                        self.notify(event);
+                    }
                 }
+                Received::Lost => self.events_lost().await,
             }
         }
     }
 
-    fn send_events(&mut self, buf: &[u8]) {
-        for event in decode_events(buf, &mut self.tracker) {
-            let _ = self.kernel_event_tx.send(event);
-        }
+    fn notify(&mut self, event: KernelEvent) {
+        self.subscribers
+            .retain(|kernel_event_tx| kernel_event_tx.send(event.clone()).is_ok());
     }
 
-    /// Some messages are missing: starts over with the interfaces as they are.
+    /// Some messages are missing: reads the interfaces again.
     async fn events_lost(&mut self) {
-        let _ = self.kernel_event_tx.send(KernelEvent::EventsLost);
-        match read_tracker().await {
-            Ok(tracker) => self.tracker = tracker,
-            Err(err) => warn!(%err, "failed to read interfaces"),
-        }
-    }
-
-    /// Opens a new socket once that works.
-    async fn reopen(&mut self) {
-        while !self.kernel_event_tx.is_closed() {
+        self.notify(KernelEvent::EventsLost);
+        while !self.monitor_op_rx.is_closed() {
+            match self.tracker.reload().await {
+                Ok(()) => return,
+                Err(err) => warn!(%err, "failed to read interfaces"),
+            }
             sleep(WATCH_RETRY).await;
-            match open_event_socket(self.own.load(Ordering::Relaxed)) {
-                Ok(socket) => {
-                    self.socket = socket;
-                    self.events_lost().await;
-                    return;
-                }
-                Err(err) => warn!(%err, "failed to open watch socket"),
-            }
         }
     }
-}
 
-/// Reads the interfaces on a socket of its own: krib may be using the other.
-async fn read_tracker() -> Result<IfaceTracker, KernelError> {
-    IfaceTracker::read(&mut NetlinkClient::open()?).await
-}
-
-/// The events in a datagram: route events and interface changes in order, and one
-/// `NextHopGroupsChanged` for any about our next hops.
-fn decode_events(buf: &[u8], tracker: &mut IfaceTracker) -> Vec<KernelEvent> {
-    let mut events = Vec::new();
-    let mut nh_groups_changed = false;
-    for message in parse_nlmsgs(buf) {
-        match message.msg_type {
-            RTM_NEWLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR => {
-                if let Some((ifindex, event)) =
-                    decode_iface_event(message.msg_type, message.payload)
-                {
-                    let changes = tracker.update(ifindex, event).into_iter();
-                    events.extend(changes.map(|change| KernelEvent::IfaceChanged(ifindex, change)));
+    /// The events in a datagram: route events and interface changes in order, and one
+    /// `NextHopGroupsChanged` for any about our next hops.
+    fn decode_events(buf: &[u8], tracker: &mut IfaceTracker) -> Vec<KernelEvent> {
+        let mut events = Vec::new();
+        let mut nh_groups_changed = false;
+        for message in parse_nlmsgs(buf) {
+            match message.msg_type {
+                RTM_NEWLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR => {
+                    if let Some((ifindex, event)) =
+                        decode_iface_event(message.msg_type, message.payload)
+                    {
+                        let changes = tracker.update(ifindex, event).into_iter();
+                        events.extend(
+                            changes.map(|change| KernelEvent::IfaceChanged(ifindex, change)),
+                        );
+                    }
                 }
-            }
-            RTM_NEWNEXTHOP | RTM_DELNEXTHOP => nh_groups_changed |= is_ours(message.payload),
-            RTM_NEWROUTE => {
-                let event = if message.flags & NLM_F_REPLACE as u16 != 0 {
-                    KernelEvent::RouteReplaced
-                } else {
-                    KernelEvent::RouteAdded
-                };
-                if let Some(mut route) = decode_route(message.payload) {
-                    tracker.set_nh_states(&mut route);
-                    events.push(event(route));
+                RTM_NEWNEXTHOP | RTM_DELNEXTHOP => nh_groups_changed |= is_ours(message.payload),
+                RTM_NEWROUTE => {
+                    let event = if message.flags & NLM_F_REPLACE as u16 != 0 {
+                        KernelEvent::RouteReplaced
+                    } else {
+                        KernelEvent::RouteAdded
+                    };
+                    if let Some(route) = decode_route(message.payload) {
+                        events.push(event(tracker.with_nh_states(route)));
+                    }
                 }
+                RTM_DELROUTE => {
+                    events.extend(decode_route(message.payload).map(KernelEvent::RouteDeleted))
+                }
+                _ => {}
             }
-            RTM_DELROUTE => {
-                events.extend(decode_route(message.payload).map(KernelEvent::RouteDeleted))
-            }
-            _ => {}
         }
+        if nh_groups_changed {
+            events.push(KernelEvent::NextHopGroupsChanged);
+        }
+        events
     }
-    if nh_groups_changed {
-        events.push(KernelEvent::NextHopGroupsChanged);
-    }
-    events
 }
 
 /// An add or replace of our route with kernel metric `metric`. It names its
@@ -617,6 +624,18 @@ mod tests {
 
     fn net(s: &str) -> IpNetwork {
         s.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_twice() {
+        let mut kernel = LinuxKernel::new().await.unwrap();
+        assert_eq!(kernel.fib_snapshot().await.err(), None);
+
+        let subscribers = [UnboundedChannel::new(), UnboundedChannel::new()];
+        for subscriber in &subscribers {
+            kernel.subscribe(subscriber.tx.clone()).await.unwrap();
+            assert_eq!(kernel.fib_snapshot().await.err(), None);
+        }
     }
 
     fn route(prefix: &str, gateway: &str, ifindex: u32) -> IntendedRoute {
@@ -994,7 +1013,7 @@ mod tests {
         ];
         for (name, messages, expected) in cases {
             let mut tracker = IfaceTracker::default();
-            let events = decode_events(&messages.concat(), &mut tracker);
+            let events = KernelMonitor::decode_events(&messages.concat(), &mut tracker);
             assert_eq!(events, expected, "{}", name);
         }
     }

@@ -374,7 +374,7 @@ impl BgpServer {
     async fn init(&mut self) -> Result<(), Error> {
         if !self.krib.is_connected() {
             let krib_error = |e: KernelError| Error::Internal(format!("krib: {}", e));
-            let kernel = SystemKernel::new().map_err(krib_error)?;
+            let kernel = SystemKernel::new().await.map_err(krib_error)?;
             self.krib.client = start_krib(kernel, RouteInstall::Off, self.telemetry.clone())
                 .await
                 .map_err(krib_error)?;

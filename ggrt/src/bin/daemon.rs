@@ -328,7 +328,7 @@ async fn start_krib(
     telemetry: Telemetry,
 ) -> Result<KribClient, String> {
     let krib_error = |e| format!("krib: {}", e);
-    let kernel = LinuxKernel::new().map_err(krib_error)?;
+    let kernel = LinuxKernel::new().await.map_err(krib_error)?;
     krib::start(kernel, route_install, telemetry)
         .await
         .map_err(krib_error)
@@ -344,7 +344,7 @@ async fn start_krib(
         return Err("krib: installing routes is only supported on Linux for now".to_string());
     }
     let krib_error = |e| format!("krib: {}", e);
-    let kernel = BsdKernel::new().map_err(krib_error)?;
+    let kernel = BsdKernel::new().await.map_err(krib_error)?;
     krib::start(kernel, route_install, telemetry)
         .await
         .map_err(krib_error)

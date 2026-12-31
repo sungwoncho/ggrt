@@ -25,20 +25,22 @@ flowchart TD
   grpc -->|"KribOp: list routes, next hops"| krib
   bgp["BGP (OSPF, static later)"] -->|"KribOp: best routes, next hops to track"| krib
   krib -->|"KribEvent: next hop states, interfaces"| bgp
-  watcher["kernel watcher"] -->|"KernelEvent: routes, interfaces"| krib
+  monitor["kernel monitor"] -->|"KernelEvent: routes, interfaces"| krib
+  krib -->|"KernelMonitorOp: subscribe, set next hop states"| monitor
   krib <-->|"write socket: writes, full reads of routes"| kernel["kernel"]
-  kernel -->|"event socket: changes by others"| watcher
+  kernel -->|"event socket: changes by others"| monitor
 ```
 
 | Channel | From | To | Carries |
 |---|---|---|---|
 | `KribOp` | BGP, gRPC, config task | krib task | Requests: best routes to install, next hops to track, routes to list. |
-| `KernelEvent` | kernel watcher | krib task | Changes to interfaces, others' routes and our next hop groups. |
+| `KernelEvent` | kernel monitor | krib task | Changes to interfaces, others' routes and our next hop groups. |
+| `KernelMonitorOp` | krib task | kernel monitor | Linux only. Asks for the monitor's `KernelEvent`s, or sends it routes that krib read from the kernel. The monitor has the only `IfaceTracker`, which knows which interfaces are down or have no carrier. It sets the state of each next hop and sends the routes back. |
 | `KribEvent` | krib task | BGP, one channel per `watch()` | New states of tracked next hops, and all interfaces when one changes. BGP watches only with `service krib`. |
 | `ConfigOp` | gRPC | config task | Reads and commits of `service krib`. A task of its own, so that a slow disk doesn't hold up routes. |
 | Reply | the task that was asked | whoever asked | One answer. The question carries the channel for it. |
 
-- The first four are unbounded, so sending never waits. Only a question waits,
+- All but the replies are unbounded, so sending never waits. Only a question waits,
   for its reply.
 - The sockets are netlink on Linux. FreeBSD has only the event socket, which is a
   routing socket. On both, krib reads interfaces with `getifaddrs`.

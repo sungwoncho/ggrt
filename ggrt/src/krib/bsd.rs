@@ -43,7 +43,7 @@ const RECV_BUF_LEN: usize = 16 * 1024;
 pub struct BsdKernel;
 
 impl BsdKernel {
-    pub fn new() -> Result<Self, KernelError> {
+    pub async fn new() -> Result<Self, KernelError> {
         Ok(BsdKernel)
     }
 }

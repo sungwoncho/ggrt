@@ -23,7 +23,7 @@ use libc::{
 };
 
 use super::kernel::KernelError;
-use super::linux_netlink::{set_option, NLMSG_HDRLEN};
+use super::linux_netlink::{set_option, PortId, NLMSG_HDRLEN};
 use super::linux_nh::RTM_DELNEXTHOP;
 
 /// Missing from libc, the same on every architecture we build for.
@@ -49,10 +49,10 @@ pub(super) fn set_filter(
 }
 
 /// A socket filter that drops messages whose `nlmsg_pid` is `port_id`.
-pub(super) fn port_filter(port_id: u32) -> [sock_filter; 4] {
+pub(super) fn port_filter(port_id: PortId) -> Vec<sock_filter> {
     // Absolute loads read big-endian; netlink headers are in host order.
-    let port_id = u32::from_be_bytes(port_id.to_ne_bytes());
-    [
+    let port_id = u32::from_be_bytes(port_id.0.to_ne_bytes());
+    vec![
         filter_stmt(BPF_LD | BPF_W | BPF_ABS, NLMSG_PID_OFFSET),
         // Equal: next, drop. Else: skip to keep.
         filter_jump_eq(port_id, 0, 1),
@@ -64,10 +64,10 @@ pub(super) fn port_filter(port_id: u32) -> [sock_filter; 4] {
 /// A socket filter that receives only changes that can lose routes: to
 /// interfaces, and deletes of next hops and of routes in the main table or the
 /// local one, which share a list in the kernel.
-pub(super) fn route_loss_filter() -> [sock_filter; 12] {
+pub(super) fn route_loss_filter() -> Vec<sock_filter> {
     // As in `port_filter`.
     let msg_type = |msg_type: u16| u32::from(u16::from_be_bytes(msg_type.to_ne_bytes()));
-    [
+    vec![
         filter_stmt(BPF_LD | BPF_H | BPF_ABS, NLMSG_TYPE_OFFSET),
         // Equal: skip to keep. Else: next.
         filter_jump_eq(msg_type(RTM_NEWLINK), 8, 0),
@@ -149,7 +149,12 @@ mod tests {
             ("bytes reversed", OWN.swap_bytes(), true),
         ];
         for (name, port_id, expected) in cases {
-            let passed = passes(&mut port_filter(OWN), RTM_NEWROUTE, RT_TABLE_MAIN, port_id);
+            let passed = passes(
+                &mut port_filter(PortId(OWN)),
+                RTM_NEWROUTE,
+                RT_TABLE_MAIN,
+                port_id,
+            );
             assert_eq!(passed, expected, "{}", name);
         }
     }

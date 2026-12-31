@@ -12,28 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Netlink: the socket, requests and their replies, message framing and errors.
+//! Netlink: requests and their replies, events, message framing and errors.
 
 use std::io;
 use std::iter;
 use std::mem::{self, size_of};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
 
 use libc::{
-    c_int, c_void, nlmsghdr, rtattr, sockaddr_nl, socklen_t, AF_NETLINK, NETLINK_ROUTE, NLMSG_DONE,
-    NLMSG_ERROR, NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST, RTM_GETADDR, RTM_GETLINK, RTM_GETROUTE,
-    RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_RAW, SOL_SOCKET,
-    SO_RCVBUF,
+    c_int, c_void, nlmsghdr, rtattr, sock_filter, sockaddr_nl, socklen_t, AF_NETLINK,
+    NETLINK_ROUTE, NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST,
+    RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE, RTMGRP_LINK,
+    RTM_GETADDR, RTM_GETLINK, RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, SOCK_CLOEXEC,
+    SOCK_NONBLOCK, SOCK_RAW, SOL_SOCKET, SO_RCVBUF,
 };
 use tokio::io::unix::AsyncFd;
+use tokio::time::sleep;
 use tracing::warn;
 
 use super::iface::IfaceIndex;
-use super::kernel::{KernelError, NextHopObject, ObservedRoute};
+use super::kernel::{KernelError, NextHopObject, ObservedRoute, WATCH_RETRY};
 use super::linux::{decode_route, RTMSG_LEN};
-use super::linux_bpf::{port_filter, route_loss_filter, set_filter};
+use super::linux_bpf::set_filter;
 use super::linux_iface::{
     decode_iface_state, decode_ipv4_addr, IfaceState, Ipv4IfaceAddr, IFADDRMSG_LEN, IFINFOMSG_LEN,
 };
@@ -43,30 +43,47 @@ pub(super) const NLMSG_HDRLEN: usize = size_of::<nlmsghdr>();
 const RTA_HDRLEN: usize = size_of::<rtattr>();
 /// Missing from libc, the same on every architecture we build for.
 const SO_RCVBUFFORCE: c_int = 33;
+/// Changes to next hops and their groups.
+const RTMGRP_NEXTHOP: u32 = 1 << 31;
 
 /// Most requests sent at once.
 const MAX_BATCH_REQUESTS: usize = 128;
 /// Most bytes sent at once, unless one request is larger.
 const MAX_BATCH_LEN: usize = 16 * 1024;
 
-pub(super) const RECV_BUF_LEN: usize = 64 * 1024;
+const RECV_BUF_LEN: usize = 64 * 1024;
 
 /// Kernel receive buffer of the write socket, so the replies fit if every
 /// request of a batch fails.
 const WRITE_SOCKET_BUF_LEN: usize = 1024 * 1024;
 
+/// Kernel receive buffer of the event socket, so a burst of others' route
+/// changes fits.
+const EVENT_SOCKET_BUF_LEN: usize = 32 * 1024 * 1024;
+
+/// Netlink groups of link, address, route and next hop changes.
+const EVENT_GROUPS: u32 =
+    (RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE)
+        as u32
+        | RTMGRP_NEXTHOP;
+
 /// The index of the loopback interface, in every network namespace.
 const LOOPBACK_IFINDEX: u32 = 1;
 
+/// A netlink socket's address, which the kernel calls its port ID. Not a TCP or
+/// UDP port. Events of writes made on the socket carry it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PortId(pub(super) u32);
+
 /// A `NETLINK_ROUTE` socket.
-pub(super) struct NetlinkSocket {
+struct NetlinkSocket {
     fd: AsyncFd<OwnedFd>,
 }
 
 impl NetlinkSocket {
-    /// Opens a socket that joins the multicast `groups`. The kernel picks
-    /// its port ID.
-    pub(super) fn open(groups: u32) -> Result<Self, KernelError> {
+    /// Opens a socket that joins the multicast `groups`. Without a
+    /// `port_id`, the kernel picks one.
+    fn open(groups: u32, port_id: Option<PortId>) -> Result<Self, KernelError> {
         // SAFETY: plain socket(2) call; the fd is owned below.
         let raw = unsafe {
             libc::socket(
@@ -84,6 +101,8 @@ impl NetlinkSocket {
         let mut addr: sockaddr_nl = unsafe { mem::zeroed() };
         addr.nl_family = AF_NETLINK as u16;
         addr.nl_groups = groups;
+        // The kernel picks one for 0.
+        addr.nl_pid = port_id.map_or(0, |port_id| port_id.0);
         // SAFETY: `addr` is a sockaddr_nl of the given size.
         let result = unsafe {
             libc::bind(
@@ -99,9 +118,7 @@ impl NetlinkSocket {
         Ok(NetlinkSocket { fd })
     }
 
-    /// The port ID the kernel gave the socket. Events of writes made on
-    /// this socket carry it.
-    pub(super) fn port_id(&self) -> Result<u32, KernelError> {
+    fn port_id(&self) -> Result<PortId, KernelError> {
         // SAFETY: all-zero is a valid sockaddr_nl.
         let mut addr: sockaddr_nl = unsafe { mem::zeroed() };
         let mut len = size_of::<sockaddr_nl>() as socklen_t;
@@ -116,12 +133,12 @@ impl NetlinkSocket {
         if result < 0 {
             return Err(io_error(io::Error::last_os_error()));
         }
-        Ok(addr.nl_pid)
+        Ok(PortId(addr.nl_pid))
     }
 
     /// Sets the kernel receive buffer. Past the system's limit it needs
     /// CAP_NET_ADMIN; without it we get what the limit allows.
-    pub(super) fn set_receive_buffer(&self, len: usize) {
+    fn set_receive_buffer(&self, len: usize) {
         let len = len as c_int;
         if set_option(&self.fd, SO_RCVBUFFORCE, &len).is_err() {
             if let Err(err) = set_option(&self.fd, SO_RCVBUF, &len) {
@@ -130,19 +147,7 @@ impl NetlinkSocket {
         }
     }
 
-    /// Drops, in the kernel, messages caused by writes on the socket with
-    /// port ID `port_id`. Replaces the current filter.
-    pub(super) fn set_port_filter(&self, port_id: u32) -> Result<(), KernelError> {
-        set_filter(&self.fd, &mut port_filter(port_id))
-    }
-
-    /// Receives only messages of changes that can take routes out of the main
-    /// table. The kernel drops the others. Replaces the current filter.
-    pub(super) fn set_route_loss_filter(&self) -> Result<(), KernelError> {
-        set_filter(&self.fd, &mut route_loss_filter())
-    }
-
-    pub(super) async fn send(&self, buf: &[u8]) -> Result<(), KernelError> {
+    async fn send(&self, buf: &[u8]) -> Result<(), KernelError> {
         loop {
             let mut guard = self.fd.writable().await.map_err(io_error)?;
             let result = guard.try_io(|inner| {
@@ -162,7 +167,7 @@ impl NetlinkSocket {
         }
     }
 
-    pub(super) async fn recv(&self, buf: &mut [u8]) -> Result<usize, KernelError> {
+    async fn recv(&self, buf: &mut [u8]) -> Result<usize, KernelError> {
         loop {
             let mut guard = self.fd.readable().await.map_err(io_error)?;
             match guard.try_io(|inner| recv_nonblocking(inner.get_ref(), buf)) {
@@ -174,7 +179,7 @@ impl NetlinkSocket {
 
     /// Whether a message is waiting, or was dropped because too many were. Takes
     /// the message.
-    pub(super) fn has_message(&self) -> Result<bool, KernelError> {
+    fn has_message(&self) -> Result<bool, KernelError> {
         // The kernel cuts off what doesn't fit.
         let mut buf = [0u8; NLMSG_HDRLEN];
         match recv_nonblocking(self.fd.get_ref(), &mut buf) {
@@ -189,27 +194,39 @@ impl NetlinkSocket {
 /// Sends requests to the kernel and reads the replies. We send many requests in
 /// batches, and read the replies before sending the next.
 pub(super) struct NetlinkClient {
-    socket: NetlinkSocket,
-    /// The socket's port ID, shared with the watcher so its filter drops the
-    /// events of our own writes.
-    port_id: Arc<AtomicU32>,
+    /// None after a socket error, until the next request.
+    socket: Option<NetlinkSocket>,
+    /// Every socket we open has this one.
+    port_id: PortId,
     recv_buf: Vec<u8>,
 }
 
 impl NetlinkClient {
-    pub(super) fn open() -> Result<Self, KernelError> {
-        let socket = open_write_socket()?;
-        let port_id = Arc::new(AtomicU32::new(socket.port_id()?));
+    pub(super) fn new() -> Result<Self, KernelError> {
+        // The kernel gives a socket the process ID if it is free, else a random
+        // port ID. We want a random one: when we open our socket again, another
+        // could have taken the process ID.
+        let _process_id_holder = NetlinkSocket::open(0, None)?;
+        let socket = open_write_socket(None)?;
         Ok(NetlinkClient {
-            socket,
-            port_id,
+            port_id: socket.port_id()?,
+            socket: Some(socket),
             recv_buf: vec![0u8; RECV_BUF_LEN],
         })
     }
 
-    /// The socket's port ID. It changes when we open a new socket.
-    pub(super) fn port_id(&self) -> Arc<AtomicU32> {
-        self.port_id.clone()
+    /// The port ID of our writes. It never changes.
+    pub(super) fn port_id(&self) -> PortId {
+        self.port_id
+    }
+
+    /// Link, address, route and next hop events from here on that pass the socket
+    /// filter `filter`.
+    pub(super) fn subscribe(
+        &self,
+        filter: Vec<sock_filter>,
+    ) -> Result<NetlinkEventHandle, KernelError> {
+        NetlinkEventHandle::new(filter)
     }
 
     /// Every link.
@@ -302,36 +319,27 @@ impl NetlinkClient {
         }
     }
 
-    /// Sends a message. After a socket error we open a new socket, so no
-    /// reply is left to be read as the next request's.
+    /// Sends a message. After a socket error we close the socket, so no reply is
+    /// left to be read as the next request's. The next request opens a new one.
     async fn send(&mut self, message: &[u8]) -> Result<(), KernelError> {
-        let result = self.socket.send(message).await;
-        if result.is_err() {
-            self.reopen();
-        }
-        result
+        let socket = match self.socket.take() {
+            Some(socket) => socket,
+            None => open_write_socket(Some(self.port_id))?,
+        };
+        socket.send(message).await?;
+        self.socket = Some(socket);
+        Ok(())
     }
 
-    /// Reads replies into `recv_buf`. After a socket error we open a new
-    /// socket, as in `send`.
+    /// Reads replies into `recv_buf`. After a socket error we close the socket,
+    /// as in `send`.
     async fn recv(&mut self) -> Result<usize, KernelError> {
-        let result = self.socket.recv(&mut self.recv_buf).await;
-        if result.is_err() {
-            self.reopen();
-        }
-        result
-    }
-
-    fn reopen(&mut self) {
-        let opened = open_write_socket()
-            .and_then(|socket| socket.port_id().map(|port_id| (socket, port_id)));
-        match opened {
-            Ok((socket, port_id)) => {
-                self.socket = socket;
-                self.port_id.store(port_id, Ordering::Relaxed);
-            }
-            Err(err) => warn!(%err, "failed to reopen netlink socket"),
-        }
+        let Some(socket) = self.socket.take() else {
+            return Err(KernelError::Io(libc::ENOTCONN));
+        };
+        let len = socket.recv(&mut self.recv_buf).await?;
+        self.socket = Some(socket);
+        Ok(len)
     }
 
     /// Sends a dump request with a zeroed body of `body_len` bytes: AF_UNSPEC,
@@ -366,8 +374,75 @@ impl NetlinkClient {
     }
 }
 
-fn open_write_socket() -> Result<NetlinkSocket, KernelError> {
-    let socket = NetlinkSocket::open(0)?;
+/// What `NetlinkEventHandle` received.
+pub(super) enum Received<'a> {
+    /// A datagram of netlink messages.
+    Messages(&'a [u8]),
+    /// Some messages are missing.
+    Lost,
+}
+
+/// Events the kernel sends, on a socket of their own.
+pub(super) struct NetlinkEventHandle {
+    socket: NetlinkSocket,
+    /// The socket's filter.
+    filter: Vec<sock_filter>,
+    recv_buf: Vec<u8>,
+}
+
+impl NetlinkEventHandle {
+    fn new(mut filter: Vec<sock_filter>) -> Result<Self, KernelError> {
+        Ok(NetlinkEventHandle {
+            socket: open_event_socket(&mut filter)?,
+            filter,
+            recv_buf: vec![0u8; RECV_BUF_LEN],
+        })
+    }
+
+    /// Waits for the next events. After a socket error we open a new socket, and
+    /// the events in between are lost.
+    pub(super) async fn recv(&mut self) -> Received<'_> {
+        match self.socket.recv(&mut self.recv_buf).await {
+            Ok(len) => Received::Messages(&self.recv_buf[..len]),
+            Err(KernelError::Io(libc::ENOBUFS)) => Received::Lost,
+            Err(err) => {
+                warn!(%err, "failed to watch the kernel, opening a new socket");
+                self.reopen().await;
+                Received::Lost
+            }
+        }
+    }
+
+    /// Whether a message is waiting, or was dropped because too many were. Takes
+    /// the message.
+    pub(super) fn has_message(&self) -> Result<bool, KernelError> {
+        self.socket.has_message()
+    }
+
+    /// Opens a new socket once that works.
+    async fn reopen(&mut self) {
+        loop {
+            sleep(WATCH_RETRY).await;
+            match open_event_socket(&mut self.filter) {
+                Ok(socket) => {
+                    self.socket = socket;
+                    return;
+                }
+                Err(err) => warn!(%err, "failed to open watch socket"),
+            }
+        }
+    }
+}
+
+fn open_event_socket(filter: &mut [sock_filter]) -> Result<NetlinkSocket, KernelError> {
+    let socket = NetlinkSocket::open(EVENT_GROUPS, None)?;
+    socket.set_receive_buffer(EVENT_SOCKET_BUF_LEN);
+    set_filter(&socket.fd, filter)?;
+    Ok(socket)
+}
+
+fn open_write_socket(port_id: Option<PortId>) -> Result<NetlinkSocket, KernelError> {
+    let socket = NetlinkSocket::open(0, port_id)?;
     socket.set_receive_buffer(WRITE_SOCKET_BUF_LEN);
     Ok(socket)
 }
@@ -555,9 +630,33 @@ pub(super) fn read_u32(buf: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::process;
+
     use libc::RTM_DELROUTE;
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_client_keeps_port_id() {
+        let mut client = NetlinkClient::new().unwrap();
+        let port_id = client.port_id();
+        assert_ne!(port_id, PortId(process::id()));
+
+        // As after a socket error. Another socket opens before ours does again.
+        client.socket = None;
+        let _other = NetlinkSocket::open(0, None).unwrap();
+        assert!(!client.links().await.unwrap().is_empty());
+        let reopened = client.socket.as_ref().unwrap();
+        assert_eq!(reopened.port_id().unwrap(), port_id);
+
+        // Our port ID is taken: requests fail until it is free.
+        client.socket = None;
+        let taken = NetlinkSocket::open(0, Some(port_id)).unwrap();
+        let err = client.links().await.err();
+        assert_eq!(err, Some(KernelError::Io(libc::EADDRINUSE)));
+        drop(taken);
+        assert!(!client.links().await.unwrap().is_empty());
+    }
 
     #[test]
     fn test_batches() {
