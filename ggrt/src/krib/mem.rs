@@ -25,19 +25,19 @@ use tokio::sync::mpsc;
 
 use super::iface::{IfaceIndex, IfaceInfo};
 use super::kernel::{
-    fib_route, AddrChange, FibNextHopState, FibRoute, FibSnapshot, Gateway, IfaceChange, Kernel,
-    KernelError, KernelEvent, LinkChange, NextHopGroupId, NextHopId, NextHopObject,
-    NextHopObjectId, NextHopOutcome, Via,
+    linux_route_outcome, AddrChange, FibSnapshot, Gateway, IfaceChange, Kernel, KernelError,
+    KernelEvent, LinkChange, NextHopGroupId, NextHopId, NextHopObject, NextHopObjectId,
+    ObservedNextHopState, ObservedRoute, RouteOutcome, Via,
 };
-use super::{linux_rules, KernelNextHop, KernelNextHops, KernelRoute, Weight};
+use super::{IntendedNextHop, IntendedNextHops, IntendedRoute, Weight};
 use crate::net::IpNetwork;
 
 #[derive(Default)]
 struct MemoryState {
     /// Our routes and their metrics.
-    routes: HashMap<IpNetwork, (KernelRoute, u32)>,
+    routes: HashMap<IpNetwork, (IntendedRoute, u32)>,
     /// Other programs' routes, by prefix and metric.
-    others: HashMap<(IpNetwork, u32), FibRoute>,
+    others: HashMap<(IpNetwork, u32), ObservedRoute>,
     errors: HashMap<IpNetwork, KernelError>,
     ifaces: Vec<IfaceInfo>,
     subscribers: Vec<mpsc::UnboundedSender<KernelEvent>>,
@@ -79,7 +79,7 @@ impl MemoryKernel {
     }
 
     /// The next hop groups we wrote.
-    pub fn nh_groups(&self) -> HashMap<NextHopGroupId, Vec<KernelNextHop>> {
+    pub fn nh_groups(&self) -> HashMap<NextHopGroupId, Vec<IntendedNextHop>> {
         let state = self.lock();
         let Some(MemoryNextHops { nhs, groups }) = &state.nh_objects else {
             return HashMap::new();
@@ -88,7 +88,7 @@ impl MemoryKernel {
             let members = members.iter().filter_map(|(nh_id, weight)| {
                 let gateway = *nhs.get(nh_id)?;
                 let weight = *weight;
-                Some(KernelNextHop { gateway, weight })
+                Some(IntendedNextHop { gateway, weight })
             });
             (*id, members.collect())
         });
@@ -135,7 +135,7 @@ impl MemoryKernel {
     }
 
     /// Installed routes.
-    pub fn routes(&self) -> HashMap<IpNetwork, KernelRoute> {
+    pub fn routes(&self) -> HashMap<IpNetwork, IntendedRoute> {
         let state = self.lock();
         let routes = state.routes.iter();
         routes
@@ -144,13 +144,15 @@ impl MemoryKernel {
     }
 
     /// The next hops of each installed route, from its group if it has one.
-    pub fn route_nhs(&self) -> HashMap<IpNetwork, Vec<KernelNextHop>> {
+    pub fn route_nhs(&self) -> HashMap<IpNetwork, Vec<IntendedNextHop>> {
         let groups = self.nh_groups();
         let routes = self.routes().into_iter();
         routes
             .map(|(prefix, route)| match route.nhs {
-                KernelNextHops::Group(id) => (prefix, groups.get(&id).cloned().unwrap_or_default()),
-                KernelNextHops::Inline(nhs) => (prefix, nhs),
+                IntendedNextHops::Group(id) => {
+                    (prefix, groups.get(&id).cloned().unwrap_or_default())
+                }
+                IntendedNextHops::Inline(nhs) => (prefix, nhs),
             })
             .collect()
     }
@@ -170,13 +172,13 @@ impl MemoryKernel {
     pub fn delete_route_by_other(&self, prefix: &IpNetwork) {
         let mut state = self.lock();
         if let Some((route, metric)) = state.routes.remove(prefix) {
-            let deleted = fib_route(&route, metric);
+            let deleted = ObservedRoute::from_intended(&route, metric);
             state.notify(KernelEvent::RouteDeleted(deleted));
         }
     }
 
     /// Adds or replaces another program's route, with an event if `notify`.
-    pub fn add_other_route(&self, route: FibRoute, notify: bool) {
+    pub fn add_other_route(&self, route: ObservedRoute, notify: bool) {
         let mut state = self.lock();
         let replaced = state
             .others
@@ -374,7 +376,7 @@ impl Kernel for MemoryKernel {
     async fn add_routes(
         &mut self,
         metric: u32,
-        routes: &[KernelRoute],
+        routes: &[IntendedRoute],
     ) -> Vec<Result<(), KernelError>> {
         let mut state = self.lock();
         routes
@@ -385,12 +387,12 @@ impl Kernel for MemoryKernel {
                 }
                 let objects = state.nh_objects.as_ref();
                 match &route.nhs {
-                    KernelNextHops::Group(id) => {
+                    IntendedNextHops::Group(id) => {
                         if !objects.is_some_and(|objects| objects.groups.contains_key(id)) {
                             return Err(KernelError::Io(libc::EINVAL));
                         }
                     }
-                    KernelNextHops::Inline(nhs) => {
+                    IntendedNextHops::Inline(nhs) => {
                         for nh in nhs {
                             state.check_gateway(&nh.gateway)?;
                         }
@@ -427,20 +429,20 @@ impl Kernel for MemoryKernel {
             .collect()
     }
 
-    async fn routes(&mut self) -> Result<FibSnapshot, KernelError> {
+    async fn fib_snapshot(&mut self) -> Result<FibSnapshot, KernelError> {
         let state = self.lock();
         let ours = state
             .routes
             .values()
-            .map(|(route, metric)| fib_route(route, *metric));
-        let mut routes: Vec<FibRoute> = ours.chain(state.others.values().cloned()).collect();
+            .map(|(route, metric)| ObservedRoute::from_intended(route, *metric));
+        let mut routes: Vec<ObservedRoute> = ours.chain(state.others.values().cloned()).collect();
         let no_carrier = |ifindex: IfaceIndex| {
             let mut ifaces = state.ifaces.iter();
             ifaces.any(|iface| iface.index == ifindex && !iface.up)
         };
         for nh in routes.iter_mut().flat_map(|route| &mut route.nhs) {
             if nh.is_live() && no_carrier(nh.via.ifindex()) {
-                nh.state = FibNextHopState::NoCarrier;
+                nh.state = ObservedNextHopState::NoCarrier;
             }
         }
         let skipped = state.skipped.as_deref().unwrap_or_default();
@@ -521,12 +523,12 @@ impl Kernel for MemoryKernel {
         Ok(())
     }
 
-    fn nh_outcome(
+    fn route_outcome(
         iface_change: IfaceChange,
         prefix: &IpNetwork,
         nh_id: Option<NextHopObjectId>,
-    ) -> NextHopOutcome {
-        linux_rules::nh_outcome(iface_change, prefix, nh_id)
+    ) -> RouteOutcome {
+        linux_route_outcome(iface_change, prefix, nh_id)
     }
 
     async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError> {

@@ -14,43 +14,37 @@
 
 //! Linux kernel: routes and interface events over rtnetlink.
 
-use std::iter;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use libc::{
-    AF_INET, AF_INET6, NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL,
-    NLM_F_REPLACE, NLM_F_REQUEST, RTA_CACHEINFO, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF,
-    RTA_PRIORITY, RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR,
-    RTMGRP_IPV6_ROUTE, RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED,
-    RTM_GETADDR, RTM_GETLINK, RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE,
-    RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE, RTPROT_KERNEL, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE,
-    RT_TABLE_MAIN,
+    AF_INET, AF_INET6, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
+    RTA_CACHEINFO, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY, RTA_TABLE,
+    RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE, RTMGRP_LINK,
+    RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE,
+    RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE, RTPROT_KERNEL, RT_SCOPE_NOWHERE,
+    RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tracing::warn;
 
 use super::iface::{read_ifaces, IfaceIndex, IfaceInfo};
 use super::kernel::{
-    FibNextHop, FibNextHopState, FibRoute, FibRouteKind, FibSnapshot, Gateway, IfaceChange, Kernel,
-    KernelError, KernelEvent, NextHopGroupId, NextHopId, NextHopObject, NextHopObjectId,
-    NextHopOutcome, Via, WATCH_RETRY,
+    linux_route_outcome, FibSnapshot, Gateway, IfaceChange, Kernel, KernelError, KernelEvent,
+    NextHopGroupId, NextHopId, NextHopObject, NextHopObjectId, ObservedNextHop,
+    ObservedNextHopState, ObservedRoute, ObservedRouteKind, RouteOutcome, Via, WATCH_RETRY,
 };
-use super::linux_iface::{
-    decode_iface_event, decode_iface_state, decode_ipv4_addr, IfaceTracker, IFADDRMSG_LEN,
-    IFINFOMSG_LEN,
-};
+use super::linux_iface::{decode_iface_event, IfaceTracker};
 use super::linux_netlink::{
-    align, encode_batch, io_error, nlmsgerr_result, parse_nlmsgs, parse_rtattrs, push_attr,
-    read_batch_replies, read_u16, read_u32, write_header, NetlinkSocket, NLMSG_HDRLEN,
+    align, io_error, parse_nlmsgs, parse_rtattrs, push_attr, read_u16, read_u32, write_header,
+    NetlinkClient, NetlinkSocket, NLMSG_HDRLEN, RECV_BUF_LEN,
 };
 use super::linux_nh::{
-    decode_nh, encode_delete_nh, encode_group, encode_nh, is_ours, NHMSG_LEN, RTM_DELNEXTHOP,
-    RTM_GETNEXTHOP, RTM_NEWNEXTHOP,
+    encode_delete_nh, encode_group, encode_nh, is_ours, RTM_DELNEXTHOP, RTM_NEWNEXTHOP,
 };
-use super::{linux_rules, KernelNextHop, KernelNextHops, KernelRoute, Weight};
+use super::{IntendedNextHop, IntendedNextHops, IntendedRoute, Weight};
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 
 /// Kernel protocol ID of our routes (`proto ggrt`).
@@ -60,7 +54,7 @@ pub const RTPROT_GGRT: u8 = 210;
 const RTPROT_RA: u8 = 9;
 
 /// Size of `struct rtmsg`.
-const RTMSG_LEN: usize = 12;
+pub(super) const RTMSG_LEN: usize = 12;
 /// Size of `struct rtnexthop`.
 const RTNH_LEN: usize = 8;
 
@@ -80,17 +74,6 @@ const CREATE_FLAGS: u16 = (NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL
 /// Replaces a next hop group. Fails if it is gone.
 const REPLACE_FLAGS: u16 = (NLM_F_REQUEST | NLM_F_ACK | NLM_F_REPLACE) as u16;
 
-/// Most requests sent at once.
-const MAX_BATCH_REQUESTS: usize = 128;
-/// Most bytes sent at once, unless one request is larger.
-const MAX_BATCH_LEN: usize = 16 * 1024;
-
-const RECV_BUF_LEN: usize = 64 * 1024;
-
-/// Kernel receive buffer of the write socket, so the replies fit if every
-/// request of a batch fails.
-const WRITE_SOCKET_BUF_LEN: usize = 1024 * 1024;
-
 /// Kernel receive buffer of the event socket, so a burst of others' route
 /// changes fits.
 const EVENT_SOCKET_BUF_LEN: usize = 32 * 1024 * 1024;
@@ -101,184 +84,16 @@ const EVENT_GROUPS: u32 =
         as u32
         | RTMGRP_NEXTHOP;
 
-/// The index of the loopback interface, in every network namespace.
-const LOOPBACK_IFINDEX: u32 = 1;
-
-/// Routes in the main table over netlink, and interfaces. We send routes in
-/// batches, and read the replies before sending the next.
+/// Routes in the main table over netlink, and interfaces.
 pub struct LinuxKernel {
-    socket: NetlinkSocket,
-    /// The write socket's port ID, shared with the watcher so its filter
-    /// drops the events of our own writes.
-    port_id: Arc<AtomicU32>,
-    recv_buf: Vec<u8>,
-    /// Asks the watcher to send every event that waits on its socket. None
-    /// without one.
-    catch_up_tx: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
+    netlink: NetlinkClient,
 }
 
 impl LinuxKernel {
     pub fn new() -> Result<Self, KernelError> {
-        let socket = open_write_socket()?;
-        let port_id = Arc::new(AtomicU32::new(socket.port_id()?));
         Ok(LinuxKernel {
-            socket,
-            port_id,
-            recv_buf: vec![0u8; RECV_BUF_LEN],
-            catch_up_tx: None,
+            netlink: NetlinkClient::open()?,
         })
-    }
-
-    /// Waits until the watcher has sent krib the events of every change so far.
-    async fn send_waiting_events(&self) {
-        let Some(catch_up_tx) = &self.catch_up_tx else {
-            return;
-        };
-        let (done_tx, done_rx) = oneshot::channel();
-        if catch_up_tx.send(done_tx).is_ok() {
-            let _ = done_rx.await;
-        }
-    }
-
-    /// Reads the interfaces and their IPv4 addresses.
-    async fn track_ifaces(&mut self) -> Result<IfaceTracker, KernelError> {
-        let ifaces = self
-            .dump(RTM_GETLINK, IFINFOMSG_LEN, RTM_NEWLINK, decode_iface_state)
-            .await?;
-        let addrs = self
-            .dump(RTM_GETADDR, IFADDRMSG_LEN, RTM_NEWADDR, decode_ipv4_addr)
-            .await?;
-        Ok(IfaceTracker::new(ifaces, addrs))
-    }
-
-    /// Sends a request and reads its ACK.
-    async fn request(&mut self, message: &[u8]) -> Result<(), KernelError> {
-        self.send(message).await?;
-        loop {
-            let len = self.recv().await?;
-            for reply in parse_nlmsgs(&self.recv_buf[..len]) {
-                if reply.msg_type == NLMSG_ERROR as u16 {
-                    return nlmsgerr_result(reply.payload);
-                }
-            }
-        }
-    }
-
-    /// Sends requests in batches. Returns the result of each.
-    async fn request_all(&mut self, requests: &[Vec<u8>]) -> Vec<Result<(), KernelError>> {
-        let mut results = Vec::with_capacity(requests.len());
-        for batch in batches(requests) {
-            match self.request_batch(batch).await {
-                Ok(replies) => results.extend(replies),
-                // Any of them may have worked. Sent again, each tells.
-                Err(err) => {
-                    warn!(%err, "failed to write routes in a batch, writing them one by one");
-                    for request in batch {
-                        results.push(self.request(request).await);
-                    }
-                }
-            }
-        }
-        results
-    }
-
-    /// Fails on a socket error: then we don't know which requests worked.
-    async fn request_batch(
-        &mut self,
-        batch: &[Vec<u8>],
-    ) -> Result<Vec<Result<(), KernelError>>, KernelError> {
-        self.send(&encode_batch(batch)).await?;
-        let mut results = vec![Ok(()); batch.len()];
-        loop {
-            let len = self.recv().await?;
-            if read_batch_replies(&self.recv_buf[..len], &mut results) {
-                return Ok(results);
-            }
-        }
-    }
-
-    /// Sends a message. After a socket error we open a new socket, so no
-    /// reply is left to be read as the next request's.
-    async fn send(&mut self, message: &[u8]) -> Result<(), KernelError> {
-        let result = self.socket.send(message).await;
-        if result.is_err() {
-            self.reopen();
-        }
-        result
-    }
-
-    /// Reads replies into `recv_buf`. After a socket error we open a new
-    /// socket, as in `send`.
-    async fn recv(&mut self) -> Result<usize, KernelError> {
-        let result = self.socket.recv(&mut self.recv_buf).await;
-        if result.is_err() {
-            self.reopen();
-        }
-        result
-    }
-
-    fn reopen(&mut self) {
-        let opened = open_write_socket()
-            .and_then(|socket| socket.port_id().map(|port_id| (socket, port_id)));
-        match opened {
-            Ok((socket, port_id)) => {
-                self.socket = socket;
-                self.port_id.store(port_id, Ordering::Relaxed);
-            }
-            Err(err) => warn!(%err, "failed to reopen netlink socket"),
-        }
-    }
-
-    /// Waits until changes that the kernel is making to interfaces and IPv4
-    /// routes are done and their events sent. An event can come before or after
-    /// its change, but both happen under one lock, which this request takes too.
-    async fn finish_changes(&mut self) -> Result<(), KernelError> {
-        let mut message = vec![0u8; NLMSG_HDRLEN + IFINFOMSG_LEN];
-        message[NLMSG_HDRLEN + 4..NLMSG_HDRLEN + 8]
-            .copy_from_slice(&LOOPBACK_IFINDEX.to_ne_bytes());
-        write_header(
-            &mut message,
-            RTM_GETLINK,
-            (NLM_F_REQUEST | NLM_F_ACK) as u16,
-        );
-        self.request(&message).await
-    }
-
-    /// Every route in the main table, IPv4 and IPv6.
-    async fn dump_routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
-        self.dump(RTM_GETROUTE, RTMSG_LEN, RTM_NEWROUTE, decode_route)
-            .await
-    }
-
-    /// Sends a dump request with a zeroed body of `body_len` bytes: AF_UNSPEC,
-    /// every family. Returns the replies of type `reply_type` that decode.
-    async fn dump<T>(
-        &mut self,
-        request_type: u16,
-        body_len: usize,
-        reply_type: u16,
-        decode: fn(&[u8]) -> Option<T>,
-    ) -> Result<Vec<T>, KernelError> {
-        let mut message = vec![0u8; NLMSG_HDRLEN + body_len];
-        write_header(
-            &mut message,
-            request_type,
-            (NLM_F_REQUEST | NLM_F_DUMP) as u16,
-        );
-        self.send(&message).await?;
-
-        let mut decoded = Vec::new();
-        loop {
-            let len = self.recv().await?;
-            for reply in parse_nlmsgs(&self.recv_buf[..len]) {
-                match reply.msg_type {
-                    t if t == NLMSG_DONE as u16 => return Ok(decoded),
-                    t if t == NLMSG_ERROR as u16 => nlmsgerr_result(reply.payload)?,
-                    t if t == reply_type => decoded.extend(decode(reply.payload)),
-                    _ => {}
-                }
-            }
-        }
     }
 }
 
@@ -286,10 +101,12 @@ impl Kernel for LinuxKernel {
     async fn add_routes(
         &mut self,
         metric: u32,
-        routes: &[KernelRoute],
+        routes: &[IntendedRoute],
     ) -> Vec<Result<(), KernelError>> {
         let requests = routes.iter().map(|route| encode_add(metric, route));
-        self.request_all(&requests.collect::<Vec<_>>()).await
+        self.netlink
+            .request_all(&requests.collect::<Vec<_>>())
+            .await
     }
 
     async fn delete_routes(
@@ -298,38 +115,44 @@ impl Kernel for LinuxKernel {
         prefixes: &[IpNetwork],
     ) -> Vec<Result<(), KernelError>> {
         let requests = prefixes.iter().map(|prefix| encode_delete(metric, prefix));
-        self.request_all(&requests.collect::<Vec<_>>()).await
+        self.netlink
+            .request_all(&requests.collect::<Vec<_>>())
+            .await
     }
 
-    /// The kernel sends a long list in chunks, and finds its place again by
-    /// counting: all IPv6 routes, or the IPv4 ones with the same address. So a
-    /// delete meanwhile makes it skip others. It doesn't tell, so we watch for
-    /// deletes, and for interface changes, which delete IPv4 routes without an
-    /// event.
-    async fn routes(&mut self) -> Result<FibSnapshot, KernelError> {
-        let changes = NetlinkSocket::open(EVENT_GROUPS)?;
-        changes.set_route_loss_filter()?;
-        self.finish_changes().await?;
-        saw_message(&changes, &mut self.recv_buf)?;
-        let mut routes = self.dump_routes().await?;
-        let tracker = self.track_ifaces().await?;
+    /// The kernel sends the routes in chunks. If one is deleted meanwhile, it can
+    /// skip others, and doesn't tell. So we listen for changes while we read, and
+    /// the snapshot is incomplete if there was one.
+    async fn fib_snapshot(&mut self) -> Result<FibSnapshot, KernelError> {
+        // Gets the event of every change from here on.
+        let listener = NetlinkSocket::open(EVENT_GROUPS)?;
+        listener.set_route_loss_filter()?;
+        // We missed the event of a change that began earlier, and it can still be
+        // deleting routes. Let it finish before we read.
+        self.netlink.wait_for_kernel_changes().await?;
+
+        let mut routes = self.netlink.routes().await?;
+        let tracker = IfaceTracker::read(&mut self.netlink).await?;
         for route in &mut routes {
             tracker.set_nh_states(route);
         }
-        self.finish_changes().await?;
-        let complete = !saw_message(&changes, &mut self.recv_buf)?;
-        self.send_waiting_events().await;
+
+        // A change can delete routes before it sends its event. Let it finish, so
+        // that the event is there when we check.
+        self.netlink.wait_for_kernel_changes().await?;
+        let complete = !listener.has_message()?;
         Ok(FibSnapshot { routes, complete })
     }
 
     /// Linux has next hops and groups since 5.3. Before that, this fails.
     async fn nh_objects(&mut self) -> Result<Vec<NextHopObject>, KernelError> {
-        self.dump(RTM_GETNEXTHOP, NHMSG_LEN, RTM_NEWNEXTHOP, decode_nh)
-            .await
+        self.netlink.nh_objects().await
     }
 
     async fn create_nh(&mut self, id: NextHopId, gateway: &Gateway) -> Result<(), KernelError> {
-        self.request(&encode_nh(id, gateway, CREATE_FLAGS)).await
+        self.netlink
+            .request(&encode_nh(id, gateway, CREATE_FLAGS))
+            .await
     }
 
     async fn create_nh_group(
@@ -337,7 +160,9 @@ impl Kernel for LinuxKernel {
         id: NextHopGroupId,
         members: &[(NextHopId, Weight)],
     ) -> Result<(), KernelError> {
-        self.request(&encode_group(id, members, CREATE_FLAGS)).await
+        self.netlink
+            .request(&encode_group(id, members, CREATE_FLAGS))
+            .await
     }
 
     async fn replace_nh_group(
@@ -345,24 +170,25 @@ impl Kernel for LinuxKernel {
         id: NextHopGroupId,
         members: &[(NextHopId, Weight)],
     ) -> Result<(), KernelError> {
-        self.request(&encode_group(id, members, REPLACE_FLAGS))
+        self.netlink
+            .request(&encode_group(id, members, REPLACE_FLAGS))
             .await
     }
 
     async fn delete_nh(&mut self, id: NextHopId) -> Result<(), KernelError> {
-        self.request(&encode_delete_nh(id.into())).await
+        self.netlink.request(&encode_delete_nh(id.into())).await
     }
 
     async fn delete_nh_group(&mut self, id: NextHopGroupId) -> Result<(), KernelError> {
-        self.request(&encode_delete_nh(id.into())).await
+        self.netlink.request(&encode_delete_nh(id.into())).await
     }
 
-    fn nh_outcome(
+    fn route_outcome(
         iface_change: IfaceChange,
         prefix: &IpNetwork,
         nh_id: Option<NextHopObjectId>,
-    ) -> NextHopOutcome {
-        linux_rules::nh_outcome(iface_change, prefix, nh_id)
+    ) -> RouteOutcome {
+        linux_route_outcome(iface_change, prefix, nh_id)
     }
 
     async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError> {
@@ -373,54 +199,18 @@ impl Kernel for LinuxKernel {
         &mut self,
         kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
     ) -> Result<(), KernelError> {
-        let socket = open_event_socket(self.port_id.load(Ordering::Relaxed))?;
+        let own = self.netlink.port_id();
+        let socket = open_event_socket(own.load(Ordering::Relaxed))?;
         // After opening the socket, so that we miss no change.
-        let tracker = self.track_ifaces().await?;
-        let (catch_up_tx, catch_up_rx) = mpsc::unbounded_channel();
-        self.catch_up_tx = Some(catch_up_tx);
+        let tracker = IfaceTracker::read(&mut self.netlink).await?;
         let watcher = Watcher {
             socket,
             tracker,
-            own: self.port_id.clone(),
+            own,
             kernel_event_tx,
         };
-        tokio::spawn(watcher.run(catch_up_rx));
+        tokio::spawn(watcher.run());
         Ok(())
-    }
-}
-
-fn open_write_socket() -> Result<NetlinkSocket, KernelError> {
-    let socket = NetlinkSocket::open(0)?;
-    socket.set_receive_buffer(WRITE_SOCKET_BUF_LEN);
-    Ok(socket)
-}
-
-/// Splits requests into those to send at once.
-fn batches(requests: &[Vec<u8>]) -> impl Iterator<Item = &[Vec<u8>]> {
-    let mut rest = requests;
-    iter::from_fn(move || {
-        let mut len = 0;
-        let fitting = rest.iter().take(MAX_BATCH_REQUESTS).take_while(|request| {
-            len += align(request.len());
-            len <= MAX_BATCH_LEN
-        });
-        let count = fitting.count().max(1).min(rest.len());
-        let (batch, others) = rest.split_at(count);
-        rest = others;
-        (!batch.is_empty()).then_some(batch)
-    })
-}
-
-/// Takes the messages waiting on `socket`. Returns whether there were any.
-fn saw_message(socket: &NetlinkSocket, buf: &mut [u8]) -> Result<bool, KernelError> {
-    let mut seen = false;
-    loop {
-        match socket.try_recv(buf) {
-            // ENOBUFS: more than fit.
-            Ok(Some(_)) | Err(KernelError::Io(libc::ENOBUFS)) => seen = true,
-            Ok(None) => return Ok(seen),
-            Err(err) => return Err(err),
-        }
     }
 }
 
@@ -444,8 +234,7 @@ struct Watcher {
 }
 
 impl Watcher {
-    /// Also sends what waits on the socket whenever `catch_up_rx` asks for it.
-    async fn run(mut self, mut catch_up_rx: mpsc::UnboundedReceiver<oneshot::Sender<()>>) {
+    async fn run(mut self) {
         let mut filtered = self.own.load(Ordering::Relaxed);
         let mut buf = vec![0u8; RECV_BUF_LEN];
         while !self.kernel_event_tx.is_closed() {
@@ -457,22 +246,12 @@ impl Watcher {
                     Err(err) => warn!(%err, "failed to filter route events"),
                 }
             }
-            let result = tokio::select! {
-                result = self.socket.recv(&mut buf) => {
-                    result.map(|len| self.send_events(&buf[..len]))
-                }
-                Some(done) = catch_up_rx.recv() => {
-                    let result = self.send_waiting(&mut buf);
-                    let _ = done.send(());
-                    result
-                }
-            };
-            match result {
-                Ok(()) => {}
+            match self.socket.recv(&mut buf).await {
+                Ok(len) => self.send_events(&buf[..len]),
                 Err(KernelError::Io(libc::ENOBUFS)) => self.events_lost().await,
                 Err(err) => {
                     warn!(%err, "failed to watch the kernel, opening a new socket");
-                    self.reopen(&mut catch_up_rx).await;
+                    self.reopen().await;
                     filtered = self.own.load(Ordering::Relaxed);
                 }
             }
@@ -485,14 +264,6 @@ impl Watcher {
         }
     }
 
-    /// Sends the events that wait on the socket.
-    fn send_waiting(&mut self, buf: &mut [u8]) -> Result<(), KernelError> {
-        while let Some(len) = self.socket.try_recv(buf)? {
-            self.send_events(&buf[..len]);
-        }
-        Ok(())
-    }
-
     /// Some messages are missing: starts over with the interfaces as they are.
     async fn events_lost(&mut self) {
         let _ = self.kernel_event_tx.send(KernelEvent::EventsLost);
@@ -503,14 +274,9 @@ impl Watcher {
     }
 
     /// Opens a new socket once that works.
-    async fn reopen(&mut self, catch_up_rx: &mut mpsc::UnboundedReceiver<oneshot::Sender<()>>) {
+    async fn reopen(&mut self) {
         while !self.kernel_event_tx.is_closed() {
             sleep(WATCH_RETRY).await;
-            // Nothing waits on the old socket, and krib must not wait for the
-            // new one.
-            while let Ok(done) = catch_up_rx.try_recv() {
-                let _ = done.send(());
-            }
             match open_event_socket(self.own.load(Ordering::Relaxed)) {
                 Ok(socket) => {
                     self.socket = socket;
@@ -525,7 +291,7 @@ impl Watcher {
 
 /// Reads the interfaces on a socket of its own: krib may be using the other.
 async fn read_tracker() -> Result<IfaceTracker, KernelError> {
-    LinuxKernel::new()?.track_ifaces().await
+    IfaceTracker::read(&mut NetlinkClient::open()?).await
 }
 
 /// The events in a datagram: route events and interface changes in order, and one
@@ -570,11 +336,11 @@ fn decode_events(buf: &[u8], tracker: &mut IfaceTracker) -> Vec<KernelEvent> {
 /// An add or replace of our route with kernel metric `metric`. It names its
 /// next hop group. Without one, its next hops go in `RTA_MULTIPATH`, even a
 /// single one.
-fn encode_add(metric: u32, route: &KernelRoute) -> Vec<u8> {
+fn encode_add(metric: u32, route: &IntendedRoute) -> Vec<u8> {
     let mut buf = encode_rtmsg(metric, &route.prefix, RT_SCOPE_UNIVERSE, RTN_UNICAST);
     match &route.nhs {
-        KernelNextHops::Group(id) => push_attr(&mut buf, RTA_NH_ID, &id.get().to_ne_bytes()),
-        KernelNextHops::Inline(nhs) => {
+        IntendedNextHops::Group(id) => push_attr(&mut buf, RTA_NH_ID, &id.get().to_ne_bytes()),
+        IntendedNextHops::Inline(nhs) => {
             let mut multipath = Vec::new();
             for nh in nhs {
                 push_rtnexthop(&mut multipath, &route.prefix, nh);
@@ -604,7 +370,7 @@ fn push_gateway(buf: &mut Vec<u8>, prefix: &IpNetwork, gateway: IpAddr) {
 
 /// An `RTA_MULTIPATH` entry: `struct rtnexthop` (length, flags, weight
 /// minus one, interface), then the gateway.
-fn push_rtnexthop(buf: &mut Vec<u8>, prefix: &IpNetwork, nh: &KernelNextHop) {
+fn push_rtnexthop(buf: &mut Vec<u8>, prefix: &IpNetwork, nh: &IntendedNextHop) {
     let start = buf.len();
     let flags = if nh.gateway.onlink { RTNH_F_ONLINK } else { 0 };
     buf.extend_from_slice(&[0, 0, flags, nh.weight.to_kernel()]);
@@ -650,7 +416,7 @@ fn encode_rtmsg(metric: u32, prefix: &IpNetwork, scope: u8, route_type: u8) -> V
 
 /// A route in the main table, from an `RTM_NEWROUTE` or `RTM_DELROUTE` payload. A
 /// delete can have only some next hops of an IPv6 route: those that are gone.
-fn decode_route(payload: &[u8]) -> Option<FibRoute> {
+pub(super) fn decode_route(payload: &[u8]) -> Option<ObservedRoute> {
     if payload.len() < RTMSG_LEN {
         return None;
     }
@@ -664,10 +430,10 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
         return None;
     }
     let kind = match payload[7] {
-        RTN_UNICAST => FibRouteKind::Unicast,
-        RTN_BLACKHOLE => FibRouteKind::Blackhole,
-        RTN_UNREACHABLE => FibRouteKind::Unreachable,
-        RTN_PROHIBIT => FibRouteKind::Prohibit,
+        RTN_UNICAST => ObservedRouteKind::Unicast,
+        RTN_BLACKHOLE => ObservedRouteKind::Blackhole,
+        RTN_UNREACHABLE => ObservedRouteKind::Unreachable,
+        RTN_PROHIBIT => ObservedRouteKind::Prohibit,
         _ => return None,
     };
 
@@ -701,9 +467,9 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
         }),
         _ => return None,
     };
-    let nhs: Vec<FibNextHop> = match (kind, multipath) {
-        (FibRouteKind::Unicast, Some(data)) => decode_multipath(data),
-        (FibRouteKind::Unicast, None) => decode_fib_nh(None, flags as u8, Weight::ONE, attrs)
+    let nhs: Vec<ObservedNextHop> = match (kind, multipath) {
+        (ObservedRouteKind::Unicast, Some(data)) => decode_multipath(data),
+        (ObservedRouteKind::Unicast, None) => decode_fib_nh(None, flags as u8, Weight::ONE, attrs)
             .into_iter()
             .collect(),
         _ => Vec::new(),
@@ -711,7 +477,7 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
     let ours = protocol == RTPROT_GGRT;
     let connected = matches!(protocol, RTPROT_KERNEL | RTPROT_RA)
         && nhs.iter().any(|nh| matches!(nh.via, Via::Iface(_)));
-    Some(FibRoute {
+    Some(ObservedRoute {
         prefix,
         metric,
         ours,
@@ -727,16 +493,16 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
     })
 }
 
-/// `FibRoute::other_attrs` of an `RTM_NEWROUTE` or `RTM_DELROUTE` payload.
+/// `ObservedRoute::other_attrs` of an `RTM_NEWROUTE` or `RTM_DELROUTE` payload.
 /// Leaves out what changes on a live route: its age and its next hops.
 fn encode_other_attrs(payload: &[u8]) -> Box<[u8]> {
     let (tos, protocol, scope) = (payload[3], payload[5], payload[6]);
     let mut buf = vec![tos, protocol, scope];
     for (attr_type, data) in parse_rtattrs(&payload[RTMSG_LEN..]) {
         match attr_type {
-            // `FibRoute` has them.
+            // `ObservedRoute` has them.
             RTA_TABLE | RTA_DST | RTA_PRIORITY | RTA_OIF | RTA_GATEWAY | RTA_VIA | RTA_NH_ID => {}
-            // Only those that `FibRoute` leaves out.
+            // Only those that `ObservedRoute` leaves out.
             RTA_MULTIPATH => {
                 let nhs = parse_rtnexthops(data).into_iter();
                 for nh in nhs.filter(|nh| decode_rtnexthop(nh).is_none()) {
@@ -761,7 +527,7 @@ fn decode_fib_nh(
     flags: u8,
     weight: Weight,
     attrs: &[u8],
-) -> Option<FibNextHop> {
+) -> Option<ObservedNextHop> {
     let mut gateway = None;
     for (attr_type, data) in parse_rtattrs(attrs) {
         match attr_type {
@@ -775,9 +541,9 @@ fn decode_fib_nh(
     }
     let ifindex = ifindex?;
     let state = if flags & RTNH_F_DEAD != 0 {
-        FibNextHopState::Dead
+        ObservedNextHopState::Dead
     } else {
-        FibNextHopState::Live
+        ObservedNextHopState::Live
     };
     let via = match gateway {
         Some(addr) => Via::Gateway(Gateway {
@@ -787,15 +553,15 @@ fn decode_fib_nh(
         }),
         None => Via::Iface(ifindex),
     };
-    Some(FibNextHop { via, weight, state })
+    Some(ObservedNextHop { via, weight, state })
 }
 
-fn decode_multipath(data: &[u8]) -> Vec<FibNextHop> {
+fn decode_multipath(data: &[u8]) -> Vec<ObservedNextHop> {
     let nhs = parse_rtnexthops(data).into_iter();
     nhs.filter_map(decode_rtnexthop).collect()
 }
 
-fn decode_rtnexthop(nh: &[u8]) -> Option<FibNextHop> {
+fn decode_rtnexthop(nh: &[u8]) -> Option<ObservedNextHop> {
     decode_fib_nh(
         IfaceIndex::new(read_u32(&nh[4..])),
         nh[2],
@@ -841,29 +607,29 @@ fn ipv6(data: &[u8]) -> Option<Ipv6Addr> {
 mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
-    use crate::krib::kernel::{fib_route, LinkChange};
+    use crate::krib::kernel::LinkChange;
     use libc::{
         AF_BRIDGE, AF_UNSPEC, IFF_UP, RTA_METRICS, RTA_PREFSRC, RTPROT_KERNEL, RTPROT_STATIC,
         RT_SCOPE_LINK,
     };
     use std::slice;
-    use FibRouteKind::{Blackhole, Prohibit, Unicast, Unreachable};
+    use ObservedRouteKind::{Blackhole, Prohibit, Unicast, Unreachable};
 
     fn net(s: &str) -> IpNetwork {
         s.parse().unwrap()
     }
 
-    fn route(prefix: &str, gateway: &str, ifindex: u32) -> KernelRoute {
+    fn route(prefix: &str, gateway: &str, ifindex: u32) -> IntendedRoute {
         ecmp_route(prefix, &[(gateway, ifindex)])
     }
 
     /// A route through each of `nhs`: a gateway and its interface.
-    fn ecmp_route(prefix: &str, nhs: &[(&str, u32)]) -> KernelRoute {
-        KernelRoute {
+    fn ecmp_route(prefix: &str, nhs: &[(&str, u32)]) -> IntendedRoute {
+        IntendedRoute {
             prefix: net(prefix),
-            nhs: KernelNextHops::Inline(
+            nhs: IntendedNextHops::Inline(
                 nhs.iter()
-                    .map(|(gateway, ifindex)| KernelNextHop {
+                    .map(|(gateway, ifindex)| IntendedNextHop {
                         gateway: Gateway {
                             addr: gateway.parse().unwrap(),
                             ifindex: iface_index(*ifindex),
@@ -874,51 +640,6 @@ mod tests {
                     .collect(),
             ),
         }
-    }
-
-    #[test]
-    fn test_batches() {
-        // (name, length of each request, requests per batch)
-        let cases = [
-            ("none", vec![], vec![]),
-            ("few", vec![60; 3], vec![3]),
-            ("many", vec![60; 300], vec![128, 128, 44]),
-            ("long", vec![6000; 5], vec![2, 2, 1]),
-            ("too long for a batch", vec![60, 20_000, 60], vec![1, 1, 1]),
-        ];
-        for (name, lens, expected) in cases {
-            let requests: Vec<Vec<u8>> = lens.iter().map(|len| vec![0; *len]).collect();
-            let sizes: Vec<usize> = batches(&requests).map(<[_]>::len).collect();
-            assert_eq!(sizes, expected, "{}", name);
-        }
-    }
-
-    #[test]
-    fn test_batch_round_trip() {
-        let requests = ["10.0.0.0/24", "10.0.1.0/25", "2001:db8::/32"]
-            .map(|prefix| encode_delete(20, &net(prefix)));
-        let batch = encode_batch(&requests);
-        let messages = parse_nlmsgs(&batch);
-        assert_eq!(messages.len(), requests.len());
-        for (idx, (message, request)) in messages.iter().zip(&requests).enumerate() {
-            assert_eq!(message.msg_type, RTM_DELROUTE);
-            assert_eq!(message.sequence, idx as u32);
-            let wants_ack = message.flags & NLM_F_ACK as u16 != 0;
-            assert_eq!(wants_ack, idx == requests.len() - 1);
-            assert_eq!(message.payload, &request[NLMSG_HDRLEN..]);
-        }
-
-        let reply = |idx: u32, errno: i32| {
-            let mut buf = vec![0; NLMSG_HDRLEN];
-            buf.extend_from_slice(&(-errno).to_ne_bytes());
-            write_header(&mut buf, NLMSG_ERROR as u16, 0);
-            buf[8..12].copy_from_slice(&idx.to_ne_bytes());
-            buf
-        };
-        let mut results = vec![Ok(()); requests.len()];
-        assert!(!read_batch_replies(&reply(1, libc::ESRCH), &mut results));
-        assert!(read_batch_replies(&reply(2, 0), &mut results));
-        assert_eq!(results, [Ok(()), Err(KernelError::NotFound), Ok(())]);
     }
 
     #[test]
@@ -966,9 +687,9 @@ mod tests {
     fn test_encode_add_multipath() {
         let buf = encode_add(
             20,
-            &KernelRoute {
-                nhs: KernelNextHops::Inline(vec![
-                    KernelNextHop {
+            &IntendedRoute {
+                nhs: IntendedNextHops::Inline(vec![
+                    IntendedNextHop {
                         gateway: Gateway {
                             addr: "192.0.2.1".parse().unwrap(),
                             ifindex: iface_index(2),
@@ -976,7 +697,7 @@ mod tests {
                         },
                         weight: Weight::ONE,
                     },
-                    KernelNextHop {
+                    IntendedNextHop {
                         gateway: Gateway {
                             addr: "192.0.2.2".parse().unwrap(),
                             ifindex: iface_index(3),
@@ -1005,8 +726,8 @@ mod tests {
     #[test]
     fn test_nh_group_round_trip() {
         for prefix in ["10.0.0.0/24", "2001:db8::/32"] {
-            let route = KernelRoute {
-                nhs: KernelNextHops::Group(NextHopGroupId::new(210_000_001).unwrap()),
+            let route = IntendedRoute {
+                nhs: IntendedNextHops::Group(NextHopGroupId::new(210_000_001).unwrap()),
                 ..route(prefix, "fe80::1", 2)
             };
             let buf = encode_add(20, &route);
@@ -1040,9 +761,9 @@ mod tests {
         assert_eq!(types, vec![RTA_TABLE, RTA_DST, RTA_PRIORITY]);
     }
 
-    fn nh(gateway: Option<&str>, ifindex: u32) -> FibNextHop {
+    fn nh(gateway: Option<&str>, ifindex: u32) -> ObservedNextHop {
         let ifindex = iface_index(ifindex);
-        FibNextHop::new(
+        ObservedNextHop::new(
             gateway.map_or(Via::Iface(ifindex), |gateway| {
                 Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
@@ -1067,8 +788,8 @@ mod tests {
     }
 
     /// A next hop through an onlink gateway.
-    fn onlink(gateway: &str, ifindex: u32) -> FibNextHop {
-        FibNextHop::new(
+    fn onlink(gateway: &str, ifindex: u32) -> ObservedNextHop {
+        ObservedNextHop::new(
             Via::Gateway(Gateway {
                 addr: gateway.parse().unwrap(),
                 ifindex: iface_index(ifindex),
@@ -1084,9 +805,9 @@ mod tests {
             ("10.0.0.0/24", "198.51.100.1"),
             ("2001:db8::/32", "2001:db8:1::1"),
         ] {
-            let route = KernelRoute {
+            let route = IntendedRoute {
                 prefix: net(prefix),
-                nhs: KernelNextHops::Inline(vec![KernelNextHop {
+                nhs: IntendedNextHops::Inline(vec![IntendedNextHop {
                     gateway: Gateway {
                         addr: gateway.parse().unwrap(),
                         ifindex: iface_index(2),
@@ -1158,7 +879,7 @@ mod tests {
             );
             assert_eq!(
                 decode_route(messages[0].payload),
-                Some(fib_route(&route, metric)),
+                Some(ObservedRoute::from_intended(&route, metric)),
                 "{:?}",
                 route
             );
@@ -1222,9 +943,9 @@ mod tests {
                         iface_index(2),
                         IfaceChange::Link(LinkChange::CarrierDown),
                     ),
-                    KernelEvent::RouteAdded(FibRoute {
-                        nhs: vec![FibNextHop {
-                            state: FibNextHopState::NoCarrier,
+                    KernelEvent::RouteAdded(ObservedRoute {
+                        nhs: vec![ObservedNextHop {
+                            state: ObservedNextHopState::NoCarrier,
                             ..nh(None, 2)
                         }],
                         ..decoded.clone()
@@ -1364,7 +1085,7 @@ mod tests {
                     Unicast,
                     vec![
                         nh(Some("192.0.2.1"), 2),
-                        FibNextHop {
+                        ObservedNextHop {
                             weight: Weight::new(4).unwrap(),
                             ..nh(Some("192.0.2.2"), 3)
                         },
@@ -1451,8 +1172,8 @@ mod tests {
             let nhs = [entry(2, live, 0), entry(3, dead, RTNH_F_DEAD)].concat();
             let payload = other_route(prefix, RTN_UNICAST, 0, &[(RTA_MULTIPATH, nhs)]);
             let route = decode_route(&payload).unwrap();
-            let dead = FibNextHop {
-                state: FibNextHopState::Dead,
+            let dead = ObservedNextHop {
+                state: ObservedNextHopState::Dead,
                 ..nh(Some(dead), 3)
             };
             assert_eq!(route.nhs, [nh(Some(live), 2), dead], "{}", prefix);

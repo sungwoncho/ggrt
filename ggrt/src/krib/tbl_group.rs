@@ -24,7 +24,7 @@ use std::sync::Arc;
 use super::kernel::{KernelError, NextHopGroupId};
 use super::resolve::Gateways;
 use super::tbl_route::NextHopGroup;
-use super::KernelNextHop;
+use super::IntendedNextHop;
 use crate::net::IpNetwork;
 
 /// How we write a route's next hops, depending on the kernel.
@@ -50,10 +50,10 @@ impl ResolvedGroup {
     }
 
     /// For a route with its own gateways.
-    pub fn into_nhs(self) -> Vec<KernelNextHop> {
+    pub fn into_nhs(self) -> Vec<IntendedNextHop> {
         let gateways = self.gateways.into_iter();
         gateways
-            .map(|(gateway, weight)| KernelNextHop { gateway, weight })
+            .map(|(gateway, weight)| IntendedNextHop { gateway, weight })
             .collect()
     }
 }

@@ -12,26 +12,51 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Netlink: the socket, message framing and errors.
+//! Netlink: the socket, requests and their replies, message framing and errors.
 
 use std::io;
+use std::iter;
 use std::mem::{self, size_of};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use libc::{
-    c_int, c_void, nlmsghdr, rtattr, sockaddr_nl, socklen_t, AF_NETLINK, NETLINK_ROUTE,
-    NLMSG_ERROR, NLM_F_ACK, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_RAW, SOL_SOCKET, SO_RCVBUF,
+    c_int, c_void, nlmsghdr, rtattr, sockaddr_nl, socklen_t, AF_NETLINK, NETLINK_ROUTE, NLMSG_DONE,
+    NLMSG_ERROR, NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST, RTM_GETADDR, RTM_GETLINK, RTM_GETROUTE,
+    RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_RAW, SOL_SOCKET,
+    SO_RCVBUF,
 };
 use tokio::io::unix::AsyncFd;
 use tracing::warn;
 
-use super::kernel::KernelError;
+use super::iface::IfaceIndex;
+use super::kernel::{KernelError, NextHopObject, ObservedRoute};
+use super::linux::{decode_route, RTMSG_LEN};
 use super::linux_bpf::{port_filter, route_loss_filter, set_filter};
+use super::linux_iface::{
+    decode_iface_state, decode_ipv4_addr, IfaceState, Ipv4IfaceAddr, IFADDRMSG_LEN, IFINFOMSG_LEN,
+};
+use super::linux_nh::{decode_nh, NHMSG_LEN, RTM_GETNEXTHOP, RTM_NEWNEXTHOP};
 
 pub(super) const NLMSG_HDRLEN: usize = size_of::<nlmsghdr>();
 const RTA_HDRLEN: usize = size_of::<rtattr>();
 /// Missing from libc, the same on every architecture we build for.
 const SO_RCVBUFFORCE: c_int = 33;
+
+/// Most requests sent at once.
+const MAX_BATCH_REQUESTS: usize = 128;
+/// Most bytes sent at once, unless one request is larger.
+const MAX_BATCH_LEN: usize = 16 * 1024;
+
+pub(super) const RECV_BUF_LEN: usize = 64 * 1024;
+
+/// Kernel receive buffer of the write socket, so the replies fit if every
+/// request of a batch fails.
+const WRITE_SOCKET_BUF_LEN: usize = 1024 * 1024;
+
+/// The index of the loopback interface, in every network namespace.
+const LOOPBACK_IFINDEX: u32 = 1;
 
 /// A `NETLINK_ROUTE` socket.
 pub(super) struct NetlinkSocket {
@@ -147,14 +172,220 @@ impl NetlinkSocket {
         }
     }
 
-    /// Receives a datagram if one is waiting.
-    pub(super) fn try_recv(&self, buf: &mut [u8]) -> Result<Option<usize>, KernelError> {
-        match recv_nonblocking(self.fd.get_ref(), buf) {
-            Ok(len) => Ok(Some(len)),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+    /// Whether a message is waiting, or was dropped because too many were. Takes
+    /// the message.
+    pub(super) fn has_message(&self) -> Result<bool, KernelError> {
+        // The kernel cuts off what doesn't fit.
+        let mut buf = [0u8; NLMSG_HDRLEN];
+        match recv_nonblocking(self.fd.get_ref(), &mut buf) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(err) if err.raw_os_error() == Some(libc::ENOBUFS) => Ok(true),
             Err(err) => Err(io_error(err)),
         }
     }
+}
+
+/// Sends requests to the kernel and reads the replies. We send many requests in
+/// batches, and read the replies before sending the next.
+pub(super) struct NetlinkClient {
+    socket: NetlinkSocket,
+    /// The socket's port ID, shared with the watcher so its filter drops the
+    /// events of our own writes.
+    port_id: Arc<AtomicU32>,
+    recv_buf: Vec<u8>,
+}
+
+impl NetlinkClient {
+    pub(super) fn open() -> Result<Self, KernelError> {
+        let socket = open_write_socket()?;
+        let port_id = Arc::new(AtomicU32::new(socket.port_id()?));
+        Ok(NetlinkClient {
+            socket,
+            port_id,
+            recv_buf: vec![0u8; RECV_BUF_LEN],
+        })
+    }
+
+    /// The socket's port ID. It changes when we open a new socket.
+    pub(super) fn port_id(&self) -> Arc<AtomicU32> {
+        self.port_id.clone()
+    }
+
+    /// Every link.
+    pub(super) async fn links(&mut self) -> Result<Vec<IfaceState>, KernelError> {
+        self.dump(RTM_GETLINK, IFINFOMSG_LEN, RTM_NEWLINK, decode_iface_state)
+            .await
+    }
+
+    /// Every IPv4 address, with its interface.
+    pub(super) async fn ipv4_addrs(
+        &mut self,
+    ) -> Result<Vec<(IfaceIndex, Ipv4IfaceAddr)>, KernelError> {
+        self.dump(RTM_GETADDR, IFADDRMSG_LEN, RTM_NEWADDR, decode_ipv4_addr)
+            .await
+    }
+
+    /// If the kernel is changing an interface or IPv4 routes, waits until it is done
+    /// and has sent the event. It holds a lock meanwhile, and a request for a link
+    /// needs the same lock. We ask for loopback, which always exists.
+    pub(super) async fn wait_for_kernel_changes(&mut self) -> Result<(), KernelError> {
+        let mut message = vec![0u8; NLMSG_HDRLEN + IFINFOMSG_LEN];
+        message[NLMSG_HDRLEN + 4..NLMSG_HDRLEN + 8]
+            .copy_from_slice(&LOOPBACK_IFINDEX.to_ne_bytes());
+        write_header(
+            &mut message,
+            RTM_GETLINK,
+            (NLM_F_REQUEST | NLM_F_ACK) as u16,
+        );
+        self.request(&message).await
+    }
+
+    /// Every route in the main table, IPv4 and IPv6.
+    pub(super) async fn routes(&mut self) -> Result<Vec<ObservedRoute>, KernelError> {
+        self.dump(RTM_GETROUTE, RTMSG_LEN, RTM_NEWROUTE, decode_route)
+            .await
+    }
+
+    /// Every next hop and group of ours.
+    pub(super) async fn nh_objects(&mut self) -> Result<Vec<NextHopObject>, KernelError> {
+        self.dump(RTM_GETNEXTHOP, NHMSG_LEN, RTM_NEWNEXTHOP, decode_nh)
+            .await
+    }
+
+    /// Sends a request and reads its ACK.
+    pub(super) async fn request(&mut self, message: &[u8]) -> Result<(), KernelError> {
+        self.send(message).await?;
+        loop {
+            let len = self.recv().await?;
+            for reply in parse_nlmsgs(&self.recv_buf[..len]) {
+                if reply.msg_type == NLMSG_ERROR as u16 {
+                    return nlmsgerr_result(reply.payload);
+                }
+            }
+        }
+    }
+
+    /// Sends requests in batches. Returns the result of each.
+    pub(super) async fn request_all(
+        &mut self,
+        requests: &[Vec<u8>],
+    ) -> Vec<Result<(), KernelError>> {
+        let mut results = Vec::with_capacity(requests.len());
+        for batch in batches(requests) {
+            match self.request_batch(batch).await {
+                Ok(replies) => results.extend(replies),
+                // Any of them may have worked. Sent again, each tells.
+                Err(err) => {
+                    warn!(%err, "failed to write routes in a batch, writing them one by one");
+                    for request in batch {
+                        results.push(self.request(request).await);
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    /// Fails on a socket error: then we don't know which requests worked.
+    async fn request_batch(
+        &mut self,
+        batch: &[Vec<u8>],
+    ) -> Result<Vec<Result<(), KernelError>>, KernelError> {
+        self.send(&encode_batch(batch)).await?;
+        let mut results = vec![Ok(()); batch.len()];
+        loop {
+            let len = self.recv().await?;
+            if read_batch_replies(&self.recv_buf[..len], &mut results) {
+                return Ok(results);
+            }
+        }
+    }
+
+    /// Sends a message. After a socket error we open a new socket, so no
+    /// reply is left to be read as the next request's.
+    async fn send(&mut self, message: &[u8]) -> Result<(), KernelError> {
+        let result = self.socket.send(message).await;
+        if result.is_err() {
+            self.reopen();
+        }
+        result
+    }
+
+    /// Reads replies into `recv_buf`. After a socket error we open a new
+    /// socket, as in `send`.
+    async fn recv(&mut self) -> Result<usize, KernelError> {
+        let result = self.socket.recv(&mut self.recv_buf).await;
+        if result.is_err() {
+            self.reopen();
+        }
+        result
+    }
+
+    fn reopen(&mut self) {
+        let opened = open_write_socket()
+            .and_then(|socket| socket.port_id().map(|port_id| (socket, port_id)));
+        match opened {
+            Ok((socket, port_id)) => {
+                self.socket = socket;
+                self.port_id.store(port_id, Ordering::Relaxed);
+            }
+            Err(err) => warn!(%err, "failed to reopen netlink socket"),
+        }
+    }
+
+    /// Sends a dump request with a zeroed body of `body_len` bytes: AF_UNSPEC,
+    /// every family. Returns the replies of type `reply_type` that decode.
+    async fn dump<T>(
+        &mut self,
+        request_type: u16,
+        body_len: usize,
+        reply_type: u16,
+        decode: fn(&[u8]) -> Option<T>,
+    ) -> Result<Vec<T>, KernelError> {
+        let mut message = vec![0u8; NLMSG_HDRLEN + body_len];
+        write_header(
+            &mut message,
+            request_type,
+            (NLM_F_REQUEST | NLM_F_DUMP) as u16,
+        );
+        self.send(&message).await?;
+
+        let mut decoded = Vec::new();
+        loop {
+            let len = self.recv().await?;
+            for reply in parse_nlmsgs(&self.recv_buf[..len]) {
+                match reply.msg_type {
+                    t if t == NLMSG_DONE as u16 => return Ok(decoded),
+                    t if t == NLMSG_ERROR as u16 => nlmsgerr_result(reply.payload)?,
+                    t if t == reply_type => decoded.extend(decode(reply.payload)),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn open_write_socket() -> Result<NetlinkSocket, KernelError> {
+    let socket = NetlinkSocket::open(0)?;
+    socket.set_receive_buffer(WRITE_SOCKET_BUF_LEN);
+    Ok(socket)
+}
+
+/// Splits requests into those to send at once.
+fn batches(requests: &[Vec<u8>]) -> impl Iterator<Item = &[Vec<u8>]> {
+    let mut rest = requests;
+    iter::from_fn(move || {
+        let mut len = 0;
+        let fitting = rest.iter().take(MAX_BATCH_REQUESTS).take_while(|request| {
+            len += align(request.len());
+            len <= MAX_BATCH_LEN
+        });
+        let count = fitting.count().max(1).min(rest.len());
+        let (batch, others) = rest.split_at(count);
+        rest = others;
+        (!batch.is_empty()).then_some(batch)
+    })
 }
 
 /// Sets a `SOL_SOCKET` option.
@@ -202,7 +433,7 @@ pub(super) fn write_header(buf: &mut [u8], msg_type: u16, flags: u16) {
 
 /// Requests as one message. Each has its index as sequence number, and only the
 /// last asks for an ACK: the kernel always replies to those that fail.
-pub(super) fn encode_batch(requests: &[Vec<u8>]) -> Vec<u8> {
+fn encode_batch(requests: &[Vec<u8>]) -> Vec<u8> {
     let mut batch = Vec::with_capacity(requests.iter().map(|request| align(request.len())).sum());
     for (idx, request) in requests.iter().enumerate() {
         let start = batch.len();
@@ -220,7 +451,7 @@ pub(super) fn encode_batch(requests: &[Vec<u8>]) -> Vec<u8> {
 
 /// Saves the results in a datagram of replies to a batch. Returns true after the
 /// reply to its last request.
-pub(super) fn read_batch_replies(buf: &[u8], results: &mut [Result<(), KernelError>]) -> bool {
+fn read_batch_replies(buf: &[u8], results: &mut [Result<(), KernelError>]) -> bool {
     for reply in parse_nlmsgs(buf) {
         if reply.msg_type != NLMSG_ERROR as u16 {
             continue;
@@ -290,7 +521,7 @@ pub(super) fn parse_rtattrs(mut buf: &[u8]) -> Vec<(u16, &[u8])> {
 }
 
 /// The result an `NLMSG_ERROR` payload reports.
-pub(super) fn nlmsgerr_result(payload: &[u8]) -> Result<(), KernelError> {
+fn nlmsgerr_result(payload: &[u8]) -> Result<(), KernelError> {
     if payload.len() < 4 {
         return Err(KernelError::Io(libc::EIO));
     }
@@ -324,7 +555,62 @@ pub(super) fn read_u32(buf: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use libc::RTM_DELROUTE;
+
     use super::*;
+
+    #[test]
+    fn test_batches() {
+        // (name, length of each request, requests per batch)
+        let cases = [
+            ("none", vec![], vec![]),
+            ("few", vec![60; 3], vec![3]),
+            ("many", vec![60; 300], vec![128, 128, 44]),
+            ("long", vec![6000; 5], vec![2, 2, 1]),
+            ("too long for a batch", vec![60, 20_000, 60], vec![1, 1, 1]),
+        ];
+        for (name, lens, expected) in cases {
+            let requests: Vec<Vec<u8>> = lens.iter().map(|len| vec![0; *len]).collect();
+            let sizes: Vec<usize> = batches(&requests).map(<[_]>::len).collect();
+            assert_eq!(sizes, expected, "{}", name);
+        }
+    }
+
+    #[test]
+    fn test_batch_round_trip() {
+        // The second one needs padding.
+        let requests = [4, 5, 16].map(|payload_len| {
+            let mut request = vec![7u8; NLMSG_HDRLEN + payload_len];
+            write_header(
+                &mut request,
+                RTM_DELROUTE,
+                (NLM_F_REQUEST | NLM_F_ACK) as u16,
+            );
+            request
+        });
+        let batch = encode_batch(&requests);
+        let messages = parse_nlmsgs(&batch);
+        assert_eq!(messages.len(), requests.len());
+        for (idx, (message, request)) in messages.iter().zip(&requests).enumerate() {
+            assert_eq!(message.msg_type, RTM_DELROUTE);
+            assert_eq!(message.sequence, idx as u32);
+            let wants_ack = message.flags & NLM_F_ACK as u16 != 0;
+            assert_eq!(wants_ack, idx == requests.len() - 1);
+            assert_eq!(message.payload, &request[NLMSG_HDRLEN..]);
+        }
+
+        let reply = |idx: u32, errno: i32| {
+            let mut buf = vec![0; NLMSG_HDRLEN];
+            buf.extend_from_slice(&(-errno).to_ne_bytes());
+            write_header(&mut buf, NLMSG_ERROR as u16, 0);
+            buf[8..12].copy_from_slice(&idx.to_ne_bytes());
+            buf
+        };
+        let mut results = vec![Ok(()); requests.len()];
+        assert!(!read_batch_replies(&reply(1, libc::ESRCH), &mut results));
+        assert!(read_batch_replies(&reply(2, 0), &mut results));
+        assert_eq!(results, [Ok(()), Err(KernelError::NotFound), Ok(())]);
+    }
 
     #[test]
     fn test_parse_nlmsgs() {

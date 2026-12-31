@@ -128,9 +128,10 @@ Our copy can be wrong if:
 - we worked out wrong which routes the kernel deleted.
 
 Until the next complete sync, we may then use a next hop that is gone, or not use
-one that is there. That is normally up to 10 minutes, or about a minute if the
-kernel dropped changes. With `fib-sync-interval 0` the last two mistakes last until
-the kernel tells us about that route again, or until a restart.
+one that is there. That is normally up to 10 minutes, or up to a minute if the kernel
+dropped changes and no routes were deleted while we read them. With
+`fib-sync-interval 0`, a mistake that is left lasts until the kernel tells us about
+that route again or drops changes again, or until a restart.
 
 When a sync corrects something, we log a warning and count it in
 `KribRouteRepairCount`. A sync during which other programs delete routes can't

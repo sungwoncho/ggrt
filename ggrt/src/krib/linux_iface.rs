@@ -23,8 +23,11 @@ use libc::{
 };
 
 use super::iface::IfaceIndex;
-use super::kernel::{AddrChange, FibNextHop, FibNextHopState, FibRoute, IfaceChange, LinkChange};
-use super::linux_netlink::{parse_rtattrs, read_u32};
+use super::kernel::{
+    AddrChange, IfaceChange, KernelError, LinkChange, ObservedNextHop, ObservedNextHopState,
+    ObservedRoute,
+};
+use super::linux_netlink::{parse_rtattrs, read_u32, NetlinkClient};
 use crate::net::{Ipv4Net, Prefix};
 
 /// Size of `struct ifinfomsg`.
@@ -84,7 +87,14 @@ pub(super) struct IfaceTracker {
 }
 
 impl IfaceTracker {
-    pub(super) fn new(ifaces: Vec<IfaceState>, addrs: Vec<(IfaceIndex, Ipv4IfaceAddr)>) -> Self {
+    /// Reads the interfaces and their IPv4 addresses.
+    pub(super) async fn read(netlink: &mut NetlinkClient) -> Result<Self, KernelError> {
+        let ifaces = netlink.links().await?;
+        let addrs = netlink.ipv4_addrs().await?;
+        Ok(Self::new(ifaces, addrs))
+    }
+
+    fn new(ifaces: Vec<IfaceState>, addrs: Vec<(IfaceIndex, Ipv4IfaceAddr)>) -> Self {
         let mut tracker = Self::default();
         for iface in ifaces {
             tracker.link_updated(iface);
@@ -105,15 +115,15 @@ impl IfaceTracker {
     ///    `update` returns `CarrierUp`, and the rib sets 192.168.2.1 to `Live`.
     /// 3. eth1 is set down. Linux says that 192.168.2.1 is dead, and we set `Dead`. The
     ///    same goes for an IPv4 route if eth1 has no IPv4 address.
-    pub(super) fn set_nh_states(&self, route: &mut FibRoute) {
+    pub(super) fn set_nh_states(&self, route: &mut ObservedRoute) {
         for idx in 0..route.nhs.len() {
             let nh = &route.nhs[idx];
             let state = if self.check_dead(route, nh) {
-                FibNextHopState::Dead
+                ObservedNextHopState::Dead
             } else if self.no_carrier.contains(&nh.via.ifindex()) {
-                FibNextHopState::NoCarrier
+                ObservedNextHopState::NoCarrier
             } else {
-                FibNextHopState::Live
+                ObservedNextHopState::Live
             };
             route.nhs[idx].state = state;
         }
@@ -123,7 +133,7 @@ impl IfaceTracker {
     }
 
     /// Whether a next hop is dead, and doesn't only lack carrier.
-    fn check_dead(&self, route: &FibRoute, nh: &FibNextHop) -> bool {
+    fn check_dead(&self, route: &ObservedRoute, nh: &ObservedNextHop) -> bool {
         if !nh.is_dead() {
             return false;
         }
@@ -299,13 +309,13 @@ pub(super) fn decode_ipv4_addr(payload: &[u8]) -> Option<(IfaceIndex, Ipv4IfaceA
 mod tests {
     use libc::{AF_BRIDGE, AF_INET6};
     use AddrChange::{Ipv4Added, NoIpv4Left};
-    use FibNextHopState::{Dead, Live, NoCarrier};
     use IfaceChange::{Addr, Link};
     use LinkChange::{CarrierDown, CarrierUp, Deleted, Down, Up};
+    use ObservedNextHopState::{Dead, Live, NoCarrier};
 
     use super::*;
     use crate::krib::iface::iface_index;
-    use crate::krib::kernel::{FibRouteKind, Via};
+    use crate::krib::kernel::{ObservedRouteKind, Via};
     use crate::krib::linux_netlink::push_attr;
     use crate::krib::Weight;
 
@@ -483,8 +493,8 @@ mod tests {
     fn test_set_nh_states() {
         const V4: &str = "10.0.0.0/8";
         const V6: &str = "2001:db8::/32";
-        let nhs = |states: &[(u32, FibNextHopState)]| -> Vec<FibNextHop> {
-            let nhs = states.iter().map(|(ifindex, state)| FibNextHop {
+        let nhs = |states: &[(u32, ObservedNextHopState)]| -> Vec<ObservedNextHop> {
+            let nhs = states.iter().map(|(ifindex, state)| ObservedNextHop {
                 via: Via::Iface(iface_index(*ifindex)),
                 weight: Weight::ONE,
                 state: *state,
@@ -507,7 +517,7 @@ mod tests {
                 .to_vec(),
         );
         // (prefix, interfaces and states of the next hops in Linux, and in our copy)
-        type States = Vec<(u32, FibNextHopState)>;
+        type States = Vec<(u32, ObservedNextHopState)>;
         let cases: Vec<(&str, States, States)> = vec![
             (V4, vec![(1, Live)], vec![(1, Live)]),
             (V4, vec![(1, Dead)], vec![(1, Live)]),
@@ -535,12 +545,12 @@ mod tests {
             ),
         ];
         for (prefix, in_linux, expected) in cases {
-            let mut route = FibRoute {
+            let mut route = ObservedRoute {
                 prefix: prefix.parse().unwrap(),
                 metric: 0,
                 ours: false,
                 connected: false,
-                kind: FibRouteKind::Unicast,
+                kind: ObservedRouteKind::Unicast,
                 nhs: nhs(&in_linux),
                 nh_id: None,
                 other_attrs: Box::default(),

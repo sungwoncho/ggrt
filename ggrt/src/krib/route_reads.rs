@@ -44,7 +44,7 @@ impl ReadResult {
 
 pub struct RouteReads {
     last: Instant,
-    /// Events were lost, and no read has made up for them.
+    /// Events were lost since the last read.
     events_lost: bool,
     /// Reads since start, per result.
     counts: BTreeMap<&'static str, u64>,
@@ -64,10 +64,7 @@ impl RouteReads {
 
     pub fn record(&mut self, result: ReadResult) {
         self.last = Instant::now();
-        // An incomplete read can't tell which routes are gone.
-        if result != ReadResult::Incomplete {
-            self.events_lost = false;
-        }
+        self.events_lost = false;
         *self.counts.entry(result.name()).or_default() += 1;
     }
 
