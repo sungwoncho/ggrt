@@ -16,8 +16,8 @@
 //! the kernel.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fmt::Display;
 use std::net::IpAddr;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, Instant};
@@ -28,10 +28,9 @@ use super::kernel::{
     FibSnapshot, IfaceChange, Kernel, KernelError, KernelEvent, LinkChange, NextHopGroupId,
     ObservedRoute,
 };
-use super::metrics;
+use super::metrics::{KribMetrics, ReadResult};
 use super::nh::NextHopManager;
 use super::rib::{KernelWrites, Rib, RouteWrite};
-use super::route_reads::{ReadResult, RouteReads};
 use super::tbl_group::{GroupWrite, NextHopMode};
 use super::tbl_route::InstallState;
 use super::{
@@ -39,11 +38,15 @@ use super::{
 };
 use crate::channel::UnboundedChannel;
 use crate::net::IpNetwork;
-use crate::telemetry::{Telemetry, Unit};
+use crate::telemetry::Telemetry;
 
 /// Most groups or routes written to the kernel at once. Ops are handled
 /// between chunks.
 const WRITE_CHUNK: usize = 1000;
+
+/// Least time between two reads when events get lost: a big table takes seconds
+/// to read, and more can get lost meanwhile.
+const LOST_EVENTS_READ_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Starts the krib task. It reads interfaces and routes, and follows their
 /// changes. To install routes, krib keeps our routes left in the kernel until
@@ -68,14 +71,15 @@ struct KribTask<B: Kernel> {
     kernel: B,
     nh_mgr: NextHopManager,
     route_install: RouteInstall,
-    telemetry: Telemetry,
+    metrics: KribMetrics,
     /// From clients.
     krib_op_rx: mpsc::UnboundedReceiver<KribOp>,
     kernel_events: UnboundedChannel<KernelEvent>,
     watchers: Vec<mpsc::UnboundedSender<KribEvent>>,
-    /// Failed installs since start, per error reason.
-    install_failures: BTreeMap<&'static str, u64>,
-    route_reads: RouteReads,
+    /// When we last read the kernel's routes, also if it failed.
+    last_fib_sync: Instant,
+    /// Events were lost since `last_fib_sync`.
+    events_lost: bool,
     /// The protocols have sent their routes.
     converged: bool,
 }
@@ -92,12 +96,12 @@ impl<B: Kernel> KribTask<B> {
             kernel,
             nh_mgr: NextHopManager::new(),
             route_install,
-            telemetry,
+            metrics: KribMetrics::new(telemetry, route_install != RouteInstall::Off),
             krib_op_rx,
             kernel_events: UnboundedChannel::new(),
             watchers: Vec::new(),
-            install_failures: BTreeMap::new(),
-            route_reads: RouteReads::new(),
+            last_fib_sync: Instant::now(),
+            events_lost: false,
             converged: false,
         }
     }
@@ -272,13 +276,9 @@ impl<B: Kernel> KribTask<B> {
                     RouteInstall::Off => None,
                     RouteInstall::On { .. } => Some(KribStats {
                         routes_installed: self.rib.installed_count(),
-                        install_failures: self
-                            .install_failures
-                            .iter()
-                            .map(|(reason, count)| (*reason, *count))
-                            .collect(),
-                        route_reads: self.route_reads.counts(),
-                        route_repairs: self.route_reads.repairs(),
+                        install_failures: self.metrics.install_failures(),
+                        route_reads: self.metrics.route_reads(),
+                        route_repairs: self.metrics.route_repairs(),
                     }),
                 };
                 let _ = reply.send(stats);
@@ -386,7 +386,7 @@ impl<B: Kernel> KribTask<B> {
                 KernelEvent::RouteDeleted(route) => self.rib.kernel_route_deleted(&route),
                 KernelEvent::EventsLost => {
                     warn!("lost events from the kernel, reading its routes again");
-                    self.route_reads.events_lost();
+                    self.events_lost = true;
                     read_ifaces = true;
                     read_nh_groups = true;
                 }
@@ -427,10 +427,15 @@ impl<B: Kernel> KribTask<B> {
         self.send_event(KribEvent::IfacesChanged(ifaces));
     }
 
-    /// When to read the kernel's routes again. None if never.
+    /// When to read the kernel's routes again: early if events were lost. None if
+    /// never.
     fn next_fib_sync(&self) -> Option<Instant> {
-        self.route_reads
-            .next_read_at(self.route_install.fib_sync_interval())
+        let interval = if self.events_lost {
+            Some(LOST_EVENTS_READ_INTERVAL)
+        } else {
+            self.route_install.fib_sync_interval()
+        };
+        interval.map(|interval| self.last_fib_sync + interval)
     }
 
     async fn sync_fib_if_due(&mut self) {
@@ -485,8 +490,7 @@ impl<B: Kernel> KribTask<B> {
         let Some(first) = wrong.first() else {
             return;
         };
-        self.route_reads.add_repairs(wrong.len());
-        self.emit_count(metrics::KRIB_ROUTE_REPAIR_COUNT, wrong.len(), &[], &[]);
+        self.metrics.add_route_repairs(wrong.len());
         warn!(
             prefixes = wrong.len(),
             %first,
@@ -505,28 +509,9 @@ impl<B: Kernel> KribTask<B> {
     }
 
     fn record_read(&mut self, result: ReadResult) {
-        self.route_reads.record(result);
-        self.emit_count(
-            metrics::KRIB_ROUTE_READ_COUNT,
-            1,
-            &[("Result", &result.name())],
-            &[&["Result"]],
-        );
-    }
-
-    /// Emits an event metric. Does nothing without installs.
-    fn emit_count(
-        &self,
-        name: &str,
-        count: usize,
-        dimensions: &[(&str, &dyn Display)],
-        dimension_sets: &[&[&str]],
-    ) {
-        if self.route_install == RouteInstall::Off {
-            return;
-        }
-        self.telemetry
-            .metric(name, count, Unit::Count, dimensions, dimension_sets, &[]);
+        self.last_fib_sync = Instant::now();
+        self.events_lost = false;
+        self.metrics.add_route_read(result);
     }
 
     /// Returns the prefixes where the kernel had other routes than we thought.
@@ -648,7 +633,6 @@ impl<B: Kernel> KribTask<B> {
                     failed_installs.add(prefix, &err);
                     // Before the deletes below: one may let the kernel accept it.
                     self.rib.route_refused(&prefix, &err);
-                    *self.install_failures.entry(err.reason()).or_default() += 1;
                     // A failed replace leaves the old route in the kernel.
                     let failed = InstallState::Failed(err);
                     if self.rib.install_state(&prefix).is_installed() {
@@ -661,12 +645,7 @@ impl<B: Kernel> KribTask<B> {
         }
         failed_installs.log(&self.rib);
         for (err, count, _) in &failed_installs.0 {
-            self.emit_count(
-                metrics::KRIB_INSTALL_FAILURE_COUNT,
-                *count,
-                &[("Reason", &err.reason())],
-                &[&["Reason"]],
-            );
+            self.metrics.add_install_failures(err.reason(), *count);
         }
         self.delete(deletes).await;
     }
@@ -777,7 +756,6 @@ mod tests {
     use std::net::IpAddr;
     use std::slice;
     use std::sync::Arc;
-    use std::time::Duration;
 
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
@@ -1437,9 +1415,9 @@ mod tests {
                     kernel.add_other_route(missed.clone(), false);
                     kernel.lose_events();
                 }
-                let before = task.route_reads.counts();
+                let before = task.metrics.route_reads();
                 handle_after(&mut task, secs).await;
-                let counts = task.route_reads.counts();
+                let counts = task.metrics.route_reads();
                 let reads: u64 = counts.iter().map(|(_, count)| count).sum();
                 assert_eq!(reads, expected, "{}", context);
                 if lost && counts != before {
@@ -2315,7 +2293,7 @@ mod tests {
                 write_all(&mut task).await;
                 assert_eq!(route_gateways(&kernel), one_gateway_each(&gateways));
             }
-            assert!(task.install_failures.is_empty());
+            assert!(task.metrics.install_failures().is_empty());
         }
     }
 
@@ -2368,7 +2346,7 @@ mod tests {
                 write_all(&mut task).await;
                 let expected = BTreeMap::from([(LEAF.to_string(), vec![ROUTER1.to_string()])]);
                 assert_eq!(route_gateways(&kernel), expected, "{}", name);
-                assert!(task.install_failures.is_empty(), "{}", name);
+                assert!(task.metrics.install_failures().is_empty(), "{}", name);
                 drop(client);
             }
         }
@@ -2493,7 +2471,8 @@ mod tests {
                     let expected = one_gateway_each(&gateways);
                     assert_eq!(route_gateways(&kernel), expected, "{} step {}", name, idx);
                 }
-                let failures: u64 = task.install_failures.values().sum();
+                let failures = task.metrics.install_failures();
+                let failures: u64 = failures.iter().map(|(_, count)| count).sum();
                 assert_eq!(failures, expected_failures, "{}", name);
             }
         }

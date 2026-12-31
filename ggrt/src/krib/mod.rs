@@ -37,7 +37,6 @@ mod metrics;
 mod nh;
 mod resolve;
 mod rib;
-mod route_reads;
 mod task;
 mod tbl_group;
 mod tbl_nh;
