@@ -96,12 +96,18 @@ impl Rib {
         }
     }
 
-    /// Keeps our next hop groups left from the last run until `delete_stale`.
+    /// Adds our next hop groups left from the last run. They stay until
+    /// `delete_stale`.
     pub fn add_stale_groups(&mut self, groups: HashMap<NextHopGroupId, ResolvedGroup>) {
         self.groups.add_stale(groups);
     }
 
-    /// Keeps our routes left from the last run until `delete_stale`. If a
+    /// Kernel metric of our routes.
+    pub fn metric(&self) -> u32 {
+        self.metric
+    }
+
+    /// Adds our routes left from the last run. They stay until `delete_stale`. If a
     /// protocol sends the same route again, there is nothing to write.
     pub fn add_stale_routes(&mut self, routes: Vec<ObservedRoute>) {
         for route in routes {

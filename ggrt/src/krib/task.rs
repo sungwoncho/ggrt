@@ -143,40 +143,43 @@ impl<B: Kernel> KribTask<B> {
         Ok(rib)
     }
 
-    /// Keeps our routes in the kernel that we don't know: from the last run, or
-    /// ones we took for gone. Returns their prefixes.
-    async fn add_stale_routes(
-        &mut self,
-        metric: u32,
-        routes: &[ObservedRoute],
-    ) -> Result<Vec<IpNetwork>, KernelError> {
-        let ours = routes.iter().filter(|route| route.ours).cloned();
-        // Those at another metric are from before a config change.
-        let (mut stale, other_metrics): (Vec<_>, Vec<_>) =
-            ours.partition(|route| route.metric == metric);
-        self.delete_other_metrics(other_metrics).await?;
-        stale.retain(|route| !self.rib.install_state(&route.prefix).is_installed());
-        let prefixes = stale.iter().map(|route| route.prefix).collect();
-        if !stale.is_empty() {
-            info!(
-                routes = stale.len(),
-                "keeping our routes left in the kernel"
-            );
-            self.rib.add_stale_routes(stale);
+    /// Marks our routes in the kernel as stale in the rib, unless it already has
+    /// them as installed. Returns their prefixes.
+    fn add_stale_routes(&mut self, routes: &[ObservedRoute]) -> Vec<IpNetwork> {
+        let mut stale = Vec::new();
+        for route in routes {
+            let installed = self.rib.install_state(&route.prefix).is_installed();
+            if route.ours && route.metric == self.rib.metric() && !installed {
+                stale.push(route.clone());
+            }
         }
-        Ok(prefixes)
+        if stale.is_empty() {
+            return Vec::new();
+        }
+        info!(
+            routes = stale.len(),
+            "keeping our routes left in the kernel"
+        );
+        let prefixes = stale.iter().map(|route| route.prefix).collect();
+        self.rib.add_stale_routes(stale);
+        prefixes
     }
 
-    /// Deletes our routes at metrics we don't use anymore.
-    async fn delete_other_metrics(
+    /// Deletes our routes left from a run with another metric in the config.
+    async fn delete_old_metric_routes(
         &mut self,
-        routes: Vec<ObservedRoute>,
+        routes: &[ObservedRoute],
     ) -> Result<(), KernelError> {
-        let mut prefixes: BTreeMap<u32, Vec<IpNetwork>> = BTreeMap::new();
+        let mut by_metric: BTreeMap<u32, Vec<IpNetwork>> = BTreeMap::new();
         for route in routes {
-            prefixes.entry(route.metric).or_default().push(route.prefix);
+            if route.ours && route.metric != self.rib.metric() {
+                by_metric
+                    .entry(route.metric)
+                    .or_default()
+                    .push(route.prefix);
+            }
         }
-        for (metric, prefixes) in prefixes {
+        for (metric, prefixes) in by_metric {
             let results = self.kernel.delete_routes(metric, &prefixes).await;
             for (prefix, result) in prefixes.iter().zip(results) {
                 match result {
@@ -540,8 +543,9 @@ impl<B: Kernel> KribTask<B> {
             ReadResult::Incomplete
         });
         let mut wrong = Vec::new();
-        if let RouteInstall::On { metric, .. } = self.route_install {
-            wrong = self.add_stale_routes(metric, &snapshot.routes).await?;
+        if self.route_install.is_on() {
+            self.delete_old_metric_routes(&snapshot.routes).await?;
+            wrong = self.add_stale_routes(&snapshot.routes);
         }
         wrong.extend(self.rib.apply_snapshot(snapshot));
         // Now that the snapshot is applied: it may have others' routes that ours
