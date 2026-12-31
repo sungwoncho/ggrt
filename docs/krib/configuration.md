@@ -88,6 +88,26 @@ and both come from iBGP or both from eBGP, BGP prefers the one whose next
 hop has the lower metric. A next hop on a connected subnet counts as
 metric 0.
 
+Many IGP daemons write all their routes to the kernel with one fixed metric,
+whatever the cost. `ip route` shows it: if the routes to a near and a far next
+hop have the same metric, BGP can't tell which is closer. Traffic can then loop
+between us and a router that knows the cost. Say two exits announce
+`10.0.0.0/24` over iBGP, and we are between the near exit and our neighbor r2:
+
+| Exit | IGP cost from us | IGP cost from r2 | Metric in our kernel |
+|---|---|---|---|
+| `10.255.0.1` | 11, through r2 | 10 | 20 |
+| `10.255.0.2` | 1 | 2, through us | 20 |
+
+The metrics are equal, so we go on to the next rules and pick `10.255.0.1`, for
+example because its router ID is lower. We send the traffic to r2. r2 knows the
+costs, picks `10.255.0.2` and sends the traffic back to us.
+
+To avoid this, have each exit announce the route with a different local
+preference, for example 200 on `10.255.0.2` and 100 on `10.255.0.1`. All
+routers then use `10.255.0.2`, also those closer to `10.255.0.1`, and switch to
+`10.255.0.1` when `10.255.0.2` withdraws the route or can't be reached.
+
 - If the kernel's route to a next hop is a `blackhole` route, BGP uses
   and advertises the route but we don't install it. This lets a router
   pass blackhole routes on to its peers.

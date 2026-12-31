@@ -274,5 +274,7 @@ flowchart TD
     so that reason doesn't apply and we keep the current best.
   - If the current best was withdrawn, the tie breakers decide. For several
     paths from one peer, the lowest path ID wins last.
-- krib tells BGP the IGP metric of each next hop. Without `service krib` we don't
-  know it, so that rule is skipped.
+- krib tells BGP the IGP metric of each next hop, taken from the kernel's route to
+  it. Some IGP daemons don't write their cost there, see
+  [krib configuration](../krib/configuration.md). Without `service krib` we don't
+  know the metric, so that rule is skipped.
