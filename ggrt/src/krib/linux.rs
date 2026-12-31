@@ -34,9 +34,9 @@ use tracing::warn;
 
 use super::iface::{read_ifaces, IfaceIndex, IfaceInfo};
 use super::kernel::{
-    FibNextHop, FibNextHopState, FibRoute, FibRouteKind, FibSnapshot, Gateway, IfaceChange, Kernel,
-    KernelError, KernelEvent, NextHopGroupId, NextHopId, NextHopObject, NextHopObjectId,
-    NextHopOutcome, Via, WATCH_RETRY,
+    FibSnapshot, Gateway, IfaceChange, Kernel, KernelError, KernelEvent, NextHopGroupId, NextHopId,
+    NextHopObject, NextHopObjectId, NextHopOutcome, ObservedNextHop, ObservedNextHopState,
+    ObservedRoute, ObservedRouteKind, Via, WATCH_RETRY,
 };
 use super::linux_iface::{
     decode_iface_event, decode_iface_state, decode_ipv4_addr, IfaceTracker, IFADDRMSG_LEN,
@@ -50,7 +50,7 @@ use super::linux_nh::{
     decode_nh, encode_delete_nh, encode_group, encode_nh, is_ours, NHMSG_LEN, RTM_DELNEXTHOP,
     RTM_GETNEXTHOP, RTM_NEWNEXTHOP,
 };
-use super::{linux_rules, KernelNextHop, KernelNextHops, KernelRoute, Weight};
+use super::{linux_rules, IntendedNextHop, IntendedNextHops, IntendedRoute, Weight};
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 
 /// Kernel protocol ID of our routes (`proto ggrt`).
@@ -245,7 +245,7 @@ impl LinuxKernel {
     }
 
     /// Every route in the main table, IPv4 and IPv6.
-    async fn dump_routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
+    async fn dump_routes(&mut self) -> Result<Vec<ObservedRoute>, KernelError> {
         self.dump(RTM_GETROUTE, RTMSG_LEN, RTM_NEWROUTE, decode_route)
             .await
     }
@@ -286,7 +286,7 @@ impl Kernel for LinuxKernel {
     async fn add_routes(
         &mut self,
         metric: u32,
-        routes: &[KernelRoute],
+        routes: &[IntendedRoute],
     ) -> Vec<Result<(), KernelError>> {
         let requests = routes.iter().map(|route| encode_add(metric, route));
         self.request_all(&requests.collect::<Vec<_>>()).await
@@ -306,7 +306,7 @@ impl Kernel for LinuxKernel {
     /// delete meanwhile makes it skip others. It doesn't tell, so we watch for
     /// deletes, and for interface changes, which delete IPv4 routes without an
     /// event.
-    async fn routes(&mut self) -> Result<FibSnapshot, KernelError> {
+    async fn fib_snapshot(&mut self) -> Result<FibSnapshot, KernelError> {
         let changes = NetlinkSocket::open(EVENT_GROUPS)?;
         changes.set_route_loss_filter()?;
         self.finish_changes().await?;
@@ -570,11 +570,11 @@ fn decode_events(buf: &[u8], tracker: &mut IfaceTracker) -> Vec<KernelEvent> {
 /// An add or replace of our route with kernel metric `metric`. It names its
 /// next hop group. Without one, its next hops go in `RTA_MULTIPATH`, even a
 /// single one.
-fn encode_add(metric: u32, route: &KernelRoute) -> Vec<u8> {
+fn encode_add(metric: u32, route: &IntendedRoute) -> Vec<u8> {
     let mut buf = encode_rtmsg(metric, &route.prefix, RT_SCOPE_UNIVERSE, RTN_UNICAST);
     match &route.nhs {
-        KernelNextHops::Group(id) => push_attr(&mut buf, RTA_NH_ID, &id.get().to_ne_bytes()),
-        KernelNextHops::Inline(nhs) => {
+        IntendedNextHops::Group(id) => push_attr(&mut buf, RTA_NH_ID, &id.get().to_ne_bytes()),
+        IntendedNextHops::Inline(nhs) => {
             let mut multipath = Vec::new();
             for nh in nhs {
                 push_rtnexthop(&mut multipath, &route.prefix, nh);
@@ -604,7 +604,7 @@ fn push_gateway(buf: &mut Vec<u8>, prefix: &IpNetwork, gateway: IpAddr) {
 
 /// An `RTA_MULTIPATH` entry: `struct rtnexthop` (length, flags, weight
 /// minus one, interface), then the gateway.
-fn push_rtnexthop(buf: &mut Vec<u8>, prefix: &IpNetwork, nh: &KernelNextHop) {
+fn push_rtnexthop(buf: &mut Vec<u8>, prefix: &IpNetwork, nh: &IntendedNextHop) {
     let start = buf.len();
     let flags = if nh.gateway.onlink { RTNH_F_ONLINK } else { 0 };
     buf.extend_from_slice(&[0, 0, flags, nh.weight.to_kernel()]);
@@ -650,7 +650,7 @@ fn encode_rtmsg(metric: u32, prefix: &IpNetwork, scope: u8, route_type: u8) -> V
 
 /// A route in the main table, from an `RTM_NEWROUTE` or `RTM_DELROUTE` payload. A
 /// delete can have only some next hops of an IPv6 route: those that are gone.
-fn decode_route(payload: &[u8]) -> Option<FibRoute> {
+fn decode_route(payload: &[u8]) -> Option<ObservedRoute> {
     if payload.len() < RTMSG_LEN {
         return None;
     }
@@ -664,10 +664,10 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
         return None;
     }
     let kind = match payload[7] {
-        RTN_UNICAST => FibRouteKind::Unicast,
-        RTN_BLACKHOLE => FibRouteKind::Blackhole,
-        RTN_UNREACHABLE => FibRouteKind::Unreachable,
-        RTN_PROHIBIT => FibRouteKind::Prohibit,
+        RTN_UNICAST => ObservedRouteKind::Unicast,
+        RTN_BLACKHOLE => ObservedRouteKind::Blackhole,
+        RTN_UNREACHABLE => ObservedRouteKind::Unreachable,
+        RTN_PROHIBIT => ObservedRouteKind::Prohibit,
         _ => return None,
     };
 
@@ -701,9 +701,9 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
         }),
         _ => return None,
     };
-    let nhs: Vec<FibNextHop> = match (kind, multipath) {
-        (FibRouteKind::Unicast, Some(data)) => decode_multipath(data),
-        (FibRouteKind::Unicast, None) => decode_fib_nh(None, flags as u8, Weight::ONE, attrs)
+    let nhs: Vec<ObservedNextHop> = match (kind, multipath) {
+        (ObservedRouteKind::Unicast, Some(data)) => decode_multipath(data),
+        (ObservedRouteKind::Unicast, None) => decode_fib_nh(None, flags as u8, Weight::ONE, attrs)
             .into_iter()
             .collect(),
         _ => Vec::new(),
@@ -711,7 +711,7 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
     let ours = protocol == RTPROT_GGRT;
     let connected = matches!(protocol, RTPROT_KERNEL | RTPROT_RA)
         && nhs.iter().any(|nh| matches!(nh.via, Via::Iface(_)));
-    Some(FibRoute {
+    Some(ObservedRoute {
         prefix,
         metric,
         ours,
@@ -727,16 +727,16 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
     })
 }
 
-/// `FibRoute::other_attrs` of an `RTM_NEWROUTE` or `RTM_DELROUTE` payload.
+/// `ObservedRoute::other_attrs` of an `RTM_NEWROUTE` or `RTM_DELROUTE` payload.
 /// Leaves out what changes on a live route: its age and its next hops.
 fn encode_other_attrs(payload: &[u8]) -> Box<[u8]> {
     let (tos, protocol, scope) = (payload[3], payload[5], payload[6]);
     let mut buf = vec![tos, protocol, scope];
     for (attr_type, data) in parse_rtattrs(&payload[RTMSG_LEN..]) {
         match attr_type {
-            // `FibRoute` has them.
+            // `ObservedRoute` has them.
             RTA_TABLE | RTA_DST | RTA_PRIORITY | RTA_OIF | RTA_GATEWAY | RTA_VIA | RTA_NH_ID => {}
-            // Only those that `FibRoute` leaves out.
+            // Only those that `ObservedRoute` leaves out.
             RTA_MULTIPATH => {
                 let nhs = parse_rtnexthops(data).into_iter();
                 for nh in nhs.filter(|nh| decode_rtnexthop(nh).is_none()) {
@@ -761,7 +761,7 @@ fn decode_fib_nh(
     flags: u8,
     weight: Weight,
     attrs: &[u8],
-) -> Option<FibNextHop> {
+) -> Option<ObservedNextHop> {
     let mut gateway = None;
     for (attr_type, data) in parse_rtattrs(attrs) {
         match attr_type {
@@ -775,9 +775,9 @@ fn decode_fib_nh(
     }
     let ifindex = ifindex?;
     let state = if flags & RTNH_F_DEAD != 0 {
-        FibNextHopState::Dead
+        ObservedNextHopState::Dead
     } else {
-        FibNextHopState::Live
+        ObservedNextHopState::Live
     };
     let via = match gateway {
         Some(addr) => Via::Gateway(Gateway {
@@ -787,15 +787,15 @@ fn decode_fib_nh(
         }),
         None => Via::Iface(ifindex),
     };
-    Some(FibNextHop { via, weight, state })
+    Some(ObservedNextHop { via, weight, state })
 }
 
-fn decode_multipath(data: &[u8]) -> Vec<FibNextHop> {
+fn decode_multipath(data: &[u8]) -> Vec<ObservedNextHop> {
     let nhs = parse_rtnexthops(data).into_iter();
     nhs.filter_map(decode_rtnexthop).collect()
 }
 
-fn decode_rtnexthop(nh: &[u8]) -> Option<FibNextHop> {
+fn decode_rtnexthop(nh: &[u8]) -> Option<ObservedNextHop> {
     decode_fib_nh(
         IfaceIndex::new(read_u32(&nh[4..])),
         nh[2],
@@ -841,29 +841,29 @@ fn ipv6(data: &[u8]) -> Option<Ipv6Addr> {
 mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
-    use crate::krib::kernel::{fib_route, LinkChange};
+    use crate::krib::kernel::LinkChange;
     use libc::{
         AF_BRIDGE, AF_UNSPEC, IFF_UP, RTA_METRICS, RTA_PREFSRC, RTPROT_KERNEL, RTPROT_STATIC,
         RT_SCOPE_LINK,
     };
     use std::slice;
-    use FibRouteKind::{Blackhole, Prohibit, Unicast, Unreachable};
+    use ObservedRouteKind::{Blackhole, Prohibit, Unicast, Unreachable};
 
     fn net(s: &str) -> IpNetwork {
         s.parse().unwrap()
     }
 
-    fn route(prefix: &str, gateway: &str, ifindex: u32) -> KernelRoute {
+    fn route(prefix: &str, gateway: &str, ifindex: u32) -> IntendedRoute {
         ecmp_route(prefix, &[(gateway, ifindex)])
     }
 
     /// A route through each of `nhs`: a gateway and its interface.
-    fn ecmp_route(prefix: &str, nhs: &[(&str, u32)]) -> KernelRoute {
-        KernelRoute {
+    fn ecmp_route(prefix: &str, nhs: &[(&str, u32)]) -> IntendedRoute {
+        IntendedRoute {
             prefix: net(prefix),
-            nhs: KernelNextHops::Inline(
+            nhs: IntendedNextHops::Inline(
                 nhs.iter()
-                    .map(|(gateway, ifindex)| KernelNextHop {
+                    .map(|(gateway, ifindex)| IntendedNextHop {
                         gateway: Gateway {
                             addr: gateway.parse().unwrap(),
                             ifindex: iface_index(*ifindex),
@@ -966,9 +966,9 @@ mod tests {
     fn test_encode_add_multipath() {
         let buf = encode_add(
             20,
-            &KernelRoute {
-                nhs: KernelNextHops::Inline(vec![
-                    KernelNextHop {
+            &IntendedRoute {
+                nhs: IntendedNextHops::Inline(vec![
+                    IntendedNextHop {
                         gateway: Gateway {
                             addr: "192.0.2.1".parse().unwrap(),
                             ifindex: iface_index(2),
@@ -976,7 +976,7 @@ mod tests {
                         },
                         weight: Weight::ONE,
                     },
-                    KernelNextHop {
+                    IntendedNextHop {
                         gateway: Gateway {
                             addr: "192.0.2.2".parse().unwrap(),
                             ifindex: iface_index(3),
@@ -1005,8 +1005,8 @@ mod tests {
     #[test]
     fn test_nh_group_round_trip() {
         for prefix in ["10.0.0.0/24", "2001:db8::/32"] {
-            let route = KernelRoute {
-                nhs: KernelNextHops::Group(NextHopGroupId::new(210_000_001).unwrap()),
+            let route = IntendedRoute {
+                nhs: IntendedNextHops::Group(NextHopGroupId::new(210_000_001).unwrap()),
                 ..route(prefix, "fe80::1", 2)
             };
             let buf = encode_add(20, &route);
@@ -1040,9 +1040,9 @@ mod tests {
         assert_eq!(types, vec![RTA_TABLE, RTA_DST, RTA_PRIORITY]);
     }
 
-    fn nh(gateway: Option<&str>, ifindex: u32) -> FibNextHop {
+    fn nh(gateway: Option<&str>, ifindex: u32) -> ObservedNextHop {
         let ifindex = iface_index(ifindex);
-        FibNextHop::new(
+        ObservedNextHop::new(
             gateway.map_or(Via::Iface(ifindex), |gateway| {
                 Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
@@ -1067,8 +1067,8 @@ mod tests {
     }
 
     /// A next hop through an onlink gateway.
-    fn onlink(gateway: &str, ifindex: u32) -> FibNextHop {
-        FibNextHop::new(
+    fn onlink(gateway: &str, ifindex: u32) -> ObservedNextHop {
+        ObservedNextHop::new(
             Via::Gateway(Gateway {
                 addr: gateway.parse().unwrap(),
                 ifindex: iface_index(ifindex),
@@ -1084,9 +1084,9 @@ mod tests {
             ("10.0.0.0/24", "198.51.100.1"),
             ("2001:db8::/32", "2001:db8:1::1"),
         ] {
-            let route = KernelRoute {
+            let route = IntendedRoute {
                 prefix: net(prefix),
-                nhs: KernelNextHops::Inline(vec![KernelNextHop {
+                nhs: IntendedNextHops::Inline(vec![IntendedNextHop {
                     gateway: Gateway {
                         addr: gateway.parse().unwrap(),
                         ifindex: iface_index(2),
@@ -1158,7 +1158,7 @@ mod tests {
             );
             assert_eq!(
                 decode_route(messages[0].payload),
-                Some(fib_route(&route, metric)),
+                Some(ObservedRoute::from_intended(&route, metric)),
                 "{:?}",
                 route
             );
@@ -1222,9 +1222,9 @@ mod tests {
                         iface_index(2),
                         IfaceChange::Link(LinkChange::CarrierDown),
                     ),
-                    KernelEvent::RouteAdded(FibRoute {
-                        nhs: vec![FibNextHop {
-                            state: FibNextHopState::NoCarrier,
+                    KernelEvent::RouteAdded(ObservedRoute {
+                        nhs: vec![ObservedNextHop {
+                            state: ObservedNextHopState::NoCarrier,
                             ..nh(None, 2)
                         }],
                         ..decoded.clone()
@@ -1364,7 +1364,7 @@ mod tests {
                     Unicast,
                     vec![
                         nh(Some("192.0.2.1"), 2),
-                        FibNextHop {
+                        ObservedNextHop {
                             weight: Weight::new(4).unwrap(),
                             ..nh(Some("192.0.2.2"), 3)
                         },
@@ -1451,8 +1451,8 @@ mod tests {
             let nhs = [entry(2, live, 0), entry(3, dead, RTNH_F_DEAD)].concat();
             let payload = other_route(prefix, RTN_UNICAST, 0, &[(RTA_MULTIPATH, nhs)]);
             let route = decode_route(&payload).unwrap();
-            let dead = FibNextHop {
-                state: FibNextHopState::Dead,
+            let dead = ObservedNextHop {
+                state: ObservedNextHopState::Dead,
                 ..nh(Some(dead), 3)
             };
             assert_eq!(route.nhs, [nh(Some(live), 2), dead], "{}", prefix);

@@ -25,8 +25,8 @@ use tracing::{debug, error, info, warn};
 
 use super::iface::{IfaceIndex, IfaceInfo};
 use super::kernel::{
-    FibRoute, FibSnapshot, IfaceChange, Kernel, KernelError, KernelEvent, LinkChange,
-    NextHopGroupId,
+    FibSnapshot, IfaceChange, Kernel, KernelError, KernelEvent, LinkChange, NextHopGroupId,
+    ObservedRoute,
 };
 use super::metrics;
 use super::nh::NextHopManager;
@@ -34,7 +34,9 @@ use super::rib::{KernelWrites, Rib, RouteWrite, WaitingEvents};
 use super::route_reads::{ReadResult, RouteReads};
 use super::tbl_group::{GroupWrite, NextHopMode};
 use super::tbl_route::InstallState;
-use super::{KernelNextHops, KribClient, KribEvent, KribOp, KribStats, RouteInstall, SessionAddrs};
+use super::{
+    IntendedNextHops, KribClient, KribEvent, KribOp, KribStats, RouteInstall, SessionAddrs,
+};
 use crate::channel::UnboundedChannel;
 use crate::net::IpNetwork;
 use crate::telemetry::{Telemetry, Unit};
@@ -114,7 +116,7 @@ impl<B: Kernel> KribTask<B> {
             self.rib.add_stale_groups(groups);
         }
         self.rib.replace_up_ifaces(up_ifaces(&self.ifaces));
-        match self.kernel.routes().await {
+        match self.kernel.fib_snapshot().await {
             Ok(snapshot) => {
                 self.apply_snapshot(snapshot, &WaitingEvents::default())
                     .await?;
@@ -130,7 +132,7 @@ impl<B: Kernel> KribTask<B> {
     async fn add_stale_routes(
         &mut self,
         metric: u32,
-        routes: &[FibRoute],
+        routes: &[ObservedRoute],
     ) -> Result<Vec<IpNetwork>, KernelError> {
         let ours = routes.iter().filter(|route| route.ours).cloned();
         // Those at another metric are from before a config change.
@@ -150,7 +152,10 @@ impl<B: Kernel> KribTask<B> {
     }
 
     /// Deletes our routes at metrics we don't use anymore.
-    async fn delete_other_metrics(&mut self, routes: Vec<FibRoute>) -> Result<(), KernelError> {
+    async fn delete_other_metrics(
+        &mut self,
+        routes: Vec<ObservedRoute>,
+    ) -> Result<(), KernelError> {
         let mut prefixes: BTreeMap<u32, Vec<IpNetwork>> = BTreeMap::new();
         for route in routes {
             prefixes.entry(route.metric).or_default().push(route.prefix);
@@ -347,7 +352,7 @@ impl<B: Kernel> KribTask<B> {
 
     /// The kernel's route to a peer. None for a default route or a blackhole:
     /// they don't say where the peer is.
-    fn peer_route(&self, peer_addr: IpAddr) -> Option<FibRoute> {
+    fn peer_route(&self, peer_addr: IpAddr) -> Option<ObservedRoute> {
         let route = self.rib.kernel_lookup(peer_addr)?;
         let is_default = route.prefix.prefix_len() == 0;
         let is_blackhole = route.nhs.is_empty();
@@ -440,7 +445,7 @@ impl<B: Kernel> KribTask<B> {
 
     /// Reads all the kernel's routes, and corrects what we got wrong.
     async fn sync_fib(&mut self) {
-        let read = self.kernel.routes().await;
+        let read = self.kernel.fib_snapshot().await;
         // The read can have their changes already. We handle them after it, as it
         // can also be older.
         let mut events = Vec::new();
@@ -610,8 +615,8 @@ impl<B: Kernel> KribTask<B> {
 
         let gateways = adds.iter().flat_map(|route| {
             let nhs = match &route.nhs {
-                KernelNextHops::Group(_) => &[],
-                KernelNextHops::Inline(nhs) => nhs.as_slice(),
+                IntendedNextHops::Group(_) => &[],
+                IntendedNextHops::Inline(nhs) => nhs.as_slice(),
             };
             nhs.iter().map(|nh| nh.gateway.addr)
         });
@@ -783,9 +788,9 @@ mod tests {
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::AddrChange;
     use crate::krib::{
-        FibNextHop, FibRouteKind, Gateway, KernelNextHop, KernelRoute, KribChange, MemoryKernel,
-        NextHop, NextHopState, NextHopUpdate, ProtocolRoute, RouteFamilies, RouteLookup,
-        RouteProtocol, Via, Weight,
+        Gateway, IntendedNextHop, IntendedRoute, KribChange, MemoryKernel, NextHop, NextHopState,
+        NextHopUpdate, ObservedNextHop, ObservedRouteKind, ProtocolRoute, RouteFamilies,
+        RouteLookup, RouteProtocol, Via, Weight,
     };
     use crate::telemetry::{CaptureSink, Value};
 
@@ -807,18 +812,18 @@ mod tests {
         }
     }
 
-    fn installed(prefix: &str, gateway: &str) -> KernelRoute {
+    fn installed(prefix: &str, gateway: &str) -> IntendedRoute {
         installed_ecmp(prefix, &[gateway])
     }
 
     /// A route through each of `gateways` on eth0.
-    fn installed_ecmp(prefix: &str, gateways: &[&str]) -> KernelRoute {
-        KernelRoute {
+    fn installed_ecmp(prefix: &str, gateways: &[&str]) -> IntendedRoute {
+        IntendedRoute {
             prefix: net(prefix),
-            nhs: KernelNextHops::Inline(
+            nhs: IntendedNextHops::Inline(
                 gateways
                     .iter()
-                    .map(|gateway| KernelNextHop {
+                    .map(|gateway| IntendedNextHop {
                         gateway: Gateway {
                             addr: gateway.parse().unwrap(),
                             ifindex: iface_index(2),
@@ -832,10 +837,10 @@ mod tests {
     }
 
     /// A route through `gateway` on the interface with index `ifindex`.
-    fn installed_on(prefix: &str, gateway: &str, ifindex: u32) -> KernelRoute {
-        KernelRoute {
+    fn installed_on(prefix: &str, gateway: &str, ifindex: u32) -> IntendedRoute {
+        IntendedRoute {
             prefix: net(prefix),
-            nhs: KernelNextHops::Inline(vec![KernelNextHop {
+            nhs: IntendedNextHops::Inline(vec![IntendedNextHop {
                 gateway: Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: iface_index(ifindex),
@@ -905,14 +910,14 @@ mod tests {
     }
 
     /// Another program's route through `gateway` on eth0.
-    fn other_route(prefix: &str, metric: u32, gateway: &str) -> FibRoute {
-        FibRoute {
+    fn other_route(prefix: &str, metric: u32, gateway: &str) -> ObservedRoute {
+        ObservedRoute {
             prefix: net(prefix),
             metric,
             ours: false,
             connected: false,
-            kind: FibRouteKind::Unicast,
-            nhs: vec![FibNextHop::new(
+            kind: ObservedRouteKind::Unicast,
+            nhs: vec![ObservedNextHop::new(
                 Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: iface_index(2),
@@ -926,14 +931,14 @@ mod tests {
     }
 
     /// The kernel's route for a subnet of the interface with index `ifindex`.
-    fn connected_route(prefix: &str, ifindex: u32) -> FibRoute {
-        FibRoute {
+    fn connected_route(prefix: &str, ifindex: u32) -> ObservedRoute {
+        ObservedRoute {
             prefix: net(prefix),
             metric: 0,
             ours: false,
             connected: true,
-            kind: FibRouteKind::Unicast,
-            nhs: vec![FibNextHop::new(
+            kind: ObservedRouteKind::Unicast,
+            nhs: vec![ObservedNextHop::new(
                 Via::Iface(iface_index(ifindex)),
                 Weight::ONE,
             )],
@@ -1052,7 +1057,7 @@ mod tests {
                 task.handle_op(KribOp::BestRouteChange(batch)).await;
                 write_all(&mut task).await;
             }
-            let expected: HashMap<IpNetwork, KernelRoute> = case
+            let expected: HashMap<IpNetwork, IntendedRoute> = case
                 .kernel
                 .into_iter()
                 .map(|(prefix, gateway)| (net(prefix), installed(prefix, gateway)))
@@ -1323,7 +1328,7 @@ mod tests {
             }
             handle_waiting(&mut task).await;
             write_all(&mut task).await;
-            let expected: HashMap<IpNetwork, KernelRoute> = gateway
+            let expected: HashMap<IpNetwork, IntendedRoute> = gateway
                 .map(|gateway| (net("10.0.0.0/24"), installed("10.0.0.0/24", gateway)))
                 .into_iter()
                 .collect();
@@ -1335,7 +1340,7 @@ mod tests {
     /// what we got wrong.
     #[tokio::test(start_paused = true)]
     async fn test_fib_sync_repairs_ambiguous_events() {
-        let on_eth0 = |metric| FibRoute {
+        let on_eth0 = |metric| ObservedRoute {
             metric,
             ..connected_route("203.0.113.0/24", 2)
         };
@@ -1349,7 +1354,7 @@ mod tests {
         let router = via_router().nhs[0].via;
         // (name, event, routes we have after it, the route that the kernel has).
         // Before, we have the subnet on eth0 and on eth1.
-        let cases: [(&str, KernelEvent, Vec<Via>, FibRoute); 4] = [
+        let cases: [(&str, KernelEvent, Vec<Via>, ObservedRoute); 4] = [
             (
                 "third added",
                 KernelEvent::RouteAdded(via_router()),
@@ -1515,7 +1520,7 @@ mod tests {
     /// in the source address.
     #[tokio::test]
     async fn test_route_that_differs_in_other_attrs() {
-        let subnet = |src: u8| FibRoute {
+        let subnet = |src: u8| ObservedRoute {
             other_attrs: Box::new([src]),
             ..connected_route("192.0.2.0/24", 2)
         };
@@ -1591,12 +1596,12 @@ mod tests {
         );
 
         // (name, event, whether we write our route again)
-        let ours = |metric: u32, gateway: &str| FibRoute {
+        let ours = |metric: u32, gateway: &str| ObservedRoute {
             ours: true,
             ..other_route("10.0.0.0/24", metric, gateway)
         };
         let mut extra_nh = ours(20, "192.0.2.1");
-        extra_nh.nhs.push(FibNextHop::new(
+        extra_nh.nhs.push(ObservedNextHop::new(
             Via::Gateway(Gateway {
                 addr: "192.0.2.9".parse().unwrap(),
                 ifindex: iface_index(2),
@@ -1649,7 +1654,7 @@ mod tests {
     /// long as the subnet is connected.
     #[tokio::test]
     async fn test_connected_subnet_not_installed() {
-        type Step = fn(&MemoryKernel, FibRoute);
+        type Step = fn(&MemoryKernel, ObservedRoute);
         const NOTHING: Step = |_, _| {};
         const CONNECT: Step = |kernel, connected| kernel.add_other_route(connected, true);
         const DISCONNECT: Step =
@@ -1695,7 +1700,7 @@ mod tests {
             .into_iter()
             .flat_map(|subnet| [(subnet, false), (subnet, true)]);
         for ((prefix, metric, gateway), nh_groups) in cases {
-            let connected = FibRoute {
+            let connected = ObservedRoute {
                 metric,
                 ..connected_route(prefix, 3)
             };
@@ -1771,7 +1776,7 @@ mod tests {
         task.handle_op(KribOp::BestRouteChange(vec![change])).await;
         write_all(&mut task).await;
 
-        let global = KernelNextHop {
+        let global = IntendedNextHop {
             gateway: Gateway {
                 addr: "2001:db8::1".parse().unwrap(),
                 ifindex: iface_index(5),
@@ -1779,7 +1784,7 @@ mod tests {
             },
             weight: Weight::new(2).unwrap(),
         };
-        let on = |ifindex: u32| KernelNextHop {
+        let on = |ifindex: u32| IntendedNextHop {
             gateway: Gateway {
                 addr: "fe80::2".parse().unwrap(),
                 ifindex: iface_index(ifindex),
@@ -1794,7 +1799,7 @@ mod tests {
             (
                 "both down",
                 (false, false),
-                vec![KernelNextHop {
+                vec![IntendedNextHop {
                     weight: Weight::ONE,
                     ..global.clone()
                 }],
@@ -2328,7 +2333,7 @@ mod tests {
             nhs: BTreeMap::from([(NextHop::Recursive(ROUTER1.parse().unwrap()), Weight::ONE)]),
         });
         let subnet = set(SUBNET, ROUTER2);
-        let connected = FibRoute {
+        let connected = ObservedRoute {
             metric: 256,
             ..connected_route(SUBNET, 2)
         };
@@ -2386,7 +2391,7 @@ mod tests {
         enum Step {
             Bgp(Vec<KribChange>),
             /// Adds or replaces another program's route.
-            AddOther(FibRoute),
+            AddOther(ObservedRoute),
             /// Deletes the other program's `COVER` with this metric.
             DeleteOther(u32),
         }
@@ -3010,7 +3015,7 @@ mod tests {
 
         let mut task = new_task(&kernel).await;
         let prefix = net("20.0.0.0/24");
-        let changed = KernelRoute { prefix, nhs };
+        let changed = IntendedRoute { prefix, nhs };
         assert_eq!(kernel.add_routes(20, &[changed]).await, vec![Ok(())]);
         task.sync_fib().await;
         let writes = kernel.route_writes();
@@ -3204,8 +3209,8 @@ mod tests {
         ] {
             kernel.add_other_route(connected_route(prefix, ifindex), false);
         }
-        let blackhole = FibRoute {
-            kind: FibRouteKind::Blackhole,
+        let blackhole = ObservedRoute {
+            kind: ObservedRouteKind::Blackhole,
             nhs: Vec::new(),
             ..connected_route("172.20.0.60/32", 2)
         };

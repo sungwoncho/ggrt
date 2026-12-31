@@ -30,7 +30,7 @@ use super::kernel::{
     AddrChange, FibSnapshot, IfaceChange, Kernel, KernelError, KernelEvent, LinkChange,
     NextHopObjectId, NextHopOutcome, WATCH_RETRY,
 };
-use super::KernelRoute;
+use super::IntendedRoute;
 use crate::net::IpNetwork;
 
 /// Offset of `rtm_type` in a routing message.
@@ -52,7 +52,7 @@ impl Kernel for BsdKernel {
     async fn add_routes(
         &mut self,
         _metric: u32,
-        routes: &[KernelRoute],
+        routes: &[IntendedRoute],
     ) -> Vec<Result<(), KernelError>> {
         vec![Err(KernelError::Unsupported); routes.len()]
     }
@@ -65,7 +65,7 @@ impl Kernel for BsdKernel {
         vec![Err(KernelError::Unsupported); prefixes.len()]
     }
 
-    async fn routes(&mut self) -> Result<FibSnapshot, KernelError> {
+    async fn fib_snapshot(&mut self) -> Result<FibSnapshot, KernelError> {
         Err(KernelError::Unsupported)
     }
 

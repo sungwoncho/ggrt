@@ -384,7 +384,7 @@ mod tests {
 
     use super::*;
     use crate::krib::iface::iface_index;
-    use crate::krib::{KernelNextHop, MemoryKernel};
+    use crate::krib::{IntendedNextHop, MemoryKernel};
 
     fn gateway(addr: &str, ifindex: u32, onlink: bool) -> Gateway {
         Gateway {
@@ -410,7 +410,7 @@ mod tests {
         }
     }
 
-    fn nhs(addrs: &[&str]) -> Vec<KernelNextHop> {
+    fn nhs(addrs: &[&str]) -> Vec<IntendedNextHop> {
         resolved(addrs).into_nhs()
     }
 

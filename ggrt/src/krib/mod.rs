@@ -54,9 +54,9 @@ use tokio::sync::{mpsc, oneshot};
 pub use bsd::BsdKernel;
 pub use iface::{IfaceIndex, IfaceInfo, IfaceName};
 pub use kernel::{
-    AddrChange, FibNextHop, FibNextHopState, FibRoute, FibRouteKind, FibSnapshot, Gateway,
-    IfaceChange, Kernel, KernelError, KernelEvent, LinkChange, NextHopGroupId, NextHopId,
-    NextHopObject, NextHopObjectId, NextHopOutcome, Via,
+    AddrChange, FibSnapshot, Gateway, IfaceChange, Kernel, KernelError, KernelEvent, LinkChange,
+    NextHopGroupId, NextHopId, NextHopObject, NextHopObjectId, NextHopOutcome, ObservedNextHop,
+    ObservedNextHopState, ObservedRoute, ObservedRouteKind, Via,
 };
 #[cfg(target_os = "linux")]
 pub use linux::LinuxKernel;
@@ -67,7 +67,6 @@ pub use task::start;
 
 use crate::conf::lang_krib::DEFAULT_FIB_SYNC_INTERVAL;
 use crate::net::IpNetwork;
-use kernel::fib_route;
 
 /// Source of a route. Earlier variants win full ties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -195,48 +194,48 @@ pub struct ProtocolRoute {
 
 /// A route as we write it to the kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KernelRoute {
+pub struct IntendedRoute {
     pub prefix: IpNetwork,
-    pub nhs: KernelNextHops,
+    pub nhs: IntendedNextHops,
 }
 
 /// The next hops of a route we write to the kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KernelNextHops {
+pub enum IntendedNextHops {
     /// The id of a next hop group in the kernel.
     Group(NextHopGroupId),
     /// The next hops themselves, written in the route. Several for ECMP.
-    Inline(Vec<KernelNextHop>),
+    Inline(Vec<IntendedNextHop>),
 }
 
-impl KernelNextHops {
+impl IntendedNextHops {
     pub fn nh_group(&self) -> Option<NextHopGroupId> {
         match self {
-            KernelNextHops::Group(id) => Some(*id),
-            KernelNextHops::Inline(_) => None,
+            IntendedNextHops::Group(id) => Some(*id),
+            IntendedNextHops::Inline(_) => None,
         }
     }
 }
 
 /// A next hop as we write it to the kernel.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct KernelNextHop {
+pub struct IntendedNextHop {
     pub gateway: Gateway,
     pub weight: Weight,
 }
 
-impl KernelRoute {
+impl IntendedRoute {
     /// Whether the kernel's route is ours, with the same group or the same next
     /// hops in any order.
-    fn matches(&self, in_kernel: &FibRoute) -> bool {
+    fn matches(&self, in_kernel: &ObservedRoute) -> bool {
         if !in_kernel.ours {
             return false;
         }
         match &self.nhs {
-            KernelNextHops::Group(id) => in_kernel.nh_id == Some((*id).into()),
-            KernelNextHops::Inline(_) => {
-                let mut ours = fib_route(self, in_kernel.metric).nhs;
-                let mut theirs: Vec<FibNextHop> = in_kernel.nhs_not_dead().cloned().collect();
+            IntendedNextHops::Group(id) => in_kernel.nh_id == Some((*id).into()),
+            IntendedNextHops::Inline(_) => {
+                let mut ours = ObservedRoute::from_intended(self, in_kernel.metric).nhs;
+                let mut theirs: Vec<ObservedNextHop> = in_kernel.nhs_not_dead().cloned().collect();
                 ours.sort_unstable();
                 theirs.sort_unstable();
                 let same_nhs = ours.len() == theirs.len()
@@ -321,7 +320,7 @@ pub enum KribOp {
     /// See `KribClient::get_nh_iface`.
     GetNextHopIface(SessionAddrs, oneshot::Sender<Option<IfaceInfo>>),
     /// The route in the kernel this address goes through, skipping ours.
-    FibLookup(IpAddr, oneshot::Sender<Option<FibRoute>>),
+    FibLookup(IpAddr, oneshot::Sender<Option<ObservedRoute>>),
     /// Tracks next hops, and sends their states as an event.
     TrackNextHops(Vec<NextHop>),
     UntrackNextHops(Vec<NextHop>),
@@ -388,11 +387,11 @@ pub struct RouteInfo {
     pub protocol: Option<RouteProtocol>,
     /// Kernel metric.
     pub metric: u32,
-    pub kind: FibRouteKind,
+    pub kind: ObservedRouteKind,
     /// As the protocol gave them. Empty for a stale route or the kernel's.
     pub nhs: Vec<NextHop>,
     /// Where it sends traffic. Empty if no next hop can be reached.
-    pub gateways: Vec<FibNextHop>,
+    pub gateways: Vec<ObservedNextHop>,
     pub state: RouteState,
 }
 
@@ -526,7 +525,7 @@ impl KribClient {
     /// The route in the kernel's main table that `addr` goes through,
     /// skipping ours: longest match, then lowest metric. None if there is
     /// none or krib has stopped.
-    pub async fn fib_lookup(&self, addr: IpAddr) -> Option<FibRoute> {
+    pub async fn fib_lookup(&self, addr: IpAddr) -> Option<ObservedRoute> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx.send(KribOp::FibLookup(addr, reply_tx)).ok()?;
         reply_rx.await.ok()?
@@ -613,11 +612,11 @@ mod tests {
     #[test]
     fn test_route_matches_kernel() {
         // A route through each gateway: its last octet, interface and weight.
-        let route = |nhs: &[(u8, u32, u16)]| KernelRoute {
+        let route = |nhs: &[(u8, u32, u16)]| IntendedRoute {
             prefix: "10.0.0.0/24".parse().unwrap(),
-            nhs: KernelNextHops::Inline(
+            nhs: IntendedNextHops::Inline(
                 nhs.iter()
-                    .map(|(host, ifindex, weight)| KernelNextHop {
+                    .map(|(host, ifindex, weight)| IntendedNextHop {
                         gateway: Gateway {
                             addr: IpAddr::from([192, 0, 2, *host]),
                             ifindex: iface_index(*ifindex),
@@ -660,17 +659,17 @@ mod tests {
             ),
         ];
         for (name, in_kernel, expected) in cases {
-            let in_kernel = fib_route(&in_kernel, 20);
+            let in_kernel = ObservedRoute::from_intended(&in_kernel, 20);
             assert_eq!(ours.matches(&in_kernel), expected, "{}", name);
         }
-        let other = FibRoute {
+        let other = ObservedRoute {
             ours: false,
-            ..fib_route(&ours, 20)
+            ..ObservedRoute::from_intended(&ours, 20)
         };
         assert!(!ours.matches(&other), "another program's");
 
-        let in_group = |id: u32| KernelRoute {
-            nhs: KernelNextHops::Group(NextHopGroupId::new(id).unwrap()),
+        let in_group = |id: u32| IntendedRoute {
+            nhs: IntendedNextHops::Group(NextHopGroupId::new(id).unwrap()),
             ..ours.clone()
         };
         // (name, route in the kernel, whether it matches)
@@ -681,7 +680,7 @@ mod tests {
         ];
         let ours = in_group(7);
         for (name, in_kernel, expected) in cases {
-            let in_kernel = fib_route(&in_kernel, 20);
+            let in_kernel = ObservedRoute::from_intended(&in_kernel, 20);
             assert_eq!(ours.matches(&in_kernel), expected, "{}", name);
         }
     }

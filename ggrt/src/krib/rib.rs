@@ -24,8 +24,8 @@ use std::sync::Arc;
 use tracing::{debug, info};
 
 use super::kernel::{
-    FibNextHop, FibRoute, FibRouteKind, FibSnapshot, IfaceChange, Kernel, KernelError, KernelEvent,
-    NextHopGroupId, NextHopOutcome, Via,
+    FibSnapshot, IfaceChange, Kernel, KernelError, KernelEvent, NextHopGroupId, NextHopOutcome,
+    ObservedNextHop, ObservedRoute, ObservedRouteKind, Via,
 };
 use super::resolve::{split_weights, Gateways, ResolvedNextHop, Resolver};
 use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, ResolvedGroup};
@@ -34,8 +34,8 @@ use super::tbl_route::{
     Destination, InstallState, KernelRouteInfo, NextHopGroup, Route, RouteTable,
 };
 use super::{
-    IfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopInfo, NextHopUpdate,
-    ProtocolRoute, RouteFamilies, RouteInfo, RouteProtocol, RouteState, Weight,
+    IfaceIndex, IntendedNextHop, IntendedNextHops, IntendedRoute, NextHop, NextHopInfo,
+    NextHopUpdate, ProtocolRoute, RouteFamilies, RouteInfo, RouteProtocol, RouteState, Weight,
 };
 use crate::net::IpNetwork;
 
@@ -92,7 +92,7 @@ pub enum KernelWrites {
 
 #[derive(Debug, PartialEq)]
 pub enum RouteWrite {
-    Add(KernelRoute),
+    Add(IntendedRoute),
     Delete(IpNetwork),
     /// Can't be written: the kernel refused its group.
     Refused(IpNetwork, KernelError),
@@ -135,7 +135,7 @@ impl Rib {
 
     /// Keeps our routes left from the last run until `delete_stale`. If a
     /// protocol sends the same route again, there is nothing to write.
-    pub fn add_stale_routes(&mut self, routes: Vec<FibRoute>) {
+    pub fn add_stale_routes(&mut self, routes: Vec<ObservedRoute>) {
         for route in routes {
             let prefix = route.prefix;
             self.routes.get_or_insert(prefix);
@@ -145,7 +145,7 @@ impl Rib {
     }
 
     /// The state of a prefix with this route left from the last run.
-    fn stale_state(&self, mut route: FibRoute) -> InstallState {
+    fn stale_state(&self, mut route: ObservedRoute) -> InstallState {
         if let Some(id) = route.nh_id {
             // The kernel's route has only the group's id, not its gateways.
             route.nhs = self.group_nhs(id.into());
@@ -154,13 +154,13 @@ impl Rib {
     }
 
     /// The next hops of a group in the kernel. Empty if we don't know it.
-    fn group_nhs(&self, id: NextHopGroupId) -> Vec<FibNextHop> {
+    fn group_nhs(&self, id: NextHopGroupId) -> Vec<ObservedNextHop> {
         let Some(resolved) = self.groups.resolved(id) else {
             return Vec::new();
         };
         let gateways = resolved.gateways.iter();
         gateways
-            .map(|(gateway, weight)| FibNextHop::new(Via::Gateway(*gateway), *weight))
+            .map(|(gateway, weight)| ObservedNextHop::new(Via::Gateway(*gateway), *weight))
             .collect()
     }
 
@@ -435,16 +435,16 @@ impl Rib {
     }
 
     /// A route was added to the kernel.
-    pub fn kernel_route_added(&mut self, route: FibRoute) {
+    pub fn kernel_route_added(&mut self, route: ObservedRoute) {
         self.kernel_route_changed(route, false);
     }
 
     /// A route in the kernel took the place of one with its prefix and metric.
-    pub fn kernel_route_replaced(&mut self, route: FibRoute) {
+    pub fn kernel_route_replaced(&mut self, route: ObservedRoute) {
         self.kernel_route_changed(route, true);
     }
 
-    fn kernel_route_changed(&mut self, route: FibRoute, replaces: bool) {
+    fn kernel_route_changed(&mut self, route: ObservedRoute, replaces: bool) {
         let prefix = route.prefix;
         let metric = route.metric;
         let at_our_metric = metric == self.metric;
@@ -470,7 +470,7 @@ impl Rib {
     }
 
     /// A route was deleted from the kernel, or for IPv6 some of its next hops.
-    pub fn kernel_route_deleted(&mut self, route: &FibRoute) {
+    pub fn kernel_route_deleted(&mut self, route: &ObservedRoute) {
         if !route.ours {
             let deleted = KernelRouteInfo::from(route.clone());
             let is_ipv6 = matches!(route.prefix, IpNetwork::V6(_));
@@ -486,7 +486,7 @@ impl Rib {
         }
     }
 
-    fn write_again_if_lost(&mut self, prefix: IpNetwork, in_kernel: Option<&FibRoute>) {
+    fn write_again_if_lost(&mut self, prefix: IpNetwork, in_kernel: Option<&ObservedRoute>) {
         if self.check_installed(prefix, in_kernel) {
             info!(%prefix, "our route is gone from the kernel or changed, writing it again");
         }
@@ -494,7 +494,7 @@ impl Rib {
 
     /// Compares our route with the one the kernel has in its place. If it is
     /// missing or different, returns true, and it has to be written again.
-    fn check_installed(&mut self, prefix: IpNetwork, in_kernel: Option<&FibRoute>) -> bool {
+    fn check_installed(&mut self, prefix: IpNetwork, in_kernel: Option<&ObservedRoute>) -> bool {
         if !self.install_state(&prefix).is_installed() {
             return false;
         }
@@ -686,7 +686,7 @@ impl Rib {
 
     /// The kernel's route `addr` goes through, skipping ours: longest match,
     /// then lowest metric.
-    pub fn kernel_lookup(&self, addr: IpAddr) -> Option<FibRoute> {
+    pub fn kernel_lookup(&self, addr: IpAddr) -> Option<ObservedRoute> {
         self.routes.kernel_lookup(addr)
     }
 
@@ -767,7 +767,7 @@ impl Rib {
     }
 
     /// Whether the kernel has the same route from the last run.
-    fn matches_stale(&self, route: &KernelRoute) -> bool {
+    fn matches_stale(&self, route: &IntendedRoute) -> bool {
         let stale = self.install_state(&route.prefix).stale();
         stale.is_some_and(|stale| route.matches(stale))
     }
@@ -900,16 +900,16 @@ impl Rib {
     /// Our route to install for `prefix`. None if there is no route, nothing
     /// resolves, the kernel refused its group, or the prefix is a connected
     /// subnet.
-    pub fn route_to_install(&self, prefix: &IpNetwork) -> Option<KernelRoute> {
+    pub fn route_to_install(&self, prefix: &IpNetwork) -> Option<IntendedRoute> {
         if self.is_connected(prefix) {
             return None;
         }
         let (_, group) = self.routes.get(prefix)?.selected()?;
         let nhs = match self.nh_mode() {
-            NextHopMode::Group => KernelNextHops::Group(self.groups.installed_id(group)?),
-            NextHopMode::Inline => KernelNextHops::Inline(self.route_nhs(prefix)?),
+            NextHopMode::Group => IntendedNextHops::Group(self.groups.installed_id(group)?),
+            NextHopMode::Inline => IntendedNextHops::Inline(self.route_nhs(prefix)?),
         };
-        Some(KernelRoute {
+        Some(IntendedRoute {
             prefix: *prefix,
             nhs,
         })
@@ -917,7 +917,7 @@ impl Rib {
 
     /// The gateways our route for `prefix` goes through. None if there is no
     /// route or nothing resolves.
-    pub fn route_nhs(&self, prefix: &IpNetwork) -> Option<Vec<KernelNextHop>> {
+    pub fn route_nhs(&self, prefix: &IpNetwork) -> Option<Vec<IntendedNextHop>> {
         let (_, group) = self.routes.get(prefix)?.selected()?;
         Some(resolve_group(&self.next_hops, group)?.into_nhs())
     }
@@ -954,7 +954,7 @@ impl Rib {
         let mut infos = Vec::new();
         if let Some((protocol, group)) = dest.selected() {
             let nhs = self.route_nhs(prefix).unwrap_or_default();
-            let gateways: Vec<FibNextHop> = nhs.iter().map(FibNextHop::from).collect();
+            let gateways: Vec<ObservedNextHop> = nhs.iter().map(ObservedNextHop::from).collect();
             let state = if self.changed_prefixes.contains(prefix) {
                 RouteState::Pending
             } else {
@@ -964,13 +964,13 @@ impl Rib {
                 prefix: *prefix,
                 protocol: Some(protocol),
                 metric: self.metric,
-                kind: FibRouteKind::Unicast,
+                kind: ObservedRouteKind::Unicast,
                 nhs: group.nhs.keys().copied().collect(),
                 gateways,
                 state,
             });
         }
-        let in_kernel = |metric, kind, gateways: Vec<FibNextHop>, state| RouteInfo {
+        let in_kernel = |metric, kind, gateways: Vec<ObservedNextHop>, state| RouteInfo {
             prefix: *prefix,
             protocol: None,
             metric,
@@ -1073,8 +1073,8 @@ mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::{
-        fib_route, AddrChange, FibNextHop, FibNextHopState, FibRouteKind, Gateway, KernelError,
-        LinkChange, NextHopObjectId, Via,
+        AddrChange, Gateway, KernelError, LinkChange, NextHopObjectId, ObservedNextHop,
+        ObservedNextHopState, ObservedRouteKind, Via,
     };
     use crate::krib::{MemoryKernel, NextHopState};
     use crate::net::{Ipv4Net, Prefix};
@@ -1083,9 +1083,9 @@ mod tests {
     use rand::{Rng, SeedableRng};
     use std::net::Ipv4Addr;
     use AddrChange::{Ipv4Added, NoIpv4Left};
-    use FibNextHopState::{Dead, Live, NoCarrier};
     use IfaceChange::{Addr, Link};
     use LinkChange::{CarrierDown, CarrierUp, Deleted, Down, Up};
+    use ObservedNextHopState::{Dead, Live, NoCarrier};
     use RouteProtocol::Bgp;
 
     fn net(s: &str) -> IpNetwork {
@@ -1138,7 +1138,7 @@ mod tests {
     }
 
     /// Applies a complete read of the kernel's routes.
-    fn read_all(rib: &mut Rib, routes: Vec<FibRoute>) {
+    fn read_all(rib: &mut Rib, routes: Vec<ObservedRoute>) {
         let snapshot = FibSnapshot {
             routes,
             complete: true,
@@ -1156,15 +1156,20 @@ mod tests {
     }
 
     /// Another program's route, or the kernel's own.
-    fn kernel_route(prefix: &str, metric: u32, gateway: Option<&str>, ifindex: u32) -> FibRoute {
+    fn kernel_route(
+        prefix: &str,
+        metric: u32,
+        gateway: Option<&str>,
+        ifindex: u32,
+    ) -> ObservedRoute {
         let ifindex = iface_index(ifindex);
-        FibRoute {
+        ObservedRoute {
             prefix: net(prefix),
             metric,
             ours: false,
             connected: gateway.is_none(),
-            kind: FibRouteKind::Unicast,
-            nhs: vec![FibNextHop::new(
+            kind: ObservedRouteKind::Unicast,
+            nhs: vec![ObservedNextHop::new(
                 gateway.map_or(Via::Iface(ifindex), |gateway| {
                     Via::Gateway(Gateway {
                         addr: gateway.parse().unwrap(),
@@ -1180,8 +1185,8 @@ mod tests {
     }
 
     /// Our route for `prefix`, as the kernel has it once written.
-    fn our_route(rib: &Rib, prefix: &str) -> FibRoute {
-        fib_route(&rib.route_to_install(&net(prefix)).unwrap(), 20)
+    fn our_route(rib: &Rib, prefix: &str) -> ObservedRoute {
+        ObservedRoute::from_intended(&rib.route_to_install(&net(prefix)).unwrap(), 20)
     }
 
     fn recursive(addr: &str) -> NextHop {
@@ -1657,7 +1662,7 @@ mod tests {
             (
                 "ours with another gateway",
                 Box::new(move |rib| {
-                    rib.kernel_route_added(FibRoute {
+                    rib.kernel_route_added(ObservedRoute {
                         ours: true,
                         ..other(20)
                     });
@@ -1719,7 +1724,7 @@ mod tests {
     /// protocol has one for its prefix.
     #[test]
     fn test_resolve_through_stale() {
-        let stale = |gateway| FibRoute {
+        let stale = |gateway| ObservedRoute {
             ours: true,
             ..kernel_route("10.255.0.0/24", 20, Some(gateway), 2)
         };
@@ -1905,7 +1910,7 @@ mod tests {
     /// route.
     fn gateways_per_route(rib: &Rib, prefix: &str) -> Vec<Vec<(String, u32)>> {
         let infos = rib.route_infos(&net(prefix)).into_iter();
-        let via = |nh: &FibNextHop| match nh.via {
+        let via = |nh: &ObservedNextHop| match nh.via {
             Via::Gateway(gateway) => (gateway.addr.to_string(), gateway.ifindex.get()),
             Via::Iface(ifindex) => ("-".to_string(), ifindex.get()),
         };
@@ -1915,12 +1920,12 @@ mod tests {
     }
 
     /// Another program's route through each of `gateways`, on interface 1, 2, ...
-    fn multipath_route(prefix: &str, gateways: &[&str]) -> FibRoute {
+    fn multipath_route(prefix: &str, gateways: &[&str]) -> ObservedRoute {
         let nhs = gateways
             .iter()
             .zip(1..)
             .flat_map(|(gateway, ifindex)| kernel_route(prefix, 100, Some(gateway), ifindex).nhs);
-        FibRoute {
+        ObservedRoute {
             nhs: nhs.collect(),
             ..kernel_route(prefix, 100, Some(gateways[0]), 1)
         }
@@ -2007,7 +2012,7 @@ mod tests {
         ];
         for ((prefix, gateways_of_route), by_id, steps) in cases {
             let mut rib = rib();
-            rib.kernel_route_added(FibRoute {
+            rib.kernel_route_added(ObservedRoute {
                 nh_id: NextHopObjectId::new(by_id.into()),
                 ..multipath_route(prefix, gateways_of_route)
             });
@@ -2033,7 +2038,7 @@ mod tests {
         const V6: &str = "2001:db8::/32";
         // (gateways on interfaces 1 and 2, changes of an interface and the states of
         // the next hops after each: None if the route is gone)
-        type Step = (u32, IfaceChange, Option<Vec<FibNextHopState>>);
+        type Step = (u32, IfaceChange, Option<Vec<ObservedNextHopState>>);
         let one: &[&str] = &["fe80::1"];
         let two: &[&str] = &["fe80::1", "fe80::2"];
         let cases: Vec<(&[&str], Vec<Step>)> = vec![
@@ -2069,7 +2074,7 @@ mod tests {
                     rib.iface_changed::<MemoryKernel>(iface_index(*ifindex), *change);
                     let dest = rib.routes.get(&net(prefix));
                     let info = dest.and_then(|dest| dest.kernel_infos().next());
-                    let found: Option<Vec<FibNextHopState>> =
+                    let found: Option<Vec<ObservedNextHopState>> =
                         info.map(|info| info.nhs.iter().map(|nh| nh.state).collect());
                     assert_eq!(found, *expected, "{} step {} {:?}", prefix, step, change);
                 }
@@ -2086,12 +2091,12 @@ mod tests {
             let route = kernel_route(PREFIX, 100, Some(gateway), ifindex);
             route.nhs[0].clone()
         };
-        let route = |nhs: &[&FibNextHop]| FibRoute {
+        let route = |nhs: &[&ObservedNextHop]| ObservedRoute {
             nhs: nhs.iter().map(|&nh| nh.clone()).collect(),
             ..kernel_route(PREFIX, 100, Some("fe80::1"), 1)
         };
         let [nh1, nh2, nh3] = [nh("fe80::1", 1), nh("fe80::2", 2), nh("fe80::3", 2)];
-        let vias = |nhs: &[&FibNextHop]| -> Vec<Vec<(String, u32)>> {
+        let vias = |nhs: &[&ObservedNextHop]| -> Vec<Vec<(String, u32)>> {
             let nhs = nhs.iter().map(|nh| match nh.via {
                 Via::Gateway(gateway) => (gateway.addr.to_string(), gateway.ifindex.get()),
                 Via::Iface(_) => unreachable!(),
@@ -2100,7 +2105,7 @@ mod tests {
             nhs.sort();
             vec![nhs]
         };
-        let dead = |nh: &FibNextHop| FibNextHop {
+        let dead = |nh: &ObservedNextHop| ObservedNextHop {
             state: Dead,
             ..nh.clone()
         };
@@ -2159,7 +2164,7 @@ mod tests {
             route.nhs[0].state = Dead;
             route
         };
-        let with_src = |prefix: &str, src: u8| FibRoute {
+        let with_src = |prefix: &str, src: u8| ObservedRoute {
             other_attrs: Box::new([src]),
             ..live(prefix)
         };
@@ -2267,7 +2272,7 @@ mod tests {
                     let metric = *[0, 20, 50].choose(&mut random).unwrap();
                     let gateway = random.gen_bool(0.7).then_some("192.0.2.3");
                     let ifindex = random.gen_range(1..3);
-                    let route = FibRoute {
+                    let route = ObservedRoute {
                         other_attrs: Box::new([random.gen_range(0..2)]),
                         ..kernel_route(&prefix.to_string(), metric, gateway, ifindex)
                     };

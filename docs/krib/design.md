@@ -160,8 +160,8 @@ enum Route {
 struct KernelRouteInfo {
     metric: u32,
     connected: bool,                  // directly on one of our links, see Connected subnets
-    kind: FibRouteKind,
-    nhs: Vec<FibNextHop>,
+    kind: ObservedRouteKind,
+    nhs: Vec<ObservedNextHop>,
     other_attrs: Box<[u8]>,           // what we don't use, e.g. the source address
 }
 
@@ -169,7 +169,7 @@ struct NextHopGroup {                 // shared by routes with the same next hop
     nhs: BTreeMap<NextHop, Weight>,
 }
 
-enum FibRouteKind { Unicast, Blackhole, Unreachable, Prohibit }
+enum ObservedRouteKind { Unicast, Blackhole, Unreachable, Prohibit }
 
 struct Gateway {                      // via 192.0.2.1 dev eth0
     addr: IpAddr,
@@ -182,13 +182,13 @@ enum Via {
     Iface(IfaceIndex),                // straight out of the interface: dev eth0
 }
 
-struct FibNextHop {
+struct ObservedNextHop {
     via: Via,
     weight: Weight,
-    state: FibNextHopState,
+    state: ObservedNextHopState,
 }
 
-enum FibNextHopState {
+enum ObservedNextHopState {
     Live,
     NoCarrier,                        // interface up without carrier: not used, but the route stays
     Dead,                             // interface down or without IPv4 address
@@ -198,7 +198,7 @@ struct NextHopGroupId(NonZeroU32);    // the kernel's id of a next hop group
 
 enum InstallState {                   // of our route. Others' routes don't have one
     NotInstalled,
-    Stale(Box<FibRoute>),             // in the kernel, from before a restart
+    Stale(Box<ObservedRoute>),        // in the kernel, from before a restart
     Installed(Option<NextHopGroupId>), // with the group it points to, if any
     Failed(KernelError),              // the kernel refused it
 }
@@ -1006,13 +1006,13 @@ so next time we start with it empty.
 ## Kernel trait
 
 The `Kernel` trait hides the OS. Above it krib deals only in
-`KernelRoute`, `FibRoute` and `KernelError`.
+`IntendedRoute`, `ObservedRoute` and `KernelError`.
 
 ```rust
 pub trait Kernel: Send + 'static {
-    async fn add_routes(&mut self, metric: u32, routes: &[KernelRoute]) -> Vec<Result<(), KernelError>>;
+    async fn add_routes(&mut self, metric: u32, routes: &[IntendedRoute]) -> Vec<Result<(), KernelError>>;
     async fn delete_routes(&mut self, metric: u32, prefixes: &[IpNetwork]) -> Vec<Result<(), KernelError>>;
-    async fn routes(&mut self) -> Result<FibSnapshot, KernelError>;
+    async fn fib_snapshot(&mut self) -> Result<FibSnapshot, KernelError>;
     // next hops and groups; Unsupported by default
     async fn nh_objects(&mut self) -> Result<Vec<NextHopObject>, KernelError>;
     async fn create_nh(&mut self, id: NextHopId, gateway: &Gateway) -> Result<(), KernelError>;
@@ -1026,15 +1026,15 @@ pub trait Kernel: Send + 'static {
 }
 
 pub struct FibSnapshot {
-    pub routes: Vec<FibRoute>,
+    pub routes: Vec<ObservedRoute>,
     pub complete: bool,     // if not, routes in the kernel may be missing
 }
 
 pub enum KernelEvent {
     IfaceChanged(IfaceIndex, IfaceChange), // its link or its addresses
-    RouteAdded(FibRoute),   // by another process
-    RouteReplaced(FibRoute), // took the place of one with its prefix and metric
-    RouteDeleted(FibRoute),
+    RouteAdded(ObservedRoute), // by another process
+    RouteReplaced(ObservedRoute), // took the place of one with its prefix and metric
+    RouteDeleted(ObservedRoute),
     EventsLost,             // ENOBUFS
     NextHopGroupsChanged,   // another process changed ours
 }

@@ -25,7 +25,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use super::iface::{IfaceIndex, IfaceInfo};
-use super::{KernelNextHop, KernelNextHops, KernelRoute, Weight};
+use super::{IntendedNextHop, IntendedNextHops, IntendedRoute, Weight};
 use crate::net::IpNetwork;
 
 /// Wait before opening a new watch socket after an error.
@@ -38,11 +38,11 @@ pub enum KernelEvent {
     IfaceChanged(IfaceIndex, IfaceChange),
     /// Another process added or replaced a route in the main table. Our
     /// writes are filtered out.
-    RouteAdded(FibRoute),
+    RouteAdded(ObservedRoute),
     /// It took the place of a route with its prefix and metric.
-    RouteReplaced(FibRoute),
+    RouteReplaced(ObservedRoute),
     /// Another process deleted a route in the main table, or the kernel did.
-    RouteDeleted(FibRoute),
+    RouteDeleted(ObservedRoute),
     /// We missed some events, e.g. because the socket's buffer was full.
     EventsLost,
     /// Another process changed or deleted next hop groups of ours.
@@ -217,7 +217,7 @@ impl Via {
 
 /// Whether a next hop can be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum FibNextHopState {
+pub enum ObservedNextHopState {
     Live,
     /// Its interface is up, but has no carrier. We don't use it. The kernel keeps
     /// the route, even if it has no other next hops.
@@ -229,20 +229,20 @@ pub enum FibNextHopState {
 
 /// A next hop of a route in the kernel's table.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct FibNextHop {
+pub struct ObservedNextHop {
     pub via: Via,
     /// Share of the route's traffic: 1 unless multipath.
     pub weight: Weight,
-    pub state: FibNextHopState,
+    pub state: ObservedNextHopState,
 }
 
-impl FibNextHop {
+impl ObservedNextHop {
     /// A live next hop.
     pub fn new(via: Via, weight: Weight) -> Self {
         Self {
             via,
             weight,
-            state: FibNextHopState::Live,
+            state: ObservedNextHopState::Live,
         }
     }
 
@@ -252,17 +252,17 @@ impl FibNextHop {
     }
 
     pub fn is_live(&self) -> bool {
-        self.state == FibNextHopState::Live
+        self.state == ObservedNextHopState::Live
     }
 
     pub fn is_dead(&self) -> bool {
-        self.state == FibNextHopState::Dead
+        self.state == ObservedNextHopState::Dead
     }
 }
 
 /// What a route in the kernel's table does with traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FibRouteKind {
+pub enum ObservedRouteKind {
     /// Forwards it through its next hops.
     Unicast,
     /// Drops it.
@@ -275,7 +275,7 @@ pub enum FibRouteKind {
 
 /// A route in the kernel's main table, ours or another's.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FibRoute {
+pub struct ObservedRoute {
     pub prefix: IpNetwork,
     pub metric: u32,
     /// Installed by us, with our marking.
@@ -283,9 +283,9 @@ pub struct FibRoute {
     /// The subnet is directly on one of our links: the kernel or a router
     /// advertisement added the route, and it has no gateway.
     pub connected: bool,
-    pub kind: FibRouteKind,
+    pub kind: ObservedRouteKind,
     /// Several with ECMP. None unless unicast.
-    pub nhs: Vec<FibNextHop>,
+    pub nhs: Vec<ObservedNextHop>,
     /// The next hop object it points to, if any: a group or a single next hop.
     pub nh_id: Option<NextHopObjectId>,
     /// The attributes we don't use, e.g. the source address, as the kernel sent
@@ -294,14 +294,33 @@ pub struct FibRoute {
     pub other_attrs: Box<[u8]>,
 }
 
-impl FibRoute {
+impl ObservedRoute {
+    /// Our route as the kernel's table has it. One with a group has no next hops
+    /// of its own.
+    pub(super) fn from_intended(route: &IntendedRoute, metric: u32) -> Self {
+        let nhs = match &route.nhs {
+            IntendedNextHops::Group(_) => &[],
+            IntendedNextHops::Inline(nhs) => nhs.as_slice(),
+        };
+        Self {
+            prefix: route.prefix,
+            metric,
+            ours: true,
+            connected: false,
+            kind: ObservedRouteKind::Unicast,
+            nhs: nhs.iter().map(ObservedNextHop::from).collect(),
+            nh_id: route.nhs.nh_group().map(NextHopObjectId::from),
+            other_attrs: Box::default(),
+        }
+    }
+
     pub fn is_ipv4(&self) -> bool {
         matches!(self.prefix, IpNetwork::V4(_))
     }
 
     /// The next hops that are `Live` or `NoCarrier`. Not called live, because we don't
     /// use those without carrier.
-    pub fn nhs_not_dead(&self) -> impl Iterator<Item = &FibNextHop> {
+    pub fn nhs_not_dead(&self) -> impl Iterator<Item = &ObservedNextHop> {
         self.nhs.iter().filter(|nh| !nh.is_dead())
     }
 }
@@ -309,7 +328,7 @@ impl FibRoute {
 /// Every route in the main table when we read it, ours and others'.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FibSnapshot {
-    pub routes: Vec<FibRoute>,
+    pub routes: Vec<ObservedRoute>,
     /// No route was deleted and no interface changed during the read. If not,
     /// routes that are in the kernel may be missing from it.
     pub complete: bool,
@@ -331,28 +350,9 @@ pub enum KernelError {
     Io(i32),
 }
 
-impl From<&KernelNextHop> for FibNextHop {
-    fn from(nh: &KernelNextHop) -> Self {
-        FibNextHop::new(Via::Gateway(nh.gateway), nh.weight)
-    }
-}
-
-/// Our route as the kernel's table has it. One with a group has no next hops
-/// of its own.
-pub(super) fn fib_route(route: &KernelRoute, metric: u32) -> FibRoute {
-    let nhs = match &route.nhs {
-        KernelNextHops::Group(_) => &[],
-        KernelNextHops::Inline(nhs) => nhs.as_slice(),
-    };
-    FibRoute {
-        prefix: route.prefix,
-        metric,
-        ours: true,
-        connected: false,
-        kind: FibRouteKind::Unicast,
-        nhs: nhs.iter().map(FibNextHop::from).collect(),
-        nh_id: route.nhs.nh_group().map(NextHopObjectId::from),
-        other_attrs: Box::default(),
+impl From<&IntendedNextHop> for ObservedNextHop {
+    fn from(nh: &IntendedNextHop) -> Self {
+        ObservedNextHop::new(Via::Gateway(nh.gateway), nh.weight)
     }
 }
 
@@ -393,7 +393,7 @@ pub trait Kernel: Send + 'static {
     fn add_routes(
         &mut self,
         metric: u32,
-        routes: &[KernelRoute],
+        routes: &[IntendedRoute],
     ) -> impl Future<Output = Vec<Result<(), KernelError>>> + Send;
 
     /// Deletes our routes for these prefixes with kernel metric `metric`.
@@ -406,7 +406,7 @@ pub trait Kernel: Send + 'static {
 
     /// Every route in the main table, ours and others'. All events from before
     /// the end of the read are sent before this returns.
-    fn routes(&mut self) -> impl Future<Output = Result<FibSnapshot, KernelError>> + Send;
+    fn fib_snapshot(&mut self) -> impl Future<Output = Result<FibSnapshot, KernelError>> + Send;
 
     /// Every next hop and group of ours. A kernel supports all the next hop
     /// calls or none: with `Unsupported`, we write each route's gateways with it.

@@ -16,10 +16,10 @@
 //! next hops.
 
 use ggrt::krib::{
-    self, FibNextHop, FibRoute, FibRouteKind, FibSnapshot, Gateway, IfaceChange, IfaceIndex,
-    IfaceInfo, Kernel, KernelError, KernelEvent, KernelRoute, KribChange, NextHop, NextHopGroupId,
-    NextHopId, NextHopObject, NextHopObjectId, NextHopOutcome, ProtocolRoute, RouteInstall,
-    RouteProtocol, Via, Weight,
+    self, FibSnapshot, Gateway, IfaceChange, IfaceIndex, IfaceInfo, IntendedRoute, Kernel,
+    KernelError, KernelEvent, KribChange, NextHop, NextHopGroupId, NextHopId, NextHopObject,
+    NextHopObjectId, NextHopOutcome, ObservedNextHop, ObservedRoute, ObservedRouteKind,
+    ProtocolRoute, RouteInstall, RouteProtocol, Via, Weight,
 };
 use ggrt::net::{IpNetwork, Ipv4Net};
 use ggrt::telemetry::Telemetry;
@@ -51,7 +51,7 @@ impl Kernel for CountingKernel {
     async fn add_routes(
         &mut self,
         _metric: u32,
-        routes: &[KernelRoute],
+        routes: &[IntendedRoute],
     ) -> Vec<Result<(), KernelError>> {
         self.writes.fetch_add(routes.len(), Ordering::Relaxed);
         vec![Ok(()); routes.len()]
@@ -103,7 +103,7 @@ impl Kernel for CountingKernel {
         Ok(())
     }
 
-    async fn routes(&mut self) -> Result<FibSnapshot, KernelError> {
+    async fn fib_snapshot(&mut self) -> Result<FibSnapshot, KernelError> {
         Ok(FibSnapshot {
             routes: vec![
                 kernel_route("192.0.2.0/24", None),
@@ -144,14 +144,14 @@ fn eth0_index() -> IfaceIndex {
     IfaceIndex::new(1).unwrap()
 }
 
-fn kernel_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
-    FibRoute {
+fn kernel_route(prefix: &str, gateway: Option<&str>) -> ObservedRoute {
+    ObservedRoute {
         prefix: prefix.parse().unwrap(),
         metric: 0,
         ours: false,
         connected: gateway.is_none(),
-        kind: FibRouteKind::Unicast,
-        nhs: vec![FibNextHop::new(
+        kind: ObservedRouteKind::Unicast,
+        nhs: vec![ObservedNextHop::new(
             gateway.map_or(Via::Iface(eth0_index()), |gateway| {
                 Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
