@@ -275,7 +275,8 @@ impl Rib {
     }
 
     /// Resolves the next hops that changed routes can affect. The routes of
-    /// one that resolves differently changed too.
+    /// one that resolves differently changed too, but if it doesn't resolve
+    /// anymore, they wait for `release_unreachable`.
     pub fn resolve_nhs(&mut self) {
         // The routes don't change in here, so its answers stay right.
         let mut resolver = Resolver::new(&self.routes, &self.up_ifaces);
@@ -303,9 +304,23 @@ impl Rib {
                 changed_groups.extend(self.next_hops.groups(&nh).cloned());
             }
         }
-        for group in &changed_groups {
-            self.groups.set_changed(group);
+        for group in changed_groups {
+            if resolve_group(&self.next_hops, &group).is_none() {
+                self.groups.set_waiting(&group);
+                continue;
+            }
+            self.groups.set_changed(&group);
+            if self.groups.stop_waiting(&group) {
+                // Some may be gone from the kernel by now.
+                self.write_routes_of(&[group]);
+            }
         }
+    }
+
+    /// Routes that lost their next hop, and didn't get another one, have to be
+    /// deleted.
+    pub fn release_unreachable(&mut self) {
+        self.groups.release_waiting();
     }
 
     /// Starts to track next hops.
@@ -634,7 +649,7 @@ impl Rib {
     }
 
     /// None if there is nothing to write: no route and none in the kernel, or
-    /// a stale one that is the same or has to stay for now.
+    /// one in the kernel that is the same or has to stay for now.
     fn route_write(&mut self, prefix: IpNetwork) -> Option<RouteWrite> {
         if let Some(route) = self.route_to_install(&prefix) {
             if self.matches_stale(&route) {
@@ -648,7 +663,7 @@ impl Rib {
             if let Some(err) = self.group_error(&prefix).cloned() {
                 return Some(RouteWrite::Refused(prefix, err));
             }
-            if self.install_state(&prefix).stale().is_some() {
+            if self.install_state(&prefix).stale().is_some() || self.is_waiting(&prefix) {
                 return None;
             }
         }
@@ -702,6 +717,12 @@ impl Rib {
     fn is_connected(&self, prefix: &IpNetwork) -> bool {
         let dest = self.routes.get(prefix);
         dest.is_some_and(|dest| dest.is_connected(&self.up_ifaces))
+    }
+
+    /// Whether our route for `prefix` lost its next hop, and stays for now.
+    fn is_waiting(&self, prefix: &IpNetwork) -> bool {
+        let selected = self.routes.get(prefix).and_then(Destination::selected);
+        selected.is_some_and(|(_, group)| self.groups.is_waiting(group))
     }
 
     /// Why the kernel refused the group of our route for `prefix`.
@@ -1063,6 +1084,7 @@ mod tests {
     /// Prefixes to write, once next hops are resolved.
     fn take_changed_prefixes(rib: &mut Rib) -> Vec<String> {
         rib.resolve_nhs();
+        rib.release_unreachable();
         assert!(rib.take_group_writes(usize::MAX).is_empty());
         let to_write = rib.take_changed_prefixes(usize::MAX);
         let mut to_write: Vec<String> = to_write.iter().map(IpNetwork::to_string).collect();

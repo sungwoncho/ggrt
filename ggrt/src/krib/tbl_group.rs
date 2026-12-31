@@ -116,6 +116,9 @@ pub struct GroupTable {
     by_resolved: HashMap<ResolvedGroup, Vec<NextHopGroupId>>,
     /// Groups that are new or resolve differently.
     changed: HashSet<Arc<NextHopGroup>>,
+    /// Groups that stopped resolving. Their routes stay in the kernel until
+    /// `release_waiting`.
+    waiting: HashSet<Arc<NextHopGroup>>,
     /// Installed groups that nothing uses anymore.
     to_delete: Vec<NextHopGroupId>,
     /// Groups that the kernel refused, or routes with them, because it couldn't
@@ -203,6 +206,7 @@ impl GroupTable {
         self.leave_installed(group);
         self.groups.remove(group);
         self.changed.remove(group);
+        self.waiting.remove(group);
         self.unreachable.remove(group);
         true
     }
@@ -216,6 +220,25 @@ impl GroupTable {
     /// The group resolves differently: it or its routes have to be written.
     pub fn set_changed(&mut self, group: &Arc<NextHopGroup>) {
         self.changed.insert(Arc::clone(group));
+    }
+
+    /// The group doesn't resolve anymore: its routes stay as they are for now.
+    pub fn set_waiting(&mut self, group: &Arc<NextHopGroup>) {
+        self.waiting.insert(Arc::clone(group));
+    }
+
+    pub fn is_waiting(&self, group: &NextHopGroup) -> bool {
+        self.waiting.contains(group)
+    }
+
+    /// The group resolves again. Returns true if it was waiting.
+    pub fn stop_waiting(&mut self, group: &NextHopGroup) -> bool {
+        self.waiting.remove(group)
+    }
+
+    /// Groups that still don't resolve no longer wait.
+    pub fn release_waiting(&mut self) {
+        self.changed.extend(mem::take(&mut self.waiting));
     }
 
     pub fn has_changed(&self) -> bool {
@@ -234,6 +257,7 @@ impl GroupTable {
     ///
     /// If all groups that share one move, we replace it: one write moves all
     /// routes. If some stay, or stale routes may use it, the others leave it.
+    /// Those that wait stay.
     ///
     /// Inline, there are no groups to write, only the routes of all that changed.
     pub fn take_changed(
@@ -267,7 +291,10 @@ impl GroupTable {
             let members: Vec<_> = shared
                 .groups
                 .iter()
-                .map(|member| (resolve(member), Arc::clone(member)))
+                .map(|member| {
+                    let waiting = self.is_waiting(member).then(|| current.clone());
+                    (resolve(member).or(waiting), Arc::clone(member))
+                })
                 .collect();
             for (_, member) in &members {
                 self.changed.remove(member);
