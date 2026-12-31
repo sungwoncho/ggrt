@@ -490,18 +490,14 @@ impl BgpServer {
         }
     }
 
-    /// Close every session and wait until the Ceases are written, the peer
-    /// tasks exit and a config write finishes, then stop BMP, RTR and
-    /// Prometheus tasks.
+    /// Close every session and wait until the Ceases are written, then remove
+    /// our routes from krib unless it retains them, wait until a config write
+    /// finishes, and stop all tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
         // Ends the config task, after a write that is running.
         self.server_ops.rx.close();
         while self.server_ops.rx.try_recv().is_ok() {}
-        let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
-        if retains_fib != Ok(Some(true)) {
-            self.krib.remove_protocol(RouteProtocol::Bgp);
-        }
         let stops: Vec<PeerStop> = self
             .peers
             .keys()
@@ -511,6 +507,13 @@ impl BgpServer {
             })
             .collect();
         self.stop_peers(&stops, SHUTDOWN_TIMEOUT).await;
+
+        // After the Ceases: a session may run over one of these routes.
+        let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
+        if retains_fib != Ok(Some(true)) {
+            self.krib.remove_protocol(RouteProtocol::Bgp);
+        }
+
         let peer_op_txs: Vec<_> = self
             .peers
             .drain()
@@ -738,9 +741,12 @@ pub(crate) mod test_helpers {
 
 #[cfg(test)]
 mod tests {
-    use super::test_helpers::make_server;
+    use super::test_helpers::{make_established, make_server};
     use super::*;
+    use crate::bgp::peer::PeerOp;
     use crate::bgp::policy::{Policy, DEFAULT_DENY_ALL, DEFAULT_PERMIT_ALL};
+    use crate::krib::{IfaceIndex, IfaceInfo, KribChange, MemoryKernel, Nh, ProtocolRoute, Weight};
+    use std::collections::BTreeMap;
     use std::net::Ipv4Addr;
     use tokio::time::timeout;
 
@@ -833,6 +839,55 @@ mod tests {
             let names: Vec<&str> = resolved.iter().map(|p| p.name.as_str()).collect();
             assert_eq!(names, tc.expected_names, "failed: {}", tc.desc);
         }
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_keeps_kernel_routes_until_peers_stop() {
+        let kernel = MemoryKernel::new();
+        let iface_idx = IfaceIndex::new(2).unwrap();
+        kernel.set_ifaces(vec![IfaceInfo {
+            index: iface_idx,
+            name: "eth0".to_string(),
+            addrs: vec!["fe80::1".parse().unwrap()],
+            up: true,
+        }]);
+        let install = RouteInstall::On {
+            metric: 20,
+            retain_fib: false,
+            fib_sync_interval: None,
+        };
+        let krib = start_krib(kernel.clone(), install, Telemetry::default())
+            .await
+            .unwrap();
+        let nh = Nh::LinkLocal("fe80::2".parse().unwrap(), iface_idx);
+        krib.update(vec![KribChange::Set(ProtocolRoute {
+            protocol: RouteProtocol::Bgp,
+            prefix: "2001:db8:1::/48".parse().unwrap(),
+            nhs: BTreeMap::from([(nh, Weight::ONE)]),
+        })]);
+
+        let (mut server, _dir, mut peer_op_rx) = make_established();
+        server.set_krib(krib.clone());
+
+        let peer_stops = async {
+            let Some(PeerOp::Shutdown(CeaseSubcode::AdministrativeShutdown, peer_stopped_tx)) =
+                peer_op_rx.recv().await
+            else {
+                panic!("expected a shutdown");
+            };
+            // krib answers the second call after writing what came before
+            // the first.
+            krib.stats().await;
+            krib.stats().await;
+            assert_eq!(kernel.routes().len(), 1);
+            peer_stopped_tx.send(()).unwrap();
+            drop(peer_op_rx);
+        };
+        tokio::join!(server.shutdown(), peer_stops);
+
+        krib.stats().await;
+        krib.stats().await;
+        assert!(kernel.routes().is_empty());
     }
 
     #[tokio::test]

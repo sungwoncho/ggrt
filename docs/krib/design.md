@@ -693,9 +693,10 @@ or crashes.
 
 When we stop or crash, our routes and next hop objects stay in the kernel, and
 traffic keeps flowing (RFC 4724 Section 4.1). With `retain-fib false`, a stop
-deletes them. The daemon waits up to 5 minutes for it. When krib finds routes of
-ours at the next start, it keeps them until BGP has its routes again. BGP first
-waits for the routes of its peers
+deletes them, but BGP's only once its Ceases are written (or after 5 seconds),
+since a session may run over one of them. The daemon waits up to 5 minutes for
+krib to delete them. When krib finds routes of ours at the next start, it keeps
+them until BGP has its routes again. BGP first waits for the routes of its peers
 ([Graceful Restart](../bgp/graceful-restart.md#when-we-restart)):
 
 1. krib marks the routes it finds as stale, and keeps using the next hop
