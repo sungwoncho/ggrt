@@ -66,6 +66,15 @@ pub enum GroupState {
     Refused(KernelError),
 }
 
+/// How routes in the kernel use a next hop group there.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GroupUse {
+    pub id: NhGroupId,
+    /// The group the routes were written for. None if we don't know, like for stale
+    /// routes.
+    pub group: Option<Arc<NhGroup>>,
+}
+
 /// What changed in the routes, for `NhGroupManager`.
 #[derive(Debug)]
 pub enum GroupEvent {
@@ -79,10 +88,10 @@ pub enum GroupEvent {
     },
     /// The group is no longer in use.
     Removed(Arc<NhGroup>),
-    /// A route in the kernel uses this group.
-    Used(NhGroupId),
-    /// No route in the kernel uses this group anymore.
-    Unused(NhGroupId),
+    /// A route in the kernel has this use.
+    Used(GroupUse),
+    /// No route in the kernel has this use anymore.
+    Unused(GroupUse),
 }
 
 /// The new state of a group, for its routes.

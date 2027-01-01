@@ -25,7 +25,7 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 use super::kernel::{Gateway, KernelError, NhGroupId, NhId, NhObject, ObservedNh, Via};
-use super::nh::{GroupEvent, GroupState, GroupStateChange, LostGroup, ResolvedGroup};
+use super::nh::{GroupEvent, GroupState, GroupStateChange, GroupUse, LostGroup, ResolvedGroup};
 use super::tbl_route::{NhGroup, RouteCount};
 use super::WorkQueue;
 
@@ -85,8 +85,8 @@ struct IntendedGroup {
 /// A group of ours in the kernel, as far as we know.
 struct ObservedGroup {
     resolved: ResolvedGroup,
-    /// Whether routes in the kernel use it.
-    used: bool,
+    /// The groups that routes in the kernel use it for.
+    used_for: HashSet<Option<Arc<NhGroup>>>,
 }
 
 /// How to move routes to their new gateways.
@@ -176,11 +176,19 @@ impl NhGroupManager {
                     self.groups.remove(&group);
                     self.changed.remove(&group);
                 }
-                GroupEvent::Used(id) => {
-                    self.set_used(id, true);
+                GroupEvent::Used(GroupUse { id, group }) => {
+                    if let Some(observed) = self.observed.get_mut(&id) {
+                        observed.used_for.insert(group);
+                    }
                 }
-                GroupEvent::Unused(id) => {
-                    self.set_used(id, false);
+                GroupEvent::Unused(GroupUse { id, group }) => {
+                    let was_waiting = self.is_waiting(id);
+                    if let Some(observed) = self.observed.get_mut(&id) {
+                        observed.used_for.remove(&group);
+                    }
+                    if was_waiting && !self.is_waiting(id) {
+                        self.changed.extend(self.sharing(id));
+                    }
                     self.delete_if_unused(id);
                 }
             }
@@ -217,14 +225,28 @@ impl NhGroupManager {
     }
 
     /// Compares the group we intend with the one the kernel has. Returns what to
-    /// write to make them the same, if anything.
+    /// write to make them the same, if anything, unless it has to wait.
     fn reconcile_group(&self, id: NhGroupId) -> Option<GroupWrite> {
         let intended = &self.intended.get(&id)?.resolved;
         let observed = self.observed(id)?;
-        (intended != observed).then(|| GroupWrite::Replace {
+        (intended != observed && !self.is_waiting(id)).then(|| GroupWrite::Replace {
             id,
             resolved: intended.clone(),
         })
+    }
+
+    /// Whether we can't replace a group yet: routes in the kernel use it for a group
+    /// that no longer shares it, and would go through gateways that aren't theirs.
+    fn is_waiting(&self, id: NhGroupId) -> bool {
+        let (Some(intended), Some(observed)) = (self.intended.get(&id), self.observed.get(&id))
+        else {
+            return false;
+        };
+        let shares = |group: &Option<Arc<NhGroup>>| {
+            let group = group.as_ref();
+            group.is_some_and(|group| intended.groups.contains(group))
+        };
+        intended.resolved != observed.resolved && !observed.used_for.iter().all(shares)
     }
 
     /// Updates the intended groups that up to `max` groups in `changed` share.
@@ -339,8 +361,9 @@ impl NhGroupManager {
                 reassigned.push(group);
                 continue;
             };
-            let id = self.by_intended.get(&resolved).and_then(|ids| ids.first());
-            match id.copied() {
+            let mut ids = self.by_intended.get(&resolved).into_iter().flatten();
+            // One that waits still has other gateways in the kernel.
+            match ids.find(|id| !self.is_waiting(**id)).copied() {
                 Some(id) => {
                     self.assign(&group, id);
                     reassigned.push(group);
@@ -569,15 +592,9 @@ impl NhGroupManager {
             }
         }
         let before = self.remove_observed(id);
-        let used = before.is_some_and(|group| group.used);
-        self.observed.insert(id, ObservedGroup { resolved, used });
-    }
-
-    /// Whether routes in the kernel use the group with this id.
-    fn set_used(&mut self, id: NhGroupId, used: bool) {
-        if let Some(group) = self.observed.get_mut(&id) {
-            group.used = used;
-        }
+        let used_for = before.map(|group| group.used_for).unwrap_or_default();
+        self.observed
+            .insert(id, ObservedGroup { resolved, used_for });
     }
 
     /// The kernel no longer has this group. Returns what we knew of it.
@@ -593,7 +610,10 @@ impl NhGroupManager {
 
     /// Whether the kernel has a group that we don't intend and no route uses.
     fn is_unused(&self, id: NhGroupId) -> bool {
-        let observed_unused = self.observed.get(&id).is_some_and(|group| !group.used);
+        let observed_unused = self
+            .observed
+            .get(&id)
+            .is_some_and(|group| group.used_for.is_empty());
         observed_unused && !self.intended.contains_key(&id)
     }
 
@@ -796,10 +816,11 @@ mod tests {
         assert_eq!(nhg_mgr.next_id().get(), id.get() + 1);
 
         // A stale route uses it until it is replaced.
-        nhg_mgr.apply_group_events(vec![GroupEvent::Used(id)]);
+        let group_use = GroupUse { id, group: None };
+        nhg_mgr.apply_group_events(vec![GroupEvent::Used(group_use.clone())]);
         nhg_mgr.release_stale();
         assert!(nhg_mgr.take_to_delete().is_empty());
-        nhg_mgr.apply_group_events(vec![GroupEvent::Unused(id)]);
+        nhg_mgr.apply_group_events(vec![GroupEvent::Unused(group_use)]);
         assert_eq!(nhg_mgr.take_to_delete(), vec![id]);
     }
 

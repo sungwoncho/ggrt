@@ -635,6 +635,8 @@ impl KribClient {
 /// it is added again.
 struct WorkQueue<K> {
     ready: HashSet<K>,
+    /// Of `ready`, those to take before the others.
+    first: HashSet<K>,
     backoff: Backoff<K>,
 }
 
@@ -642,6 +644,7 @@ impl<K> Default for WorkQueue<K> {
     fn default() -> Self {
         WorkQueue {
             ready: HashSet::new(),
+            first: HashSet::new(),
             backoff: Backoff::default(),
         }
     }
@@ -657,17 +660,29 @@ impl<K: Clone + Eq + Hash + Ord> WorkQueue<K> {
         self.ready.extend(items);
     }
 
+    /// Like `insert`, for an item to take before the others.
+    pub fn insert_first(&mut self, item: K) {
+        self.first.insert(item.clone());
+        self.ready.insert(item);
+    }
+
     /// Takes up to `max` of the items that are ready.
     pub fn take(&mut self, max: usize) -> Vec<K> {
         self.ready.extend(self.backoff.take_due());
         if self.ready.len() <= max {
             // Emptied one by one, it would keep its space, which slows each later take.
+            self.first = HashSet::new();
             return take(&mut self.ready).into_iter().collect();
         }
-        let items: Vec<K> = self.ready.iter().take(max).cloned().collect();
+        let mut items: Vec<K> = self.first.iter().take(max).cloned().collect();
         for item in &items {
-            self.ready.remove(item);
+            self.skip(item);
         }
+        let others: Vec<K> = self.ready.iter().take(max - items.len()).cloned().collect();
+        for item in &others {
+            self.skip(item);
+        }
+        items.extend(others);
         items
     }
 
@@ -675,6 +690,7 @@ impl<K: Clone + Eq + Hash + Ord> WorkQueue<K> {
     /// stays.
     pub fn skip(&mut self, item: &K) {
         self.ready.remove(item);
+        self.first.remove(item);
     }
 
     /// The item failed: it waits, longer than the last time.
@@ -690,7 +706,7 @@ impl<K: Clone + Eq + Hash + Ord> WorkQueue<K> {
 
     /// The item is gone.
     pub fn remove(&mut self, item: &K) {
-        self.ready.remove(item);
+        self.skip(item);
         self.backoff.clear(item);
     }
 
@@ -825,6 +841,11 @@ mod tests {
         assert_eq!(queue.take(2).len(), 2);
         assert_eq!(queue.take(2).len(), 1);
         assert!(!queue.has_ready());
+
+        queue.extend(["a", "b", "c"]);
+        queue.insert_first("b");
+        assert_eq!(queue.take(1), ["b"]);
+        assert_eq!(queue.take(3).len(), 2);
 
         // Waits after it failed.
         queue.failed("a");
