@@ -21,7 +21,7 @@ use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp, SessionNum};
 use crate::bgp::policy::AfiSafiPolicies;
-use crate::bgp::table::PendingRoute;
+use crate::bgp::table::{PendingRoute, RouteDelta};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{AddPathSend, Asn, PeerConfig, StaleTime};
 use crate::krib::{IfaceInfo, SessionAddrs};
@@ -224,7 +224,8 @@ impl BgpServer {
                     .await;
             }
             PeerEventBody::SessionStopped => {
-                self.remove_peer_routes(peer_ip).await;
+                let delta = self.remove_peer_routes(peer_ip);
+                self.apply_delta(delta).await;
             }
             PeerEventBody::RouteRefresh {
                 afi,
@@ -602,14 +603,14 @@ impl BgpServer {
     }
 
     /// Remove every route learned from the peer, stale ones included, and
-    /// stop the LLGR timers that would expire them.
-    pub(crate) async fn remove_peer_routes(&mut self, peer_ip: IpAddr) {
+    /// stop the LLGR timers that would expire them. Returns the route changes
+    /// to propagate.
+    pub(crate) fn remove_peer_routes(&mut self, peer_ip: IpAddr) -> RouteDelta {
         if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
             peer_info.llgr_timers.cancel_all();
             peer_info.gr_stale_afi_safis.clear();
         }
-        let delta = self.rib.remove_peer(peer_ip);
-        self.apply_delta(delta).await;
+        self.rib.remove_peer(peer_ip)
     }
 }
 

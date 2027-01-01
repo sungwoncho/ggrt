@@ -128,7 +128,7 @@ mod tests {
     use crate::bgp::wire::rd::RouteDistinguisher;
     use crate::conf::bgp::Asn;
     use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use thin_vec::{thin_vec, ThinVec};
 
@@ -572,10 +572,9 @@ mod tests {
 
         let delta = loc_rib.remove_peer(peer1);
 
-        assert_eq!(delta.best_changed.len(), 1);
-        assert_eq!(delta.best_changed[0], RouteKey::Prefix(prefix_v4));
-        assert_eq!(delta.changed.len(), 1);
-        assert_eq!(delta.changed[0], RouteKey::Prefix(prefix_v4));
+        let expected = HashSet::from([RouteKey::Prefix(prefix_v4)]);
+        assert_eq!(delta.best_changed, expected);
+        assert_eq!(delta.changed, expected);
         assert!(!loc_rib.loc().contains_key(&RouteKey::Prefix(prefix_v4)));
         assert!(loc_rib.loc().contains_key(&RouteKey::Prefix(prefix_v6)));
     }
@@ -872,7 +871,7 @@ mod tests {
         // But the prefix IS affected (new path added)
         assert_eq!(
             delta.changed,
-            vec![RouteKey::Prefix(prefix)],
+            HashSet::from([RouteKey::Prefix(prefix)]),
             "prefix should be in changed"
         );
         // Both paths should exist

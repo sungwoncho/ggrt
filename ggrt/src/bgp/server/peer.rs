@@ -21,6 +21,7 @@ use crate::bgp::log::{error, info, warn};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::bgp::peer::outgoing_ttl;
 use crate::bgp::peer::{LocalConfig, Peer, PeerCapabilities, PeerDownReason, PeerOp};
+use crate::bgp::table::RouteDelta;
 use crate::bgp::wire::msg::Message;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::conf::bgp::{get_peer_llgr, BgpConfig, PeerConfig};
@@ -176,13 +177,14 @@ impl BgpServer {
 
     /// Diff `self.config.peers` vs `new.peers` and apply: spawn added, drop
     /// removed, restart changed. Changes that don't need a session reset keep
-    /// the session. Returns the peers whose import and export must run again.
-    pub(crate) async fn reconfigure_peers(&mut self, new: &BgpConfig) -> Vec<IpAddr> {
+    /// the session. Returns the peers whose import and export must run again
+    /// and the route changes to propagate.
+    pub(crate) async fn reconfigure_peers(&mut self, new: &BgpConfig) -> (Vec<IpAddr>, RouteDelta) {
         let changes = self.diff_peers(new);
         // Every Cease goes first: a session may run over routes learned from
         // another of these peers.
         self.stop_peers(&changes.stops, CEASE_TIMEOUT_SECS).await;
-        self.remove_stopped_peers(&changes.stops).await;
+        let delta = self.remove_stopped_peers(&changes.stops);
 
         // Added peers, and the removed ones that restart.
         for new_cfg in &new.peers {
@@ -194,7 +196,7 @@ impl BgpServer {
             }
         }
 
-        self.apply_in_place_changes(changes.in_place)
+        (self.apply_in_place_changes(changes.in_place), delta)
     }
 
     /// Compare the running peers with those in `new`.
@@ -273,18 +275,21 @@ impl BgpServer {
     }
 
     /// Drop the stopped peers and their routes. An admin-down peer stays.
-    async fn remove_stopped_peers(&mut self, stops: &[PeerStop]) {
+    /// Returns the route changes to propagate.
+    fn remove_stopped_peers(&mut self, stops: &[PeerStop]) -> RouteDelta {
+        let mut delta = RouteDelta::new();
         for stop in stops {
             match stop.kind {
-                PeerStopKind::Remove(_) => self.remove_peer(stop.peer_ip).await,
+                PeerStopKind::Remove(_) => delta.extend(self.remove_peer(stop.peer_ip)),
                 PeerStopKind::AdminDown => {
                     if let Some(peer) = self.peers.get_mut(&stop.peer_ip) {
                         peer.admin_state = AdminState::Down;
-                        self.remove_peer_routes(stop.peer_ip).await;
+                        delta.extend(self.remove_peer_routes(stop.peer_ip));
                     }
                 }
             }
         }
+        delta
     }
 
     /// Apply config changes that keep the peer. Returns the peers whose import
@@ -411,9 +416,10 @@ impl BgpServer {
     }
 
     /// Drop a peer and its routes. Call `stop_peers` first, to send the Cease.
-    async fn remove_peer(&mut self, peer_ip: IpAddr) {
+    /// Returns the route changes to propagate.
+    fn remove_peer(&mut self, peer_ip: IpAddr) -> RouteDelta {
         let Some(entry) = self.peers.get(&peer_ip) else {
-            return;
+            return RouteDelta::new();
         };
 
         // BMP PeerDown only if a PeerUp was emitted for this peer.
@@ -439,16 +445,14 @@ impl BgpServer {
         self.listener_md5_peers.remove(&peer_ip);
 
         let Some(mut peer_info) = self.peers.remove(&peer_ip) else {
-            return;
+            return RouteDelta::new();
         };
         peer_info.llgr_timers.cancel_all();
         peer_info.rr_stale_timers.cancel_all();
         self.rib.clear_adj_out(peer_ip);
         self.restart_mgr.remove_eors(peer_ip);
-        let delta = self.rib.remove_peer(peer_ip);
-        self.apply_delta(delta).await;
-
         info!(%peer_ip, "peer removed");
+        self.rib.remove_peer(peer_ip)
     }
 
     /// Empty the accept queue: close the connections from `drop_ips` and
@@ -816,7 +820,7 @@ mod tests {
                     kind: PeerStopKind::Remove(CeaseSubcode::PeerDeconfigured),
                 }];
                 server.stop_peers(&stops, CEASE_TIMEOUT_SECS).await;
-                server.remove_stopped_peers(&stops).await;
+                server.remove_stopped_peers(&stops);
             }
             if added_again {
                 server.spawn_and_start_peer(peer_ip(), config);

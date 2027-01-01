@@ -280,10 +280,8 @@ pub(super) async fn apply_config(
 ) {
     let old_config = server.config.clone();
     let old_policy_ctx = mem::replace(&mut server.policy_ctx, policy_ctx);
-    let mut refresh_peer_ips = server.reconfigure_peers(&config).await;
-    server
-        .reconfigure_originate_routes(&old_config, &config)
-        .await;
+    let (mut refresh_peer_ips, mut delta) = server.reconfigure_peers(&config).await;
+    delta.extend(server.reconfigure_originate_routes(&old_config, &config));
     server.reconfigure_bmp_servers(&old_config, &config);
     server.reconfigure_rpki_caches(&old_config, &config);
     server.reconfigure_prometheus(&config);
@@ -310,14 +308,16 @@ pub(super) async fn apply_config(
     }
     server.config = config;
     process_queued_conns(server, &old_config).await;
-    if !refresh_peer_ips.is_empty() {
-        refresh_peers(server, &refresh_peer_ips).await;
+    for peer_ip in &refresh_peer_ips {
+        server.refresh_peer_policies(*peer_ip);
     }
+    delta.extend(server.reapply_import_policy(&refresh_peer_ips, None));
     let prefer_current = server.config.prefer_current_path;
     if prefer_current != old_config.prefer_current_path {
-        let delta = server.rib.set_prefer_current_path(prefer_current);
-        server.apply_delta(delta).await;
+        delta.extend(server.rib.set_prefer_current_path(prefer_current));
     }
+    server.apply_delta(delta).await;
+    rerun_exports(server, &refresh_peer_ips);
 }
 
 /// Accept the queued connections, except those from new or changed peers with
@@ -346,15 +346,10 @@ fn peer_policies_changed(peer: &PeerConfig, old: &PolicyContext, new: &PolicyCon
         .any(|name| old.policies.get(name) != new.policies.get(name))
 }
 
-/// Rebuild the peers' policies, re-run import on their Adj-RIB-In and
-/// send the exports that changed.
-async fn refresh_peers(server: &mut BgpServer, peer_ips: &[IpAddr]) {
-    for peer_ip in peer_ips {
-        server.refresh_peer_policies(*peer_ip);
-    }
-    let delta = server.reapply_import_policy(peer_ips, None);
-    if delta.has_changes() {
-        server.apply_delta(delta).await;
+/// Run export again on every route for the peers and send what changed.
+fn rerun_exports(server: &mut BgpServer, peer_ips: &[IpAddr]) {
+    if peer_ips.is_empty() {
+        return;
     }
     for peer_ip in peer_ips {
         let families = server

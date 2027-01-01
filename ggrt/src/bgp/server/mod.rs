@@ -50,7 +50,7 @@ use crate::bgp::policy::{Policy, PolicyContext};
 use crate::bgp::rpki::manager::{RpkiEvent, RpkiOp};
 use crate::bgp::rpki::vrp::VrpTable;
 use crate::bgp::table::rib_loc::LocRibConfig;
-use crate::bgp::table::{PathAttrs, Rib, RouteKey};
+use crate::bgp::table::{PathAttrs, Rib, RouteDelta, RouteKey};
 use crate::bgp::wire::msg_notification::CeaseSubcode;
 use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::channel::{BoundedChannel, UnboundedChannel};
@@ -553,19 +553,23 @@ impl BgpServer {
     }
 
     /// Apply the change in originated routes from `old` to `new` to the
-    /// Loc-RIB and propagate it. A changed entry replaces the route; an
-    /// unchanged one is left alone.
-    pub(crate) async fn reconfigure_originate_routes(&mut self, old: &BgpConfig, new: &BgpConfig) {
+    /// Loc-RIB. A changed entry replaces the route; an unchanged one is left
+    /// alone. Returns the route changes to propagate.
+    pub(crate) fn reconfigure_originate_routes(
+        &mut self,
+        old: &BgpConfig,
+        new: &BgpConfig,
+    ) -> RouteDelta {
         let old_routes: HashMap<RouteKey, PathAttrs> = originated_routes(old).into_iter().collect();
         let new_routes = originated_routes(new);
         let new_keys: HashSet<&RouteKey> = new_routes.iter().map(|(key, _)| key).collect();
 
+        let mut delta = RouteDelta::new();
         for key in old_routes.keys() {
             if new_keys.contains(key) {
                 continue;
             }
-            let delta = self.rib.remove_local_route(key);
-            self.apply_delta(delta).await;
+            delta.extend(self.rib.remove_local_route(key));
             info!(?key, "withdrew configured originate");
         }
 
@@ -578,13 +582,14 @@ impl BgpServer {
             match self.rib.add_local_route(key.clone(), attrs, |key, path| {
                 validate_origin(vrp_table, local_asn, key, path)
             }) {
-                Ok(delta) => {
-                    self.apply_delta(delta).await;
+                Ok(change) => {
+                    delta.extend(change);
                     info!(?key, "originated configured route");
                 }
                 Err(err) => warn!(?key, ?err, "loc-rib rejected configured originate"),
             }
         }
+        delta
     }
 }
 
