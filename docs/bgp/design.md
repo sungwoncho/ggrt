@@ -202,7 +202,8 @@ flowchart TD
    can't, the path stays in the Adj-RIB-In and isn't used. When the next hop
    becomes reachable, the path moves on to step 5. We don't wait for krib to
    send the state of a new next hop: until it does, the peer's old path stays
-   in use.
+   in use. A next hop change can affect many routes. We go through them 1000 at
+   a time and handle other peers' routes in between.
 5. It goes into the Loc-RIB. Once all routes of the UPDATE are in, each changed
    route's paths are ranked again.
 6. If the best path changed, krib gets the new one. For each peer, we set the
