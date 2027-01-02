@@ -24,7 +24,7 @@ use crate::bgp::table::{
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{is_supported_family, Asn, PeerConfig};
 use crate::krib::{IfaceIndex, KribChange, ProtocolRoute, RouteProtocol, Weight};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -44,10 +44,10 @@ impl BgpServer {
     }
 
     /// Tells krib the best routes for `keys`.
-    pub(super) fn install_best_routes(&self, keys: &[RouteKey]) {
+    pub(super) fn install_best_routes<'a>(&self, keys: impl IntoIterator<Item = &'a RouteKey>) {
         let loc = self.rib.loc();
         let changes: Vec<KribChange> = keys
-            .iter()
+            .into_iter()
             .filter(|key| !self.restart_mgr.is_deferred(&key.afi_safi()))
             .filter_map(|key| {
                 let best = loc.get_best_path(key);
@@ -221,7 +221,7 @@ impl BgpServer {
             tunnel_encap_send: peer_cfg.tunnel_encap_send,
         };
 
-        let all_keys: Vec<RouteKey> = self
+        let all_keys: HashSet<RouteKey> = self
             .rib
             .loc()
             .routes(Some(AfiSafi::new(afi, safi)))

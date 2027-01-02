@@ -1839,3 +1839,222 @@ async fn test_export_policy_set_next_hop() {
     ];
     assert_eq!(export_with_policy("set next-hop 10.9.9.9").await, expected);
 }
+
+/// A commit that changes both routes and policies sends routes only under the
+/// new policies, and a route that several of its changes affect once.
+#[tokio::test]
+async fn test_commit_sends_routes_under_new_policy() {
+    const PREFIX: &str = "10.1.0.0/24";
+    const MARKER: &str = "10.9.0.0/24";
+
+    struct Setup<'a> {
+        source_peer: &'a str,
+        settings: &'a str,
+        backup_import: &'a str,
+        export: &'a str,
+    }
+    let source_peer = |admin_down: &str, import: &str| {
+        format!(
+            "peer source {{
+    addr 127.0.0.2
+    passive true
+    {admin_down}
+    family ipv4 unicast {{
+      import policy {import}
+    }}
+  }}"
+        )
+    };
+    let source_up = source_peer("", "accept-all");
+    let source_marked = source_peer("", "mark");
+    let source_down = source_peer("admin-down true", "accept-all");
+    let originate = format!("originate {PREFIX} nexthop 192.168.1.1");
+    let marker = format!("originate {MARKER} nexthop 192.168.1.1");
+    let config_text = |setup: &Setup, marker: &str| {
+        let Setup {
+            source_peer,
+            settings,
+            backup_import,
+            export,
+        } = setup;
+        format!(
+            "service bgp {{
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr 127.0.0.1:0
+  prefix-list forbidden {{
+    {PREFIX}
+  }}
+  {settings}
+  {marker}
+  policy accept-all {{
+    default accept
+  }}
+  policy tight {{
+    match forbidden reject
+    default accept
+  }}
+  policy mark {{
+    default {{
+      set community add 65001:1
+      accept
+    }}
+  }}
+  {source_peer}
+  peer backup {{
+    addr 127.0.0.4
+    passive true
+    family ipv4 unicast {{
+      import policy {backup_import}
+    }}
+  }}
+  peer receiver {{
+    addr 127.0.0.3
+    passive true
+    family ipv4 unicast {{
+      export policy {export}
+    }}
+  }}
+}}
+"
+        )
+    };
+    let before = Setup {
+        source_peer: &source_up,
+        settings: "",
+        backup_import: "accept-all",
+        export: "accept-all",
+    };
+    // (name, config after the commit, announcements of the route)
+    let cases = [
+        (
+            "peer removed, export tightened",
+            Setup {
+                source_peer: "",
+                export: "tight",
+                ..before
+            },
+            0,
+        ),
+        (
+            "peer removed, import tightened",
+            Setup {
+                source_peer: "",
+                backup_import: "tight",
+                ..before
+            },
+            0,
+        ),
+        (
+            "peer removed, next best path changed",
+            Setup {
+                source_peer: "",
+                backup_import: "mark",
+                ..before
+            },
+            1,
+        ),
+        (
+            "best path changed, then loses to a lower BGP Identifier",
+            Setup {
+                source_peer: &source_marked,
+                settings: "prefer-current-path {\n    ebgp false\n  }",
+                ..before
+            },
+            1,
+        ),
+        (
+            "peer admin-down, export tightened",
+            Setup {
+                source_peer: &source_down,
+                export: "tight",
+                ..before
+            },
+            0,
+        ),
+        (
+            "originate added, export tightened",
+            Setup {
+                settings: &originate,
+                export: "tight",
+                ..before
+            },
+            0,
+        ),
+    ];
+
+    let prefix: IpNetwork = PREFIX.parse().unwrap();
+    let marker_prefix: IpNetwork = MARKER.parse().unwrap();
+    for (name, after, expected) in cases {
+        let config = BgpConfig::from_conf_str(&config_text(&before, "")).unwrap();
+        let server = start_test_server(config).await;
+        let mut sources = Vec::new();
+        // The first path stays best, although the second has the lower BGP Identifier.
+        for (path_count, addr, asn, bgp_id) in [
+            (1, "127.0.0.2", 65002, Ipv4Addr::new(4, 4, 4, 4)),
+            (2, "127.0.0.4", 65004, Ipv4Addr::new(2, 2, 2, 2)),
+        ] {
+            let mut source =
+                FakePeer::connect_and_handshake(Some(addr), &server, u32::from(asn), bgp_id, None)
+                    .await;
+            source
+                .send_raw(&build_raw_update(
+                    &[],
+                    &[
+                        &attr_origin_igp(),
+                        &attr_as_path_2byte(vec![asn]),
+                        &attr_nh(addr.parse().unwrap()),
+                    ],
+                    &[24, 10, 1, 0],
+                    None,
+                ))
+                .await;
+            sources.push(source);
+            poll_until(
+                || async {
+                    let routes = server
+                        .client
+                        .list_routes(ListRoutesRequest::default())
+                        .await
+                        .unwrap();
+                    routes.iter().map(|route| route.paths.len()).sum::<usize>() == path_count
+                },
+                &format!("{name}: path from {addr} arrives"),
+            )
+            .await;
+        }
+        let mut receiver = FakePeer::connect_and_handshake(
+            Some("127.0.0.3"),
+            &server,
+            65003,
+            Ipv4Addr::new(3, 3, 3, 3),
+            None,
+        )
+        .await;
+        assert_eq!(
+            receiver.read_update().await.nlri_prefixes(),
+            [prefix],
+            "{name}"
+        );
+
+        server.apply_config(config_text(&after, "")).await.unwrap();
+        // The marker route ends what the first commit sent.
+        server
+            .apply_config(config_text(&after, &marker))
+            .await
+            .unwrap();
+        let mut announced = 0;
+        let mut withdrawn = false;
+        loop {
+            let update = receiver.read_update().await;
+            let prefixes = update.nlri_prefixes();
+            announced += prefixes.iter().filter(|nlri| **nlri == prefix).count();
+            withdrawn |= !update.withdrawn_routes().is_empty();
+            if prefixes.contains(&marker_prefix) {
+                break;
+            }
+        }
+        assert_eq!(announced, expected, "{name}: announcements");
+        assert_eq!(withdrawn, expected == 0, "{name}: withdrawn");
+    }
+}

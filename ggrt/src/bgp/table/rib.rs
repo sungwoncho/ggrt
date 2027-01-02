@@ -221,9 +221,9 @@ impl Destination {
 #[derive(Debug, Default)]
 pub struct RouteDelta {
     /// Routes where the best path changed (for non-ADD-PATH peers)
-    pub best_changed: Vec<RouteKey>,
+    pub best_changed: HashSet<RouteKey>,
     /// All routes with any path added or removed (for ADD-PATH peers)
-    pub changed: Vec<RouteKey>,
+    pub changed: HashSet<RouteKey>,
 }
 
 impl RouteDelta {
@@ -242,9 +242,9 @@ impl RouteDelta {
 
     /// Record a change at `dest` whose best path was `old_best`.
     fn record(&mut self, dest: &Destination, old_best: Option<&Arc<Path>>) {
-        self.changed.push(dest.key.clone());
+        self.changed.insert(dest.key.clone());
         if best_changed(old_best, dest.best()) {
-            self.best_changed.push(dest.key.clone());
+            self.best_changed.insert(dest.key.clone());
         }
     }
 }
@@ -725,9 +725,9 @@ impl<A: PathIdAllocator> Rib<A> {
     /// A delta for a change at `key` whose best path was `old_best`.
     fn delta_at(&self, key: &RouteKey, old_best: Option<&Arc<Path>>) -> RouteDelta {
         let mut delta = RouteDelta::new();
-        delta.changed.push(key.clone());
+        delta.changed.insert(key.clone());
         if best_changed(old_best, self.loc().get_best_path(key)) {
-            delta.best_changed.push(key.clone());
+            delta.best_changed.insert(key.clone());
         }
         delta
     }
@@ -866,12 +866,7 @@ impl<A: PathIdAllocator> Rib<A> {
         routes: &[PendingRoute],
         import: impl Fn(&RouteKey, &mut Path) -> ImportDecision,
     ) -> RouteDelta {
-        let affected: Vec<RouteKey> = routes
-            .iter()
-            .map(|route| route.route_key())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
+        let affected: HashSet<RouteKey> = routes.iter().map(|route| route.route_key()).collect();
         let loc_rib = self.loc();
         let old_best: HashMap<RouteKey, Arc<Path>> = affected
             .iter()
@@ -902,7 +897,7 @@ impl<A: PathIdAllocator> Rib<A> {
             self.rank(key, old_best.get(key));
         }
 
-        let changed: Vec<RouteKey> = affected
+        let changed: HashSet<RouteKey> = affected
             .into_iter()
             .filter(|key| !rejected.contains(key))
             .collect();
@@ -1300,7 +1295,7 @@ mod tests {
             let loc = rib.loc();
             let best = loc.get_best_path(&key(1)).unwrap();
             assert_eq!(best.is_from_peer(test_peer_ip()), is_best, "{}", name);
-            let expected = if reported { vec![key(1)] } else { vec![] };
+            let expected = HashSet::from_iter(reported.then(|| key(1)));
             assert_eq!(delta.changed, expected, "{}", name);
             assert_eq!(delta.best_changed, expected, "{}", name);
         }
@@ -1585,9 +1580,8 @@ mod tests {
         rib.mark_stale(test_peer_ip(), v4());
         update(&mut rib, vec![announce(1, Some(PathId::from(1)))], true);
 
-        let mut delta = rib.apply_llgr(test_peer_ip(), &[v4()]);
-        delta.changed.sort_by_key(|key| format!("{key:?}"));
-        assert_eq!(delta.changed, vec![key(1), key(2)]);
+        let delta = rib.apply_llgr(test_peer_ip(), &[v4()]);
+        assert_eq!(delta.changed, HashSet::from([key(1), key(2)]));
         let want = vec![
             (key(1), Some(PathId::from(1))),
             (key(1), Some(PathId::from(2))),
@@ -1668,7 +1662,7 @@ mod tests {
                 igp_metric,
             });
             assert_eq!(best_peer(&rib), Some(peers[1]));
-            assert_eq!(delta.best_changed, vec![], "igp_metric {igp_metric}");
+            assert!(delta.best_changed.is_empty(), "igp_metric {igp_metric}");
         }
     }
 
