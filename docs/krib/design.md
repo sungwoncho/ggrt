@@ -82,7 +82,8 @@ flowchart TD
 - All but the replies are unbounded, so sending never waits. Only a question waits,
   for its reply.
 - The sockets are netlink on Linux. FreeBSD has only the event socket, which is a
-  routing socket. On both, krib reads interfaces with `getifaddrs`.
+  routing socket. On both, krib reads interfaces with `getifaddrs`, and on Linux
+  the state of IPv6 addresses from `/proc/net/if_inet6`.
 - On Linux, the krib task turns the messages into `KernelEvent`s. It also follows
   which interfaces are down or have no carrier, and sets the state of each next hop
   from that. Say eth1's cable is unplugged while krib reads all routes: krib handles

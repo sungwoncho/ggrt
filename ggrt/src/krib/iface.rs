@@ -14,8 +14,10 @@
 
 //! The kernel's interfaces and their addresses, and lookups in them.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CStr;
+#[cfg(target_os = "linux")]
+use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
@@ -52,6 +54,8 @@ pub type IfaceName = String;
 pub struct IfaceInfo {
     pub index: IfaceIndex,
     pub name: IfaceName,
+    /// In the kernel's order, but deprecated and then tentative IPv6 addresses
+    /// last. Without addresses that failed duplicate address detection.
     pub addrs: Vec<IpAddr>,
     /// Admin up, with carrier.
     pub up: bool,
@@ -107,7 +111,24 @@ impl From<Vec<IfaceInfo>> for IfaceTable {
     }
 }
 
-/// Every interface by index, with its addresses in the kernel's order.
+/// The state of an address, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+// Only Linux reads address states.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum AddrState {
+    Preferred,
+    /// Still works, but on its way out.
+    Deprecated,
+    /// Still in duplicate address detection.
+    Tentative,
+    /// Another host has it.
+    DadFailed,
+}
+
+/// The state of IPv6 addresses, by interface.
+type Ipv6AddrStates = HashMap<(IfaceIndex, Ipv6Addr), AddrState>;
+
+/// Every interface by index, with its addresses.
 pub(super) fn read_ifaces() -> io::Result<Vec<IfaceInfo>> {
     let mut list: *mut ifaddrs = ptr::null_mut();
     // SAFETY: getifaddrs fills `list`, freed below.
@@ -147,7 +168,73 @@ pub(super) fn read_ifaces() -> io::Result<Vec<IfaceInfo>> {
 
     // SAFETY: `list` came from getifaddrs and isn't used after this.
     unsafe { freeifaddrs(list) };
+
+    let states = ipv6_addr_states();
+    for iface in ifaces.values_mut() {
+        let addrs = iface.addrs.iter().map(|addr| {
+            let state = match addr {
+                IpAddr::V6(addr) => states.get(&(iface.index, *addr)).copied(),
+                IpAddr::V4(_) => None,
+            };
+            (*addr, state.unwrap_or(AddrState::Preferred))
+        });
+        iface.addrs = usable_addrs(addrs.collect());
+    }
     Ok(ifaces.into_values().collect())
+}
+
+/// The addresses without the DAD-failed ones, best state first. Keeps the order
+/// otherwise.
+fn usable_addrs(mut addrs: Vec<(IpAddr, AddrState)>) -> Vec<IpAddr> {
+    addrs.retain(|(_, state)| *state != AddrState::DadFailed);
+    addrs.sort_by_key(|(_, state)| *state);
+    addrs.into_iter().map(|(addr, _)| addr).collect()
+}
+
+/// The state of every IPv6 address on the host.
+#[cfg(target_os = "linux")]
+fn ipv6_addr_states() -> Ipv6AddrStates {
+    fs::read_to_string("/proc/net/if_inet6")
+        .map(|text| parse_if_inet6(&text))
+        .unwrap_or_default()
+}
+
+/// IPv6 address states: not read here, so every address counts as
+/// preferred.
+#[cfg(not(target_os = "linux"))]
+fn ipv6_addr_states() -> Ipv6AddrStates {
+    HashMap::new()
+}
+
+/// Parse /proc/net/if_inet6: address, ifindex, prefix length, scope, flags
+/// and interface name, in hex where numeric.
+#[cfg(target_os = "linux")]
+fn parse_if_inet6(text: &str) -> Ipv6AddrStates {
+    text.lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [addr, index, _, _, flags, _] = fields[..] else {
+                return None;
+            };
+            let addr = Ipv6Addr::from(u128::from_str_radix(addr, 16).ok()?);
+            let index = IfaceIndex::new(u32::from_str_radix(index, 16).ok()?)?;
+            let flags = u32::from_str_radix(flags, 16).ok()?;
+            Some(((index, addr), addr_state(flags)))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn addr_state(flags: u32) -> AddrState {
+    if flags & libc::IFA_F_DADFAILED != 0 {
+        AddrState::DadFailed
+    } else if flags & libc::IFA_F_TENTATIVE != 0 {
+        AddrState::Tentative
+    } else if flags & libc::IFA_F_DEPRECATED != 0 {
+        AddrState::Deprecated
+    } else {
+        AddrState::Preferred
+    }
 }
 
 /// The entry's IPv4 or IPv6 address.
@@ -216,6 +303,59 @@ mod tests {
         for (addrs, expected) in cases {
             let expected = expected.map(|addr| addr.parse::<Ipv6Addr>().unwrap());
             assert_eq!(iface(&addrs).link_local(), expected, "{:?}", addrs);
+        }
+    }
+
+    #[test]
+    fn test_usable_addrs() {
+        let preferred = ("2001:db8::1", AddrState::Preferred);
+        let deprecated = ("2001:db8::77", AddrState::Deprecated);
+        let tentative = ("2001:db8::55", AddrState::Tentative);
+        let dad_failed = ("2001:db8::99", AddrState::DadFailed);
+        let older = ("2001:db8::2", AddrState::Preferred);
+        let cases = [
+            (
+                vec![dad_failed, tentative, deprecated, preferred, older],
+                vec!["2001:db8::1", "2001:db8::2", "2001:db8::77", "2001:db8::55"],
+            ),
+            (vec![dad_failed, tentative], vec!["2001:db8::55"]),
+            (vec![dad_failed], vec![]),
+        ];
+        for (input, expected) in cases {
+            let addrs = input
+                .iter()
+                .map(|(addr, state)| (addr.parse().unwrap(), *state));
+            let expected: Vec<IpAddr> = expected.iter().map(|addr| addr.parse().unwrap()).collect();
+            assert_eq!(usable_addrs(addrs.collect()), expected, "{:?}", input);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_parse_if_inet6() {
+        let text = "\
+20010db8000000000000000000000002 02 40 00 80     eth0
+20010db8000000000000000000000099 02 40 00 c8     eth0
+20010db8000000000000000000000077 02 40 00 a0     eth0
+20010db8000000000000000000000055 02 40 00 c0     eth0
+fe800000000000000000000000000001 02 40 20 80     eth0
+00000000000000000000000000000001 01 80 10 80       lo
+garbage
+";
+        let states = parse_if_inet6(text);
+        let cases = [
+            (2, "2001:db8::2", Some(AddrState::Preferred)),
+            (2, "2001:db8::99", Some(AddrState::DadFailed)), // also tentative
+            (2, "2001:db8::77", Some(AddrState::Deprecated)),
+            (2, "2001:db8::55", Some(AddrState::Tentative)),
+            (2, "fe80::1", Some(AddrState::Preferred)),
+            (1, "::1", Some(AddrState::Preferred)),
+            (3, "2001:db8::2", None),
+        ];
+        assert_eq!(states.len(), 6);
+        for (index, addr, expected) in cases {
+            let key = (iface_index(index), addr.parse().unwrap());
+            assert_eq!(states.get(&key).copied(), expected, "{index} {addr}");
         }
     }
 }

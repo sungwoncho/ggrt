@@ -15,7 +15,15 @@ The next hop we send with a route depends on the peer:
 Our own address comes from the session. For the other family, we use the
 first address of that family on the session's interface, skipping loopback,
 link-local and multicast addresses. An IPv4 link-local address
-(169.254.0.0/16) is used if the interface has no other IPv4 address:
+(169.254.0.0/16) is used if the interface has no other IPv4 address. On Linux,
+the state of an IPv6 address counts too:
+
+- One that failed duplicate address detection is never used: another host has it.
+- A deprecated one is used only if there is no normal one.
+- A tentative one, still in duplicate address detection, is used only if there is
+  no other. This happens when the session comes up right after the address was added.
+
+So the next hop is:
 
 | | IPv4 session | IPv6 session |
 |---|---|---|

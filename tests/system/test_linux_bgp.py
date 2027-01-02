@@ -96,14 +96,64 @@ def test_local_next_hop(
     ))
     poll_until(r1.is_established, "session did not establish")
 
-    def received() -> bool:
-        lines = r2.ggsh("show bgp routes").splitlines()
-        return any(
-            prefix in line and f"via {nh} " in " ".join(lines[idx : idx + 2]) + " "
-            for idx, line in enumerate(lines)
-        )
+    poll_until(
+        lambda: r2.has_bgp_route_via(prefix, nh), f"{prefix} not received via {nh}",
+    )
 
-    poll_until(received, f"{prefix} not received via {nh}")
+
+@pytest.mark.parametrize(
+    "state, addrs, nh",
+    [
+        pytest.param(
+            "dadfailed", ["2001:db8:200::1/64 nodad", "2001:db8:200::99/64"],
+            "2001:db8:200::1", id="dad-failed",
+        ),
+        pytest.param(
+            "deprecated",
+            ["2001:db8:200::1/64 nodad", "2001:db8:200::77/64 nodad preferred_lft 0"],
+            "2001:db8:200::1", id="deprecated",
+        ),
+        pytest.param(
+            "tentative", ["2001:db8:200::55/64"], "2001:db8:200::55", id="only-tentative",
+        ),
+    ],
+)
+def test_next_hop_by_addr_state(topo: Topo, state: str, addrs: list[str], nh: str) -> None:
+    """r1 sends r2 an IPv6 route over an IPv4 session. r2 also has 2001:db8:200::99.
+
+    r1's addresses, oldest first                       next hop
+    2001:db8:200::1, 2001:db8:200::99 (DAD-failed)     2001:db8:200::1
+    2001:db8:200::1, 2001:db8:200::77 (deprecated)     2001:db8:200::1
+    2001:db8:200::55 (tentative)                       2001:db8:200::55
+
+    r2 must receive the route with that next hop.
+    """
+    r1, r2 = topo.router("r1"), topo.router("r2")
+    topo.add_link(r1, r2)
+    r2.ip(f"addr add 2001:db8:200::99/64 dev {r2.iface} nodad")
+    # One probe a second, so that ::55 stays tentative.
+    r1.run("sysctl", "-qw", f"net.ipv6.conf.{r1.iface}.dad_transmits=600")
+    r1.ip(f"addr del {r1.addr_v6}/64 dev {r1.iface}")
+    for addr in addrs:
+        r1.ip(f"addr add dev {r1.iface} {addr}")
+
+    def has_state() -> bool:
+        links = r1.ip_json(f"addr show dev {r1.iface} scope global")
+        return any(addr.get(state) for link in links for addr in link["addr_info"])
+
+    poll_until(has_state, f"r1 has no {state} address")
+    prefix = "2001:db8:99::/48"
+    family_conf = block("family ipv6 unicast")
+    r1.start("ggbgpd", bgp_conf(
+        "1.1.1.1",
+        f"originate {prefix} nexthop 2001:db8:ffff::1",
+        peer_conf("r2", r2.addr, "next-hop-self true", family_conf),
+    ))
+    r2.start("ggbgpd", bgp_conf("2.2.2.2", peer_conf("r1", r1.addr, family_conf)))
+    poll_until(
+        lambda: r2.has_bgp_route_via(prefix, nh), f"{prefix} not received via {nh}",
+    )
+    assert has_state(), f"r1's address is no longer {state}"
 
 
 def test_tunnels_with_same_address(topo: Topo) -> None:
