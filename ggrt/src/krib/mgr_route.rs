@@ -94,6 +94,9 @@ impl RouteManager {
     pub fn add_stale_routes(&mut self, routes: Vec<ObservedRoute>) {
         for route in routes {
             let prefix = route.prefix;
+            if let (IpNetwork::V4(_), Some(id)) = (prefix, route.nh_id) {
+                self.groups.add_stale(id.into());
+            }
             self.update_observed(prefix, ObservedInstall::Stale(Box::new(route)));
         }
     }
@@ -130,6 +133,8 @@ impl RouteManager {
                 unused += 1;
             }
         }
+        self.groups.release_stale();
+        self.resize_groups();
         unused
     }
 
@@ -305,6 +310,12 @@ impl RouteManager {
         match self.nh_mode {
             NhMode::Group => {
                 for group in changed_groups {
+                    // The kernel can have changed the group itself, without carrier on a
+                    // link. Then no write to it follows.
+                    let routes = self.groups.routes(&group).copied();
+                    let with_own_nhs: Vec<_> =
+                        routes.filter(|prefix| self.has_own_nhs(prefix)).collect();
+                    self.to_reconcile.extend(with_own_nhs);
                     self.groups.mark_changed(group);
                 }
             }
@@ -400,12 +411,10 @@ impl RouteManager {
                 | RouteOutcome::NhsCarrierDown
                 | RouteOutcome::NhsCarrierUp
                 | RouteOutcome::NhsLive => false,
-                // It may have deleted them. With groups, we find out when we read
-                // the groups.
+                // It may have deleted them. If they point to a group, we find out
+                // when we read the groups.
                 RouteOutcome::NhsDead | RouteOutcome::NhsDeleted | RouteOutcome::RouteDeleted => {
-                    self.nh_mode() != NhMode::Group
-                        && dest.observed.may_be_installed()
-                        && !dest.has_stale_route()
+                    self.has_own_nhs(prefix) && !dest.has_stale_route()
                 }
             }
         });
@@ -413,6 +422,13 @@ impl RouteManager {
             self.set_observed(&prefix, ObservedInstall::Unknown);
             self.to_reconcile.insert(prefix);
         }
+    }
+
+    /// Whether the kernel has, or may have, our route for `prefix` with its own next
+    /// hops instead of a group.
+    fn has_own_nhs(&self, prefix: &IpNetwork) -> bool {
+        let observed = self.observed(prefix);
+        observed.may_be_installed() && observed.nh_group().is_none()
     }
 
     /// Prefixes of our routes with a gateway on this interface.
@@ -707,10 +723,17 @@ impl RouteManager {
     /// Decides what to write to the kernel for up to `max` prefixes. What the kernel
     /// refused is left out until its backoff is over, unless it changed.
     pub fn plan_route_changes(&mut self, max: usize) -> Vec<RouteWrite> {
+        self.resize_groups();
         let prefixes = self.take_to_reconcile(max).into_iter();
         prefixes
             .filter_map(|prefix| self.reconcile_route(prefix))
             .collect()
+    }
+
+    /// IPv4 routes of groups that became large or small have to be written.
+    fn resize_groups(&mut self) {
+        let resized = self.groups.resize(self.route_count().ipv4);
+        self.to_reconcile.extend(resized);
     }
 
     /// Compares the route we intend for `prefix` with the one the kernel has. Returns
@@ -753,8 +776,8 @@ impl RouteManager {
     }
 
     /// Applies the new states of groups. Their selected routes have to be written,
-    /// unless they use the group in the kernel already. If it has none, they have to
-    /// be deleted, or fail.
+    /// unless they point to the group in the kernel already. If it has none, they
+    /// have to be deleted, or fail.
     pub fn update_groups(&mut self, changes: Vec<GroupStateChange>) {
         for GroupStateChange { group, state } in changes {
             self.groups.set_state(&group, state);
@@ -879,7 +902,14 @@ impl RouteManager {
         }
         let (_, group) = self.routes.get(prefix)?.selected()?;
         let nhs = match self.nh_mode() {
-            NhMode::Group => IntendedNhs::Group(self.groups.assigned_id(group)?),
+            NhMode::Group => {
+                let id = self.groups.assigned_id(group)?;
+                if self.groups.points_to(prefix, id) {
+                    IntendedNhs::Group(id)
+                } else {
+                    IntendedNhs::Inline(self.route_nhs(prefix)?)
+                }
+            }
             NhMode::Inline => IntendedNhs::Inline(self.route_nhs(prefix)?),
         };
         Some(IntendedRoute {

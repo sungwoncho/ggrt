@@ -456,6 +456,58 @@ def test_dead_ecmp_gateway(topo: Topo) -> None:
         )
 
 
+def test_address_bounce(topo: Topo) -> None:
+    """r2 gets 61 routes from r1:
+
+    prefixes                         next hop
+    10.99.0.0/24                     10.200.1.1, r3
+    10.98.0.0/24 to 10.98.59.0/24    10.200.0.1, r1
+
+    So few routes go via r3 that 10.99.0.0/24 has its own gateway in the kernel,
+    not a next hop group. When r2 loses 10.200.1.2, its address on the link to
+    r3, the kernel deletes the route without a message. r2 has the address back
+    at once, and must install the route again. The same if that happens after r2
+    crashed, before r1 has sent the route again.
+    """
+    r1, r2 = linked_pair(topo)
+    r3 = topo.router("r3")
+    topo.add_link(r3, r2)
+    to_r3 = r2.links[1]
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1",
+        f"originate {PREFIX} nexthop {r3.addr}",
+        *(f"originate 10.98.{num}.0/24 nexthop {r1.addr}" for num in range(60)),
+        peer_conf("r2", r2.addr),
+    ))
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2", peer_conf("r1", r1.addr),
+    ))
+
+    def installed() -> bool:
+        return r2.has_our_route(PREFIX, r3.addr, to_r3.iface)
+
+    def has_own_gateway() -> bool:
+        return any(
+            route["dst"] == PREFIX and "nhid" not in route for route in r2.our_routes()
+        )
+
+    poll_until(lambda: len(r2.our_routes()) == 61, "routes not installed")
+    poll_until(lambda: installed() and has_own_gateway(), "route points to a next hop group")
+    addr = f"{to_r3.addr}/24 dev {to_r3.iface}"
+    bounce = f"addr del {addr}\naddr add {addr}\n"
+    for _ in range(20):
+        r2.run("ip", "-batch", "-", stdin=bounce)
+        poll_until(installed, "route lost after its interface lost its address for a moment")
+
+    r2.stop(signal.SIGKILL)
+    r1.stop()
+    r2.start("ggrtd")
+    assert installed(), "route deleted after a crash"
+    r2.run("ip", "-batch", "-", stdin=bounce)
+    r1.start("ggrtd")
+    poll_until(installed, "route lost after a crash and a moment without the address")
+
+
 def test_remove_one_of_two_addresses(topo: Topo) -> None:
     """r2 must keep its routes via r1 when it loses one of its two addresses:
 

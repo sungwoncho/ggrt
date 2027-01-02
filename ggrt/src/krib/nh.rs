@@ -26,7 +26,7 @@ use super::IntendedNh;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NhMode {
     /// Routes point to a next hop group in the kernel. One write to the group
-    /// moves them all.
+    /// moves them all. IPv4 routes of a small group have their own gateways.
     Group,
     /// Each route has its own gateways, for a kernel without next hop groups.
     #[default]

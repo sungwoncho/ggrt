@@ -268,8 +268,8 @@ async fn run(nhs: usize, nh_groups: bool) {
         for round in 0..6 {
             let before = writes.load(Ordering::Relaxed);
             // With groups, one write moves the routes. The one next hop has few
-            // routes, so they move to a new group, which rewrites them. The last
-            // time, they join the others' group, which has that gateway already.
+            // routes, so they are written again, and get a new group. The last time,
+            // they join the others' group, which has that gateway already.
             let expected = match (nh_groups, name, round) {
                 (false, ..) | (true, "one", 5) => affected,
                 (true, "one", _) => affected + 1,
