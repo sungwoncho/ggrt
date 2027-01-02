@@ -22,6 +22,7 @@ use crate::bgp::rpki::manager::{RpkiCacheState, RpkiOp};
 use crate::bgp::rpki::vrp::{RpkiValidation, Vrp};
 use crate::bgp::table::{Rib, Route, RoutePath};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
+use crate::channel::request;
 use crate::conf::bgp::{ActionsConfig, Asn, DefinedSetConfig, StatementConfig};
 use crate::net::IpNetwork;
 use std::net::IpAddr;
@@ -52,10 +53,10 @@ pub enum MgmtOp {
     GetRoutesStream {
         table: Table,
         afi_safi: Option<AfiSafi>,
-        tx: mpsc::UnboundedSender<Route>,
+        response: oneshot::Sender<Result<mpsc::UnboundedReceiver<Route>, Error>>,
     },
     GetPeersStream {
-        tx: mpsc::UnboundedSender<GetPeersResponse>,
+        response: oneshot::Sender<Result<mpsc::UnboundedReceiver<GetPeersResponse>, Error>>,
     },
     GetServerInfo {
         response: oneshot::Sender<Result<(IpAddr, u16, u64, u64), Error>>,
@@ -182,8 +183,10 @@ impl BgpServer {
             MgmtOp::GetRoutesStream {
                 table,
                 afi_safi,
-                tx,
+                response,
             } => {
+                let (tx, rx) = mpsc::unbounded_channel();
+                let _ = response.send(Ok(rx));
                 if let Ok(routes) = self.get_routes(table, afi_safi) {
                     for route in routes {
                         if tx.send(route).is_err() {
@@ -192,8 +195,8 @@ impl BgpServer {
                     }
                 }
             }
-            MgmtOp::GetPeersStream { tx } => {
-                self.handle_get_peers_stream(tx);
+            MgmtOp::GetPeersStream { response } => {
+                self.handle_get_peers_stream(response);
             }
             MgmtOp::GetServerInfo { response } => {
                 let num_routes = self.rib.loc().len() as u64;
@@ -320,23 +323,9 @@ impl BgpServer {
             return;
         };
 
-        let (state_tx, state_rx) = oneshot::channel();
-        if rpki_op_tx
-            .send(RpkiOp::GetState { response: state_tx })
-            .is_err()
-        {
-            let _ = response.send(Ok((vec![], vrp_table_len)));
-            return;
-        }
-
-        match state_rx.await {
-            Ok(state) => {
-                let _ = response.send(Ok((state.caches, vrp_table_len)));
-            }
-            Err(_) => {
-                let _ = response.send(Ok((vec![], vrp_table_len)));
-            }
-        }
+        let state = request(rpki_op_tx, |response| RpkiOp::GetState { response }).await;
+        let caches = state.map(|state| state.caches).unwrap_or_default();
+        let _ = response.send(Ok((caches, vrp_table_len)));
     }
 
     fn handle_get_rpki_validation(

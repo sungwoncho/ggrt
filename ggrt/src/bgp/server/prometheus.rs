@@ -22,13 +22,14 @@ use super::{BgpServer, ServerOp};
 use crate::bgp::metrics::{self, prometheus_name};
 use crate::bgp::peer::PeerStatistics;
 use crate::bgp::wire::mp::AfiSafi;
+use crate::channel::request;
 use crate::conf::bgp::{BgpConfig, PrometheusConfig};
 use crate::krib::KribStats;
 use crate::telemetry::prometheus::{serve, ConnectionLimits, MetricFamily, MetricType, Sample};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tracing::{error, info};
 
 impl BgpServer {
@@ -112,11 +113,10 @@ async fn run_listener(
 /// One scrape: snapshot from the server loop, then per-peer statistics
 /// fan-out. None (-> 503) when the server is gone.
 async fn scrape(server_op_tx: &mpsc::UnboundedSender<ServerOp>) -> Option<Vec<MetricFamily>> {
-    let (tx, rx) = oneshot::channel();
-    server_op_tx
-        .send(ServerOp::GetMetricsSnapshot { response: tx })
-        .ok()?;
-    let snapshot = rx.await.ok()?;
+    let snapshot = request(server_op_tx, |response| ServerOp::GetMetricsSnapshot {
+        response,
+    })
+    .await?;
     let stats = collect_peer_statistics(&snapshot.peers).await;
     let krib = snapshot.krib.stats().await;
     Some(build_families(&snapshot, &stats, krib.as_ref()))

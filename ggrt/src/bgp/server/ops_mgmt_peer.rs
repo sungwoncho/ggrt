@@ -231,7 +231,12 @@ impl BgpServer {
         });
     }
 
-    pub(super) fn handle_get_peers_stream(&self, tx: mpsc::UnboundedSender<GetPeersResponse>) {
+    pub(super) fn handle_get_peers_stream(
+        &self,
+        response: oneshot::Sender<Result<mpsc::UnboundedReceiver<GetPeersResponse>, Error>>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = response.send(Ok(rx));
         for (addr, entry) in self.peers.iter() {
             if tx.send(self.peer_summary(*addr, entry)).is_err() {
                 break;
