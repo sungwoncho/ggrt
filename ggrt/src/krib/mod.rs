@@ -398,7 +398,7 @@ pub enum RouteState {
     Unreachable,
     /// The route to its next hop is a blackhole.
     Blackhole,
-    /// The kernel refused it.
+    /// The kernel refused it, or it resolves through itself.
     Failed(KernelError),
     /// Ours from the last run. Still in the kernel.
     Stale,

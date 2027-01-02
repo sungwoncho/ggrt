@@ -299,7 +299,8 @@ pub struct Destination {
     routes: Vec<Route>,
     /// Our route in the kernel.
     pub observed: ObservedInstall,
-    /// Why the kernel refused our route when we last wrote it.
+    /// Why our route isn't in the kernel: the kernel refused it when we last wrote it,
+    /// or it resolves through itself.
     pub install_err: Option<KernelError>,
 }
 
@@ -566,7 +567,7 @@ impl Destination {
             .is_some_and(|(selected, _)| selected == protocol)
     }
 
-    /// The kernel refused our route.
+    /// The kernel refused our route, or it resolves through itself.
     pub fn is_refused(&self) -> bool {
         self.install_err.is_some()
     }

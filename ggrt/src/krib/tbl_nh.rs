@@ -14,13 +14,14 @@
 
 //! The next hops in use, and what each one resolves to.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
 use std::net::IpAddr;
 use std::sync::Arc;
 
 use tracing::debug;
 
+use super::kernel::Gateway;
 use super::mgr_route::unlink;
 use super::resolve::ResolvedNh;
 use super::tbl_route::NhGroup;
@@ -157,6 +158,17 @@ impl NhTable {
     /// What `nh` resolves to. None until it is resolved.
     pub fn resolved(&self, nh: &Nh) -> Option<&ResolvedNh> {
         self.nhs.get(nh)?.resolved.as_ref()
+    }
+
+    /// The gateways that next hops resolve to.
+    pub fn gateways(&self) -> impl Iterator<Item = &Gateway> {
+        let resolved = self
+            .nhs
+            .values()
+            .filter_map(|entry| entry.resolved.as_ref());
+        resolved
+            .filter_map(ResolvedNh::gateways)
+            .flat_map(BTreeMap::keys)
     }
 
     /// The groups that have `nh`.

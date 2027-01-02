@@ -378,7 +378,10 @@ fn tree_show_krib() -> Vec<Node> {
             RouteState::Blackhole,
             "Routes whose next hop is routed to a blackhole",
         ),
-        (RouteState::Failed, "Routes the kernel refused"),
+        (
+            RouteState::Failed,
+            "Routes the kernel refused, or that resolve through themselves",
+        ),
         (RouteState::Stale, "Our routes from the last run"),
         (RouteState::Kernel, "Routes of the OS and other programs"),
         (

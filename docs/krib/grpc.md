@@ -8,7 +8,7 @@ Every call of `ggrt.krib.KribService`, defined in [`krib.proto`](../../proto/kri
 
 ## Example
 
-List our routes that the kernel refused, and why:
+List our routes that failed, and why:
 
 ```python
 import grpc
@@ -43,7 +43,7 @@ Returns our routes and the kernel's other routes as a stream of `Route`, IPv4 fi
 | `next_hops` | list of [NextHop](#nexthop) | Next hops as BGP gave them |
 | `gateways` | list of [Gateway](#gateway) | Where the route sends traffic |
 | `state` | RouteState | See below |
-| `error` | string, optional | Why the kernel refused it |
+| `error` | string, optional | Why it is in `ROUTE_STATE_FAILED` |
 
 | State | Meaning |
 |---|---|
@@ -51,7 +51,7 @@ Returns our routes and the kernel's other routes as a stream of `Route`, IPv4 fi
 | `ROUTE_STATE_PENDING` | Not written yet, or about to change |
 | `ROUTE_STATE_UNREACHABLE` | None of its next hops can be reached |
 | `ROUTE_STATE_BLACKHOLE` | The route to its next hop is a `blackhole` route |
-| `ROUTE_STATE_FAILED` | The kernel refused it, see `error` |
+| `ROUTE_STATE_FAILED` | The kernel refused it, or it [resolves through itself](configuration.md#routes-through-themselves). See `error` |
 | `ROUTE_STATE_STALE` | Ours from before a restart, not sent again yet |
 | `ROUTE_STATE_KERNEL` | From the OS or another program |
 | `ROUTE_STATE_SKIPPED` | We don't install it, because one of our interfaces is on this subnet. The kernel reaches the subnet directly |

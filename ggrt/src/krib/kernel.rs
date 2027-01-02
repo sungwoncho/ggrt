@@ -360,6 +360,9 @@ pub struct FibSnapshot {
 pub enum KernelError {
     /// Gateway not on a connected subnet (ENETUNREACH).
     Unreachable,
+    /// The route would be the route to its own gateways. Never sent to the
+    /// kernel.
+    ResolvesItself,
     /// The prefix or next hop id is already in use (EEXIST).
     Exists,
     /// No such route on delete (ESRCH, ENOENT).
@@ -385,6 +388,7 @@ impl KernelError {
     pub fn reason(&self) -> &'static str {
         match self {
             KernelError::Unreachable => "Unreachable",
+            KernelError::ResolvesItself => "ResolvesItself",
             KernelError::Exists => "Exists",
             KernelError::NotFound => "NotFound",
             KernelError::Permission => "Permission",
@@ -399,6 +403,7 @@ impl fmt::Display for KernelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             KernelError::Unreachable => write!(f, "next hop unreachable"),
+            KernelError::ResolvesItself => write!(f, "next hop resolves through the route itself"),
             KernelError::Exists => write!(f, "route exists"),
             KernelError::NotFound => write!(f, "route not found"),
             KernelError::Permission => write!(f, "permission denied"),

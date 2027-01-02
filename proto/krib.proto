@@ -30,7 +30,7 @@ enum RouteState {
     ROUTE_STATE_PENDING = 2;      // Not written yet, or about to change
     ROUTE_STATE_UNREACHABLE = 3;  // No next hop can be reached
     ROUTE_STATE_BLACKHOLE = 4;    // The route to its next hop is a blackhole
-    ROUTE_STATE_FAILED = 5;       // The kernel refused it
+    ROUTE_STATE_FAILED = 5;       // The kernel refused it, or it resolves through itself
     ROUTE_STATE_STALE = 6;        // Ours from the last run, still in the kernel
     ROUTE_STATE_KERNEL = 7;       // From the OS or another program
     ROUTE_STATE_SKIPPED = 8;      // Not installed: one of our interfaces is on this subnet
@@ -58,7 +58,7 @@ message Route {
     repeated NextHop next_hops = 5;       // As the protocol gave them
     repeated Gateway gateways = 6;        // Where it sends traffic
     RouteState state = 7;
-    optional string error = 8;            // Why the kernel refused it
+    optional string error = 8;            // Why it is in ROUTE_STATE_FAILED
 }
 
 enum NextHopKind {

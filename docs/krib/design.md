@@ -203,7 +203,7 @@ struct RouteTable {
 struct Destination {                  // one per prefix
     routes: Vec<Route>,               // lowest metric first, ours first when equal
     observed: ObservedInstall,        // our route as the kernel has it
-    install_err: Option<KernelError>, // why the kernel refused our last write
+    install_err: Option<KernelError>, // why the kernel refused our last write, or ResolvesItself
 }
 
 enum Route {
@@ -265,7 +265,7 @@ enum ObservedNhs {                    // of our route in the kernel
     Inline(Arc<Vec<ObservedNh>>),      // has its own next hops
 }
 
-enum KernelError { Unreachable, Exists, NotFound, Permission, InUse, Unsupported, Io(i32) }
+enum KernelError { Unreachable, ResolvesItself, Exists, NotFound, Permission, InUse, Unsupported, Io(i32) }
 ```
 
 - Per prefix, a protocol gives one route. Its next hops map each next
@@ -500,6 +500,45 @@ we would lose the whole LAN until BGP removes the route.
   route for it right away.
 - More specific routes inside the subnet are installed.
 
+### Routes through themselves
+
+A route can cover its own gateway. Say eth0 has `2001:db8:1::10/64`, and the
+eBGP peer `2001:db8:1::2` on that LAN announces its own address:
+
+| Route | Metric |
+|---|---|
+| `2001:db8:1::/64 dev eth0 proto kernel` | 256 |
+| `2001:db8:1::2/128 via 2001:db8:1::2 proto 210` | 20 |
+
+Ours would be the best route to `2001:db8:1::2`, so it would say: to reach
+`2001:db8:1::2`, go through `2001:db8:1::2`. Linux then refuses new IPv6
+gateways that this route covers, see
+[A gateway behind another gateway](#a-gateway-behind-another-gateway).
+
+So we don't install a route that covers one of its gateways and would be used
+instead of every other route in the kernel to it (RFC 4271 Section 9.1.2.1): ours
+is more specific, or has the same prefix and no higher metric.
+
+| Our route, via `2001:db8:1::2` | Installed? |
+|---|---|
+| `2001:db8:1::2/128` | no |
+| `2001:db8:1::/65`, half of the LAN | no |
+| `::/0` | yes, the LAN's `/64` is more specific |
+| `2001:db8:1::3/128`, another neighbor's address | yes, it doesn't cover its gateway |
+
+- The route is `Failed`, with `ResolvesItself` in the prefix's `install_err`, and we
+  delete it if the kernel has it. We don't retry it on a timer: the kernel didn't
+  refuse it.
+- One such gateway is enough. With `2001:db8:1::2/128` via both `2001:db8:1::2`
+  and `2001:db8:1::3`, we don't install it via `2001:db8:1::3` alone: Linux would
+  then refuse `2001:db8:1::2` as a gateway for all other routes.
+- `onlink` and link-local gateways need no route, so they don't count.
+- When routes or gateways change, krib checks again which of our routes cover a
+  gateway in use. There are normally few.
+- BGP still selects and advertises the route. If its next hop is `Recursive`,
+  BGP doesn't use it in the first place, see
+  [A route to its own next hop](#a-route-to-its-own-next-hop).
+
 ### When a route changes
 
 We install a route with the gateway its next hop is reached through. When
@@ -554,6 +593,7 @@ A prefix of ours must be written to the kernel when:
 - its selected route changed,
 - one of its next hops resolves differently,
 - it became or stopped being a [connected subnet](#connected-subnets),
+- it started or stopped [resolving through itself](#routes-through-themselves),
 - someone added, changed or deleted a route for it at our metric, ours included,
 - or a read of the kernel's routes shows that ours is missing or different.
 
@@ -597,10 +637,10 @@ kernel has (`observed`), and write only if they differ:
 | no route | `via 192.0.2.1`, or unknown | delete |
 | no route | `via 192.0.2.1` from before a restart | nothing until the protocols have sent their routes, then delete |
 
-We intend no route if no protocol has one, if its next hops don't resolve, if the
-kernel refused its [next hop group](#next-hop-groups), or if the prefix is a connected
-subnet. For a refused group or a connected subnet, we delete a route from before a
-restart right away.
+We intend no route if no protocol has one, if its next hops don't resolve, if it
+[resolves through itself](#routes-through-themselves), if the kernel refused its
+[next hop group](#next-hop-groups), or if the prefix is a connected subnet. In the last
+three cases, we delete a route from before a restart right away.
 
 What the kernel has is unknown after an interface goes down: Linux deletes routes
 through it without an event. It is also unknown after
@@ -671,7 +711,8 @@ too. When BGP withdraws the `/128`, `2001:db8:5::/48` has to move back to router
 We do the same when one of our interfaces gets an address in a subnet we have a
 route for. Say we reach `2001:db8:1::/64` through router 3, and then eth0 gets
 the address `2001:db8:1::10/64`. We delete our route for the subnet first, or
-the kernel would refuse gateways in it, like `2001:db8:1::12`.
+the kernel would refuse gateways in it, like `2001:db8:1::12`. A route that now
+resolves through itself is deleted first too.
 
 We delete other withdrawn routes only after we write the new ones.
 
