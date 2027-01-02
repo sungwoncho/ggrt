@@ -44,9 +44,8 @@ mod tbl_group;
 mod tbl_nh;
 mod tbl_route;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
-use std::mem::take;
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
@@ -175,6 +174,28 @@ pub enum KribEvent {
     NhUpdates(Vec<NhUpdate>),
     /// A link or address changed. Has every interface.
     IfacesChanged(Vec<IfaceInfo>),
+    /// Routes we wrote to the kernel, or tried to. Each route that a protocol sets
+    /// is in here once, unless it is set again or removed before.
+    RoutesWritten(Vec<WrittenRoute>),
+}
+
+/// A route the kernel now has or refused, or whose next hops can't be reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenRoute {
+    pub prefix: IpNetwork,
+    /// The last update that set the route.
+    pub update_id: UpdateId,
+}
+
+/// Identifies an update of best routes. Later updates have higher ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UpdateId(pub u64);
+
+impl UpdateId {
+    /// The update after this one.
+    pub fn next(self) -> Self {
+        UpdateId(self.0.wrapping_add(1))
+    }
 }
 
 /// The state of a tracked next hop.
@@ -335,7 +356,7 @@ pub struct SessionAddrs {
 #[derive(Debug)]
 pub enum KribOp {
     /// Changes to a protocol's best routes.
-    BestRouteChange(Vec<KribChange>),
+    BestRouteChange(UpdateId, Vec<KribChange>),
     /// Removes all routes of a protocol.
     RemoveProtocol(RouteProtocol),
     /// Families of our routes left in the kernel from the last run.
@@ -460,9 +481,10 @@ impl KribClient {
         KribClient { tx, metric: None }
     }
 
-    /// Applies changes to protocols' best routes. Does nothing if krib has stopped.
-    pub fn update(&self, changes: Vec<KribChange>) {
-        let _ = self.tx.send(KribOp::BestRouteChange(changes));
+    /// Applies changes to protocols' best routes. `update_id` comes back in
+    /// `KribEvent::RoutesWritten`. Does nothing if krib has stopped.
+    pub fn update(&self, update_id: UpdateId, changes: Vec<KribChange>) {
+        let _ = self.tx.send(KribOp::BestRouteChange(update_id, changes));
     }
 
     /// Removes all routes of a protocol. Does nothing if krib has stopped.
@@ -631,42 +653,61 @@ impl KribClient {
     }
 }
 
-/// Items to handle. One that failed is ready again once its backoff is over, or when
-/// it is added again.
+/// Items to handle, oldest first. One that failed is ready again once its backoff is
+/// over, or when it is added again.
 struct WorkQueue<K> {
-    ready: HashSet<K>,
+    /// In the order they were added.
+    ready: BTreeMap<u64, K>,
+    /// The place of each item in `ready`.
+    places: HashMap<K, u64>,
+    next_place: u64,
     backoff: Backoff<K>,
 }
 
 impl<K> Default for WorkQueue<K> {
     fn default() -> Self {
         WorkQueue {
-            ready: HashSet::new(),
+            ready: BTreeMap::new(),
+            places: HashMap::new(),
+            next_place: 0,
             backoff: Backoff::default(),
         }
     }
 }
 
 impl<K: Clone + Eq + Hash + Ord> WorkQueue<K> {
-    /// Adds an item. It doesn't wait, even if it failed before.
+    /// Adds an item. It doesn't wait, even if it failed before. One that is ready
+    /// already keeps its place.
     pub fn insert(&mut self, item: K) {
-        self.ready.insert(item);
+        if self.places.contains_key(&item) {
+            return;
+        }
+        self.places.insert(item.clone(), self.next_place);
+        self.ready.insert(self.next_place, item);
+        self.next_place += 1;
     }
 
     pub fn extend(&mut self, items: impl IntoIterator<Item = K>) {
-        self.ready.extend(items);
+        for item in items {
+            self.insert(item);
+        }
     }
 
-    /// Takes up to `max` of the items that are ready.
+    /// Takes up to `max` of the items that are ready, oldest first.
     pub fn take(&mut self, max: usize) -> Vec<K> {
-        self.ready.extend(self.backoff.take_due());
-        if self.ready.len() <= max {
-            // Emptied one by one, it would keep its space, which slows each later take.
-            return take(&mut self.ready).into_iter().collect();
+        let due = self.backoff.take_due();
+        self.extend(due);
+        let mut items = Vec::with_capacity(max.min(self.ready.len()));
+        while items.len() < max {
+            let Some((_, item)) = self.ready.pop_first() else {
+                break;
+            };
+            self.places.remove(&item);
+            items.push(item);
         }
-        let items: Vec<K> = self.ready.iter().take(max).cloned().collect();
-        for item in &items {
-            self.ready.remove(item);
+        if self.ready.is_empty() {
+            // Emptied, it keeps its space.
+            self.places = HashMap::new();
         }
         items
     }
@@ -674,7 +715,9 @@ impl<K: Clone + Eq + Hash + Ord> WorkQueue<K> {
     /// The item was handled along with another: it isn't ready anymore. Its backoff
     /// stays.
     pub fn skip(&mut self, item: &K) {
-        self.ready.remove(item);
+        if let Some(place) = self.places.remove(item) {
+            self.ready.remove(&place);
+        }
     }
 
     /// The item failed: it waits, longer than the last time.
@@ -690,13 +733,13 @@ impl<K: Clone + Eq + Hash + Ord> WorkQueue<K> {
 
     /// The item is gone.
     pub fn remove(&mut self, item: &K) {
-        self.ready.remove(item);
+        self.skip(item);
         self.backoff.clear(item);
     }
 
     /// Whether the item was added and not taken yet.
     pub fn is_ready(&self, item: &K) -> bool {
-        self.ready.contains(item)
+        self.places.contains_key(item)
     }
 
     /// Whether there is anything to take.
@@ -821,9 +864,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_work_queue() {
         let mut queue = WorkQueue::default();
-        queue.extend(["a", "b", "c"]);
-        assert_eq!(queue.take(2).len(), 2);
-        assert_eq!(queue.take(2).len(), 1);
+        // "b" keeps its place, and "a" loses it.
+        queue.extend(["a", "b", "c", "b"]);
+        queue.skip(&"a");
+        queue.insert("a");
+        assert_eq!(queue.take(2), ["b", "c"]);
+        assert_eq!(queue.take(2), ["a"]);
         assert!(!queue.has_ready());
 
         // Waits after it failed.

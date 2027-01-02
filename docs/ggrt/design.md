@@ -177,6 +177,15 @@ flowchart TD
   receives. krib sends whether it can be reached and at what metric, and
   sends it again when that changes. BGP then picks the best path again for
   each prefix with that next hop, and updates krib and its peers.
+- **Peers wait for installs.** With installs on, we advertise a new best
+  route once krib has tried to write it, so peers don't send traffic we
+  would drop (RFC 4271 Section 9.1.3). A route the kernel refuses is still
+  advertised. Routes we originate don't wait, as krib doesn't install them.
+  A peer that already has the route we replace keeps the old one until then.
+  A peer that gets no path for the prefix anymore gets the withdrawal at
+  once. With ADD-PATH, withdrawing one of several paths waits like an
+  announcement. End-of-RIB waits for the routes that were on their way to
+  the kernel when the peer came up.
 - **Our routes in the kernel** all use protocol 210 and one metric (20 by
   default, configurable), in the main table. The metric is ours: we may
   replace or delete any route at it. We never change routes at other

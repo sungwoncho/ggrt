@@ -290,7 +290,7 @@ mod tests {
     use crate::krib::iface::iface_index;
     use crate::krib::{
         self, IfaceInfo, KernelError, KribChange, MemoryKernel, ObservedRoute, ProtocolRoute,
-        RouteInstall, Weight,
+        RouteInstall, UpdateId, Weight,
     };
     use crate::telemetry::Telemetry;
 
@@ -359,17 +359,20 @@ mod tests {
         let krib = krib::start(kernel, install, Telemetry::default())
             .await
             .unwrap();
-        krib.update(vec![
-            bgp_route(
-                "10.0.0.0/24",
-                &[Nh::Direct(addr("192.0.2.1")), Nh::Direct(addr("192.0.2.2"))],
-            ),
-            bgp_route("10.0.1.0/24", &[Nh::Recursive(addr("10.255.0.9"))]),
-            bgp_route("10.0.2.0/24", &[Nh::Direct(addr("192.0.2.1"))]),
-            bgp_route("10.0.3.0/24", &[Nh::Recursive(addr("203.0.113.1"))]),
-            bgp_route("10.0.4.0/24", &[Nh::Recursive(addr("10.0.0.1"))]),
-            bgp_route("192.0.2.0/24", &[Nh::Direct(addr("192.0.2.1"))]),
-        ]);
+        krib.update(
+            UpdateId(0),
+            vec![
+                bgp_route(
+                    "10.0.0.0/24",
+                    &[Nh::Direct(addr("192.0.2.1")), Nh::Direct(addr("192.0.2.2"))],
+                ),
+                bgp_route("10.0.1.0/24", &[Nh::Recursive(addr("10.255.0.9"))]),
+                bgp_route("10.0.2.0/24", &[Nh::Direct(addr("192.0.2.1"))]),
+                bgp_route("10.0.3.0/24", &[Nh::Recursive(addr("203.0.113.1"))]),
+                bgp_route("10.0.4.0/24", &[Nh::Recursive(addr("10.0.0.1"))]),
+                bgp_route("192.0.2.0/24", &[Nh::Direct(addr("192.0.2.1"))]),
+            ],
+        );
         // Handled only once everything before it is written.
         krib.converged();
         with_krib(krib)

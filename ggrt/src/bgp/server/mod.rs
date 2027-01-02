@@ -16,6 +16,7 @@ mod bmp;
 pub(crate) mod config;
 mod config_task;
 mod handle;
+mod installs;
 mod krib;
 pub(crate) mod metrics;
 mod peer;
@@ -66,6 +67,7 @@ use crate::net::{bind_listener_socket, IpNetwork, LISTEN_BACKLOG};
 use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
 use crate::thread::TaskThread;
+use installs::PendingInstalls;
 use krib::{wait_until, Krib};
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
@@ -207,6 +209,8 @@ pub struct BgpServer {
     /// The krib client, and what krib sent us.
     krib: Krib,
     restart_mgr: RestartManager,
+    /// Best routes not in the kernel yet.
+    installs: PendingInstalls,
 }
 
 /// The `service` block this daemon owns in ggrt.conf.
@@ -305,6 +309,7 @@ impl BgpServer {
             prometheus_listener: None,
             krib: Krib::disconnected(),
             restart_mgr: RestartManager::new(),
+            installs: PendingInstalls::default(),
         })
     }
 
@@ -465,9 +470,10 @@ impl BgpServer {
                     self.handle_server_op(op).await;
                 }
 
-                Some(event) = self.krib.krib_event_rx.recv() => {
-                    self.handle_krib_event(event).await;
-                }
+                event = self.krib.next_event() => match event {
+                    Some(event) => self.handle_krib_event(event).await,
+                    None => self.handle_krib_stopped().await,
+                },
 
                 now = wait_until(pending_nh_deadline) => self.expire_pending_nhs(now).await,
 

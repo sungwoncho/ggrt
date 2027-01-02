@@ -56,6 +56,20 @@ pub enum RouteWrite {
     Delete(IpNetwork),
     /// Can't be written: the kernel refused its group.
     Refused(IpNetwork, KernelError),
+    /// Nothing to write: the kernel has what we intend, or a stale route that stays
+    /// until `delete_stale`.
+    Nothing(IpNetwork),
+}
+
+impl RouteWrite {
+    pub fn prefix(&self) -> IpNetwork {
+        match self {
+            RouteWrite::Add(route) => route.prefix,
+            RouteWrite::Delete(prefix)
+            | RouteWrite::Refused(prefix, _)
+            | RouteWrite::Nothing(prefix) => *prefix,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -704,23 +718,24 @@ impl RouteManager {
         self.to_reconcile.has_ready()
     }
 
-    /// Decides what to write to the kernel for up to `max` prefixes. What the kernel
-    /// refused is left out until its backoff is over, unless it changed.
+    /// Decides what to write to the kernel for each of up to `max` prefixes, oldest
+    /// first. What the kernel refused is left out until its backoff is over, unless it
+    /// changed.
     pub fn plan_route_changes(&mut self, max: usize) -> Vec<RouteWrite> {
         let prefixes = self.take_to_reconcile(max).into_iter();
         prefixes
-            .filter_map(|prefix| self.reconcile_route(prefix))
+            .map(|prefix| self.reconcile_route(prefix))
             .collect()
     }
 
     /// Compares the route we intend for `prefix` with the one the kernel has. Returns
-    /// what to write to make them the same, if anything.
-    fn reconcile_route(&mut self, prefix: IpNetwork) -> Option<RouteWrite> {
+    /// what to write to make them the same.
+    fn reconcile_route(&mut self, prefix: IpNetwork) -> RouteWrite {
         let write = self.route_write(prefix);
         match write {
-            Some(RouteWrite::Add(_) | RouteWrite::Refused(..)) => {}
-            Some(RouteWrite::Delete(_)) => self.set_install_err(&prefix, None),
-            None => {
+            RouteWrite::Add(_) | RouteWrite::Refused(..) => {}
+            RouteWrite::Delete(_) => self.set_install_err(&prefix, None),
+            RouteWrite::Nothing(_) => {
                 let is_stale = self.observed(&prefix).stale().is_some();
                 if is_stale && self.is_as_intended(&prefix) {
                     self.release_stale_route(&prefix);
@@ -732,24 +747,27 @@ impl RouteManager {
         write
     }
 
-    /// The write that makes the kernel's route for `prefix` the one we intend. None if
-    /// it is already, or if a stale one stays until `delete_stale`.
-    fn route_write(&self, prefix: IpNetwork) -> Option<RouteWrite> {
+    /// The write that makes the kernel's route for `prefix` the one we intend.
+    fn route_write(&self, prefix: IpNetwork) -> RouteWrite {
         let observed = self.observed(&prefix);
         if let Some(intended) = self.intended_route(&prefix) {
-            return (!observed.matches(&intended)).then_some(RouteWrite::Add(intended));
+            if observed.matches(&intended) {
+                return RouteWrite::Nothing(prefix);
+            }
+            return RouteWrite::Add(intended);
         }
         if !self.is_connected(&prefix) {
             if let Some(err) = self.group_error(&prefix) {
-                return Some(RouteWrite::Refused(prefix, err.clone()));
+                return RouteWrite::Refused(prefix, err.clone());
             }
             if observed.stale().is_some() {
-                return None;
+                return RouteWrite::Nothing(prefix);
             }
         }
-        observed
-            .may_be_installed()
-            .then_some(RouteWrite::Delete(prefix))
+        if observed.may_be_installed() {
+            return RouteWrite::Delete(prefix);
+        }
+        RouteWrite::Nothing(prefix)
     }
 
     /// Applies the new states of groups. Their selected routes have to be written,
@@ -810,7 +828,12 @@ impl RouteManager {
         }
     }
 
-    /// Takes up to `max` of the prefixes to reconcile.
+    /// Whether the route for `prefix` still has to be reconciled.
+    pub fn is_pending(&self, prefix: &IpNetwork) -> bool {
+        self.to_reconcile.is_ready(prefix)
+    }
+
+    /// Takes up to `max` of the prefixes to reconcile, oldest first.
     pub(super) fn take_to_reconcile(&mut self, max: usize) -> Vec<IpNetwork> {
         self.to_reconcile.take(max)
     }
@@ -933,7 +956,7 @@ impl RouteManager {
         if let Some((metric, (protocol, group))) = self.metric.zip(dest.selected()) {
             let nhs = self.route_nhs(prefix).unwrap_or_default();
             let gateways: Vec<ObservedNh> = nhs.iter().map(ObservedNh::from).collect();
-            let state = if self.to_reconcile.is_ready(prefix) {
+            let state = if self.is_pending(prefix) {
                 RouteState::Pending
             } else {
                 self.route_state(dest, group, !gateways.is_empty())
@@ -1433,13 +1456,12 @@ mod tests {
                 }
                 route_mgr.update_observed(net(prefix), observed.clone());
                 route_mgr.set_install_err(&net(prefix), Some(KernelError::Unreachable));
-                let write = route_mgr
-                    .reconcile_route(net(prefix))
-                    .map(|write| match write {
-                        RouteWrite::Add(_) => "add",
-                        RouteWrite::Delete(_) => "delete",
-                        RouteWrite::Refused(..) => "refused",
-                    });
+                let write = match route_mgr.reconcile_route(net(prefix)) {
+                    RouteWrite::Add(_) => Some("add"),
+                    RouteWrite::Delete(_) => Some("delete"),
+                    RouteWrite::Refused(..) => Some("refused"),
+                    RouteWrite::Nothing(_) => None,
+                };
                 assert_eq!(write, expected, "{}, has route: {}", name, has_route);
 
                 // An add keeps the last error until the kernel accepts it.

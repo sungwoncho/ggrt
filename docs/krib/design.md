@@ -65,7 +65,7 @@ flowchart TD
   config -->|"KribOp: retain-fib, fib-sync-interval"| krib["krib task: interfaces, routes"]
   grpc -->|"KribOp: list routes, next hops"| krib
   bgp["BGP (OSPF, static later)"] -->|"KribOp: best routes, next hops to track"| krib
-  krib -->|"KribEvent: next hop states, interfaces"| bgp
+  krib -->|"KribEvent: next hop states, interfaces, written routes"| bgp
   monitor["kernel monitor"] -->|"what the event socket received"| krib
   krib <-->|"write socket: writes, full reads of routes"| kernel["kernel"]
   kernel -->|"event socket: changes by others"| monitor
@@ -75,7 +75,7 @@ flowchart TD
 |---|---|---|---|
 | `KribOp` | BGP, gRPC, config task | krib task | Requests: best routes to install, next hops to track, routes to list. |
 | `NetlinkEvent`, on FreeBSD `KernelEvent` | kernel monitor | krib task | What the event socket received: changes to interfaces, others' routes and our next hop groups. The monitor only passes it on, so that the socket doesn't overflow while krib is busy. |
-| `KribEvent` | krib task | BGP, one channel per `watch()` | New states of tracked next hops, and all interfaces when one changes. BGP watches only with `service krib`. |
+| `KribEvent` | krib task | BGP, one channel per `watch()` | New states of tracked next hops, all interfaces when one changes, and which routes were written. BGP watches only with `service krib`. |
 | `ConfigOp` | gRPC | config task | Reads and commits of `service krib`. A task of its own, so that a slow disk doesn't hold up routes. |
 | Reply | the task that was asked | whoever asked | One answer. The question carries the channel for it. |
 
@@ -573,7 +573,7 @@ Each round of the [loop](#the-main-idea-a-reconcile-loop) has these steps:
    refused recently is left out until its backoff is over:
    1. Next hop groups that changed, up to 1000. Routes point to them, so they
       go first.
-   2. Routes, up to 1000.
+   2. Routes, up to 1000, oldest first.
    3. Deletes of next hop groups that no route uses anymore.
 
 The route manager picks the batch, and the task only writes it and reports the results.
@@ -1237,11 +1237,24 @@ BGP is a client of krib, like every protocol:
   blocks the server loop.
 - From krib: events. BGP subscribes to the next hops its peers use, and krib
   sends the state of each one, and sends it again when it changes. krib also
-  sends the interfaces when one changes. BGP never reads the kernel.
+  sends the interfaces when one changes, and the routes it has written. BGP
+  never reads the kernel.
 - When a session starts, BGP looks up its interface in krib. If that interface
   goes away, BGP resets the session.
 
 ### Routes we send to krib
+
+BGP advertises a new best route once krib says in a `RoutesWritten` event that
+it is written (RFC 4271 Section 9.1.3):
+
+- The event comes after the attempt. So a route the kernel refuses, or one
+  krib doesn't install because its next hop is blackholed, is advertised too.
+- Each update from BGP has an ID, and the event has the ID of the last one that
+  set the route. So an event for an older next hop doesn't count.
+- A new peer's End-of-RIB waits for the routes pending when it came up.
+- A peer that gets no path for the prefix anymore gets the withdrawal at once.
+  With ADD-PATH, withdrawing one of several paths waits like an announcement.
+- Without `service krib` nothing waits.
 
 How a best path becomes a `ProtocolRoute`:
 
@@ -1406,6 +1419,7 @@ pub struct NhUpdate {
 pub enum KribEvent {
     NhUpdates(Vec<NhUpdate>),
     IfacesChanged(Vec<IfaceInfo>),
+    RoutesWritten(Vec<WrittenRoute>),
 }
 
 impl KribClient {

@@ -21,7 +21,7 @@ use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::iface::{IfaceIndex, IfaceInfo};
 use super::kernel::{
@@ -55,6 +55,8 @@ struct MemoryState {
     skipped: Option<Vec<IpNetwork>>,
     /// Alive while a clone holds the install lock.
     install_lock: Weak<()>,
+    /// Whether adds wait.
+    adds_paused: watch::Sender<bool>,
 }
 
 #[derive(Default)]
@@ -253,6 +255,11 @@ impl MemoryKernel {
         };
     }
 
+    /// Makes adds wait, as a slow kernel does, or lets them go on.
+    pub fn pause_adds(&self, paused: bool) {
+        self.lock().adds_paused.send_replace(paused);
+    }
+
     /// Replaces the interfaces and tells subscribers. One that isn't up has lost
     /// its carrier.
     pub fn set_ifaces(&self, ifaces: Vec<IfaceInfo>) {
@@ -423,6 +430,8 @@ impl Kernel for MemoryKernel {
         metric: u32,
         routes: &[IntendedRoute],
     ) -> Vec<Result<(), KernelError>> {
+        let mut paused = self.lock().adds_paused.subscribe();
+        let _ = paused.wait_for(|paused| !paused).await;
         let mut state = self.lock();
         routes
             .iter()

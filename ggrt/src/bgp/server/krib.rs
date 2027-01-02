@@ -60,7 +60,8 @@ pub(super) struct Krib {
     pub nhs: HashMap<Nh, TrackedNh>,
     /// Next hops by deadline, earliest first. They may be resolved already.
     deadlines: VecDeque<(Instant, Nh)>,
-    pub krib_event_rx: mpsc::UnboundedReceiver<KribEvent>,
+    /// None if we don't watch krib, or if it has stopped.
+    krib_event_rx: Option<mpsc::UnboundedReceiver<KribEvent>>,
 }
 
 impl Krib {
@@ -70,9 +71,25 @@ impl Krib {
             client: KribClient::disconnected(),
             nhs: HashMap::new(),
             deadlines: VecDeque::new(),
-            // Closed until next hops are tracked.
-            krib_event_rx: mpsc::unbounded_channel().1,
+            krib_event_rx: None,
         }
+    }
+
+    /// The next event. None once, when krib has stopped.
+    pub async fn next_event(&mut self) -> Option<KribEvent> {
+        let Some(krib_event_rx) = &mut self.krib_event_rx else {
+            return pending().await;
+        };
+        let event = krib_event_rx.recv().await;
+        if event.is_none() {
+            self.krib_event_rx = None;
+        }
+        event
+    }
+
+    /// The next event, if one is waiting.
+    fn waiting_event(&mut self) -> Option<KribEvent> {
+        self.krib_event_rx.as_mut()?.try_recv().ok()
     }
 
     /// Saves and logs what krib said about a next hop.
@@ -240,12 +257,13 @@ fn log_state(nh: &Nh, state: &NhState) {
 }
 
 impl BgpServer {
-    /// Tracks the next hops of received paths if krib installs routes.
+    /// Watches krib if it installs routes, and tracks the next hops of received
+    /// paths.
     pub(super) fn start_nh_tracking(&mut self) {
         if !self.krib.installs_routes() {
             return;
         }
-        self.krib.krib_event_rx = self.krib.watch();
+        self.krib.krib_event_rx = Some(self.krib.watch());
         self.rib.set_track_nhs(true);
     }
 
@@ -327,17 +345,29 @@ impl BgpServer {
     /// moved off the one its next hops went down with.
     pub(super) async fn handle_krib_event(&mut self, event: KribEvent) {
         let mut updates = Vec::new();
+        let mut written = Vec::new();
         let mut next = Some(event);
         while let Some(event) = next {
             match event {
                 KribEvent::NhUpdates(changed) => updates.extend(changed),
                 KribEvent::IfacesChanged(ifaces) => self.handle_iface_changes(&ifaces).await,
+                KribEvent::RoutesWritten(routes) => written.extend(routes),
             }
-            next = self.krib.krib_event_rx.try_recv().ok();
+            next = self.krib.waiting_event();
         }
         if !updates.is_empty() {
             self.handle_nh_changes(updates).await;
         }
+        if !written.is_empty() {
+            let keys = self.installs.finish(written);
+            self.propagate_written_routes(keys).await;
+        }
+    }
+
+    /// krib has stopped: nothing will be written anymore, so no route waits.
+    pub(super) async fn handle_krib_stopped(&mut self) {
+        let keys = self.installs.finish_all();
+        self.propagate_written_routes(keys).await;
     }
 
     /// Selects again for the prefixes through next hops whose state changed.
