@@ -14,7 +14,7 @@
 
 use crate::bgp::log::{debug, error};
 use crate::bgp::server::ops_peer::{PeerEventBody, PeerEventSender};
-use crate::bgp::table::{PendingRoute, RoutePath, SessionType, Withdrawal};
+use crate::bgp::table::{PathKey, PendingRoute, RoutePath, SessionType};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg::{AfiSafiMask, BgpMessage, MessageFormat, PRE_OPEN_FORMAT};
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use crate::bgp::metrics;
 use crate::telemetry::{MetricRecord, Unit, Value};
 use collision::PendingConn;
+use out_queue::QueuedRoutes;
 use state_connect::Dial;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot, Semaphore};
@@ -94,10 +95,10 @@ const ROUTE_UPDATE_PERMITS: usize = 4;
 /// timer.
 const ROUTE_FLUSH_WATERMARK: usize = 1000;
 
-/// A serialized message in the outbound queue.
+/// A message in the outbound queue.
 #[derive(Debug)]
 enum QueuedMessage {
-    Update(Vec<u8>),
+    Routes(QueuedRoutes),
     /// End-of-RIB advertises no destination, so it starts no MRAI window
     /// (RFC 4271 Section 9.2.1.1).
     EndOfRib(Vec<u8>),
@@ -105,18 +106,19 @@ enum QueuedMessage {
 }
 
 /// (announced routes, withdrawn routes)
-pub(super) type RouteChanges = (Vec<RoutePath>, Vec<Withdrawal>);
+pub(super) type RouteChanges = (Vec<RoutePath>, Vec<PathKey>);
 
 mod caps;
 mod collision;
 mod conn;
 mod restart;
 pub use caps::PeerCapabilities;
-use conn::PeerConn;
+use conn::{PeerConn, WriteEvent};
 pub use restart::GracefulRestartState;
 mod fsm;
 mod incoming;
 mod msg;
+mod out_queue;
 mod state_active;
 mod state_connect;
 mod state_established;
@@ -227,10 +229,10 @@ impl fmt::Display for SessionNum {
 
 /// Ops for a peer task.
 pub enum PeerOp {
-    /// An UPDATE built for the given session.
-    SendUpdate {
+    /// Routes to send in the given session.
+    SendRoutes {
         session_num: SessionNum,
-        update: Vec<u8>,
+        routes: QueuedRoutes,
     },
     SendRouteRefresh {
         afi: Afi,
@@ -515,7 +517,11 @@ impl Peer {
             vec![]
         };
 
-        self.conn = None;
+        if let Some(mut conn) = self.conn.take() {
+            while let Ok(event) = conn.write_event_rx.try_recv() {
+                self.handle_write_event(event);
+            }
+        }
         self.conn_pending = None;
         self.conn_dialed = false;
         self.dial = None;
@@ -585,6 +591,12 @@ impl Peer {
     /// Get current BGP state
     pub fn state(&self) -> BgpState {
         self.fsm.state()
+    }
+
+    fn handle_write_event(&mut self, event: WriteEvent) {
+        match event {
+            WriteEvent::UpdateWritten => self.statistics.update_sent += 1,
+        }
     }
 
     /// Check if NOTIFICATION can be sent (RFC 4271 8.2.1.5).

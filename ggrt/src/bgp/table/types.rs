@@ -56,14 +56,15 @@ impl RouteKey {
     }
 }
 
-/// (route_key, remote_path_id) -- None means remove all paths from peer (non-ADD-PATH)
-pub type Withdrawal = (RouteKey, Option<PathId>);
+/// A route key and the path ID on the wire. Without ADD-PATH the path ID is None,
+/// and the key stands for every path of the route.
+pub type PathKey = (RouteKey, Option<PathId>);
 
 /// A pending route announcement or withdrawal awaiting flush to server.
 #[derive(Debug, Clone)]
 pub enum PendingRoute {
     Announce(RoutePath),
-    Withdraw(Withdrawal),
+    Withdraw(PathKey),
 }
 
 impl PendingRoute {
@@ -75,7 +76,7 @@ impl PendingRoute {
     }
 
     /// Split a slice into separate announced and withdrawn lists.
-    pub fn split(routes: &[PendingRoute]) -> (Vec<RoutePath>, Vec<Withdrawal>) {
+    pub fn split(routes: &[PendingRoute]) -> (Vec<RoutePath>, Vec<PathKey>) {
         let mut announced = Vec::new();
         let mut withdrawn = Vec::new();
         for route in routes {
@@ -90,7 +91,7 @@ impl PendingRoute {
 
 /// UPDATEs withdrawing `withdrawn`, one or more per family, each of at
 /// most MAX_MESSAGE_SIZE octets.
-pub fn withdrawal_updates(withdrawn: &[Withdrawal], format: MessageFormat) -> Vec<UpdateMessage> {
+pub fn withdrawal_updates(withdrawn: &[PathKey], format: MessageFormat) -> Vec<UpdateMessage> {
     let mut ip = Vec::new();
     let mut ls = Vec::new();
     let mut ls_vpn = Vec::new();

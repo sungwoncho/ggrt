@@ -205,6 +205,11 @@ impl Peer {
                     }
                 }
 
+                // None once the write task ended
+                Some(event) = conn.write_event_rx.recv() => {
+                    self.handle_write_event(event);
+                }
+
                 // The held connection. If the peer restarted, the session
                 // moves to it, so leave this loop for the new session.
                 result = async { match pending_rx { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
@@ -219,14 +224,14 @@ impl Peer {
                         return true;
                     };
                     match op {
-                        PeerOp::SendUpdate { session_num, update } => {
+                        PeerOp::SendRoutes { session_num, routes } => {
                             // The server resends its routes for this session.
                             if session_num != self.session_num {
                                 debug!(peer_ip = %peer_ip, %session_num, current = %self.session_num,
-                                       "dropping UPDATE built for an earlier session");
+                                       "dropping routes for an earlier session");
                                 continue;
                             }
-                            self.send_queue.push(QueuedMessage::Update(update));
+                            self.send_queue.push(QueuedMessage::Routes(routes));
                             self.send_queue_if_mrai_open();
                         }
                         PeerOp::GetStatistics(response) => {
@@ -392,11 +397,13 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::peer::out_queue::QueuedRoutes;
     use crate::bgp::peer::states::tests::create_test_peer_with_state;
     use crate::bgp::peer::{BgpOpenParams, SessionNum};
     use crate::bgp::peer::{PeerCapabilities, PeerConn, PendingRoute};
     use crate::bgp::server::ops_peer::{PeerEventBody, PeerEventSender};
     use crate::bgp::server::test_helpers::peer_task_id;
+    use crate::bgp::table::RouteKey;
     use crate::bgp::wire::mp::{Afi, Safi};
     use crate::bgp::wire::msg_keepalive::KeepaliveMessage;
     use crate::bgp::wire::msg_notification::{
@@ -955,6 +962,24 @@ mod tests {
         }
     }
 
+    /// Withdrawals of `count` /24s from 10.0.0.0, the `first`th on, and their
+    /// UPDATEs.
+    fn withdrawals(first: u32, count: u32) -> (QueuedRoutes, Vec<Vec<u8>>) {
+        let routes = || {
+            let withdrawn = (first..first + count)
+                .map(|idx| {
+                    let prefix = IpNetwork::V4(Ipv4Net {
+                        addr: Ipv4Addr::from(0x0a00_0000 + (idx << 8)),
+                        prefix_length: 24,
+                    });
+                    (RouteKey::Prefix(prefix), None)
+                })
+                .collect();
+            QueuedRoutes::withdraw(withdrawn, DEFAULT_FORMAT)
+        };
+        (routes(), routes().encode())
+    }
+
     #[tokio::test]
     async fn test_established_mrai_send() {
         // RFC 4271 Section 9.2.1.1: an UPDATE goes out at once when MRAI allows,
@@ -989,11 +1014,11 @@ mod tests {
             peer.last_update_sent = last_update_sent;
             let (peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
             peer.peer_op_rx = peer_op_rx;
-            for session_num in sessions {
+            for (idx, session_num) in sessions.into_iter().enumerate() {
                 peer_op_tx
-                    .send(PeerOp::SendUpdate {
+                    .send(PeerOp::SendRoutes {
                         session_num: SessionNum(session_num),
-                        update: vec![0; 19],
+                        routes: withdrawals(idx as u32, 1).0,
                     })
                     .unwrap();
             }
@@ -1077,8 +1102,9 @@ mod tests {
     /// An Established peer, hold time 3s, with 256 KB of UPDATEs queued for a
     /// remote end that doesn't read. Both socket buffers are 4 KB, so the
     /// UPDATEs don't fit. Returns the peer, its op sender, the remote end and
-    /// the bytes queued.
-    async fn peer_with_full_socket() -> (Peer, mpsc::UnboundedSender<PeerOp>, TcpStream, Vec<u8>) {
+    /// the UPDATEs queued.
+    async fn peer_with_full_socket(
+    ) -> (Peer, mpsc::UnboundedSender<PeerOp>, TcpStream, Vec<Vec<u8>>) {
         let listen_socket = TcpSocket::new_v4().unwrap();
         listen_socket.set_recv_buffer_size(4096).unwrap();
         listen_socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -1105,13 +1131,13 @@ mod tests {
         peer.peer_op_rx = peer_op_rx;
 
         let mut queued = Vec::new();
-        for idx in 0..64u8 {
-            let update = vec![idx; 4096];
-            queued.extend(&update);
+        for batch in 0..64 {
+            let (routes, encoded) = withdrawals(batch * 1000, 1000);
+            queued.extend(encoded);
             peer_op_tx
-                .send(PeerOp::SendUpdate {
+                .send(PeerOp::SendRoutes {
                     session_num: peer.session_num,
-                    update,
+                    routes,
                 })
                 .unwrap();
         }
@@ -1151,14 +1177,22 @@ mod tests {
             "session ended although the peer sent KEEPALIVEs"
         );
         assert_eq!(peer.state(), BgpState::Established);
+        let update_num = queued.len() as u64;
+        assert!(
+            peer.statistics.update_sent < update_num,
+            "UPDATEs counted before they were written"
+        );
 
         // Once the remote end reads, it gets every UPDATE in order.
+        let queued = queued.concat();
         let mut received = vec![0; queued.len()];
         timeout(Duration::from_secs(5), remote_rx.read_exact(&mut received))
             .await
             .expect("UPDATEs not delivered")
             .unwrap();
         assert_eq!(received, queued);
+        let _ = timeout(Duration::from_millis(500), peer.handle_established()).await;
+        assert_eq!(peer.statistics.update_sent, update_num);
     }
 
     #[tokio::test]
@@ -1185,9 +1219,10 @@ mod tests {
         .unwrap();
         let (updates, rest) = received.split_at(received.len() - notif.serialize().len());
         assert_eq!(rest, notif.serialize());
-        assert_eq!(updates.len() % 4096, 0);
-        assert!(updates.len() < queued.len(), "queued UPDATEs were sent");
-        assert_eq!(updates, &queued[..updates.len()]);
+        let sent = (0..queued.len())
+            .find(|&count| queued[..count].concat() == updates)
+            .expect("not whole UPDATEs in order");
+        assert!(sent < queued.len(), "queued UPDATEs were sent");
     }
 
     #[tokio::test]

@@ -42,8 +42,7 @@ pub use rib::{Destination, ImportDecision, NhSource, Rib, RouteDelta};
 pub use rib_out::AdjRibOut;
 pub(crate) use stale::filter_and_mark_llgr_stale;
 pub use types::{
-    withdrawal_updates, PendingRoute, Route, RouteKey, RoutePath, RouteSource, SessionType,
-    Withdrawal,
+    withdrawal_updates, PathKey, PendingRoute, Route, RouteKey, RoutePath, RouteSource, SessionType,
 };
 
 /// Destinations by route key, one map per family. IPv4 and IPv6 keep a
