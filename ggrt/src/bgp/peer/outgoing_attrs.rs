@@ -21,66 +21,31 @@ use crate::bgp::wire::comm::{self, Community};
 use crate::bgp::wire::comm_ext::{
     from_rpki_state_comm, is_rpki_state_comm, is_transitive, is_tunnel_comm,
 };
-use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType};
+use crate::bgp::wire::msg_update::AsPathSegment;
 use crate::bgp::wire::msg_update_types::{NextHopAddr, PathAttribute};
+use crate::bgp::wire::prepend_asn;
 use crate::conf::bgp::Asn;
 use crate::net::IpNetwork;
 use std::net::{IpAddr, Ipv4Addr};
 use thin_vec::ThinVec;
 
-/// Build AS path for export to a peer
-/// RFC 4271 Section 5.1.2:
-/// - Local routes to eBGP: [local_asn]
-/// - Local routes to iBGP: [] (empty)
-/// - Learned routes to eBGP: prepend local_asn to first AS_SEQUENCE (or create new segment)
-/// - Learned routes to iBGP: unchanged
+/// Our ASN, if we prepend it to the AS_PATH of this route for the peer. `path` is
+/// the route before the export policy.
 ///
-/// RS clients get the AS_PATH unchanged (RFC 7947 Section 2.2.2.1). We make one
-/// exception: a route from our own AS with an empty AS_PATH gets local_asn, as
-/// for any eBGP peer (RFC 4271 Section 5.1.2).
-///
-/// Preserves AS_SET segments during propagation
-pub fn build_export_as_path(path: &Path, ctx: &PeerExportContext) -> ThinVec<AsPathSegment> {
-    let needs_own_asn = path.as_path().is_empty() && !path.source().is_ebgp();
-    if !ctx.is_ebgp() || (ctx.rs_client && !needs_own_asn) {
-        return path.attrs.as_path.clone();
-    }
-
-    prepend_local_asn(path.as_path(), ctx.local_asn)
+/// We prepend it for eBGP peers only (RFC 4271 Section 5.1.2). RS clients get the
+/// AS_PATH without it (RFC 7947 Section 2.2.2.1), except for a route from our own
+/// AS with an empty AS_PATH.
+pub(super) fn own_asn_to_prepend(path: &Path, ctx: &PeerExportContext) -> Option<Asn> {
+    let is_own_route = path.as_path().is_empty() && !path.source().is_ebgp();
+    (ctx.is_ebgp() && (!ctx.rs_client || is_own_route)).then_some(ctx.local_asn)
 }
 
-/// Prepend local ASN to AS_PATH for eBGP export
-/// RFC 4271: Prepend to existing AS_SEQUENCE or create new segment
-fn prepend_local_asn(as_path: &[AsPathSegment], local_asn: Asn) -> ThinVec<AsPathSegment> {
-    let mut new_segments = ThinVec::new();
-
-    if let Some(first) = as_path.first() {
-        if first.segment_type == AsPathSegmentType::AsSequence {
-            // Prepend to existing AS_SEQUENCE
-            let mut new_asn_list = vec![local_asn];
-            new_asn_list.extend_from_slice(&first.asn_list);
-            new_segments.push(AsPathSegment {
-                segment_type: AsPathSegmentType::AsSequence,
-                asn_list: new_asn_list,
-            });
-            new_segments.extend_from_slice(&as_path[1..]);
-        } else {
-            // First segment is AS_SET, create new AS_SEQUENCE segment
-            new_segments.push(AsPathSegment {
-                segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![local_asn],
-            });
-            new_segments.extend_from_slice(as_path);
-        }
-    } else {
-        // Empty AS_PATH, create new AS_SEQUENCE
-        new_segments.push(AsPathSegment {
-            segment_type: AsPathSegmentType::AsSequence,
-            asn_list: vec![local_asn],
-        });
+/// Build the AS_PATH for a peer from a post-policy path.
+fn build_export_as_path(path: &Path, own_asn: Option<Asn>) -> ThinVec<AsPathSegment> {
+    match own_asn {
+        Some(asn) => prepend_asn(path.as_path(), asn, 1),
+        None => path.attrs.as_path.clone(),
     }
-
-    new_segments
 }
 
 /// Determine LOCAL_PREF to include in UPDATE message
@@ -117,18 +82,17 @@ fn default_med(path: &Path, ctx: &PeerExportContext) -> Option<u32> {
     }
 
     // eBGP: only send MED if route originated from our AS
-    // Check source for local routes (before iBGP propagation changes it to Ibgp)
-    if matches!(path.source(), RouteSource::Local) {
-        return path.med();
-    }
-
-    // eBGP: source may be Ibgp if route transited iBGP, so inspect AS_PATH instead
-    match path.as_path().first() {
-        None => path.med(), // Empty AS_PATH means local route
-        Some(segment) if segment.asn_list.first() != Some(&ctx.local_asn) => None, // External AS
-        Some(segment) if segment.segment_type == AsPathSegmentType::AsSet => None, // RFC 4271 9.2.2.2
-        Some(_) => path.med(), // Route from our AS
-    }
+    let is_own_route = match path.source() {
+        RouteSource::Local => true,
+        RouteSource::Ebgp { .. } => false,
+        // Import policy can prepend our ASN to another AS's route
+        RouteSource::Ibgp { .. } => path
+            .as_path()
+            .iter()
+            .flat_map(|segment| &segment.asn_list)
+            .all(|asn| *asn == ctx.local_asn),
+    };
+    path.med().filter(|_| is_own_route)
 }
 
 /// Build extended communities for export to peer.
@@ -287,12 +251,14 @@ pub(super) fn set_export_defaults(path: &mut Path, ctx: &PeerExportContext, rout
     }
 }
 
-/// Build export attributes from a post-policy path. Returns None if its next
-/// hop is missing or doesn't fit the route's family.
+/// Build export attributes from a post-policy path, with `own_asn` prepended to
+/// the AS_PATH. Returns None if its next hop is missing or doesn't fit the
+/// route's family.
 pub(super) fn build_export_attrs(
     path: &Path,
     ctx: &PeerExportContext,
     route_key: &RouteKey,
+    own_asn: Option<Asn>,
 ) -> Option<PathAttrs> {
     // RFC 9552 Section 5.5: BGP-LS takes any next hop. EVPN takes IPv4 and IPv6.
     if let RouteKey::Prefix(prefix) = route_key {
@@ -318,7 +284,7 @@ pub(super) fn build_export_attrs(
 
     Some(PathAttrs {
         origin: path.attrs.origin,
-        as_path: build_export_as_path(path, ctx),
+        as_path: build_export_as_path(path, own_asn),
         next_hop: *path.nh(),
         source: path.attrs.source,
         local_pref: build_export_local_pref(path, ctx),
@@ -385,7 +351,9 @@ mod tests {
     use crate::bgp::wire::ls_nlri::LsNlri;
     use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
     use crate::bgp::wire::msg::{AfiSafiMask, MessageFormat};
-    use crate::bgp::wire::msg_update::{attr_flags, Origin, PathAttrFlag, PathAttrValue};
+    use crate::bgp::wire::msg_update::{
+        attr_flags, AsPathSegmentType, Origin, PathAttrFlag, PathAttrValue,
+    };
     use crate::bgp::wire::rd::RouteDistinguisher;
     use crate::bgp::wire::tunnel::TunnelEncap;
     use crate::net::Ipv4Net;
@@ -528,7 +496,7 @@ mod tests {
                 false,
                 false,
             );
-            let result = build_export_as_path(&path, &ctx);
+            let result = build_export_as_path(&path, own_asn_to_prepend(&path, &ctx));
 
             let result_asns: Vec<Vec<u32>> = result
                 .iter()
@@ -573,7 +541,10 @@ mod tests {
             false,
             false,
         );
-        let result = build_export_as_path(&path_with_as_set, &ctx);
+        let result = build_export_as_path(
+            &path_with_as_set,
+            own_asn_to_prepend(&path_with_as_set, &ctx),
+        );
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].segment_type, AsPathSegmentType::AsSequence);
         assert_eq!(
@@ -621,7 +592,10 @@ mod tests {
             false,
             false,
         );
-        let result = build_export_as_path(&path_starting_with_as_set, &ctx);
+        let result = build_export_as_path(
+            &path_starting_with_as_set,
+            own_asn_to_prepend(&path_starting_with_as_set, &ctx),
+        );
         assert_eq!(result.len(), 3);
         assert_eq!(result[0].segment_type, AsPathSegmentType::AsSequence);
         assert_eq!(result[0].asn_list, vec![Asn::new(65000).unwrap()]);
@@ -664,7 +638,10 @@ mod tests {
             false,
             false,
         );
-        let result = build_export_as_path(&path_with_as_set, &ctx);
+        let result = build_export_as_path(
+            &path_with_as_set,
+            own_asn_to_prepend(&path_with_as_set, &ctx),
+        );
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].segment_type, AsPathSegmentType::AsSequence);
         assert_eq!(
@@ -689,7 +666,8 @@ mod tests {
         route_key: &RouteKey,
     ) -> Option<NextHopAddr> {
         set_export_defaults(&mut path, ctx, route_key);
-        build_export_attrs(&path, ctx, route_key).map(|attrs| attrs.next_hop)
+        build_export_attrs(&path, ctx, route_key, own_asn_to_prepend(&path, ctx))
+            .map(|attrs| attrs.next_hop)
     }
 
     #[test]
@@ -1574,6 +1552,30 @@ mod tests {
                 rs_client: false,
                 expected_med: None,
             },
+            TestCase {
+                name: "eBGP route with our ASN prepended on import to eBGP (must strip MED)",
+                as_path: vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence,
+                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65000).unwrap()],
+                }],
+                source: ebgp_source(test_ip(1), test_bgp_id(1)),
+                local_asn: Asn::new(65001).unwrap(),
+                peer_asn: Asn::new(65002).unwrap(),
+                rs_client: false,
+                expected_med: None,
+            },
+            TestCase {
+                name: "iBGP route with our ASN prepended on import to eBGP (must strip MED)",
+                as_path: vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence,
+                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65000).unwrap()],
+                }],
+                source: ibgp_source(test_ip(1), test_bgp_id(1)),
+                local_asn: Asn::new(65001).unwrap(),
+                peer_asn: Asn::new(65002).unwrap(),
+                rs_client: false,
+                expected_med: None,
+            },
             // AS_SET handling (RFC 4271 9.2.2.2)
             TestCase {
                 name: "AS_SET as first segment to eBGP (must strip MED)",
@@ -1892,7 +1894,9 @@ mod tests {
                 addr: Ipv4Addr::new(10, 1, 0, 0),
                 prefix_length: 24,
             }));
-            let attrs = build_export_attrs(&path, &ctx, &route_key).unwrap();
+            let attrs =
+                build_export_attrs(&path, &ctx, &route_key, own_asn_to_prepend(&path, &ctx))
+                    .unwrap();
             assert_eq!(attrs.tunnel_encap.is_some(), tunnel_encap_send, "{name}");
             let expected = if tunnel_encap_send {
                 vec![route_target, from_encapsulation(7)]

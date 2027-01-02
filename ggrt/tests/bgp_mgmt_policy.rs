@@ -18,9 +18,9 @@ mod utils;
 pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
-    defined_set_config, defined_set_info, ActionsConfig, AsPathSetData, CommunitySetData,
-    ConditionsConfig, DefinedSetConfig, DefinedSetInfo, MatchSetRef, NeighborSetData, PolicyInfo,
-    PrefixMatch, PrefixSetData, StatementConfig, StatementInfo,
+    defined_set_config, defined_set_info, ActionsConfig, AsPathPrepend, AsPathSetData,
+    CommunitySetData, ConditionsConfig, DefinedSetConfig, DefinedSetInfo, MatchSetRef,
+    NeighborSetData, PolicyInfo, PrefixMatch, PrefixSetData, StatementConfig, StatementInfo,
 };
 use ggrt::conf::bgp::{Afi, Asn, MatchSetRefConfig, PeerConfig as ConfPeerConfig, Safi};
 use std::fs;
@@ -457,6 +457,10 @@ async fn test_add_policy_default_action() {
         Some(ActionsConfig {
             local_pref: Some(50),
             med: Some(10),
+            as_path_prepend: Some(AsPathPrepend {
+                asn: 4200000001,
+                count: Some(3),
+            }),
             add_communities: vec!["65001:1".to_string()],
             accept: Some(true),
             ..Default::default()
@@ -501,6 +505,57 @@ async fn test_add_policy_default_action() {
         let saved = &conf.policy_definitions[0];
         assert_eq!(saved.statements.len(), 2);
         assert_eq!(saved.default_action.is_some(), default_action.is_some());
+    }
+}
+
+#[tokio::test]
+async fn test_add_policy_as_path_prepend() {
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+
+    // (ASN, count, count of the added policy or the error)
+    let cases = [
+        (65001, None, Ok(1)),
+        (65001, Some(10), Ok(10)),
+        (0, None, Err("AS 0 is reserved")),
+        (65001, Some(0), Err("invalid as-path prepend count 0")),
+        (65001, Some(11), Err("invalid as-path prepend count 11")),
+        (65001, Some(256), Err("invalid as-path prepend count 256")),
+    ];
+    for (asn, count, expected) in cases {
+        let statement = StatementConfig {
+            conditions: None,
+            actions: Some(ActionsConfig {
+                as_path_prepend: Some(AsPathPrepend { asn, count }),
+                ..Default::default()
+            }),
+        };
+        let result = server
+            .client
+            .add_policy("longer".to_string(), vec![statement], None)
+            .await;
+        match expected {
+            Ok(count) => {
+                result.unwrap();
+                let policies = server.client.list_policies().await.unwrap();
+                let policy = policies.iter().find(|policy| policy.name == "longer");
+                let actions = policy.unwrap().statements[0].actions.clone().unwrap();
+                let listed = AsPathPrepend {
+                    asn,
+                    count: Some(count),
+                };
+                assert_eq!(actions.as_path_prepend, Some(listed));
+            }
+            Err(message) => {
+                let err = result.unwrap_err();
+                assert!(err.message().contains(message), "{}", err.message());
+            }
+        }
     }
 }
 

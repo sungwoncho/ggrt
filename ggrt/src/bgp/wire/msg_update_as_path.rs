@@ -20,7 +20,9 @@ use super::reader::{exact, ByteReader};
 use super::utils::ParserError;
 use crate::bgp::log::warn;
 use crate::conf::bgp::Asn;
+use std::iter;
 use std::net::Ipv4Addr;
+use thin_vec::ThinVec;
 
 pub(super) fn read_attr_as_path(bytes: &[u8], use_4byte_asn: bool) -> Result<AsPath, ParserError> {
     // Empty AS_PATH is valid (iBGP or locally originated routes)
@@ -151,6 +153,28 @@ pub(crate) fn is_confed_segment(segment_type: AsPathSegmentType) -> bool {
         segment_type,
         AsPathSegmentType::AsConfedSequence | AsPathSegmentType::AsConfedSet
     )
+}
+
+/// Prepend `asn` to an AS_PATH `count` times: to its first segment if that is an
+/// AS_SEQUENCE, else as a new one (RFC 4271 Section 5.1.2).
+pub(crate) fn prepend_asn(
+    as_path: &[AsPathSegment],
+    asn: Asn,
+    count: usize,
+) -> ThinVec<AsPathSegment> {
+    let (sequence, rest) = match as_path {
+        [first, rest @ ..] if first.segment_type == AsPathSegmentType::AsSequence => {
+            (first.asn_list.as_slice(), rest)
+        }
+        _ => (&[][..], as_path),
+    };
+    let first = AsPathSegment {
+        segment_type: AsPathSegmentType::AsSequence,
+        asn_list: iter::repeat_n(asn, count)
+            .chain(sequence.iter().copied())
+            .collect(),
+    };
+    iter::once(first).chain(rest.iter().cloned()).collect()
 }
 
 /// Count non-confederation ASNs in an AS path

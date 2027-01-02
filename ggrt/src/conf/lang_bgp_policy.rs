@@ -166,11 +166,18 @@ pub enum SetClause {
     LocalPref(u32),
     Med(MedSet),
     NextHop(IpAddr),
+    AsPath(AsPathOp),
     Community(CommunityOp),
     ExtCommunity(CommunityOp),
     LargeCommunity(CommunityOp),
     SetRpkiState(RpkiValidationKind),
     TunnelEncap(TunnelEncapSet),
+}
+
+/// `set as-path prepend <asn> [<count>]`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AsPathOp {
+    Prepend { asn: Asn, count: u8 },
 }
 
 /// `set tunnel-encap <tunnel>[,<tunnel>]...|remove|remove-type <type>`.
@@ -404,6 +411,12 @@ impl fmt::Display for SetClause {
             SetClause::Med(MedSet::Set(v)) => write!(f, "set med {}", v),
             SetClause::Med(MedSet::Remove) => write!(f, "set med remove"),
             SetClause::NextHop(addr) => write!(f, "set next-hop {}", addr),
+            SetClause::AsPath(AsPathOp::Prepend { asn, count: 1 }) => {
+                write!(f, "set as-path prepend {}", asn)
+            }
+            SetClause::AsPath(AsPathOp::Prepend { asn, count }) => {
+                write!(f, "set as-path prepend {} {}", asn, count)
+            }
             SetClause::Community(op) => write_community_set(f, "community", op),
             SetClause::ExtCommunity(op) => write_community_set(f, "ext-community", op),
             SetClause::LargeCommunity(op) => write_community_set(f, "large-community", op),
@@ -790,6 +803,7 @@ fn parse_set_clause(
                     .map_err(|_| parse_err(line, format!("invalid next-hop '{}'", val)))?,
             )
         }
+        "as-path" => SetClause::AsPath(parse_as_path_op(line, tokens, pos)?),
         "community" => SetClause::Community(parse_comm_op(line, tokens, pos)?),
         "ext-community" => SetClause::ExtCommunity(parse_comm_op(line, tokens, pos)?),
         "large-community" => SetClause::LargeCommunity(parse_comm_op(line, tokens, pos)?),
@@ -813,6 +827,36 @@ fn parse_set_clause(
     };
     finish_statement(tokens, pos)?;
     Ok(clause)
+}
+
+fn parse_as_path_op(
+    line: usize,
+    tokens: &[Token],
+    pos: &mut usize,
+) -> Result<AsPathOp, ParseError> {
+    let (op, _) =
+        expect_word(tokens, pos).map_err(|_| parse_err(line, "as-path requires prepend"))?;
+    if op != "prepend" {
+        return Err(parse_err(
+            line,
+            format!("as-path op must be prepend, got '{}'", op),
+        ));
+    }
+    let (asn, _) =
+        expect_word(tokens, pos).map_err(|_| parse_err(line, "as-path prepend requires an ASN"))?;
+    let asn = asn
+        .parse()
+        .map_err(|_| parse_err(line, format!("invalid as-path prepend ASN '{}'", asn)))?;
+    let count = match peek_kind(tokens, *pos) {
+        Some(TokenKind::Word(_)) => {
+            let (count, _) = expect_word(tokens, pos)?;
+            count.parse().map_err(|_| {
+                parse_err(line, format!("invalid as-path prepend count '{}'", count))
+            })?
+        }
+        _ => 1,
+    };
+    Ok(AsPathOp::Prepend { asn, count })
 }
 
 fn parse_comm_op(
@@ -1034,6 +1078,27 @@ service bgp {
             (
                 "set next-hop 10.0.0.1\n set next-hop fd42::1",
                 Some("duplicate 'set next-hop'"),
+            ),
+            (
+                "set as-path prepend 65001\n set as-path prepend 65002 2",
+                Some("duplicate 'set as-path'"),
+            ),
+            ("set med 10\n set as-path", Some("as-path requires prepend")),
+            (
+                "set med 10\n set as-path add 65001",
+                Some("as-path op must be prepend, got 'add'"),
+            ),
+            (
+                "set med 10\n set as-path prepend",
+                Some("as-path prepend requires an ASN"),
+            ),
+            (
+                "set med 10\n set as-path prepend 0",
+                Some("invalid as-path prepend ASN '0'"),
+            ),
+            (
+                "set med 10\n set as-path prepend 65001 -1",
+                Some("invalid as-path prepend count '-1'"),
             ),
             (
                 "set med 10\n set next-hop",

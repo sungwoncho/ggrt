@@ -872,6 +872,13 @@ message ActionsConfig {
     repeated string add_communities = 5;
     repeated string remove_communities = 6;
     optional RpkiValidation set_rpki_state = 7;
+    optional AsPathPrepend as_path_prepend = 8;
+}
+
+// Prepends an ASN to the AS_PATH.
+message AsPathPrepend {
+    uint32 asn = 1;
+    optional uint32 count = 2;  // 1 to 10, default 1
 }
 
 message RemovePolicyRequest {

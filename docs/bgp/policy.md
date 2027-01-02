@@ -190,6 +190,7 @@ policy vni-100 {
 | `set med <N>` | Set MED. |
 | `set med remove` | Strip MED. |
 | `set next-hop <addr>` | Set the next hop. Only in export policies, see [Next Hop and MED](#next-hop-and-med). |
+| `set as-path prepend <ASN> [<N>]` | Add the ASN to the front of the AS_PATH N times, 1 to 10. Once if N is left out. See [AS_PATH Prepending](#as_path-prepending). |
 | `set community <add\|remove\|replace> <AA:NN>...` | Edit COMMUNITIES. |
 | `set ext-community <add\|remove\|replace> <...>` | Edit extended communities. |
 | `set large-community <add\|remove\|replace> <GA:LD1:LD2>...` | Edit large communities. |
@@ -268,6 +269,30 @@ policy carol-v6 {
 - It must fit the route. An IPv4 address doesn't fit an IPv6 route, and an IPv6 address fits an IPv4 route only if the peer negotiated extended next hop (RFC 8950). If it doesn't fit, the route isn't sent, and we log a warning.
 - An address that can't be a next hop, such as 0.0.0.0, a loopback, multicast or link-local one, is refused at `commit`.
 - `commit` also fails if a peer's import policy has `set next-hop`.
+
+### AS_PATH Prepending
+
+Say we are AS 65001, and announce 10.1.0.0/16 to a fast upstream and to a backup. Both paths are equally long, so some traffic comes in over the backup. To avoid that, make the backup's path longer:
+
+```
+policy to-backup {
+  default {
+    set as-path prepend 65001 2
+    accept
+  }
+}
+```
+
+| Peer | AS_PATH it gets |
+|---|---|
+| fast upstream, without the clause | `65001` |
+| backup | `65001 65001 65001`: two from the policy, and the one we always add for an eBGP peer |
+
+Which ASN to prepend depends on who gets the route, because an AS drops routes that already have its own ASN in the AS_PATH:
+
+- In an export policy for an eBGP peer or a route server client, prepend your own ASN, as above.
+- In an import policy, prepending makes the path less preferred for us. Prepend the first ASN of the AS_PATH, which is the AS that sent the route to our network: 65010 for a route with AS_PATH `65010 65020`. With your own, our iBGP peers would drop the route.
+- An export policy for an iBGP peer can prepend too. Use the first ASN of the AS_PATH there as well, 65010 in the same example. With your own, that peer would drop the route.
 
 ### Without a Policy
 

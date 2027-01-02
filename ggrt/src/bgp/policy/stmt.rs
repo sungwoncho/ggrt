@@ -28,13 +28,14 @@ use crate::bgp::wire::evpn_nlri::{EvpnRouteType, LabelField};
 use crate::bgp::wire::ls_nlri::LsProtocolId;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update_types::attr_type_code;
+use crate::bgp::wire::prepend_asn;
 use crate::bgp::wire::rd::RouteDistinguisher;
 use crate::bgp::wire::tunnel::{TunnelEncap, TunnelType};
 use crate::bgp::wire::utils::is_valid_unicast_ipv4;
 use crate::conf::bgp::{
-    ActionsConfig, Asn, CommunityActionConfig, ConditionsConfig, ExtCommunityActionConfig,
-    LargeCommunityActionConfig, MatchOptionConfig, MatchSetRefConfig, MedActionConfig,
-    StatementConfig, TunnelConfig, TunnelEncapActionConfig,
+    ActionsConfig, AsPathActionConfig, Asn, CommunityActionConfig, ConditionsConfig,
+    ExtCommunityActionConfig, LargeCommunityActionConfig, MatchOptionConfig, MatchSetRefConfig,
+    MedActionConfig, StatementConfig, TunnelConfig, TunnelEncapActionConfig,
 };
 use crate::net::IpNetwork;
 use std::net::IpAddr;
@@ -304,6 +305,12 @@ impl Statement {
                 Action::SetNextHop(addr) => {
                     actions.next_hop = Some(*addr);
                 }
+                Action::AsPathPrepend { asn, count } => {
+                    actions.as_path = Some(AsPathActionConfig::Prepend {
+                        asn: *asn,
+                        count: *count,
+                    });
+                }
                 Action::SetCommunity(op) => match op {
                     CommunityOp::Add(comms) => {
                         actions.community.push(CommunityActionConfig {
@@ -449,6 +456,11 @@ pub enum Action {
     SetLocalPref(u32),
     SetMed(Option<u32>),
     SetNextHop(IpAddr),
+    /// Prepend `asn` `count` times.
+    AsPathPrepend {
+        asn: Asn,
+        count: u8,
+    },
     SetCommunity(CommunityOp),
     SetExtCommunity(ExtCommunityOp),
     SetLargeCommunity(LargeCommunityOp),
@@ -469,6 +481,9 @@ impl Action {
             Action::SetLocalPref(value) => attrs.local_pref = Some(*value),
             Action::SetMed(value) => attrs.med = *value,
             Action::SetNextHop(addr) => attrs.next_hop = (*addr).into(),
+            Action::AsPathPrepend { asn, count } => {
+                attrs.as_path = prepend_asn(&attrs.as_path, *asn, usize::from(*count));
+            }
             Action::SetCommunity(op) => match op {
                 CommunityOp::Add(to_add) => {
                     for &comm in to_add {
@@ -1058,6 +1073,9 @@ fn is_valid_nh(addr: IpAddr) -> bool {
     }
 }
 
+/// Most times one `set as-path prepend` can prepend its ASN.
+const MAX_AS_PATH_PREPEND_COUNT: u8 = 10;
+
 /// Add actions to a statement
 fn add_actions(
     mut stmt: Statement,
@@ -1087,6 +1105,16 @@ fn add_actions(
             return Err(format!("invalid next-hop '{}'", addr));
         }
         stmt = stmt.then(Action::SetNextHop(addr));
+    }
+
+    // AS_PATH
+    if let Some(AsPathActionConfig::Prepend { asn, count }) = actions.as_path {
+        if !(1..=MAX_AS_PATH_PREPEND_COUNT).contains(&count) {
+            return Err(format!(
+                "invalid as-path prepend count {count} (must be 1 to {MAX_AS_PATH_PREPEND_COUNT})"
+            ));
+        }
+        stmt = stmt.then(Action::AsPathPrepend { asn, count });
     }
 
     // Community
@@ -1195,6 +1223,10 @@ mod tests {
     use crate::bgp::wire::evpn_nlri::{Esi, EvpnNlri, EvpnRoute, MacAddr};
     use crate::bgp::wire::ls_nlri::{
         LsDescriptors, LsNlri, LsNlriBody, LsNlriType, NodeDescriptor,
+    };
+    use crate::bgp::wire::msg_update_types::AsPathSegment;
+    use crate::bgp::wire::msg_update_types::AsPathSegmentType::{
+        AsConfedSequence, AsSequence, AsSet,
     };
     use crate::bgp::wire::tunnel::{TunnelEndpoint, TunnelTlv, IP_IN_IP, MPLS_IN_UDP};
     use crate::conf::bgp::{BgpConfig, PolicyDefinitionConfig};
@@ -1502,6 +1534,76 @@ mod tests {
 
         // Now we can directly compare policies!
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_as_path_prepend() {
+        let segment = |segment_type, asns: &[u32]| AsPathSegment {
+            segment_type,
+            asn_list: asns.iter().map(|asn| Asn::new(*asn).unwrap()).collect(),
+        };
+        // (AS_PATH, count, AS_PATH with 65001 prepended)
+        let cases = [
+            (vec![], 1, vec![segment(AsSequence, &[65001])]),
+            (vec![], 2, vec![segment(AsSequence, &[65001, 65001])]),
+            (
+                vec![segment(AsSequence, &[1, 2]), segment(AsSet, &[3])],
+                2,
+                vec![
+                    segment(AsSequence, &[65001, 65001, 1, 2]),
+                    segment(AsSet, &[3]),
+                ],
+            ),
+            (
+                vec![segment(AsSet, &[1, 2])],
+                1,
+                vec![segment(AsSequence, &[65001]), segment(AsSet, &[1, 2])],
+            ),
+            // Over 255 ASNs, split on encode
+            (
+                vec![segment(AsSequence, &[1; 255])],
+                2,
+                vec![segment(AsSequence, &[&[65001; 2][..], &[1; 255]].concat())],
+            ),
+            (
+                vec![segment(AsConfedSequence, &[1]), segment(AsSequence, &[2])],
+                1,
+                vec![
+                    segment(AsSequence, &[65001]),
+                    segment(AsConfedSequence, &[1]),
+                    segment(AsSequence, &[2]),
+                ],
+            ),
+        ];
+        for (as_path, count, expected) in cases {
+            let action = Action::AsPathPrepend {
+                asn: Asn::new(65001).unwrap(),
+                count,
+            };
+            let mut path = create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)));
+            path.update_attrs(|attrs| attrs.as_path = as_path.clone().into());
+            path.update_attrs(|attrs| action.edit(attrs));
+            assert_eq!(path.as_path(), expected, "{as_path:?}, {count} times");
+        }
+    }
+
+    #[test]
+    fn test_as_path_prepend_config() {
+        // (count, accepted)
+        for (count, accepted) in [(0, false), (1, true), (10, true), (11, false)] {
+            let config = StatementConfig::from(ActionsConfig {
+                as_path: Some(AsPathActionConfig::Prepend {
+                    asn: Asn::new(65001).unwrap(),
+                    count,
+                }),
+                ..Default::default()
+            });
+            let statement = build_statement(&config, &DefinedSets::default(), &[]);
+            assert_eq!(statement.is_ok(), accepted, "{count}");
+            if let Ok(statement) = statement {
+                assert_eq!(statement.to_config(), config, "{count}");
+            }
+        }
     }
 
     #[test]
