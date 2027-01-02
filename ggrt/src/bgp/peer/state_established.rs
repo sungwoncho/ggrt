@@ -126,7 +126,7 @@ impl Peer {
 
         loop {
             let has_pending_routes = self.pending_route_count() > 0;
-            // Stop reading while the server is behind on our route updates.
+            // Leave messages waiting while the server is behind on our route updates.
             let no_route_update_permit = self.no_route_update_permit();
             let conn = match self.conn.as_mut() {
                 Some(c) => c,
@@ -348,7 +348,7 @@ impl Peer {
                 _ = route_update_permits.acquire(), if no_route_update_permit => {}
 
                 _ = timer_interval.tick() => {
-                    // Messages left unread while the server is behind count
+                    // Messages left waiting while the server is behind count
                     // as received for the hold timer.
                     if no_route_update_permit && self.conn.as_ref().is_some_and(|c| !c.msg_rx.is_empty()) {
                         self.fsm.timers.reset_hold_timer();
@@ -407,11 +407,10 @@ mod tests {
     use crate::bgp::wire::DEFAULT_FORMAT;
     use crate::conf::bgp::{Asn, HoldTime};
     use crate::net::{IpNetwork, Ipv4Net};
-    use std::future;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpSocket, TcpStream};
+    use tokio::net::{TcpSocket, TcpStream};
     use tokio::sync::{mpsc, Semaphore};
     use tokio::time::{interval, timeout};
 
@@ -1006,8 +1005,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_established_stops_reading_while_server_behind() {
-        const ROUTES: usize = 50;
+    async fn test_established_keeps_reading_while_server_behind() {
+        // Their UPDATEs don't fit in the socket buffers.
+        const ROUTES: usize = 5000;
 
         let mut peer = create_test_peer_with_state(BgpState::Established).await;
         // One route update of at most 10 routes at the server
@@ -1017,8 +1017,14 @@ mod tests {
         peer.peer_op_rx = peer_op_rx;
         let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
         peer.peer_event_tx = PeerEventSender::new(peer_task_id(), peer_event_tx);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap())
+        let listen_socket = TcpSocket::new_v4().unwrap();
+        listen_socket.set_send_buffer_size(4096).unwrap();
+        listen_socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = listen_socket.listen(1).unwrap();
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let client = socket
+            .connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (mut remote, _) = listener.accept().await.unwrap();
@@ -1038,34 +1044,36 @@ mod tests {
                 UpdateMessage::new_withdraws(vec![nlri], DEFAULT_FORMAT)
             })
             .collect();
-        let _writer = tokio::spawn(async move {
-            for update in updates {
-                remote.write_all(&update.serialize()).await.unwrap();
-            }
-            // Keep the connection open.
-            future::pending::<()>().await;
-        });
         let _peer_task = tokio::spawn(async move { peer.handle_established().await });
 
-        // The server is busy: hold every batch unprocessed.
+        // The server is busy: it processes nothing, but the remote end can
+        // send everything.
+        for update in updates {
+            timeout(
+                Duration::from_secs(30),
+                remote.write_all(&update.serialize()),
+            )
+            .await
+            .expect("peer stopped reading")
+            .unwrap();
+        }
         let mut held = Vec::new();
         let mut routes = 0;
-        while let Ok(Some(event)) = timeout(Duration::from_secs(1), peer_event_rx.recv()).await {
+        while let Ok(event) = peer_event_rx.try_recv() {
             if let PeerEventBody::Update { routes: batch, .. } = &event.body {
                 assert!(batch.iter().all(|r| matches!(r, PendingRoute::Withdraw(_))));
                 routes += batch.len();
                 held.push(event);
             }
         }
-        assert_eq!(held.len(), 1);
-        assert!(routes < ROUTES, "peer read all {routes} routes");
+        assert_eq!(held.len(), 1, "route updates at the server");
 
         // The server catches up: the rest arrives.
         drop(held);
         while routes < ROUTES {
             let event = timeout(Duration::from_secs(5), peer_event_rx.recv())
                 .await
-                .expect("peer did not read again after the server caught up")
+                .expect("no routes after the server caught up")
                 .unwrap();
             if let PeerEventBody::Update { routes: batch, .. } = event.body {
                 routes += batch.len();
@@ -1208,7 +1216,7 @@ mod tests {
                 peer.fsm.timers.keepalive_time = Duration::ZERO;
             }
 
-            // More messages than the connection's channel holds.
+            // Messages to read before the NOTIFICATION.
             for _ in 0..40 {
                 remote
                     .write_all(&KeepaliveMessage {}.serialize())

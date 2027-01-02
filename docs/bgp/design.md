@@ -95,7 +95,7 @@ flowchart LR
     write["write task"]
   end
   socket["TCP socket"] --> read
-  read -->|"messages, at most 16 wait"| peer["peer task: FSM, timers"]
+  read -->|"messages, at most 64 MB wait"| peer["peer task: FSM, timers"]
   peer -->|"messages to send"| write
   write --> socket
   peer -->|"PeerEvent: routes, at most 4 updates"| server["server task"]
@@ -104,10 +104,16 @@ flowchart LR
 
 - **A peer that sends too fast.** Each peer has 4 route update permits. Every
   batch of routes it sends to the server takes one, and gives it back once the
-  server has handled it. With no permit free, the peer task stops reading its
-  connection, so TCP flow control slows the peer down, and other peers' routes
-  wait behind at most 4 of its updates. Keepalives and timers keep running, and
-  messages left unread still count as received for the hold timer.
+  server has handled it. So other peers' routes wait behind at most 4 of its
+  updates. With no permit free, the peer task leaves the peer's messages
+  waiting. Keepalives and timers keep running, and the waiting messages count as
+  received for the hold timer.
+- **A server that is busy for long.** A peer that can't send us anything for too
+  long closes the session (RFC 9687 Section 5), some after twice the hold time.
+  A large commit can keep the server busy for longer than that, so the read task
+  goes on reading meanwhile. It stops once 64 MB wait on the connection, about a
+  full Internet table. TCP flow control then slows the peer down until the server
+  catches up.
 - **A NOTIFICATION** drops the messages still waiting and goes out next. We keep
   trying to send it for 10 seconds, even after the session is closed.
 - **A failed write** only stops sending. We still read what the peer sent before

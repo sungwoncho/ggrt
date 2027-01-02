@@ -87,7 +87,7 @@ pub struct LocalConfig {
 }
 
 /// Route updates a peer can have at the server, not yet processed, before it
-/// stops reading.
+/// leaves the messages it received waiting.
 const ROUTE_UPDATE_PERMITS: usize = 4;
 
 /// Routes at which `pending_routes` is flushed without waiting for the flush
@@ -348,8 +348,8 @@ pub struct Peer {
     pending_routes: Vec<PendingRoute>,
     /// Flush `pending_routes` once it holds this many.
     route_flush_watermark: usize,
-    /// Each `PeerUpdate` takes one until the server drops it. The peer stops
-    /// reading while none are free.
+    /// Each `PeerUpdate` takes one until the server drops it. Received messages
+    /// wait while none are free.
     route_update_permits: Arc<Semaphore>,
     /// AFI/SAFIs whose End-of-RIB arrived this session.
     eor_received: HashSet<AfiSafi>,
