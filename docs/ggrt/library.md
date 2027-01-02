@@ -33,7 +33,7 @@ bgp.shutdown().await?;
 
 `Server` is a cheap-to-clone handle. Calls return `ggrt::bgp::Error`.
 
-- `bgp.shutdown()` stops the server. It closes the session with every neighbor by sending a Cease NOTIFICATION, and returns once the sessions are closed.
+- `bgp.shutdown()` stops the server. It closes the session with every neighbor by sending a Cease NOTIFICATION, and waits up to 5 seconds until all are sent.
 - `bgp.stopped()` waits until the server is gone, also if it ended on its own.
 - Once the server is gone, every call fails with `Error::Stopped`.
 
