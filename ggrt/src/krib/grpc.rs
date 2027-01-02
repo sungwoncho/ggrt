@@ -290,7 +290,7 @@ mod tests {
     use crate::krib::iface::iface_index;
     use crate::krib::{
         self, IfaceInfo, KernelError, KribChange, MemoryKernel, ObservedRoute, ProtocolRoute,
-        RouteInstall, Weight,
+        RouteInstall, SourceAddrs, Weight,
     };
     use crate::telemetry::Telemetry;
 
@@ -318,6 +318,7 @@ mod tests {
             kind,
             nhs,
             nh_id: None,
+            source: None,
             other_attrs: Box::default(),
         }
     }
@@ -327,6 +328,7 @@ mod tests {
             protocol: RouteProtocol::Bgp,
             prefix: net(prefix),
             nhs: nhs.iter().map(|nh| (*nh, Weight::ONE)).collect(),
+            source: None,
         })
     }
 
@@ -355,6 +357,7 @@ mod tests {
             metric: 20,
             retain_fib: false,
             fib_sync_interval: None,
+            source_addrs: SourceAddrs::default(),
         };
         let krib = krib::start(kernel, install, Telemetry::default())
             .await
@@ -489,6 +492,7 @@ mod tests {
             metric: 20,
             retain_fib: true,
             fib_sync_interval: None,
+            source_addrs: SourceAddrs::default(),
         };
         let krib = krib::start(kernel, install, Telemetry::default())
             .await

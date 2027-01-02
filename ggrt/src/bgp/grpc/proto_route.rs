@@ -246,6 +246,7 @@ pub(super) fn ip_route_from_proto(
         tunnel_encap: None,
         evpn_attrs: None,
         partial_attrs: ThinVec::new(),
+        source_addr: None,
     };
     Ok((RouteKey::Prefix(prefix), attrs))
 }
@@ -287,6 +288,7 @@ pub(super) fn ls_route_from_proto(
         tunnel_encap: None,
         evpn_attrs: None,
         partial_attrs: ThinVec::new(),
+        source_addr: None,
     };
     Ok((RouteKey::LinkState(Box::new(nlri)), attrs))
 }

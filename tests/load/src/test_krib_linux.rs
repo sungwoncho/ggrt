@@ -20,7 +20,7 @@
 
 use ggrt::krib::{
     self, Kernel, KribChange, KribClient, LinuxKernel, Nh, NhObject, NhObjectId, ProtocolRoute,
-    RouteInstall, RouteProtocol, Weight,
+    RouteInstall, RouteProtocol, SourceAddrs, Weight,
 };
 use ggrt::net::IpNetwork;
 use ggrt::telemetry::Telemetry;
@@ -160,6 +160,7 @@ async fn load(krib: &KribClient, family: Family, nh_count: usize) {
             protocol: RouteProtocol::Bgp,
             prefix: family.prefix(idx),
             nhs: BTreeMap::from([(Nh::Recursive(family.nh(idx % nh_count)), Weight::ONE)]),
+            source: None,
         })
     });
     krib.update(changes.collect());
@@ -185,6 +186,7 @@ async fn run(family: Family, nh_count: usize) {
             metric: 20,
             retain_fib: false,
             fib_sync_interval: None,
+            source_addrs: SourceAddrs::default(),
         },
         Telemetry::default(),
     )

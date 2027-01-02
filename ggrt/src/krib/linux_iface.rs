@@ -15,7 +15,7 @@
 //! What a link or address message from Linux says about an interface.
 
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use libc::{
     AF_INET, AF_UNSPEC, IFF_LOWER_UP, IFF_RUNNING, IFF_UP, RTM_DELADDR, RTM_DELLINK, RTM_NEWADDR,
@@ -26,6 +26,7 @@ use super::iface::IfaceIndex;
 use super::kernel::{
     AddrChange, IfaceChange, KernelError, LinkChange, ObservedNh, ObservedNhState, ObservedRoute,
 };
+use super::linux::ip_addr;
 use super::linux_netlink::{parse_rtattrs, read_u32, NetlinkClient};
 use crate::net::{Ipv4Net, Prefix};
 
@@ -34,8 +35,8 @@ pub(super) const IFINFOMSG_LEN: usize = 16;
 /// Size of `struct ifaddrmsg`.
 pub(super) const IFADDRMSG_LEN: usize = 8;
 
-const IFA_ADDRESS: u16 = 1;
-const IFA_LOCAL: u16 = 2;
+pub(super) const IFA_ADDRESS: u16 = 1;
+pub(super) const IFA_LOCAL: u16 = 2;
 
 /// Whether an interface can carry traffic.
 pub(super) struct IfaceState {
@@ -284,7 +285,17 @@ pub(super) fn decode_iface_state(payload: &[u8]) -> Option<IfaceState> {
     })
 }
 
-/// The address in an `RTM_NEWADDR` or `RTM_DELADDR` payload. None for IPv6.
+/// The interface's address in an `RTM_NEWADDR` or `RTM_DELADDR` payload.
+pub(super) fn decode_addr(payload: &[u8]) -> Option<IpAddr> {
+    let attrs = parse_rtattrs(payload.get(IFADDRMSG_LEN..)?);
+    let find = |wanted: u16| attrs.iter().find(|(attr_type, _)| *attr_type == wanted);
+    // On a point-to-point link, `IFA_ADDRESS` is the peer's.
+    let (_, data) = find(IFA_LOCAL).or_else(|| find(IFA_ADDRESS))?;
+    ip_addr(data)
+}
+
+/// The IPv4 address and its subnet in an `RTM_NEWADDR` or `RTM_DELADDR` payload.
+/// None for IPv6.
 pub(super) fn decode_ipv4_addr(payload: &[u8]) -> Option<(IfaceIndex, Ipv4IfaceAddr)> {
     if payload.len() < IFADDRMSG_LEN || i32::from(payload[0]) != AF_INET {
         return None;
@@ -565,6 +576,7 @@ mod tests {
                 nhs: nhs(&in_linux),
                 nh_id: None,
                 other_attrs: Box::default(),
+                source: None,
             };
             let observed = tracker.with_nh_states(route);
             assert_eq!(observed.nhs, nhs(&expected), "{} {:?}", prefix, in_linux);

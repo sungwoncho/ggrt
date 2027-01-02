@@ -46,7 +46,7 @@ pub const TTL_MAX: u8 = 255;
 pub const TTL_ONE_HOP: u8 = 1;
 
 pub use prefix_map::PrefixMap;
-pub use special::is_martian;
+pub use special::{is_martian, SourceAddr};
 pub use trie::Prefix;
 pub(crate) use trie::{filter_uncovered, PrefixTrie};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

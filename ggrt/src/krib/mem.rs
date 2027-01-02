@@ -253,11 +253,26 @@ impl MemoryKernel {
         };
     }
 
+    /// Tells subscribers that an address became usable.
+    pub fn addr_usable(&self, addr: IpAddr) {
+        self.lock().notify(KernelEvent::AddrAdded(addr));
+    }
+
     /// Replaces the interfaces and tells subscribers. One that isn't up has lost
-    /// its carrier.
+    /// its carrier. Like Linux, deletes IPv4 routes whose source address is gone, and
+    /// clears it on IPv6 routes with their own gateways.
     pub fn set_ifaces(&self, ifaces: Vec<IfaceInfo>) {
         let mut state = self.lock();
         let before = mem::replace(&mut state.ifaces, ifaces.clone());
+        state.routes.retain(|_, (route, _)| {
+            if has_source(&ifaces, route) {
+                return true;
+            }
+            if route.nhs.nh_group().is_none() {
+                route.source = None;
+            }
+            matches!(route.prefix, IpNetwork::V6(_))
+        });
         let has_ipv4 = |iface: &IfaceInfo| iface.addrs.iter().any(IpAddr::is_ipv4);
         for old in &before {
             let Some(new) = ifaces.iter().find(|iface| iface.index == old.index) else {
@@ -284,6 +299,19 @@ impl MemoryKernel {
                 state.iface_changed(new.index, IfaceChange::Link(LinkChange::Other));
             }
         }
+        let addrs = |ifaces: &[IfaceInfo]| -> HashSet<(IfaceIndex, IpAddr)> {
+            let ifaces = ifaces.iter();
+            ifaces
+                .flat_map(|iface| iface.addrs.iter().map(|addr| (iface.index, *addr)))
+                .collect()
+        };
+        let (before, after) = (addrs(&before), addrs(&ifaces));
+        for (_, addr) in before.difference(&after) {
+            state.notify(KernelEvent::AddrDeleted(*addr));
+        }
+        for (_, addr) in after.difference(&before) {
+            state.notify(KernelEvent::AddrAdded(*addr));
+        }
     }
 
     /// Tells subscribers that an interface went through `changes` and is again as
@@ -298,6 +326,13 @@ impl MemoryKernel {
     fn lock(&self) -> MutexGuard<'_, MemoryState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Whether an interface has the route's source address, if it names one.
+fn has_source(ifaces: &[IfaceInfo], route: &IntendedRoute) -> bool {
+    route
+        .source
+        .is_none_or(|source| ifaces.iter().any(|iface| iface.addrs.contains(&source)))
 }
 
 impl MemoryState {
@@ -429,6 +464,9 @@ impl Kernel for MemoryKernel {
             .map(|route| {
                 if let Some(error) = state.errors.get(&route.prefix) {
                     return Err(error.clone());
+                }
+                if !has_source(&state.ifaces, route) {
+                    return Err(KernelError::Io(libc::EINVAL));
                 }
                 let objects = state.nh_objects.as_ref();
                 match &route.nhs {

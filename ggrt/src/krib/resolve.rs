@@ -412,6 +412,7 @@ mod tests {
             protocol: RouteProtocol::Bgp,
             prefix: prefix.parse().unwrap(),
             nhs: nhs.into_iter().map(|nh| (nh, Weight::ONE)).collect(),
+            source: None,
         })
     }
 
@@ -436,6 +437,7 @@ mod tests {
                 Weight::ONE,
             )],
             nh_id: None,
+            source: None,
             other_attrs: Box::default(),
         }
     }
@@ -938,6 +940,7 @@ mod tests {
                     .iter()
                     .map(|(addr, share)| (recursive(addr), weight(*share)))
                     .collect(),
+                source: None,
             })]);
             route_mgr.resolve_nhs();
             let nhs = route_mgr

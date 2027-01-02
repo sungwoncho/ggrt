@@ -1900,6 +1900,7 @@ async fn test_restart_with_graceful_restart_disabled_for_peer() {
             },
             weight: Weight::ONE,
         }]),
+        source: None,
     };
     let mut kernel = MemoryKernel::new();
     assert_eq!(kernel.add_routes(20, &[old_route]).await, vec![Ok(())]);

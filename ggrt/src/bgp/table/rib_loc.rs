@@ -395,6 +395,7 @@ mod tests {
                     tunnel_encap: None,
                     evpn_attrs: None,
                     partial_attrs: ThinVec::new(),
+                    source_addr: None,
                 },
                 |_, _| RpkiValidation::NotFound,
             )
@@ -438,6 +439,7 @@ mod tests {
                     tunnel_encap: None,
                     evpn_attrs: None,
                     partial_attrs: ThinVec::new(),
+                    source_addr: None,
                 },
                 |_, _| RpkiValidation::NotFound,
             )
@@ -767,6 +769,7 @@ mod tests {
                     tunnel_encap: None,
                     evpn_attrs: None,
                     partial_attrs: ThinVec::new(),
+                    source_addr: None,
                 },
                 |_, _| RpkiValidation::NotFound,
             )

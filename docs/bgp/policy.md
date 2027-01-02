@@ -197,6 +197,39 @@ policy vni-100 {
 | `set tunnel-encap <tunnel>[,<tunnel>]...` | Replace the route's tunnels with these [`tunnel` blocks](tunnel-encapsulation.md#tunnel-settings). |
 | `set tunnel-encap remove` | Remove all tunnels: the attribute and Encapsulation extended communities. |
 | `set tunnel-encap remove-type <type>` | Remove tunnels of this type (names as for `match tunnel-type`). |
+| `set source-address <addr>` | Set the [source address](#source-address) of the route in the kernel. |
+
+### Source Address
+
+When the router itself sends traffic, the kernel picks the source address. An import policy can choose it per route. Say the router is `192.168.4.29` on the LAN and `172.23.211.1` on dn42, and dn42 hosts can only answer the second one:
+
+```
+service krib {
+  source-ipv4 192.168.4.29
+}
+
+service bgp {
+  prefix-list dn42 {
+    172.20.0.0/14 le 32
+  }
+
+  policy import-dn42 {
+    statement dn42 {
+      match prefix-set dn42
+      set source-address 172.23.211.1
+      accept
+    }
+    default reject
+  }
+}
+```
+
+The dn42 routes get `172.23.211.1`. Routes whose policy sets no address get the one from [`service krib`](../krib/configuration.md#source-address), here `192.168.4.29`.
+
+- The address must be on one of the router's interfaces, or the route is not installed. See [Source address](../krib/configuration.md#source-address) in the krib configuration.
+- Loopback, multicast and link-local IPv6 addresses are refused.
+- An IPv4 address is only set on IPv4 routes, and an IPv6 address on IPv6 routes. Routes of the other family keep the source address they have. For a policy that both families use, write one statement per address.
+- It is not sent to peers, so it does nothing in an export policy.
 
 ### Accept and Reject
 

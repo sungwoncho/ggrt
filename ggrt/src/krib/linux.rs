@@ -22,10 +22,10 @@ use std::os::unix::net::{SocketAddr, UnixDatagram};
 
 use libc::{
     AF_INET, AF_INET6, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
-    RTA_CACHEINFO, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY, RTA_TABLE,
-    RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE,
-    RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE, RTPROT_KERNEL, RT_SCOPE_NOWHERE,
-    RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
+    RTA_CACHEINFO, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PREFSRC, RTA_PRIORITY,
+    RTA_TABLE, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_NEWADDR, RTM_NEWLINK,
+    RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE, RTPROT_KERNEL,
+    RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
 use tokio::select;
 use tokio::sync::mpsc;
@@ -39,7 +39,7 @@ use super::kernel::{
     ObservedRouteKind, RouteOutcome, Via, WATCH_RETRY,
 };
 use super::linux_bpf::{port_filter, route_loss_filter};
-use super::linux_iface::{decode_iface_event, IfaceTracker};
+use super::linux_iface::{decode_addr, decode_iface_event, IfaceTracker};
 use super::linux_netlink::{
     align, io_error, parse_nlmsgs, parse_rtattrs, push_attr, read_u16, read_u32, write_header,
     NetlinkClient, NetlinkEvent, NetlinkEventHandle, NLMSG_HDRLEN,
@@ -298,8 +298,8 @@ async fn monitor_kernel(
     }
 }
 
-/// The events in a datagram: route events and interface changes in order, and one
-/// `NhGroupsChanged` for any about our next hops.
+/// The events in a datagram: route events, interface changes and addresses in
+/// order, and one `NhGroupsChanged` for any about our next hops.
 fn decode_events(buf: &[u8], tracker: &mut IfaceTracker) -> Vec<KernelEvent> {
     let mut events = Vec::new();
     let mut nh_groups_changed = false;
@@ -312,6 +312,7 @@ fn decode_events(buf: &[u8], tracker: &mut IfaceTracker) -> Vec<KernelEvent> {
                     let changes = tracker.update(ifindex, event).into_iter();
                     events.extend(changes.map(|change| KernelEvent::IfaceChanged(ifindex, change)));
                 }
+                events.extend(decode_addr_event(message.msg_type, message.payload));
             }
             RTM_NEWNEXTHOP | RTM_DELNEXTHOP => nh_groups_changed |= is_ours(message.payload),
             RTM_NEWROUTE => {
@@ -336,11 +337,25 @@ fn decode_events(buf: &[u8], tracker: &mut IfaceTracker) -> Vec<KernelEvent> {
     events
 }
 
+/// The event for the address in an `RTM_NEWADDR` or `RTM_DELADDR` message.
+fn decode_addr_event(msg_type: u16, payload: &[u8]) -> Option<KernelEvent> {
+    match msg_type {
+        RTM_NEWADDR => decode_addr(payload).map(KernelEvent::AddrAdded),
+        RTM_DELADDR => decode_addr(payload).map(KernelEvent::AddrDeleted),
+        _ => None,
+    }
+}
+
 /// An add or replace of our route with kernel metric `metric`. It names its
 /// next hop group. Without one, its next hops go in `RTA_MULTIPATH`, even a
 /// single one.
 fn encode_add(metric: u32, route: &IntendedRoute) -> Vec<u8> {
     let mut buf = encode_rtmsg(metric, &route.prefix, RT_SCOPE_UNIVERSE, RTN_UNICAST);
+    match route.source {
+        Some(IpAddr::V4(addr)) => push_attr(&mut buf, RTA_PREFSRC, &addr.octets()),
+        Some(IpAddr::V6(addr)) => push_attr(&mut buf, RTA_PREFSRC, &addr.octets()),
+        None => {}
+    }
     match &route.nhs {
         IntendedNhs::Group(id) => push_attr(&mut buf, RTA_NH_ID, &id.get().to_ne_bytes()),
         IntendedNhs::Inline(nhs) => {
@@ -449,6 +464,7 @@ pub(super) fn decode_route(payload: &[u8]) -> Option<ObservedRoute> {
     let mut metric = 0;
     let mut multipath = None;
     let mut nh_id = None;
+    let mut source = None;
     let attrs = &payload[RTMSG_LEN..];
     for (attr_type, data) in parse_rtattrs(attrs) {
         match attr_type {
@@ -457,6 +473,7 @@ pub(super) fn decode_route(payload: &[u8]) -> Option<ObservedRoute> {
             RTA_TABLE if data.len() >= 4 => table = read_u32(data),
             RTA_MULTIPATH => multipath = Some(data),
             RTA_NH_ID if data.len() >= 4 => nh_id = NhObjectId::new(read_u32(data)),
+            RTA_PREFSRC => source = ip_addr(data),
             _ => {}
         }
     }
@@ -493,6 +510,7 @@ pub(super) fn decode_route(payload: &[u8]) -> Option<ObservedRoute> {
         kind,
         nhs,
         nh_id,
+        source: source.filter(|_| ours),
         other_attrs: if ours {
             Box::default()
         } else {
@@ -615,10 +633,10 @@ fn ipv6(data: &[u8]) -> Option<Ipv6Addr> {
 mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
-    use crate::krib::kernel::LinkChange;
+    use crate::krib::kernel::{AddrChange, LinkChange};
+    use crate::krib::linux_iface::{IFADDRMSG_LEN, IFA_ADDRESS, IFA_LOCAL};
     use libc::{
-        AF_BRIDGE, AF_UNSPEC, IFF_UP, RTA_METRICS, RTA_PREFSRC, RTPROT_KERNEL, RTPROT_STATIC,
-        RT_SCOPE_LINK,
+        AF_BRIDGE, AF_UNSPEC, IFF_UP, RTA_METRICS, RTPROT_KERNEL, RTPROT_STATIC, RT_SCOPE_LINK,
     };
     use std::process;
     use std::slice;
@@ -729,6 +747,7 @@ mod tests {
                     })
                     .collect(),
             ),
+            source: None,
         }
     }
 
@@ -831,6 +850,32 @@ mod tests {
     }
 
     #[test]
+    fn test_source_round_trip() {
+        // (prefix, gateway, source address)
+        let cases = [
+            ("10.0.0.0/24", "192.0.2.1", "192.0.2.10"),
+            ("10.0.0.0/24", "fe80::1", "192.0.2.10"),
+            ("2001:db8::/32", "fe80::1", "fd00::1"),
+        ];
+        for (prefix, gateway, source) in cases {
+            let source: IpAddr = source.parse().unwrap();
+            let inline = IntendedRoute {
+                source: Some(source),
+                ..route(prefix, gateway, 2)
+            };
+            let in_group = IntendedRoute {
+                nhs: IntendedNhs::Group(NhGroupId::new(210_000_001).unwrap()),
+                ..inline.clone()
+            };
+            for route in [inline, in_group] {
+                let decoded = decode_route(&encode_add(20, &route)[NLMSG_HDRLEN..]).unwrap();
+                assert_eq!(decoded.source, Some(source), "{:?}", route);
+                assert!(route.matches(&decoded), "{:?}", route);
+            }
+        }
+    }
+
+    #[test]
     fn test_encode_delete_has_no_nh() {
         let buf = encode_delete(30, &net("2001:db8::/32"));
         assert_eq!(
@@ -905,6 +950,7 @@ mod tests {
                     },
                     weight: Weight::ONE,
                 }]),
+                source: None,
             };
             let decoded = decode_route(&encode_add(20, &route)[NLMSG_HDRLEN..]).unwrap();
             assert_eq!(decoded.nhs, vec![onlink(gateway, 2)]);
@@ -980,6 +1026,19 @@ mod tests {
     fn test_decode_events() {
         let link_event =
             |change| KernelEvent::IfaceChanged(iface_index(3), IfaceChange::Link(change));
+        // `struct ifaddrmsg` of interface 3, then the attributes.
+        let addr = |family: i32, attrs: &[(u16, &[u8])]| {
+            let mut payload = vec![family as u8, 32, 0, 0];
+            payload.extend_from_slice(&3u32.to_ne_bytes());
+            assert_eq!(payload.len(), IFADDRMSG_LEN);
+            for (attr_type, data) in attrs {
+                push_attr(&mut payload, *attr_type, data);
+            }
+            payload
+        };
+        let addr_event =
+            |change| KernelEvent::IfaceChanged(iface_index(3), IfaceChange::Addr(change));
+        let global: Ipv6Addr = "2001:db8::1".parse().unwrap();
         let route = other_route("10.0.0.0/8", RTN_UNICAST, 0, &[]);
         let decoded = decode_route(&route).unwrap();
         let on_link = (RTA_OIF, 2u32.to_ne_bytes().to_vec());
@@ -996,6 +1055,31 @@ mod tests {
                 "link message without an index",
                 vec![message(RTM_NEWLINK, &[])],
                 vec![],
+            ),
+            (
+                "point-to-point address deleted",
+                vec![message(
+                    RTM_DELADDR,
+                    &addr(
+                        AF_INET,
+                        &[(IFA_ADDRESS, &[192, 0, 2, 2]), (IFA_LOCAL, &[192, 0, 2, 1])],
+                    ),
+                )],
+                vec![
+                    addr_event(AddrChange::NoIpv4Left),
+                    KernelEvent::AddrDeleted("192.0.2.1".parse().unwrap()),
+                ],
+            ),
+            (
+                "IPv6 address added",
+                vec![message(
+                    RTM_NEWADDR,
+                    &addr(AF_INET6, &[(IFA_ADDRESS, &global.octets())]),
+                )],
+                vec![
+                    addr_event(AddrChange::Other),
+                    KernelEvent::AddrAdded(global.into()),
+                ],
             ),
             (
                 "route deleted",

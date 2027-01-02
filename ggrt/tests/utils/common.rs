@@ -32,7 +32,7 @@ use ggrt::bgp::Server;
 use ggrt::conf::bgp::{Asn, BgpConfig, HoldTime};
 use ggrt::conf::fs::{bind_socket, prev_path_for, ConfigChange};
 use ggrt::conf::testutil::TempDir;
-use ggrt::krib::{self, MemoryKernel, RouteInstall};
+use ggrt::krib::{self, MemoryKernel, RouteInstall, SourceAddrs};
 use ggrt::telemetry::CaptureSink;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -553,6 +553,7 @@ pub async fn start_test_server_with_installs(
         metric: 20,
         retain_fib,
         fib_sync_interval: None,
+        source_addrs: SourceAddrs::default(),
     };
     start_test_server_with(config, true, Some((kernel, route_install))).await
 }

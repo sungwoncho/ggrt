@@ -33,7 +33,7 @@ use super::metrics::{KribMetrics, ReadResult};
 use super::mgr_nhg::{GroupWrite, NhGroupManager};
 use super::mgr_route::{RouteManager, RouteWrite};
 use super::nh::NhMode;
-use super::tbl_route::ObservedInstall;
+use super::tbl_route::{ObservedInstall, ObservedNhs};
 use super::{
     IntendedRoute, KribClient, KribEvent, KribOp, KribStats, NhUpdate, RouteInstall, SessionAddrs,
     Weight,
@@ -184,6 +184,8 @@ impl<B: Kernel> KribTask<B> {
 
     fn init_route_mgr(&mut self, nh_mode: NhMode, ifaces: Vec<IfaceInfo>) {
         self.route_mgr = RouteManager::new(self.route_install.metric(), nh_mode);
+        self.route_mgr
+            .set_source_addrs(self.route_install.source_addrs());
         self.route_mgr.replace_ifaces(ifaces.into());
     }
 
@@ -360,6 +362,12 @@ impl<B: Kernel> KribTask<B> {
                     *fib_sync_interval = new;
                 }
             }
+            KribOp::SetSourceAddrs(new) => {
+                if let RouteInstall::On { source_addrs, .. } = &mut self.route_install {
+                    *source_addrs = new;
+                    self.route_mgr.set_source_addrs(new);
+                }
+            }
             KribOp::Stats(reply) => {
                 let stats = match self.route_install {
                     RouteInstall::Off => None,
@@ -471,6 +479,8 @@ impl<B: Kernel> KribTask<B> {
                     // straight back up lost its next hops.
                     read_nh_groups = true;
                 }
+                KernelEvent::AddrAdded(addr) => self.route_mgr.source_addr_added(addr),
+                KernelEvent::AddrDeleted(addr) => self.route_mgr.source_addr_deleted(addr),
                 KernelEvent::RouteAdded(mut route) => {
                     self.add_group_nhs(&mut route);
                     self.route_mgr.observed_route_added(route);
@@ -576,7 +586,10 @@ impl<B: Kernel> KribTask<B> {
                 KernelEvent::IfaceChanged(_, change) => {
                     iface_changed |= change.needs_nh_update();
                 }
-                KernelEvent::EventsLost | KernelEvent::NhGroupsChanged => {}
+                KernelEvent::AddrDeleted(_) => iface_changed = true,
+                KernelEvent::AddrAdded(_)
+                | KernelEvent::EventsLost
+                | KernelEvent::NhGroupsChanged => {}
             }
         }
         let has_pending_change =
@@ -851,16 +864,34 @@ impl<B: Kernel> KribTask<B> {
         let mut shared = HashMap::new();
         for (route, result) in routes.iter().zip(results) {
             if let Err(err) = result {
-                failed.push((route.prefix, err));
+                failed.push((route.prefix, self.add_route_err(route, err)));
                 self.route_mgr.route_failed(route.prefix);
                 continue;
             }
-            let observed = shared
+            let nhs = shared
                 .entry(&route.nhs)
-                .or_insert_with(|| ObservedInstall::from(&route.nhs));
-            self.route_mgr.route_added(&route.prefix, observed.clone());
+                .or_insert_with(|| ObservedNhs::from(&route.nhs));
+            let observed = ObservedInstall::Installed {
+                nhs: nhs.clone(),
+                source: route.source.map(Box::new),
+            };
+            self.route_mgr.route_added(&route.prefix, observed);
         }
         failed
+    }
+
+    /// Why adding `route` failed. The kernel returns a bare `EINVAL` when no
+    /// interface has the route's source address.
+    fn add_route_err(&self, route: &IntendedRoute, err: KernelError) -> KernelError {
+        match route.source {
+            Some(source)
+                if err == KernelError::Io(libc::EINVAL)
+                    && self.ifaces_with_addr(source).is_empty() =>
+            {
+                KernelError::NoSourceAddress
+            }
+            _ => err,
+        }
     }
 
     /// Records the routes that the kernel doesn't accept: saves the error, logs and
@@ -995,7 +1026,8 @@ mod tests {
     use crate::krib::nh::ResolvedGroup;
     use crate::krib::{
         IntendedNh, IntendedNhs, KribChange, MemoryKernel, Nh, NhState, ObservedNh,
-        ObservedRouteKind, ProtocolRoute, RouteFamilies, RouteLookup, RouteProtocol, Via,
+        ObservedRouteKind, ProtocolRoute, RouteFamilies, RouteLookup, RouteProtocol, RouteState,
+        SourceAddrs, Via,
     };
     use crate::telemetry::{CaptureSink, Value};
 
@@ -1003,6 +1035,10 @@ mod tests {
         metric: 20,
         retain_fib: false,
         fib_sync_interval: Some(Duration::from_secs(600)),
+        source_addrs: SourceAddrs {
+            ipv4: None,
+            ipv6: None,
+        },
     };
 
     fn net(s: &str) -> IpNetwork {
@@ -1014,6 +1050,7 @@ mod tests {
             protocol: RouteProtocol::Bgp,
             prefix: net(prefix),
             nhs: BTreeMap::from([(Nh::Direct(gateway.parse().unwrap()), Weight::ONE)]),
+            source: None,
         }
     }
 
@@ -1038,6 +1075,7 @@ mod tests {
                     })
                     .collect(),
             ),
+            source: None,
         }
     }
 
@@ -1053,6 +1091,7 @@ mod tests {
                 },
                 weight: Weight::ONE,
             }]),
+            source: None,
         }
     }
 
@@ -1133,6 +1172,7 @@ mod tests {
             )],
             nh_id: None,
             other_attrs: Box::default(),
+            source: None,
         }
     }
 
@@ -1150,6 +1190,7 @@ mod tests {
             )],
             nh_id: None,
             other_attrs: Box::default(),
+            source: None,
         }
     }
 
@@ -1288,6 +1329,7 @@ mod tests {
                 protocol: RouteProtocol::Bgp,
                 prefix: net("2001:db8:100::/48"),
                 nhs: BTreeMap::from([(link_local(key), Weight::ONE)]),
+                source: None,
             });
             task.handle_op(KribOp::BestRouteChange(vec![change])).await;
             write_all(&mut task).await;
@@ -1309,6 +1351,7 @@ mod tests {
             protocol: RouteProtocol::Bgp,
             prefix,
             nhs: BTreeMap::from([(link_local(3), Weight::ONE)]),
+            source: None,
         });
         task.handle_op(KribOp::BestRouteChange(vec![change])).await;
         write_all(&mut task).await;
@@ -1483,6 +1526,7 @@ mod tests {
                 protocol: RouteProtocol::Bgp,
                 prefix: net("10.0.0.0/24"),
                 nhs: BTreeMap::from([(Nh::Recursive("10.255.0.1".parse().unwrap()), Weight::ONE)]),
+                source: None,
             },
         )]))
         .await;
@@ -1791,6 +1835,7 @@ mod tests {
                 protocol: RouteProtocol::Bgp,
                 prefix: net(prefix),
                 nhs: BTreeMap::from([(Nh::Recursive(nh.parse().unwrap()), Weight::ONE)]),
+                source: None,
             })
         };
         task.handle_op(KribOp::BestRouteChange(vec![
@@ -2150,6 +2195,7 @@ mod tests {
                 ),
                 (link_local(3), Weight::ONE),
             ]),
+            source: None,
         });
         task.handle_op(KribOp::BestRouteChange(vec![change])).await;
         write_all(&mut task).await;
@@ -2300,6 +2346,7 @@ mod tests {
                     .iter()
                     .map(|nh| (Nh::Recursive(nh.parse().unwrap()), Weight::ONE))
                     .collect(),
+                source: None,
             })
         };
         let igp = |kernel: &MemoryKernel, gateway| {
@@ -2453,6 +2500,7 @@ mod tests {
                 protocol: RouteProtocol::Bgp,
                 prefix: net(prefix),
                 nhs: BTreeMap::from([(Nh::Recursive(nh.parse().unwrap()), Weight::ONE)]),
+                source: None,
             })
         };
         let changes = vec![
@@ -2550,6 +2598,7 @@ mod tests {
                         protocol: RouteProtocol::Bgp,
                         prefix: net(&prefix(ours, idx)),
                         nhs: BTreeMap::from([(nh, Weight::ONE)]),
+                        source: None,
                     })
                 })
                 .collect();
@@ -2644,6 +2693,7 @@ mod tests {
                             protocol: RouteProtocol::Bgp,
                             prefix: net(&prefix),
                             nhs: nhs.clone(),
+                            source: None,
                         });
                         task.handle_op(KribOp::BestRouteChange(vec![change])).await;
                     }
@@ -2706,6 +2756,7 @@ mod tests {
             protocol: RouteProtocol::Bgp,
             prefix,
             nhs: BTreeMap::from([(Nh::Recursive("10.255.0.1".parse().unwrap()), Weight::ONE)]),
+            source: None,
         });
         task.handle_op(KribOp::BestRouteChange(vec![change])).await;
         write_all(&mut task).await;
@@ -2784,6 +2835,7 @@ mod tests {
             protocol: RouteProtocol::Bgp,
             prefix: net(LEAF),
             nhs: BTreeMap::from([(Nh::Recursive(ROUTER1.parse().unwrap()), Weight::ONE)]),
+            source: None,
         });
         // (changes, gateways in the kernel after them)
         let steps = [
@@ -2818,6 +2870,7 @@ mod tests {
             protocol: RouteProtocol::Bgp,
             prefix: net(LEAF),
             nhs: BTreeMap::from([(Nh::Recursive(ROUTER1.parse().unwrap()), Weight::ONE)]),
+            source: None,
         });
         let subnet = set(SUBNET, ROUTER2);
         let connected = ObservedRoute {
@@ -3100,6 +3153,7 @@ mod tests {
                 protocol: RouteProtocol::Bgp,
                 prefix: net(prefix),
                 nhs: BTreeMap::from([(Nh::Recursive(nh.parse().unwrap()), Weight::ONE)]),
+                source: None,
             })
         };
         task.handle_op(KribOp::BestRouteChange(vec![
@@ -3212,6 +3266,7 @@ mod tests {
             protocol: RouteProtocol::Bgp,
             prefix: net(prefix),
             nhs: BTreeMap::from([(Nh::Recursive("203.0.113.1".parse().unwrap()), Weight::ONE)]),
+            source: None,
         });
         let resolved = installed(prefix, "192.0.2.1");
         // (name, gateway of the found route, BGP's route, route in the end)
@@ -3495,6 +3550,7 @@ mod tests {
                 protocol: RouteProtocol::Bgp,
                 prefix: net(prefix),
                 nhs: BTreeMap::from([(nh, Weight::ONE)]),
+                source: None,
             })
         };
         let is_reachable = |task: &mut KribTask<MemoryKernel>| {
@@ -3567,6 +3623,7 @@ mod tests {
                 protocol: RouteProtocol::Bgp,
                 prefix: net(prefix),
                 nhs: BTreeMap::from([(Nh::Recursive("10.255.0.1".parse().unwrap()), Weight::ONE)]),
+                source: None,
             })
         };
         let mut task = new_task(&kernel).await;
@@ -3617,7 +3674,11 @@ mod tests {
 
         let mut task = new_task(&kernel).await;
         let prefix = net("20.0.0.0/24");
-        let changed = IntendedRoute { prefix, nhs };
+        let changed = IntendedRoute {
+            prefix,
+            nhs,
+            source: None,
+        };
         assert_eq!(kernel.add_routes(20, &[changed]).await, vec![Ok(())]);
         task.sync_fib().await;
         let writes = kernel.route_writes();
@@ -3632,6 +3693,289 @@ mod tests {
         assert_eq!(kernel.route_writes(), writes);
         assert_eq!(kernel.routes().len(), 2);
         assert_eq!(kernel.nh_groups().len(), 1);
+    }
+
+    /// Our IPv4 and IPv6 routes: the source address of each in the kernel, None
+    /// if it isn't there, and its state.
+    fn sources(
+        kernel: &MemoryKernel,
+        task: &KribTask<MemoryKernel>,
+    ) -> [(Option<Option<IpAddr>>, RouteState); 2] {
+        ["10.0.0.0/24", "2001:db8:1::/48"].map(|prefix| {
+            let source = kernel.routes().get(&net(prefix)).map(|route| route.source);
+            let infos = task.route_mgr.route_infos(&net(prefix));
+            (source, infos[0].state.clone())
+        })
+    }
+
+    #[tokio::test]
+    async fn test_source_addrs() {
+        let ipv4: IpAddr = "172.23.211.1".parse().unwrap();
+        let ipv6: IpAddr = "fd00::1".parse().unwrap();
+        let source_addrs = SourceAddrs {
+            ipv4: Some("172.23.211.1".parse().unwrap()),
+            ipv6: Some("fd00::1".parse().unwrap()),
+        };
+        let with_addrs = || vec![iface(2, "eth0", &["192.0.2.10", "172.23.211.1", "fd00::1"])];
+        let without_addrs = || vec![iface(2, "eth0", &["192.0.2.10"])];
+        let refused = (None, RouteState::Failed(KernelError::NoSourceAddress));
+        let installed = |source| (Some(source), RouteState::Installed);
+
+        for (name, kernel) in [
+            ("groups", MemoryKernel::with_nh_groups()),
+            ("no groups", MemoryKernel::new()),
+        ] {
+            let kernel = connect(kernel);
+            let mut task = new_task(&kernel).await;
+            let routes = ["10.0.0.0/24", "2001:db8:1::/48"].map(|prefix| {
+                KribChange::Set(ProtocolRoute {
+                    nhs: BTreeMap::from([(link_local(2), Weight::ONE)]),
+                    ..route(prefix, "192.0.2.1")
+                })
+            });
+            task.handle_op(KribOp::BestRouteChange(routes.to_vec()))
+                .await;
+            write_all(&mut task).await;
+            let expected = [installed(None), installed(None)];
+            assert_eq!(sources(&kernel, &task), expected, "{}: not set", name);
+
+            task.handle_op(KribOp::SetSourceAddrs(source_addrs)).await;
+            write_all(&mut task).await;
+            let expected = [refused.clone(), refused.clone()];
+            assert_eq!(sources(&kernel, &task), expected, "{}: missing", name);
+
+            kernel.set_ifaces(with_addrs());
+            handle_waiting(&mut task).await;
+            write_all(&mut task).await;
+            let all_installed = [installed(Some(ipv4)), installed(Some(ipv6))];
+            assert_eq!(sources(&kernel, &task), all_installed, "{}: added", name);
+
+            // The kernel deletes only IPv4 routes, and clears the source of IPv6
+            // ones without a group.
+            kernel.set_ifaces(without_addrs());
+            handle_waiting(&mut task).await;
+            write_all(&mut task).await;
+            let ipv6_route = match task.route_mgr.nh_mode() {
+                NhMode::Group => installed(Some(ipv6)),
+                NhMode::Inline => refused.clone(),
+            };
+            let expected = [refused.clone(), ipv6_route];
+            assert_eq!(sources(&kernel, &task), expected, "{}: removed", name);
+
+            kernel.set_ifaces(with_addrs());
+            handle_waiting(&mut task).await;
+            write_all(&mut task).await;
+            assert_eq!(sources(&kernel, &task), all_installed, "{}: back", name);
+
+            // Removed and added at once, the interfaces look the same.
+            kernel.set_ifaces(without_addrs());
+            kernel.set_ifaces(with_addrs());
+            handle_waiting(&mut task).await;
+            write_all(&mut task).await;
+            assert_eq!(sources(&kernel, &task), all_installed, "{}: bounced", name);
+
+            let ipv6_only = SourceAddrs {
+                ipv4: None,
+                ..source_addrs
+            };
+            let writes = kernel.route_writes();
+            task.handle_op(KribOp::SetSourceAddrs(ipv6_only)).await;
+            write_all(&mut task).await;
+            let expected = [installed(None), installed(Some(ipv6))];
+            assert_eq!(sources(&kernel, &task), expected, "{}: unset", name);
+            assert_eq!(kernel.route_writes(), writes + 1, "{}: unset", name);
+        }
+    }
+
+    /// Two routes: one has the default source address, the other its own.
+    #[tokio::test]
+    async fn test_route_with_own_source_addr() {
+        let own: IpAddr = "172.23.211.1".parse().unwrap();
+        let defaults = |addr: &str| SourceAddrs {
+            ipv4: Some(addr.parse().unwrap()),
+            ipv6: None,
+        };
+        let set_own = |source| {
+            let route = route("10.0.1.0/24", "192.0.2.1");
+            KribOp::BestRouteChange(vec![KribChange::Set(ProtocolRoute { source, ..route })])
+        };
+        let with_own = || {
+            vec![iface(
+                2,
+                "eth0",
+                &["192.0.2.10", "192.0.2.11", "172.23.211.1"],
+            )]
+        };
+        let without_own = || vec![iface(2, "eth0", &["192.0.2.10", "192.0.2.11"])];
+        let events = |kernel: &MemoryKernel, step: &str| match step {
+            "own removed" => kernel.set_ifaces(without_own()),
+            "own back" => kernel.set_ifaces(with_own()),
+            // The interfaces look the same.
+            "own removed and added at once" => {
+                kernel.set_ifaces(without_own());
+                kernel.set_ifaces(with_own());
+            }
+            _ => {}
+        };
+        // (step, op, source address of each route in the kernel, routes written)
+        let steps = [
+            (
+                "both sent",
+                Some(set_own(Some(own))),
+                ["192.0.2.10", "172.23.211.1"],
+                2,
+            ),
+            ("own removed", None, ["192.0.2.10", "failed"], 0),
+            ("own back", None, ["192.0.2.10", "172.23.211.1"], 1),
+            (
+                "own removed and added at once",
+                None,
+                ["192.0.2.10", "172.23.211.1"],
+                1,
+            ),
+            (
+                "default changed",
+                Some(KribOp::SetSourceAddrs(defaults("192.0.2.11"))),
+                ["192.0.2.11", "172.23.211.1"],
+                1,
+            ),
+            (
+                "own sent again",
+                Some(set_own(Some(own))),
+                ["192.0.2.11", "172.23.211.1"],
+                0,
+            ),
+            (
+                "own changed",
+                Some(set_own(Some("192.0.2.10".parse().unwrap()))),
+                ["192.0.2.11", "192.0.2.10"],
+                1,
+            ),
+            (
+                "own unset",
+                Some(set_own(None)),
+                ["192.0.2.11", "192.0.2.11"],
+                1,
+            ),
+        ];
+        let kernel = connect(MemoryKernel::with_nh_groups());
+        kernel.set_ifaces(with_own());
+        let mut task = new_task(&kernel).await;
+        task.handle_op(KribOp::SetSourceAddrs(defaults("192.0.2.10")))
+            .await;
+        let default_route = set("10.0.0.0/24", "192.0.2.1");
+        task.handle_op(KribOp::BestRouteChange(vec![default_route]))
+            .await;
+        for (step, op, expected, writes) in steps {
+            let before = kernel.route_writes();
+            if let Some(op) = op {
+                task.handle_op(op).await;
+            }
+            events(&kernel, step);
+            handle_waiting(&mut task).await;
+            write_all(&mut task).await;
+            let sources = ["10.0.0.0/24", "10.0.1.0/24"].map(|prefix| {
+                match task.route_mgr.install_err(&net(prefix)) {
+                    Some(KernelError::NoSourceAddress) => "failed".to_string(),
+                    _ => kernel.routes()[&net(prefix)].source.unwrap().to_string(),
+                }
+            });
+            assert_eq!(sources, expected, "{}", step);
+            assert_eq!(kernel.route_writes() - before, writes, "{}", step);
+        }
+    }
+
+    /// The source address of a route from before a restart is removed and added
+    /// at once, before BGP sends the route again.
+    #[tokio::test]
+    async fn test_stale_route_loses_source_addr() {
+        let ifaces = |addrs: &[&str]| vec![iface(2, "eth0", addrs)];
+        let mut kernel = connected_kernel();
+        kernel.set_ifaces(ifaces(&["192.0.2.10", "172.23.211.1"]));
+        let source = Some("172.23.211.1".parse().unwrap());
+        let in_kernel = IntendedRoute {
+            source,
+            ..installed("10.0.0.0/24", "192.0.2.1")
+        };
+        assert_eq!(
+            kernel.add_routes(20, slice::from_ref(&in_kernel)).await,
+            vec![Ok(())]
+        );
+
+        let mut task = new_task(&kernel).await;
+        kernel.set_ifaces(ifaces(&["192.0.2.10"]));
+        kernel.set_ifaces(ifaces(&["192.0.2.10", "172.23.211.1"]));
+        handle_waiting(&mut task).await;
+        let route = ProtocolRoute {
+            source,
+            ..route("10.0.0.0/24", "192.0.2.1")
+        };
+        task.handle_op(KribOp::BestRouteChange(vec![KribChange::Set(route)]))
+            .await;
+        write_all(&mut task).await;
+        assert_eq!(kernel.routes()[&net("10.0.0.0/24")], in_kernel);
+    }
+
+    /// The kernel refuses an IPv6 source address until it knows that nobody else
+    /// has it. The interfaces look the same before and after.
+    #[tokio::test(start_paused = true)]
+    async fn test_source_addr_becomes_usable() {
+        let kernel = connected_kernel();
+        let mut task = new_task(&kernel).await;
+        let source_addrs = SourceAddrs {
+            ipv4: Some("192.0.2.10".parse().unwrap()),
+            ipv6: None,
+        };
+        task.handle_op(KribOp::SetSourceAddrs(source_addrs)).await;
+        let prefix = net("10.0.0.0/24");
+        let err = KernelError::Io(libc::EINVAL);
+        kernel.set_error(prefix, Some(err.clone()));
+        let routes = vec![set("10.0.0.0/24", "192.0.2.1")];
+        task.handle_op(KribOp::BestRouteChange(routes)).await;
+        write_all(&mut task).await;
+        assert_eq!(install_result(&task, &prefix), Err(err));
+
+        kernel.set_error(prefix, None);
+        // (address that became usable, whether the route is installed then)
+        for (addr, installed) in [("192.0.2.11", false), ("192.0.2.10", true)] {
+            kernel.addr_usable(addr.parse().unwrap());
+            handle_waiting(&mut task).await;
+            write_all(&mut task).await;
+            assert_eq!(kernel.routes().len(), usize::from(installed), "{}", addr);
+        }
+    }
+
+    /// After a restart, only routes with another source address are written.
+    #[tokio::test]
+    async fn test_source_addr_changed_before_restart() {
+        let source = |addr: &str| SourceAddrs {
+            ipv4: Some(addr.parse().unwrap()),
+            ipv6: None,
+        };
+        // (source address after the restart, routes written then)
+        for (addr, writes) in [("192.0.2.10", 0), ("192.0.2.11", 1)] {
+            let kernel = connect(MemoryKernel::with_nh_groups());
+            kernel.set_ifaces(vec![iface(2, "eth0", &["192.0.2.10", "192.0.2.11"])]);
+            for (addr, writes) in [("192.0.2.10", 1), (addr, writes)] {
+                let before = kernel.route_writes();
+                let install = RouteInstall::On {
+                    metric: 20,
+                    retain_fib: true,
+                    fib_sync_interval: None,
+                    source_addrs: source(addr),
+                };
+                let (mut task, _) = super::new_task(kernel.clone(), install, Telemetry::default())
+                    .await
+                    .unwrap();
+                let routes = vec![set("10.0.0.0/24", "192.0.2.1")];
+                task.handle_op(KribOp::BestRouteChange(routes)).await;
+                task.handle_op(KribOp::Converged).await;
+                write_all(&mut task).await;
+                assert_eq!(kernel.route_writes() - before, writes, "{}", addr);
+                let in_kernel = kernel.routes()[&net("10.0.0.0/24")].source;
+                assert_eq!(in_kernel, Some(addr.parse().unwrap()));
+            }
+        }
     }
 
     #[tokio::test]
@@ -3653,6 +3997,7 @@ mod tests {
                 metric: 20,
                 retain_fib,
                 fib_sync_interval: None,
+                source_addrs: SourceAddrs::default(),
             };
             let mut task = KribTask::new(
                 kernel.clone(),
@@ -3743,6 +4088,7 @@ mod tests {
             metric: 30,
             retain_fib: false,
             fib_sync_interval: None,
+            source_addrs: SourceAddrs::default(),
         };
         let second = start(kernel.clone(), other_metric, Telemetry::default()).await;
         assert!(matches!(second, Err(KernelError::InUse)));

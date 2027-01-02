@@ -47,7 +47,7 @@ mod tbl_route;
 use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
 use std::mem::take;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -201,6 +201,9 @@ pub struct ProtocolRoute {
     pub prefix: IpNetwork,
     /// Several for ECMP. None removes the route.
     pub nhs: BTreeMap<Nh, Weight>,
+    /// The source address of the router's own traffic, of the prefix's family.
+    /// None uses the one in `SourceAddrs`.
+    pub source: Option<IpAddr>,
 }
 
 /// A route as we write it to the kernel.
@@ -208,6 +211,9 @@ pub struct ProtocolRoute {
 pub struct IntendedRoute {
     pub prefix: IpNetwork,
     pub nhs: IntendedNhs,
+    /// The source address of the router's own traffic. None lets the kernel
+    /// pick one.
+    pub source: Option<IpAddr>,
 }
 
 /// The next hops of a route we write to the kernel.
@@ -264,12 +270,30 @@ pub struct IntendedNh {
 }
 
 impl IntendedRoute {
-    /// Whether the kernel's route is ours, for the same prefix, with the same group
-    /// or the same next hops in any order.
+    /// Whether the kernel's route is ours, for the same prefix, with the same source
+    /// address, and the same group or the same next hops in any order.
     fn matches(&self, observed: &ObservedRoute) -> bool {
         observed.ours
             && self.prefix == observed.prefix
+            && self.source == observed.source
             && self.nhs.matches(&ObservedNhs::from(observed))
+    }
+}
+
+/// The source address of our routes that have none of their own, per family.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceAddrs {
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
+}
+
+impl SourceAddrs {
+    /// The source address of a route for `prefix`.
+    fn for_prefix(&self, prefix: &IpNetwork) -> Option<IpAddr> {
+        match prefix {
+            IpNetwork::V4(_) => self.ipv4.map(IpAddr::V4),
+            IpNetwork::V6(_) => self.ipv6.map(IpAddr::V6),
+        }
     }
 }
 
@@ -287,6 +311,8 @@ pub enum RouteInstall {
         /// How often to compare our copy of the kernel's routes with the kernel.
         /// None for never.
         fib_sync_interval: Option<Duration>,
+        /// Source address of our routes that have none of their own.
+        source_addrs: SourceAddrs,
     },
 }
 
@@ -320,6 +346,14 @@ impl RouteInstall {
             RouteInstall::On {
                 fib_sync_interval, ..
             } => fib_sync_interval,
+        }
+    }
+
+    /// Source address of our routes that have none of their own.
+    fn source_addrs(self) -> SourceAddrs {
+        match self {
+            RouteInstall::Off => SourceAddrs::default(),
+            RouteInstall::On { source_addrs, .. } => source_addrs,
         }
     }
 }
@@ -368,6 +402,8 @@ pub enum KribOp {
     SetRetainFib(bool),
     /// How often to read all the kernel's routes. None for never.
     SetFibSyncInterval(Option<Duration>),
+    /// Changes the source address of our routes that have none of their own.
+    SetSourceAddrs(SourceAddrs),
     /// Counts for metrics. None without installs.
     Stats(oneshot::Sender<Option<KribStats>>),
     /// Stops krib. Deletes every installed route, unless it retains the FIB.
@@ -502,6 +538,12 @@ impl KribClient {
     /// nothing without installs or if krib has stopped.
     pub fn set_fib_sync_interval(&self, interval: Option<Duration>) {
         let _ = self.tx.send(KribOp::SetFibSyncInterval(interval));
+    }
+
+    /// Changes the source address of our routes that have none of their own, also
+    /// of those in the kernel. Does nothing without installs or if krib has stopped.
+    pub fn set_source_addrs(&self, source_addrs: SourceAddrs) {
+        let _ = self.tx.send(KribOp::SetSourceAddrs(source_addrs));
     }
 
     pub fn is_connected(&self) -> bool {
@@ -739,6 +781,7 @@ mod tests {
                     })
                     .collect(),
             ),
+            source: None,
         };
         let ours = route(&[(1, 2, 1), (2, 2, 3), (3, 3, 1)]);
         // (name, route in the kernel, whether it matches)
@@ -788,6 +831,21 @@ mod tests {
             ..ObservedRoute::from_intended(&ours, 20)
         };
         assert!(!ours.matches(&other), "another program's");
+        let with_source = |source: &str| IntendedRoute {
+            source: Some(source.parse().unwrap()),
+            ..ours.clone()
+        };
+        // (source address in the kernel, whether it matches 192.0.2.10)
+        let cases = [
+            (with_source("192.0.2.10"), true),
+            (with_source("192.0.2.11"), false),
+            (ours.clone(), false),
+        ];
+        for (observed, expected) in cases {
+            let observed = ObservedRoute::from_intended(&observed, 20);
+            let matches = with_source("192.0.2.10").matches(&observed);
+            assert_eq!(matches, expected, "{:?}", observed.source);
+        }
 
         let in_group = |id: u32| IntendedRoute {
             nhs: IntendedNhs::Group(NhGroupId::new(id).unwrap()),

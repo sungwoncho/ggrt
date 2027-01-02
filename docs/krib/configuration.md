@@ -25,10 +25,14 @@ service krib {
   startup and when the kernel dropped changes, and 1 to 59 is
   rejected: with 500,000 routes a read takes 3 to 4 seconds of CPU, and no
   routes are installed meanwhile. See [FIB sync](#fib-sync).
+- `source-ipv4`, `source-ipv6`: the source address of our IPv4 and IPv6 routes,
+  unless a BGP policy sets another one. Not set by default. See
+  [Source address](#source-address).
 
-`retain-fib` and `fib-sync-interval` can be changed while the daemon runs, with ggsh's
-[configure mode](../ggrt/ggsh.md#krib). To change `metric`, or to add or remove
-`service krib`, stop the daemon, edit `ggrt.conf` and start it again.
+`retain-fib`, `fib-sync-interval`, `source-ipv4` and `source-ipv6` can be changed
+while the daemon runs, with ggsh's [configure mode](../ggrt/ggsh.md#krib). To change
+`metric`, or to add or remove `service krib`, stop the daemon, edit `ggrt.conf` and
+start it again.
 
 Our routes use kernel protocol 210 and the main table. `ip route show
 proto 210` lists them. On Linux 5.3 and later they point to next hop
@@ -141,6 +145,51 @@ When a sync corrects something, we log a warning and count it in
 `KribRouteRepairCount`. A sync during which other programs delete routes can't
 tell which routes are gone, so it removes none. `KribRouteReadCount` counts it as
 `Incomplete`. See [metrics](../ggrt/metrics.md).
+
+## Source address
+
+When the router itself sends traffic, the kernel picks the source address. If the
+outgoing interface has no suitable one, it takes one from another interface. The
+other side may have no route back to that address, and then replies never arrive.
+
+Say the router reaches the network `172.20.0.0/14` through a WireGuard tunnel,
+wg0:
+
+| Interface | Addresses |
+|---|---|
+| eth0 | `192.168.4.29/24`, the LAN |
+| lo | `172.23.211.1/32`, `fd0d:fbde:bca5::1/128` |
+| wg0 | only `fe80::1/64` |
+
+`ping 172.20.0.53` may then go out of wg0 from `192.168.4.29`, which nobody in
+that network can reach. To use the addresses on lo instead, set:
+
+```
+service krib {
+  source-ipv4 172.23.211.1
+  source-ipv6 fd0d:fbde:bca5::1
+}
+```
+
+Our routes then have that address, `src` in `ip route`. Traffic that the router
+forwards for others keeps its own source address, and so does a program that
+binds to an address.
+
+To use another address for some routes, set it in a BGP import policy with
+[`set source-address`](../bgp/policy.md#source-address). It wins over
+`source-ipv4` and `source-ipv6`.
+
+Each address must be on one of the router's interfaces:
+
+- **It is missing:** Linux refuses the routes that have it, and `show krib routes`
+  shows them as `failed: no interface has the source address`. The router doesn't
+  forward traffic through them either. We install them once the address is there.
+- **It is removed later:** Linux deletes our IPv4 routes that have it, and they
+  fail until the address is back. IPv6 routes stay and keep forwarding, but one
+  that changes meanwhile fails too. Before Linux 5.3, all IPv6 routes that have it
+  fail.
+
+So put it on an interface that is always up, like lo.
 
 ## Show routes and next hops
 

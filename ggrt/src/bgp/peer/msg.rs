@@ -767,7 +767,7 @@ mod tests {
     };
     use crate::bgp::wire::DEFAULT_FORMAT;
     use crate::conf::bgp::{AfiSafiConfig, LlgrConfig, StaleTime};
-    use crate::krib::{self, MemoryKernel, RouteInstall};
+    use crate::krib::{self, MemoryKernel, RouteInstall, SourceAddrs};
     use crate::telemetry::Telemetry;
     use std::net::Ipv4Addr;
     use thin_vec::{thin_vec, ThinVec};
@@ -813,6 +813,7 @@ mod tests {
             tunnel_encap: None,
             evpn_attrs: None,
             partial_attrs: ThinVec::new(),
+            source_addr: None,
         })
     }
 
@@ -857,6 +858,7 @@ mod tests {
             metric: 20,
             retain_fib: false,
             fib_sync_interval: None,
+            source_addrs: SourceAddrs::default(),
         };
         let mut peer = create_test_peer_with_state(BgpState::Idle).await;
         peer.krib = krib::start(MemoryKernel::new(), install, Telemetry::default())

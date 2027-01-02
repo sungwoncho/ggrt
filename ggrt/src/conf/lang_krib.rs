@@ -15,6 +15,7 @@
 //! The `service krib { ... }` block.
 
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use crate::conf::lang::{
@@ -22,6 +23,7 @@ use crate::conf::lang::{
     Token,
 };
 use crate::conf::lang_bgp::ValueKind;
+use crate::net::SourceAddr;
 
 /// Kernel metric of our routes when `metric` isn't set.
 pub const DEFAULT_METRIC: u32 = 20;
@@ -46,6 +48,10 @@ pub enum KribStmt {
     RetainFib(bool),
     /// Seconds between reads of all the kernel's routes. 0 for never.
     FibSyncInterval(u32),
+    /// Source address of our IPv4 routes.
+    SourceIpv4(Ipv4Addr),
+    /// Source address of our IPv6 routes.
+    SourceIpv6(Ipv6Addr),
 }
 
 impl KribServiceBody {
@@ -53,7 +59,7 @@ impl KribServiceBody {
         stmts(&self.items)
             .find_map(|stmt| match stmt {
                 KribStmt::Metric(metric) => Some(*metric),
-                KribStmt::RetainFib(_) | KribStmt::FibSyncInterval(_) => None,
+                _ => None,
             })
             .unwrap_or(DEFAULT_METRIC)
     }
@@ -62,7 +68,7 @@ impl KribServiceBody {
         stmts(&self.items)
             .find_map(|stmt| match stmt {
                 KribStmt::RetainFib(retain) => Some(*retain),
-                KribStmt::Metric(_) | KribStmt::FibSyncInterval(_) => None,
+                _ => None,
             })
             .unwrap_or(true)
     }
@@ -71,13 +77,27 @@ impl KribServiceBody {
     pub fn fib_sync_interval(&self) -> Option<Duration> {
         let secs = stmts(&self.items).find_map(|stmt| match stmt {
             KribStmt::FibSyncInterval(secs) => Some(*secs),
-            KribStmt::Metric(_) | KribStmt::RetainFib(_) => None,
+            _ => None,
         });
         match secs {
             Some(0) => None,
             Some(secs) => Some(Duration::from_secs(secs.into())),
             None => Some(DEFAULT_FIB_SYNC_INTERVAL),
         }
+    }
+
+    pub fn source_ipv4(&self) -> Option<Ipv4Addr> {
+        stmts(&self.items).find_map(|stmt| match stmt {
+            KribStmt::SourceIpv4(addr) => Some(*addr),
+            _ => None,
+        })
+    }
+
+    pub fn source_ipv6(&self) -> Option<Ipv6Addr> {
+        stmts(&self.items).find_map(|stmt| match stmt {
+            KribStmt::SourceIpv6(addr) => Some(*addr),
+            _ => None,
+        })
     }
 }
 
@@ -93,6 +113,8 @@ impl fmt::Display for KribStmt {
             KribStmt::Metric(metric) => write!(f, "metric {}", metric),
             KribStmt::RetainFib(retain) => write!(f, "retain-fib {}", retain),
             KribStmt::FibSyncInterval(secs) => write!(f, "fib-sync-interval {}", secs),
+            KribStmt::SourceIpv4(addr) => write!(f, "source-ipv4 {}", addr),
+            KribStmt::SourceIpv6(addr) => write!(f, "source-ipv6 {}", addr),
         }
     }
 }
@@ -103,6 +125,8 @@ pub enum KribKey {
     Metric,
     RetainFib,
     FibSyncInterval,
+    SourceIpv4,
+    SourceIpv6,
 }
 
 impl KribKey {
@@ -111,6 +135,8 @@ impl KribKey {
             KribKey::Metric,
             KribKey::RetainFib,
             KribKey::FibSyncInterval,
+            KribKey::SourceIpv4,
+            KribKey::SourceIpv6,
         ]
     }
 
@@ -119,6 +145,8 @@ impl KribKey {
             KribKey::Metric => "metric",
             KribKey::RetainFib => "retain-fib",
             KribKey::FibSyncInterval => "fib-sync-interval",
+            KribKey::SourceIpv4 => "source-ipv4",
+            KribKey::SourceIpv6 => "source-ipv6",
         }
     }
 
@@ -129,6 +157,8 @@ impl KribKey {
             KribKey::FibSyncInterval => {
                 "Seconds between reads of all the kernel's routes, 0 for never"
             }
+            KribKey::SourceIpv4 => "Source address of our IPv4 routes",
+            KribKey::SourceIpv6 => "Source address of our IPv6 routes",
         }
     }
 
@@ -136,6 +166,8 @@ impl KribKey {
         match self {
             KribKey::Metric | KribKey::FibSyncInterval => ValueKind::U32,
             KribKey::RetainFib => ValueKind::Bool,
+            KribKey::SourceIpv4 => ValueKind::Ipv4,
+            KribKey::SourceIpv6 => ValueKind::Ipv6,
         }
     }
 }
@@ -146,6 +178,8 @@ impl KribStmt {
             KribStmt::Metric(_) => KribKey::Metric,
             KribStmt::RetainFib(_) => KribKey::RetainFib,
             KribStmt::FibSyncInterval(_) => KribKey::FibSyncInterval,
+            KribStmt::SourceIpv4(_) => KribKey::SourceIpv4,
+            KribStmt::SourceIpv6(_) => KribKey::SourceIpv6,
         }
     }
 
@@ -170,6 +204,16 @@ impl KribStmt {
                         )
                     });
             }
+            KribKey::SourceIpv4 => value
+                .parse()
+                .ok()
+                .filter(|addr: &Ipv4Addr| SourceAddr::try_from(IpAddr::V4(*addr)).is_ok())
+                .map(KribStmt::SourceIpv4),
+            KribKey::SourceIpv6 => value
+                .parse()
+                .ok()
+                .filter(|addr: &Ipv6Addr| SourceAddr::try_from(IpAddr::V6(*addr)).is_ok())
+                .map(KribStmt::SourceIpv6),
         };
         stmt.ok_or_else(|| format!("invalid {} '{}'", key.as_str(), value))
     }
@@ -194,6 +238,8 @@ pub(crate) fn parse_krib_body(
             let expected = match key {
                 KribKey::Metric | KribKey::FibSyncInterval => "a number",
                 KribKey::RetainFib => "true or false",
+                KribKey::SourceIpv4 => "an IPv4 address",
+                KribKey::SourceIpv6 => "an IPv6 address",
             };
             parse_err(line, format!("{} requires {}", word, expected))
         })?;
@@ -242,6 +288,26 @@ mod tests {
             (
                 "service krib {\n metric 1\n metric 2\n}",
                 Err("duplicate 'metric'"),
+            ),
+            (
+                "service krib { source-ipv4 }",
+                Err("source-ipv4 requires an IPv4 address"),
+            ),
+            (
+                "service krib { source-ipv4 fd00::1 }",
+                Err("invalid source-ipv4 'fd00::1'"),
+            ),
+            (
+                "service krib { source-ipv4 127.0.0.1 }",
+                Err("invalid source-ipv4 '127.0.0.1'"),
+            ),
+            (
+                "service krib { source-ipv6 192.0.2.1 }",
+                Err("invalid source-ipv6 '192.0.2.1'"),
+            ),
+            (
+                "service krib { source-ipv6 fe80::1 }",
+                Err("invalid source-ipv6 'fe80::1'"),
             ),
             (
                 "service krib { table 5 }",
@@ -295,6 +361,31 @@ mod tests {
                     assert!(err.message.contains(message), "{:?}: {}", input, err)
                 }
                 (result, _) => panic!("{:?}: unexpected {:?}", input, result),
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_source_addrs() {
+        let ipv4 = "source-ipv4 172.23.211.1";
+        let ipv6 = "source-ipv6 fd0d:fbde:bca5::1";
+        // (settings, whether there is an IPv4 and an IPv6 source address)
+        let cases = [
+            (vec![], false, false),
+            (vec![ipv4], true, false),
+            (vec![ipv6], false, true),
+            (vec![ipv4, ipv6], true, true),
+        ];
+        for (settings, has_ipv4, has_ipv6) in cases {
+            let input = format!("service krib {{\n  {}\n}}\n", settings.join("\n  "));
+            let root = parse(&input).unwrap();
+            let body = root.krib().unwrap();
+            let expected = has_ipv4.then_some("172.23.211.1".parse().unwrap());
+            assert_eq!(body.source_ipv4(), expected, "{:?}", input);
+            let expected = has_ipv6.then_some("fd0d:fbde:bca5::1".parse().unwrap());
+            assert_eq!(body.source_ipv6(), expected, "{:?}", input);
+            for setting in settings {
+                assert!(root.to_string().contains(setting), "{:?}", input);
             }
         }
     }

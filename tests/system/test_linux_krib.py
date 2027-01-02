@@ -212,6 +212,95 @@ def test_link_local_next_hop(topo: Topo) -> None:
         )
 
 
+def test_source_address(topo: Topo) -> None:
+    """The link between r1 and r2 has only link-local addresses. r1 sends r2
+    10.99.0.0/24 and 2001:db8:99::/48. r2 gets these addresses during the test:
+
+    address          interface  used as
+    192.168.4.29     lan0       what the kernel picks for IPv4 by itself
+    172.23.211.1     to-r1      source-ipv4
+    fd00::1          to-r1      source-ipv6
+
+    r2's own traffic to the routes must come from the addresses we set. While an
+    address is missing, new routes with it fail, and are installed once it is
+    there. When it is removed, IPv4 routes go away and IPv6 routes stay.
+    """
+    r1, r2 = topo.router("r1"), topo.router("r2")
+    topo.add_link(r1, r2, link_local_only=True)
+    r2.ip("link add lan0 type dummy")
+    r2.ip("addr add 192.168.4.29/24 dev lan0")
+    r2.ip("link set lan0 up")
+
+    listen = f"[::]:{BGP_PORT}"
+    peer_lines = [
+        "extended-next-hop true",
+        "idle-hold-time-secs 1",
+        block("family ipv4 unicast"),
+        block("family ipv6 unicast"),
+    ]
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2", peer_conf("r1", f"{r1.addr}%{r2.iface}", *peer_lines), listen=listen,
+    ))
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1",
+        f"originate {PREFIX_V6} nexthop 2001:db8:ffff::1",
+        f"originate {PREFIX} nexthop 192.168.1.1",
+        peer_conf("r2", f"{r2.addr}%{r1.iface}", "next-hop-self true", *peer_lines),
+        listen=listen,
+    ))
+
+    def sources(family: int) -> list[str | None]:
+        """The source address of each of our routes."""
+        return [route.get("prefsrc") for route in r2.our_routes(family)]
+
+    def source_used(dst: str) -> str:
+        """The source address of r2's own traffic to `dst`."""
+        source: str = r2.ip_json(f"route get {dst}")[0]["prefsrc"]
+        return source
+
+    def failed(prefix: str) -> bool:
+        return r2.krib_shows(
+            f"routes {prefix}", r"failed: no interface has the source address$"
+        )
+
+    for prefix in [PREFIX, PREFIX_V6]:
+        poll_until(
+            lambda: r2.has_our_route(prefix, r1.addr, r2.iface), f"{prefix} not installed"
+        )
+    assert sources(4) == [None] and sources(6) == [None], "source address without the setting"
+    assert source_used("10.99.0.1") == "192.168.4.29"
+
+    r2.configure("krib", "source-ipv4 172.23.211.1", "source-ipv6 fd00::1")
+    for prefix in [PREFIX, PREFIX_V6]:
+        poll_until(lambda: failed(prefix), f"{prefix} not failed without the address")
+    assert not r2.our_routes(4) and not r2.our_routes(6), "failed routes still installed"
+
+    # Without nodad, the kernel refuses fd00::1 as a source for about a second.
+    r2.ip(f"addr add 172.23.211.1/32 dev {r2.iface}")
+    r2.ip(f"addr add fd00::1/128 dev {r2.iface}")
+    poll_until(lambda: sources(4) == ["172.23.211.1"], "IPv4 route not installed")
+    poll_until(lambda: sources(6) == ["fd00::1"], "IPv6 route not installed")
+    assert source_used("10.99.0.1") == "172.23.211.1"
+    assert source_used("2001:db8:99::1") == "fd00::1"
+
+    r2.ip(f"addr del 172.23.211.1/32 dev {r2.iface}")
+    r2.ip(f"addr del fd00::1/128 dev {r2.iface}")
+    poll_until(lambda: failed(PREFIX), "IPv4 route not failed after its address was removed")
+    poll_while(lambda: len(r2.our_routes(6)) == 1, "IPv6 route deleted with its address", 2)
+    r2.ip(f"addr add 172.23.211.1/32 dev {r2.iface}")
+    r2.ip(f"addr add fd00::1/128 dev {r2.iface} nodad")
+    poll_until(lambda: sources(4) == ["172.23.211.1"], "IPv4 route not back")
+
+    # Removed and added at once: the interface looks the same when krib reads it.
+    for _ in range(5):
+        r2.run(
+            "ip", "-batch", "-",
+            stdin=f"addr del 172.23.211.1/32 dev {r2.iface}\n"
+            f"addr add 172.23.211.1/32 dev {r2.iface}\n",
+        )
+        poll_until(lambda: sources(4) == ["172.23.211.1"], "IPv4 route lost")
+
+
 def test_tunnel_deleted(topo: Topo) -> None:
     """r1 has two tunnels with the same IPv4 address:
 

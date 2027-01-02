@@ -44,6 +44,8 @@ pub enum Route {
         protocol: RouteProtocol,
         metric: u32,
         group: Arc<NhGroup>,
+        /// As in `ProtocolRoute`. Boxed to keep `Route` small.
+        source: Option<Box<IpAddr>>,
     },
     /// Already in the kernel, from the OS or another program. Only used to
     /// resolve next hops. Boxed to keep `Route` small: there are few of these,
@@ -240,7 +242,11 @@ pub enum ObservedInstall {
     Missing,
     /// The kernel may have deleted it.
     Unknown,
-    Installed(ObservedNhs),
+    Installed {
+        nhs: ObservedNhs,
+        /// As in `ObservedRoute`. Boxed to keep `Destination` small.
+        source: Option<Box<IpAddr>>,
+    },
     /// From before a restart. Stays until the protocols have sent their routes.
     Stale(Box<ObservedRoute>),
 }
@@ -261,11 +267,26 @@ impl ObservedInstall {
     /// The next hop group the route points to.
     pub fn nh_group(&self) -> Option<NhGroupId> {
         match self {
-            ObservedInstall::Installed(ObservedNhs::Group(id)) => Some(*id),
+            ObservedInstall::Installed {
+                nhs: ObservedNhs::Group(id),
+                ..
+            } => Some(*id),
             ObservedInstall::Stale(stale) => stale.nh_id.map(NhGroupId::from),
             ObservedInstall::Missing
             | ObservedInstall::Unknown
-            | ObservedInstall::Installed(ObservedNhs::Inline(_)) => None,
+            | ObservedInstall::Installed {
+                nhs: ObservedNhs::Inline(_),
+                ..
+            } => None,
+        }
+    }
+
+    /// The source address of the route, if it has one.
+    pub fn source(&self) -> Option<IpAddr> {
+        match self {
+            ObservedInstall::Installed { source, .. } => source.as_deref().copied(),
+            ObservedInstall::Stale(stale) => stale.source,
+            ObservedInstall::Missing | ObservedInstall::Unknown => None,
         }
     }
 
@@ -274,7 +295,9 @@ impl ObservedInstall {
     pub fn matches(&self, intended: &IntendedRoute) -> bool {
         match self {
             ObservedInstall::Missing | ObservedInstall::Unknown => false,
-            ObservedInstall::Installed(nhs) => intended.nhs.matches(nhs),
+            ObservedInstall::Installed { nhs, .. } => {
+                intended.nhs.matches(nhs) && intended.source == self.source()
+            }
             ObservedInstall::Stale(stale) => intended.matches(stale),
         }
     }
@@ -282,13 +305,10 @@ impl ObservedInstall {
 
 impl From<&ObservedRoute> for ObservedInstall {
     fn from(route: &ObservedRoute) -> Self {
-        ObservedInstall::Installed(route.into())
-    }
-}
-
-impl From<&IntendedNhs> for ObservedInstall {
-    fn from(nhs: &IntendedNhs) -> Self {
-        ObservedInstall::Installed(nhs.into())
+        ObservedInstall::Installed {
+            nhs: route.into(),
+            source: route.source.map(Box::new),
+        }
     }
 }
 
@@ -330,11 +350,16 @@ impl Destination {
         self.observed.stale().is_some()
     }
 
+    /// Whether it has this same route.
+    pub fn contains(&self, route: &Route) -> bool {
+        self.routes.contains(route)
+    }
+
     /// Adds a route. A protocol's replaces the one it had. The kernel can have
     /// several with one metric, e.g. a subnet on two interfaces. Returns false
     /// if it was there already.
     pub fn insert(&mut self, route: Route) -> bool {
-        if self.routes.contains(&route) {
+        if self.contains(&route) {
             return false;
         }
         let rank = route.rank();
@@ -566,6 +591,14 @@ impl Destination {
             .is_some_and(|(selected, _)| selected == protocol)
     }
 
+    /// The source address of the route we install, if it has its own.
+    pub fn selected_source(&self) -> Option<IpAddr> {
+        self.routes.iter().find_map(|route| match route {
+            Route::Protocol { source, .. } => Some(source.as_deref().copied()),
+            Route::Kernel(_) => None,
+        })?
+    }
+
     /// The kernel refused our route.
     pub fn is_refused(&self) -> bool {
         self.install_err.is_some()
@@ -731,6 +764,7 @@ impl RouteTable {
                 kind: info.kind,
                 nhs: info.nhs.clone(),
                 nh_id: info.nh_id,
+                source: None,
                 other_attrs: info.other_attrs.clone(),
             })
         })
@@ -782,6 +816,7 @@ mod tests {
             group: Arc::new(NhGroup {
                 nhs: BTreeMap::from([(Nh::Direct(gateway.parse().unwrap()), Weight::ONE)]),
             }),
+            source: None,
         }
     }
 
