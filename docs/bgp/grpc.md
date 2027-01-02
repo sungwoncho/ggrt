@@ -30,7 +30,10 @@ import grpc
 import bgp_pb2
 import bgp_pb2_grpc
 
-channel = grpc.insecure_channel("unix:/run/ggrt/ggrtd.sock")
+channel = grpc.insecure_channel(
+    "unix:/run/ggrt/ggrtd.sock",
+    options=[("grpc.default_authority", "localhost")],
+)
 bgp = bgp_pb2_grpc.BgpServiceStub(channel)
 
 reply = bgp.AddPeer(bgp_pb2.AddPeerRequest(

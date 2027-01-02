@@ -15,7 +15,10 @@ import grpc
 import krib_pb2
 import krib_pb2_grpc
 
-channel = grpc.insecure_channel("unix:/run/ggrt/ggrtd.sock")
+channel = grpc.insecure_channel(
+    "unix:/run/ggrt/ggrtd.sock",
+    options=[("grpc.default_authority", "localhost")],
+)
 krib = krib_pb2_grpc.KribServiceStub(channel)
 
 request = krib_pb2.ListRoutesRequest(state=krib_pb2.ROUTE_STATE_FAILED)
