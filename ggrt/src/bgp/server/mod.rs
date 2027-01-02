@@ -43,6 +43,7 @@ mod ops_stale;
 mod ops_update;
 pub(crate) mod prometheus;
 pub(crate) mod propagate;
+mod resend;
 
 use crate::bgp::log::{error, info, warn};
 use crate::bgp::peer::{BgpState, PeerStatistics};
@@ -72,8 +73,10 @@ use ops_mgmt::MgmtOp;
 use ops_peer::PeerEvent;
 use ops_update::validate_origin;
 use peer::{PeerStop, PeerStopKind};
+use resend::Resend;
 use restart::RestartManager;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::ready;
 use std::io;
 use std::mem;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
@@ -87,7 +90,7 @@ use std::time::{Duration, SystemTime};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{yield_now, JoinHandle};
 use tokio::time::{sleep_until, Instant};
 
 /// Parse a CIDR prefix and forwarding next-hop address into runtime types.
@@ -189,6 +192,8 @@ pub struct BgpServer {
     rpki_events: UnboundedChannel<RpkiEvent>,
     /// Number of the last peer task spawned.
     last_peer_task_num: u64,
+    /// Full resends to run, in order. Only the first is in progress.
+    resends: VecDeque<Resend>,
     pub(crate) bmp_tasks: HashMap<SocketAddr, BmpTaskInfo>,
     /// Channel to send operations to the RtrManager (RPKI).
     pub(crate) rpki_op_tx: Option<mpsc::UnboundedSender<RpkiOp>>,
@@ -295,6 +300,7 @@ impl BgpServer {
             peer_events: UnboundedChannel::new(),
             rpki_events: UnboundedChannel::new(),
             last_peer_task_num: 0,
+            resends: VecDeque::new(),
             bmp_tasks: HashMap::new(),
             rpki_op_tx: None,
             vrp_table: VrpTable::new(),
@@ -473,6 +479,12 @@ impl BgpServer {
 
                 // Checked at the top of the loop.
                 _ = wait_until(deferral_deadline) => {}
+
+                _ = ready(()), if !self.resends.is_empty() => {
+                    self.step_resend();
+                    // This branch never waits, so let other tasks run
+                    yield_now().await;
+                }
 
                 _ = metrics_interval.tick() => {
                     let snapshot = self.collect_metrics_snapshot();
@@ -718,6 +730,13 @@ pub(crate) mod test_helpers {
             key: RouteKey::Prefix(prefix.parse().unwrap()),
             path,
         })
+    }
+
+    /// Run the queued resends to the end.
+    pub(crate) fn run_resends(server: &mut BgpServer) {
+        while !server.resends.is_empty() {
+            server.step_resend();
+        }
     }
 
     /// Prefixes in the Adj-RIB-In of `peer_ip()`, sorted.

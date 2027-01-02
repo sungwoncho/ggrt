@@ -14,15 +14,12 @@
 
 use super::krib::forwarding_nh;
 use super::{bmp_route_format, BgpServer, BmpOp, LocalNextHops};
-use crate::bgp::log::{info, warn};
+use crate::bgp::log::warn;
 use crate::bgp::peer::outgoing::{
     announce_routes, batch_announcements, propagate_routes_to_peer, PeerExportContext,
 };
-use crate::bgp::table::{
-    withdrawal_updates, Path, Route, RouteDelta, RouteKey, RoutePath, Withdrawal,
-};
-use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
-use crate::conf::bgp::{is_supported_family, Asn, PeerConfig};
+use crate::bgp::table::{withdrawal_updates, Path, RouteDelta, RouteKey, RoutePath, Withdrawal};
+use crate::conf::bgp::{Asn, PeerConfig};
 use crate::krib::{IfaceIndex, KribChange, ProtocolRoute, RouteProtocol, Weight};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -142,20 +139,12 @@ impl BgpServer {
         }
     }
 
-    /// Send the peer the routes of a family that its Adj-RIB-Out doesn't hold.
-    pub(super) fn send_routes_to_peer(&mut self, peer_ip: IpAddr, afi: Afi, safi: Safi) {
+    /// Send the peer those of the routes that its Adj-RIB-Out doesn't hold.
+    pub(super) fn send_routes_to_peer(&mut self, peer_ip: IpAddr, route_keys: Vec<RouteKey>) {
         let Some(peer_info) = self.peers.get(&peer_ip) else {
             warn!(%peer_ip, "send routes to unknown peer");
             return;
         };
-
-        if !is_supported_family(afi, safi) {
-            warn!(?afi, ?safi, "unsupported AFI/SAFI");
-            return;
-        }
-        if self.restart_mgr.is_deferred(&AfiSafi::new(afi, safi)) {
-            return;
-        }
         let (
             peer_asn,
             peer_op_tx,
@@ -221,24 +210,17 @@ impl BgpServer {
             tunnel_encap_send: peer_cfg.tunnel_encap_send,
         };
 
-        let all_keys: Vec<RouteKey> = self
-            .rib
-            .loc()
-            .routes(Some(AfiSafi::new(afi, safi)))
-            .map(|dest| dest.key.clone())
-            .collect();
         let delta = RouteDelta {
-            best_changed: all_keys.clone(),
-            changed: all_keys,
+            best_changed: route_keys.clone(),
+            changed: route_keys,
         };
         let (loc_rib, adj_rib_out) = self.rib.export_tables(peer_ip);
         propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out);
-
-        info!(%peer_ip, ?afi, "sent routes to peer");
     }
 
-    /// Send the peer its Adj-RIB-Out of a family again (RFC 2918 Section 4).
-    pub(super) fn resend_routes_to_peer(&self, peer_ip: IpAddr, afi: Afi, safi: Safi) {
+    /// Send the peer those of the routes that its Adj-RIB-Out holds again
+    /// (RFC 2918 Section 4).
+    pub(super) fn resend_routes_to_peer(&self, peer_ip: IpAddr, route_keys: &[RouteKey]) {
         let Some(peer) = self.peers.get(&peer_ip) else {
             return;
         };
@@ -246,15 +228,9 @@ impl BgpServer {
         else {
             return;
         };
-        let routes: Vec<RoutePath> = adj_rib_out
-            .get_routes(Some(AfiSafi::new(afi, safi)))
-            .into_iter()
-            .flat_map(|Route { key, paths }| {
-                paths.into_iter().map(move |path| RoutePath {
-                    key: key.clone(),
-                    path,
-                })
-            })
+        let routes: Vec<RoutePath> = route_keys
+            .iter()
+            .flat_map(|route_key| adj_rib_out.get_paths(route_key))
             .collect();
         announce_routes(
             peer_ip,

@@ -14,18 +14,18 @@
 
 //! Events from the peer tasks, and the session changes they report.
 
+use super::resend::ResendReason;
 use super::{
     BgpServer, BmpOp, BmpPeerIdentity, ConnectionInfo, LastSession, LocalNextHops, PeerInfo,
 };
 use crate::bgp::log::{debug, info, warn};
-use crate::bgp::metrics;
-use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp, SessionNum};
+use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, SessionNum};
 use crate::bgp::policy::AfiSafiPolicies;
 use crate::bgp::table::PendingRoute;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{AddPathSend, Asn, PeerConfig, StaleTime};
 use crate::krib::{IfaceInfo, SessionAddrs};
-use crate::telemetry::{MetricRecord, Unit};
+use crate::telemetry::MetricRecord;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Instant, SystemTime};
@@ -231,8 +231,7 @@ impl BgpServer {
                 safi,
                 received_at,
             } => {
-                self.handle_route_refresh(peer_ip, afi, safi, received_at)
-                    .await;
+                self.handle_route_refresh(peer_ip, afi, safi, received_at);
             }
             PeerEventBody::RouteRefreshBoRR { afi, safi } => {
                 self.handle_route_refresh_borr(peer_ip, afi, safi).await;
@@ -428,9 +427,10 @@ impl BgpServer {
         };
 
         peer.conn.reset();
-        self.rib.clear_adj_out(peer_ip);
-        self.restart_mgr.remove_eors(peer_ip);
         peer.rr_stale_timers.cancel_all();
+        self.rib.clear_adj_out(peer_ip);
+        self.cancel_resends(peer_ip);
+        self.restart_mgr.remove_eors(peer_ip);
         if was_established {
             info!(%peer_ip, ?gr_afi_safis, "peer session ended");
             self.retain_gr_routes(peer_ip, gr_afi_safis).await;
@@ -521,13 +521,11 @@ impl BgpServer {
             return;
         };
 
-        // Extract capabilities and peer_op_tx before propagate_routes.
+        // Extract capabilities before propagate_routes.
         // Capabilities are always present for an established connection.
         let Some(capabilities) = conn.capabilities.clone() else {
             return;
         };
-        let peer_op_tx = peer.peer_op_tx.clone();
-        let session_num = conn.session_num;
 
         // BMP PeerUp: emit once per session.
         let peer_up = if peer.bmp_session.is_none() {
@@ -575,29 +573,12 @@ impl BgpServer {
 
         self.sweep_stale(peer_ip, &capabilities).await;
 
-        // Send full loc-rib to the newly established peer
-        let mut negotiated_afi_safis = capabilities.afi_safis();
-        // The deferred ones are sent once their routes are selected.
-        negotiated_afi_safis.retain(|afi_safi| !self.restart_mgr.is_deferred(afi_safi));
-        for afi_safi in &negotiated_afi_safis {
-            let start = Instant::now();
-            self.send_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
-            self.telemetry.metric(
-                metrics::INITIAL_ADVERTISEMENT_MILLISECONDS,
-                start.elapsed().as_millis() as u64,
-                Unit::Milliseconds,
-                &[("Peer", &peer_ip), ("AfiSafi", afi_safi)],
-                &[&["Peer"], &["AfiSafi"], &["Peer", "AfiSafi"]],
-                &[],
-            );
-        }
-
-        // The Loc-RIB is sent: End-of-RIB for all negotiated AFI/SAFIs
-        for afi_safi in &negotiated_afi_safis {
-            let _ = peer_op_tx.send(PeerOp::SendEndOfRib {
-                session_num,
-                afi_safi: *afi_safi,
-            });
+        // Send the full loc-rib
+        for afi_safi in capabilities.afi_safis() {
+            // The deferred ones are sent once their routes are selected.
+            if !self.restart_mgr.is_deferred(&afi_safi) {
+                self.queue_resend(peer_ip, afi_safi, ResendReason::InitialTable);
+            }
         }
     }
 
@@ -616,8 +597,9 @@ impl BgpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::peer::PeerOp;
     use crate::bgp::rpki::vrp::RpkiValidation;
-    use crate::bgp::server::test_helpers::{make_server, peer_task_id};
+    use crate::bgp::server::test_helpers::{make_server, peer_task_id, run_resends};
     use crate::bgp::table::{PathAttrs, RouteKey};
     use crate::bgp::wire::msg_update::NextHopAddr;
     use crate::conf::bgp::{BgpConfig, PeerAddr};
@@ -765,6 +747,7 @@ mod tests {
                 },
             })
             .await;
+        run_resends(&mut server);
         add_local_route(&mut server, "10.2.0.0/24").await;
 
         let mut ops = Vec::new();

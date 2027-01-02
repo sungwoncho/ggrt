@@ -1866,15 +1866,21 @@ async fn test_eor_sent_for_each_session_family() {
         )
         .await;
 
-        let BgpMessage::Update(first) = peer.read_message().await else {
-            panic!("{name}: expected UPDATE");
-        };
-        assert!(!first.is_eor(), "{name}: route UPDATE before End-of-RIB");
+        let mut route_received = false;
         let mut eors = HashSet::new();
         while eors.len() < families.len() {
-            if let BgpMessage::Update(update) = peer.read_message().await {
-                eors.extend(update.eor_afi_safi());
-            }
+            let BgpMessage::Update(update) = peer.read_message().await else {
+                continue;
+            };
+            let Some(afi_safi) = update.eor_afi_safi() else {
+                route_received = true;
+                continue;
+            };
+            assert!(
+                route_received || afi_safi != ipv4,
+                "{name}: IPv4 End-of-RIB before the IPv4 route"
+            );
+            eors.insert(afi_safi);
         }
         assert_eq!(eors, families, "{name}");
 

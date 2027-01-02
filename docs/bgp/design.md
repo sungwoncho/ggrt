@@ -56,6 +56,10 @@ An `Op` is a request: "do this". An `Event` is a fact: "this happened".
 - **The server** decides which routes are best and what each peer is sent. It is
   a single task, so it needs no locks. It runs on its own thread, so sessions
   stay up while it works through a large table.
+- Sending a peer a whole table (session up, route refresh, soft reset, policy
+  change) takes long when the table is large. The server does it in steps of 1000
+  routes and handles other work in between. One table is sent at a time, the rest
+  wait in a queue. Routes that change meanwhile are sent as usual.
 - **A peer task** runs one BGP session: connecting, the OPEN handshake,
   keepalives, and reading and writing messages. It holds no routes. It lives as
   long as the peer is configured and reconnects after failures. It also exits

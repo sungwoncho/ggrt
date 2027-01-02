@@ -444,6 +444,7 @@ impl BgpServer {
         peer_info.llgr_timers.cancel_all();
         peer_info.rr_stale_timers.cancel_all();
         self.rib.clear_adj_out(peer_ip);
+        self.cancel_resends(peer_ip);
         self.restart_mgr.remove_eors(peer_ip);
         let delta = self.rib.remove_peer(peer_ip);
         self.apply_delta(delta).await;

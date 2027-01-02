@@ -16,16 +16,14 @@
 //! Restart (RFC 4724), LLGR (RFC 9494) and enhanced route refresh.
 
 use super::ops_peer::{PeerEventBody, PeerEventSender};
+use super::resend::ResendReason;
 use super::BgpServer;
 use crate::bgp::log::{debug, info};
-use crate::bgp::metrics;
-use crate::bgp::peer::{PeerCapabilities, PeerOp};
+use crate::bgp::peer::PeerCapabilities;
 use crate::bgp::table::RouteDelta;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_open_types::StaleFilter;
-use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::conf::bgp::StaleTime;
-use crate::telemetry::Unit;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::time::Instant;
@@ -144,7 +142,7 @@ impl BgpServer {
         self.sweep_stale_routes(peer_ip, &to_clear)
     }
 
-    pub(super) async fn handle_route_refresh(
+    pub(super) fn handle_route_refresh(
         &mut self,
         peer_ip: IpAddr,
         afi: Afi,
@@ -156,7 +154,7 @@ impl BgpServer {
         if self.restart_mgr.is_deferred(&afi_safi) {
             return;
         }
-        let Some(peer_info) = self.peers.get_mut(&peer_ip) else {
+        let Some(peer_info) = self.peers.get(&peer_ip) else {
             return;
         };
         // A resend that started after the request was received answers it
@@ -168,54 +166,8 @@ impl BgpServer {
             debug!(%peer_ip, %afi_safi, "ROUTE_REFRESH already answered by a later resend");
             return;
         }
-        let start = Instant::now();
-        peer_info.last_resend.insert(afi_safi, start);
-
-        info!(%peer_ip, ?afi, ?safi, "processing ROUTE_REFRESH");
-
-        let enhanced = self
-            .peers
-            .get(&peer_ip)
-            .and_then(|p| p.established_conn())
-            .is_some_and(|c| c.has_enhanced_route_refresh());
-
-        if enhanced {
-            self.send_enhanced_route_refresh(peer_ip, afi, safi);
-        } else {
-            self.resend_routes_to_peer(peer_ip, afi, safi);
-        }
-
-        self.telemetry.metric(
-            metrics::ROUTE_REFRESH_PROCESSING_MILLISECONDS,
-            start.elapsed().as_millis() as u64,
-            Unit::Milliseconds,
-            &[("Peer", &peer_ip), ("AfiSafi", &AfiSafi::new(afi, safi))],
-            &[&["Peer"], &["AfiSafi"], &["Peer", "AfiSafi"]],
-            &[],
-        );
-    }
-
-    /// RFC 7313: Wrap route resend with BoRR/EoRR demarcation.
-    fn send_enhanced_route_refresh(&mut self, peer_ip: IpAddr, afi: Afi, safi: Safi) {
-        let peer_op_tx = self
-            .peers
-            .get(&peer_ip)
-            .and_then(|p| p.established_peer_op_tx())
-            .cloned();
-
-        let Some(peer_op_tx) = peer_op_tx else { return };
-
-        let _ = peer_op_tx.send(PeerOp::SendRouteRefresh {
-            afi,
-            safi,
-            subtype: RouteRefreshSubtype::BoRR,
-        });
-        self.resend_routes_to_peer(peer_ip, afi, safi);
-        let _ = peer_op_tx.send(PeerOp::SendRouteRefresh {
-            afi,
-            safi,
-            subtype: RouteRefreshSubtype::EoRR,
-        });
+        info!(%peer_ip, %afi_safi, "processing ROUTE_REFRESH");
+        self.queue_resend(peer_ip, afi_safi, ResendReason::RouteRefresh);
     }
 
     /// RFC 7313: Mark all routes from peer as stale for the given AFI/SAFI.
@@ -277,9 +229,11 @@ impl BgpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::peer::PeerOp;
     use crate::bgp::server::test_helpers::{
-        announce, ipv4_unicast, make_established, peer_ip, received_prefixes,
+        announce, ipv4_unicast, make_established, peer_ip, received_prefixes, run_resends,
     };
+    use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
     use std::time::Duration;
 
     #[tokio::test]
@@ -336,9 +290,8 @@ mod tests {
             ("received after the resend", later, true),
         ];
         for (name, received_at, resends) in cases {
-            server
-                .handle_route_refresh(peer_ip(), Afi::Ipv4, Safi::Unicast, received_at)
-                .await;
+            server.handle_route_refresh(peer_ip(), Afi::Ipv4, Safi::Unicast, received_at);
+            run_resends(&mut server);
             let mut subtypes = Vec::new();
             while let Ok(op) = peer_op_rx.try_recv() {
                 if let PeerOp::SendRouteRefresh { subtype, .. } = op {
