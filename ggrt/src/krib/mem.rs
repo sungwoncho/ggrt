@@ -41,9 +41,13 @@ struct MemoryState {
     others: HashMap<(IpNetwork, u32), ObservedRoute>,
     errors: HashMap<IpNetwork, KernelError>,
     ifaces: Vec<IfaceInfo>,
+    /// Fails reads of the interfaces.
+    ifaces_error: Option<KernelError>,
     subscribers: Vec<mpsc::UnboundedSender<KernelEvent>>,
     /// Our next hops and groups. None if not supported.
     nh_objects: Option<MemoryNhs>,
+    /// Fails reads of the next hops and groups.
+    nh_objects_error: Option<KernelError>,
     /// Ids of other programs' next hops and groups.
     taken_nh_ids: HashSet<NonZeroU32>,
     /// By gateway, why its next hop is refused.
@@ -251,6 +255,18 @@ impl MemoryKernel {
             Some(error) => state.errors.insert(prefix, error),
             None => state.errors.remove(&prefix),
         };
+    }
+
+    /// Fails every read of the interfaces with `error`, or stops failing with
+    /// `None`.
+    pub fn set_ifaces_error(&self, error: Option<KernelError>) {
+        self.lock().ifaces_error = error;
+    }
+
+    /// Fails every read of the next hops and groups with `error`, or stops
+    /// failing with `None`.
+    pub fn set_nh_objects_error(&self, error: Option<KernelError>) {
+        self.lock().nh_objects_error = error;
     }
 
     /// Replaces the interfaces and tells subscribers. One that isn't up has lost
@@ -502,6 +518,9 @@ impl Kernel for MemoryKernel {
 
     async fn nh_objects(&mut self) -> Result<Vec<NhObject>, KernelError> {
         let state = self.lock();
+        if let Some(error) = &state.nh_objects_error {
+            return Err(error.clone());
+        }
         let objects = state.nh_objects.as_ref().ok_or(KernelError::Unsupported)?;
         let nhs = objects
             .nhs
@@ -577,7 +596,11 @@ impl Kernel for MemoryKernel {
     }
 
     async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError> {
-        Ok(self.lock().ifaces.clone())
+        let state = self.lock();
+        match &state.ifaces_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(state.ifaces.clone()),
+        }
     }
 
     async fn wait_for_events(&mut self) {

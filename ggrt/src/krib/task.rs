@@ -54,6 +54,10 @@ const MAX_ID_ATTEMPTS: usize = 1000;
 /// to read, and more can get lost meanwhile.
 const LOST_EVENTS_READ_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Wait before reading the interfaces and next hop groups again after a failed
+/// read.
+const READ_RETRY_DELAY_SECS: Duration = Duration::from_secs(1);
+
 /// Starts the krib task on its own thread. It reads interfaces and routes, and
 /// follows their changes. To install routes, krib keeps our routes left in the
 /// kernel until the protocols have sent theirs.
@@ -108,6 +112,9 @@ pub(super) struct KribTask<B: Kernel> {
     last_fib_sync: Instant,
     /// Events were lost since `last_fib_sync`.
     events_lost: bool,
+    /// When to read the interfaces and next hop groups again. None if no read
+    /// failed.
+    retry_read_at: Option<Instant>,
     /// The protocols have sent their routes.
     converged: bool,
 }
@@ -129,6 +136,7 @@ impl<B: Kernel> KribTask<B> {
             krib_event_txs: Vec::new(),
             last_fib_sync: Instant::now(),
             events_lost: false,
+            retry_read_at: None,
             converged: false,
         }
     }
@@ -255,7 +263,7 @@ impl<B: Kernel> KribTask<B> {
         loop {
             let mut ops = Vec::new();
             if !self.has_work() {
-                let timers = [self.next_fib_sync(), self.next_retry()];
+                let timers = [self.next_fib_sync(), self.next_retry(), self.retry_read_at];
                 let wake_at = timers.into_iter().flatten().min();
                 tokio::select! {
                     op = self.krib_op_rx.recv() => match op {
@@ -454,11 +462,16 @@ impl<B: Kernel> KribTask<B> {
         self.peer_route(peer_addr).is_some()
     }
 
-    /// Applies events, then reads what they don't tell from the kernel, once. The
-    /// routes are left to the FIB sync: a big table takes seconds to read.
+    /// Applies events, then reads what they don't tell from the kernel, once. Also
+    /// repeats a failed read when it is time. The routes are left to the FIB sync: a
+    /// big table takes seconds to read.
     async fn handle_kernel_events(&mut self, events: Vec<KernelEvent>) {
-        let mut read_ifaces = false;
-        let mut read_nh_groups = false;
+        let retry_read = self.retry_read_at.is_some_and(|at| at <= Instant::now());
+        if retry_read {
+            self.retry_read_at = None;
+        }
+        let mut read_ifaces = retry_read;
+        let mut read_nh_groups = retry_read;
         for event in events {
             match event {
                 KernelEvent::IfaceChanged(ifindex, change) => {
@@ -492,6 +505,7 @@ impl<B: Kernel> KribTask<B> {
         if read_ifaces {
             if let Err(err) = self.read_ifaces().await {
                 warn!(%err, "failed to read interfaces");
+                self.schedule_read_retry();
             }
         }
         if read_nh_groups {
@@ -650,8 +664,16 @@ impl<B: Kernel> KribTask<B> {
                 self.route_mgr.groups_lost(lost);
                 self.delete_unused_nhs().await;
             }
-            Err(err) => warn!(%err, "failed to load next hop groups"),
+            Err(err) => {
+                warn!(%err, "failed to load next hop groups");
+                self.schedule_read_retry();
+            }
         }
+    }
+
+    fn schedule_read_retry(&mut self) {
+        self.retry_read_at
+            .get_or_insert_with(|| Instant::now() + READ_RETRY_DELAY_SECS);
     }
 
     fn send_nh_updates(&mut self, updates: Vec<NhUpdate>) {
@@ -3327,6 +3349,81 @@ mod tests {
                 at(installed, 200).await;
                 assert!(kernel.routes().is_empty(), "{}", context);
             }
+        }
+    }
+
+    /// eth0 changes while reads fail. Once they work again, we follow the change.
+    #[tokio::test(start_paused = true)]
+    async fn test_failed_read_is_retried() {
+        type SetError = fn(&MemoryKernel, Option<KernelError>);
+        let prefix = net("10.0.0.0/24");
+        let gateway = "192.0.2.1".parse().unwrap();
+        let eth0 = iface(2, "eth0", &["192.0.2.10"]);
+        let eth0_down = IfaceInfo {
+            up: false,
+            ..eth0.clone()
+        };
+        let recreated = iface(3, "eth0", &["192.0.2.10"]);
+        let fail_ifaces: SetError = MemoryKernel::set_ifaces_error;
+        let fail_nh_objects: SetError = MemoryKernel::set_nh_objects_error;
+        // (name, kernel, eth0 before reads fail, eth0 after, what fails)
+        let cases = [
+            (
+                "link down and up",
+                MemoryKernel::new(),
+                Some(eth0_down),
+                eth0.clone(),
+                fail_ifaces,
+            ),
+            (
+                "link deleted and created",
+                MemoryKernel::new(),
+                None,
+                recreated,
+                fail_ifaces,
+            ),
+            (
+                "quick flap",
+                MemoryKernel::with_nh_groups(),
+                Some(eth0.clone()),
+                eth0,
+                fail_nh_objects,
+            ),
+        ];
+        for (name, kernel, before, after, set_read_error) in cases {
+            connect(kernel.clone());
+            let (task, krib) = new_task_with_client(&kernel).await;
+            tokio::spawn(task.run());
+            krib.update(vec![set("10.0.0.0/24", "192.0.2.1")]);
+            sleep(Duration::from_millis(100)).await;
+            assert!(kernel.routes().contains_key(&prefix), "{}", name);
+            kernel.set_ifaces(before.into_iter().collect());
+            sleep(Duration::from_millis(100)).await;
+
+            set_read_error(&kernel, Some(KernelError::Io(libc::EMFILE)));
+            kernel.remove_gateway(gateway);
+            kernel.remove_route(&prefix);
+            kernel.set_ifaces(vec![after.clone()]);
+            kernel.flap_iface(after.index, &[Link(Down), Link(Up)]);
+            let subnet = connected_route("192.0.2.0/24", after.index.get());
+            kernel.delete_other_route(subnet.prefix, subnet.metric, false);
+            kernel.add_other_route(subnet, true);
+            sleep(Duration::from_secs(5)).await;
+            assert!(kernel.routes().is_empty(), "{}", name);
+
+            set_read_error(&kernel, None);
+            sleep(READ_RETRY_DELAY_SECS).await;
+            let nh = IntendedNh {
+                gateway: Gateway {
+                    addr: gateway,
+                    ifindex: after.index,
+                    onlink: false,
+                },
+                weight: Weight::ONE,
+            };
+            let expected = HashMap::from([(prefix, vec![nh])]);
+            assert_eq!(kernel.route_nhs(), expected, "{}", name);
+            assert_eq!(krib.iface("eth0").await, Some(after), "{}", name);
         }
     }
 
