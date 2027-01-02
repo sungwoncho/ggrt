@@ -17,6 +17,7 @@
 
 use super::config_task::ConfigOp;
 use super::ops_mgmt::{MgmtOp, PolicyInfoResponse};
+use super::read::{ReadOp, RouteReader};
 use super::{BgpServer, GetPeerResponse, GetPeersResponse, PolicyDirection, ResetType, Table};
 use crate::bgp::policy::DefinedSetType;
 use crate::bgp::rpki::manager::RpkiCacheState;
@@ -32,7 +33,10 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use tokio::sync::{mpsc, oneshot};
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
+
+/// Routes read ahead of a stream's caller.
+const STREAM_BUFFER: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -93,6 +97,27 @@ pub struct ServerInfo {
 pub struct Server {
     mgmt_op_tx: mpsc::Sender<MgmtOp>,
     config_op_tx: mpsc::Sender<ConfigOp>,
+    read_op_tx: mpsc::Sender<ReadOp>,
+}
+
+/// Send the reader's routes until the end, an error, or until the receiver is
+/// gone.
+async fn stream_routes(mut reader: RouteReader, tx: mpsc::Sender<Result<Route, Error>>) {
+    loop {
+        let step = match reader.next_step().await {
+            Ok(Some(step)) => step,
+            Ok(None) => return,
+            Err(err) => {
+                let _ = tx.send(Err(err)).await;
+                return;
+            }
+        };
+        for route in step {
+            if tx.send(Ok(route)).await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 impl Server {
@@ -106,10 +131,12 @@ impl Server {
     pub(crate) fn new(
         mgmt_op_tx: mpsc::Sender<MgmtOp>,
         config_op_tx: mpsc::Sender<ConfigOp>,
+        read_op_tx: mpsc::Sender<ReadOp>,
     ) -> Self {
         Self {
             mgmt_op_tx,
             config_op_tx,
+            read_op_tx,
         }
     }
 
@@ -259,35 +286,40 @@ impl Server {
         .await
     }
 
-    /// Routes in `table`, optionally only one address family.
+    /// Routes in `table`, optionally only one address family. Not a snapshot:
+    /// a route that changes during the call may be listed as it was before or
+    /// after, or be missing if it is withdrawn. Fails if the session of a peer's
+    /// table ends during the call.
     pub async fn routes(
         &self,
         table: Table,
         afi_safi: Option<AfiSafi>,
     ) -> Result<Vec<Route>, Error> {
-        self.request(&self.mgmt_op_tx, |response| MgmtOp::GetRoutes {
-            table,
-            afi_safi,
-            response,
-        })
-        .await
+        let mut reader = RouteReader::open(self.read_op_tx.clone(), table, afi_safi).await?;
+        let mut routes = Vec::new();
+        while let Some(step) = reader.next_step().await? {
+            routes.extend(step);
+        }
+        Ok(routes)
     }
 
-    /// Like `routes`, one route at a time. The stream is empty if the
-    /// query fails (e.g. unknown peer).
+    /// Like `routes`, one route at a time, read as the caller takes them. The
+    /// stream is empty if the query fails at the start (e.g. unknown peer), and
+    /// ends with an error if it fails later.
     pub async fn routes_stream(
         &self,
         table: Table,
         afi_safi: Option<AfiSafi>,
-    ) -> Result<UnboundedReceiverStream<Route>, Error> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.send(MgmtOp::GetRoutesStream {
-            table,
-            afi_safi,
-            tx,
-        })
-        .await?;
-        Ok(UnboundedReceiverStream::new(rx))
+    ) -> Result<ReceiverStream<Result<Route, Error>>, Error> {
+        let (tx, rx) = mpsc::channel(STREAM_BUFFER);
+        match RouteReader::open(self.read_op_tx.clone(), table, afi_safi).await {
+            Ok(reader) => {
+                tokio::spawn(stream_routes(reader, tx));
+            }
+            Err(Error::Stopped) => return Err(Error::Stopped),
+            Err(_) => {}
+        }
+        Ok(ReceiverStream::new(rx))
     }
 
     pub async fn server_info(&self) -> Result<ServerInfo, Error> {

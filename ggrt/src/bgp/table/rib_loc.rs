@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::bgp::table::{Destination, Path, PerFamily, Route, RouteKey, RouteTable};
+use crate::bgp::table::{Destination, Path, PerFamily, RouteKey, RouteTable};
 use crate::bgp::wire::mp::AfiSafi;
 use crate::conf::bgp::PreferCurrentPathConfig;
 use std::sync::Arc;
@@ -74,17 +74,9 @@ impl<'a> LocRib<'a> {
             .filter(|dest| !dest.accepted.is_empty())
     }
 
-    pub fn get_routes(&self, afi_safi: Option<AfiSafi>) -> Vec<Route> {
-        self.routes(afi_safi)
-            .map(|dest| Route {
-                key: dest.key.clone(),
-                paths: dest
-                    .accepted
-                    .iter()
-                    .map(|accepted| accepted.path.clone())
-                    .collect(),
-            })
-            .collect()
+    /// Keys of one family, or all.
+    pub fn keys(&self, afi_safi: Option<AfiSafi>) -> Vec<RouteKey> {
+        self.routes(afi_safi).map(|dest| dest.key.clone()).collect()
     }
 
     /// Route count across all families.
@@ -117,7 +109,7 @@ mod tests {
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::table::path_id::PathIdAllocator;
     use crate::bgp::table::{
-        ImportDecision, PathAttrs, PendingRoute, Rib, RouteDelta, RoutePath, RouteSource,
+        ImportDecision, PathAttrs, PendingRoute, Rib, Route, RouteDelta, RoutePath, RouteSource,
     };
     use crate::bgp::test_helpers::*;
     use crate::bgp::wire::ls_nlri::LsNlri;
@@ -133,6 +125,12 @@ mod tests {
     use thin_vec::{thin_vec, ThinVec};
 
     const ACCEPT: ImportDecision = ImportDecision::Accept { igp_metric: 0 };
+
+    impl LocRib<'_> {
+        fn get_routes(&self, afi_safi: Option<AfiSafi>) -> Vec<Route> {
+            self.routes(afi_safi).map(Destination::to_route).collect()
+        }
+    }
 
     impl<A: PathIdAllocator> Rib<A> {
         /// Announce `path` from its peer, accepted by import policy. Returns

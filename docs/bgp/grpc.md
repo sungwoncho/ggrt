@@ -317,11 +317,18 @@ Returns the routes of one table in one message, as `routes`, a list of [Route](#
 |---|---|
 | `INVALID_ARGUMENT` | `peer_addr` is missing |
 | `NOT_FOUND` | There is no such peer |
-| `FAILED_PRECONDITION` | `ADJ_IN` of a peer whose session isn't established |
+| `FAILED_PRECONDITION` | `ADJ_IN` of a peer whose session isn't established, or the session of an `ADJ_IN` or `ADJ_OUT` listing ended meanwhile |
+
+The list isn't a snapshot, because we read a big table in steps and handle peers' updates in between:
+
+- A route that changes meanwhile is listed as it was before or after the change.
+- A route withdrawn meanwhile can be missing.
+- A route added meanwhile is left out.
+- If the peer is removed or its session ends before we have read its whole table, the call fails with `NOT_FOUND` or `FAILED_PRECONDITION`. It also fails if the peer already has a new session when we read on.
 
 ### ListRoutesStream
 
-Same as `ListRoutes`, as a stream of [Route](#route). For an unknown peer, or `ADJ_IN` of a peer that isn't established, the stream is empty instead of failing.
+Same as `ListRoutes`, as a stream of [Route](#route). For an unknown peer, or `ADJ_IN` of a peer that isn't established, the stream is empty instead of failing. If that happens after the stream has started, it ends with the error.
 
 ```python
 request = bgp_pb2.ListRoutesRequest(
