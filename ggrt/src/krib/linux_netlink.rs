@@ -30,12 +30,13 @@ use tokio::io::unix::AsyncFd;
 use tokio::time::sleep;
 use tracing::warn;
 
-use super::iface::IfaceIndex;
+use super::iface::{IfaceIndex, IfaceInfo};
 use super::kernel::{KernelError, NhObject, ObservedRoute, WATCH_RETRY};
 use super::linux::{decode_route, RTMSG_LEN};
 use super::linux_bpf::set_filter;
 use super::linux_iface::{
-    decode_iface_state, decode_ipv4_addr, IfaceState, Ipv4IfaceAddr, IFADDRMSG_LEN, IFINFOMSG_LEN,
+    add_addrs, decode_addr, decode_iface_state, decode_ipv4_addr, decode_link, IfaceState,
+    Ipv4IfaceAddr, IFADDRMSG_LEN, IFINFOMSG_LEN,
 };
 use super::linux_nh::{decode_nh, NHMSG_LEN, RTM_GETNEXTHOP, RTM_NEWNEXTHOP};
 
@@ -227,6 +228,17 @@ impl NetlinkClient {
         filter: Vec<sock_filter>,
     ) -> Result<NetlinkEventHandle, KernelError> {
         NetlinkEventHandle::new(filter)
+    }
+
+    /// Every interface, with its addresses in the kernel's order.
+    pub(super) async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError> {
+        let links = self
+            .dump(RTM_GETLINK, IFINFOMSG_LEN, RTM_NEWLINK, decode_link)
+            .await?;
+        let addrs = self
+            .dump(RTM_GETADDR, IFADDRMSG_LEN, RTM_NEWADDR, decode_addr)
+            .await?;
+        Ok(add_addrs(links, addrs))
     }
 
     /// Every link.

@@ -15,20 +15,27 @@
 //! BSD kernel: interface events over the routing socket. Route writes are
 //! not supported yet.
 
+use std::collections::BTreeMap;
+use std::ffi::CStr;
 use std::io;
 use std::mem::offset_of;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::ptr;
 
-use libc::{AF_UNSPEC, PF_ROUTE, RTM_DELADDR, RTM_IFINFO, RTM_NEWADDR, SOCK_RAW};
+use libc::{
+    c_uint, freeifaddrs, getifaddrs, if_nametoindex, ifaddrs, sockaddr_in, sockaddr_in6, AF_UNSPEC,
+    IFF_RUNNING, IFF_UP, PF_ROUTE, RTM_DELADDR, RTM_IFINFO, RTM_NEWADDR, SOCK_RAW,
+};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tracing::warn;
 
-use super::iface::{read_ifaces, IfaceIndex, IfaceInfo};
+use super::iface::{IfaceIndex, IfaceInfo};
 use super::kernel::{
-    AddrChange, FibSnapshot, IfaceChange, Kernel, KernelError, KernelEvent, LinkChange, NhObjectId,
-    RouteOutcome, WATCH_RETRY,
+    AddrChange, FibSnapshot, IfaceChange, IfaceSnapshot, Kernel, KernelError, KernelEvent,
+    LinkChange, NhObjectId, RouteOutcome, WATCH_RETRY,
 };
 use super::IntendedRoute;
 use crate::channel::{Inbox, UnboundedChannel};
@@ -38,6 +45,9 @@ use crate::net::IpNetwork;
 const RTM_TYPE_OFFSET: usize = 3;
 
 const RECV_BUF_LEN: usize = 16 * 1024;
+
+/// The flags of an interface that is admin up, with carrier.
+const UP_FLAGS: c_uint = (IFF_UP | IFF_RUNNING) as c_uint;
 
 /// Interfaces from the kernel. Routes aren't supported: route calls fail
 /// with `Unsupported`.
@@ -93,8 +103,11 @@ impl Kernel for BsdKernel {
         RouteOutcome::None
     }
 
-    async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError> {
-        read_ifaces().map_err(io_error)
+    async fn iface_snapshot(&mut self) -> Result<IfaceSnapshot, KernelError> {
+        Ok(IfaceSnapshot {
+            ifaces: read_ifaces().map_err(io_error)?,
+            complete: true,
+        })
     }
 
     async fn wait_for_events(&mut self) {
@@ -204,6 +217,72 @@ async fn recv(fd: &AsyncFd<OwnedFd>, buf: &mut [u8]) -> Result<usize, KernelErro
     }
 }
 
+/// Every interface by index, with its addresses in the kernel's order.
+fn read_ifaces() -> io::Result<Vec<IfaceInfo>> {
+    let mut list: *mut ifaddrs = ptr::null_mut();
+    // SAFETY: getifaddrs fills `list`, freed below.
+    if unsafe { getifaddrs(&mut list) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut ifaces: BTreeMap<IfaceIndex, IfaceInfo> = BTreeMap::new();
+    let mut current = list;
+    while !current.is_null() {
+        // SAFETY: `current` is an entry of the list getifaddrs returned.
+        let entry = unsafe { &*current };
+        current = entry.ifa_next;
+        // SAFETY: `ifa_name` is a NUL-terminated string.
+        let name = unsafe { CStr::from_ptr(entry.ifa_name) };
+        let Ok(name_str) = name.to_str() else {
+            continue;
+        };
+        // An IPv4 address is listed under its label. For `eth0:1` this is the
+        // index of eth0.
+        // SAFETY: `name` is a NUL-terminated string.
+        let index = unsafe { if_nametoindex(name.as_ptr()) };
+        let Some(index) = IfaceIndex::new(index) else {
+            continue;
+        };
+        let iface = ifaces.entry(index).or_insert_with(|| IfaceInfo {
+            index,
+            name: name_str.to_string(),
+            addrs: Vec::new(),
+            up: entry.ifa_flags & UP_FLAGS == UP_FLAGS,
+        });
+        // SAFETY: a non-null `ifa_addr` points to a sockaddr of its family.
+        if let Some(addr) = unsafe { ip_addr(entry) } {
+            iface.addrs.push(addr);
+        }
+    }
+
+    // SAFETY: `list` came from getifaddrs and isn't used after this.
+    unsafe { freeifaddrs(list) };
+    Ok(ifaces.into_values().collect())
+}
+
+/// The entry's IPv4 or IPv6 address.
+///
+/// # Safety
+/// A non-null `ifa_addr` must point to a sockaddr of its family.
+unsafe fn ip_addr(entry: &ifaddrs) -> Option<IpAddr> {
+    if entry.ifa_addr.is_null() {
+        return None;
+    }
+    match i32::from(unsafe { (*entry.ifa_addr).sa_family }) {
+        libc::AF_INET => {
+            let sockaddr = unsafe { &*entry.ifa_addr.cast::<sockaddr_in>() };
+            Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
+                sockaddr.sin_addr.s_addr,
+            ))))
+        }
+        libc::AF_INET6 => {
+            let sockaddr = unsafe { &*entry.ifa_addr.cast::<sockaddr_in6>() };
+            Some(IpAddr::V6(Ipv6Addr::from(sockaddr.sin6_addr.s6_addr)))
+        }
+        _ => None,
+    }
+}
+
 fn io_error(err: io::Error) -> KernelError {
     KernelError::Io(err.raw_os_error().unwrap_or(libc::EIO))
 }
@@ -214,6 +293,16 @@ mod tests {
 
     use super::*;
     use crate::krib::iface::iface_index;
+
+    #[test]
+    fn test_read_ifaces_has_loopback() {
+        let ifaces = read_ifaces().unwrap();
+        let loopback = ifaces
+            .iter()
+            .find(|iface| iface.addrs.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)))
+            .expect("loopback interface");
+        assert!(loopback.up);
+    }
 
     #[test]
     fn test_decode_event() {

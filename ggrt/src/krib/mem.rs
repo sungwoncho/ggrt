@@ -25,9 +25,9 @@ use tokio::sync::mpsc;
 
 use super::iface::{IfaceIndex, IfaceInfo};
 use super::kernel::{
-    linux_route_outcome, AddrChange, FibSnapshot, Gateway, IfaceChange, Kernel, KernelError,
-    KernelEvent, LinkChange, NhGroupId, NhId, NhObject, NhObjectId, ObservedNhState, ObservedRoute,
-    RouteOutcome, Via,
+    linux_route_outcome, AddrChange, FibSnapshot, Gateway, IfaceChange, IfaceSnapshot, Kernel,
+    KernelError, KernelEvent, LinkChange, NhGroupId, NhId, NhObject, NhObjectId, ObservedNhState,
+    ObservedRoute, RouteOutcome, Via,
 };
 use super::{IntendedNh, IntendedNhs, IntendedRoute, Weight};
 use crate::channel::{Inbox, UnboundedChannel};
@@ -55,6 +55,8 @@ struct MemoryState {
     skipped: Option<Vec<IpNetwork>>,
     /// Alive while a clone holds the install lock.
     install_lock: Weak<()>,
+    /// While reads of the interfaces are incomplete, the addresses they skip.
+    skipped_addrs: Option<Vec<IpAddr>>,
 }
 
 #[derive(Default)]
@@ -284,6 +286,12 @@ impl MemoryKernel {
                 state.iface_changed(new.index, IfaceChange::Link(LinkChange::Other));
             }
         }
+    }
+
+    /// Makes reads of the interfaces incomplete and skip these addresses, or complete
+    /// again with `None`.
+    pub fn skip_addrs_in_reads(&self, addrs: Option<Vec<IpAddr>>) {
+        self.lock().skipped_addrs = addrs;
     }
 
     /// Tells subscribers that an interface went through `changes` and is again as
@@ -576,8 +584,18 @@ impl Kernel for MemoryKernel {
         linux_route_outcome(iface_change, prefix, nh_id)
     }
 
-    async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError> {
-        Ok(self.lock().ifaces.clone())
+    async fn iface_snapshot(&mut self) -> Result<IfaceSnapshot, KernelError> {
+        let state = self.lock();
+        let mut ifaces = state.ifaces.clone();
+        if let Some(skipped) = &state.skipped_addrs {
+            for iface in &mut ifaces {
+                iface.addrs.retain(|addr| !skipped.contains(addr));
+            }
+        }
+        Ok(IfaceSnapshot {
+            ifaces,
+            complete: state.skipped_addrs.is_none(),
+        })
     }
 
     async fn wait_for_events(&mut self) {

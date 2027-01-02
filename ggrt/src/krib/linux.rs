@@ -32,13 +32,13 @@ use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tracing::warn;
 
-use super::iface::{read_ifaces, IfaceIndex, IfaceInfo};
+use super::iface::IfaceIndex;
 use super::kernel::{
-    linux_route_outcome, FibSnapshot, Gateway, IfaceChange, Kernel, KernelError, KernelEvent,
-    NhGroupId, NhId, NhObject, NhObjectId, ObservedNh, ObservedNhState, ObservedRoute,
+    linux_route_outcome, FibSnapshot, Gateway, IfaceChange, IfaceSnapshot, Kernel, KernelError,
+    KernelEvent, NhGroupId, NhId, NhObject, NhObjectId, ObservedNh, ObservedNhState, ObservedRoute,
     ObservedRouteKind, RouteOutcome, Via, WATCH_RETRY,
 };
-use super::linux_bpf::{port_filter, route_loss_filter};
+use super::linux_bpf::{iface_change_filter, port_filter, route_loss_filter};
 use super::linux_iface::{decode_iface_event, IfaceTracker};
 use super::linux_netlink::{
     align, io_error, parse_nlmsgs, parse_rtattrs, push_attr, read_u16, read_u32, write_header,
@@ -260,8 +260,16 @@ impl Kernel for LinuxKernel {
         linux_route_outcome(iface_change, prefix, nh_id)
     }
 
-    async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError> {
-        read_ifaces().map_err(io_error)
+    /// One pass, also while interfaces keep changing. Like a read of the routes, it
+    /// can skip addresses if others are deleted meanwhile, so we listen for changes
+    /// in the same way.
+    async fn iface_snapshot(&mut self) -> Result<IfaceSnapshot, KernelError> {
+        let listener = self.netlink.subscribe(iface_change_filter())?;
+        self.netlink.wait_for_kernel_changes().await?;
+        let ifaces = self.netlink.ifaces().await?;
+        self.netlink.wait_for_kernel_changes().await?;
+        let complete = !listener.has_message()?;
+        Ok(IfaceSnapshot { ifaces, complete })
     }
 
     async fn wait_for_events(&mut self) {
@@ -657,6 +665,18 @@ mod tests {
         let mut payload = link(AF_UNSPEC, index);
         payload[8..12].copy_from_slice(&(IFF_UP as u32).to_ne_bytes());
         payload
+    }
+
+    #[tokio::test]
+    async fn test_ifaces_has_loopback() {
+        let mut kernel = LinuxKernel::new().await.unwrap();
+        let ifaces = kernel.iface_snapshot().await.unwrap().ifaces;
+        let loopback = ifaces
+            .iter()
+            .find(|iface| iface.addrs.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)))
+            .expect("loopback interface");
+        assert_eq!(loopback.name, "lo");
+        assert!(loopback.up);
     }
 
     /// The interfaces change while we read the routes. The states are right at once,
