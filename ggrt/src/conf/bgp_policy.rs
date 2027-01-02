@@ -17,12 +17,12 @@
 use crate::conf::bgp_asn::Asn;
 use crate::conf::lang::{lines, stmts};
 use crate::conf::lang_bgp::{
-    AsPathSetBlock, BgpStmt, CommunityOp, CommunityOpKind, CommunitySetBlock, ExtCommunitySetBlock,
-    FilterAction, LabelRange, LargeCommunitySetBlock, MacAddr, MasklengthRange, MatchClause,
-    MatchOptionKind, MatchSetRef, MedSet, NeighborSetBlock, PolicyBlock, PolicyRule,
-    PolicyStatementStmt, PrefixListBlock, PrefixListEntry, RpkiValidationKind, SetClause,
-    StatementBlock, TunnelBlock, TunnelEncapSet, TunnelLabelHandling, TunnelProtocol, TunnelStmt,
-    TunnelTypeConfig,
+    AsPathOp, AsPathSetBlock, BgpStmt, CommunityOp, CommunityOpKind, CommunitySetBlock,
+    ExtCommunitySetBlock, FilterAction, LabelRange, LargeCommunitySetBlock, MacAddr,
+    MasklengthRange, MatchClause, MatchOptionKind, MatchSetRef, MedSet, NeighborSetBlock,
+    PolicyBlock, PolicyRule, PolicyStatementStmt, PrefixListBlock, PrefixListEntry,
+    RpkiValidationKind, SetClause, StatementBlock, TunnelBlock, TunnelEncapSet,
+    TunnelLabelHandling, TunnelProtocol, TunnelStmt, TunnelTypeConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::iter;
@@ -361,6 +361,8 @@ pub struct ActionsConfig {
     #[serde(default)]
     pub next_hop: Option<IpAddr>,
     #[serde(default)]
+    pub as_path: Option<AsPathActionConfig>,
+    #[serde(default)]
     pub community: Vec<CommunityActionConfig>,
     #[serde(default)]
     pub ext_community: Vec<ExtCommunityActionConfig>,
@@ -370,6 +372,14 @@ pub struct ActionsConfig {
     pub set_rpki_state: Option<RpkiValidationConfig>,
     #[serde(default)]
     pub tunnel_encap: Option<TunnelEncapActionConfig>,
+}
+
+/// AS_PATH action
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AsPathActionConfig {
+    /// Prepend `asn` `count` times, 1 to 10.
+    Prepend { asn: Asn, count: u8 },
 }
 
 /// Tunnel Encapsulation action (RFC 9012).
@@ -537,6 +547,13 @@ fn apply_set_clause(actions: ActionsConfig, clause: &SetClause) -> ActionsConfig
         },
         SetClause::NextHop(addr) => ActionsConfig {
             next_hop: Some(*addr),
+            ..actions
+        },
+        SetClause::AsPath(AsPathOp::Prepend { asn, count }) => ActionsConfig {
+            as_path: Some(AsPathActionConfig::Prepend {
+                asn: *asn,
+                count: *count,
+            }),
             ..actions
         },
         SetClause::Community(op) => {
@@ -813,6 +830,9 @@ fn statement_config_to_block(stmt: &StatementConfig) -> Result<StatementBlock, S
     if let Some(addr) = acts.next_hop {
         sets.push(SetClause::NextHop(addr));
     }
+    if let Some(AsPathActionConfig::Prepend { asn, count }) = acts.as_path {
+        sets.push(SetClause::AsPath(AsPathOp::Prepend { asn, count }));
+    }
     for c in &acts.community {
         sets.push(SetClause::Community(CommunityOp {
             op: comm_op_from_str(&c.operation)?,
@@ -881,6 +901,7 @@ fn config_to_filter_action(actions: &ActionsConfig) -> Option<FilterAction> {
     let has_transform = actions.local_pref.is_some()
         || actions.med.is_some()
         || actions.next_hop.is_some()
+        || actions.as_path.is_some()
         || !actions.community.is_empty()
         || !actions.ext_community.is_empty()
         || !actions.large_community.is_empty()
@@ -1491,6 +1512,10 @@ service bgp {
                     local_pref: Some(200),
                     med: Some(MedActionConfig::Set(100)),
                     next_hop: Some("fd42::1".parse().unwrap()),
+                    as_path: Some(AsPathActionConfig::Prepend {
+                        asn: Asn::new(4200000001).unwrap(),
+                        count: 3,
+                    }),
                     community: vec![
                         CommunityActionConfig {
                             operation: "remove".to_string(),
@@ -1558,6 +1583,13 @@ service bgp {
         assert_eq!(acts.local_pref, Some(200));
         assert!(matches!(acts.med, Some(MedActionConfig::Set(100))));
         assert_eq!(acts.next_hop, Some("fd42::1".parse().unwrap()));
+        assert_eq!(
+            acts.as_path,
+            Some(AsPathActionConfig::Prepend {
+                asn: Asn::new(4200000001).unwrap(),
+                count: 3,
+            })
+        );
         let ops: Vec<_> = acts
             .community
             .iter()

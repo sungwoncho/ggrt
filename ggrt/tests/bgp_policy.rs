@@ -34,7 +34,10 @@ use ggrt::bgp::wire::comm_ext::{
     from_encapsulation, from_router_mac, from_rpki_state_comm, from_two_octet_as,
     SUBTYPE_ROUTE_TARGET,
 };
-use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, NextHopAddr, UpdateMessage};
+use ggrt::bgp::wire::msg_update::{
+    attr_flags, attr_type_code, AsPathSegment, NextHopAddr, UpdateMessage,
+};
+use ggrt::bgp::wire::msg_update_types::AS_TRANS;
 use ggrt::bgp::wire::tunnel::{
     Encapsulation, TunnelEncap, TunnelEndpoint, TunnelTlv, TunnelType, IP_IN_IP, VXLAN,
 };
@@ -1717,9 +1720,9 @@ async fn test_invalid_peer_policy_rejected() {
     assert_eq!(server.client.get_config().await.unwrap(), before);
 }
 
-/// Next hop and MED that each kind of peer gets for a route from AS 65001 with
-/// next hop 127.0.0.5 and MED 10, if its export policy has the clause `set`.
-async fn export_with_policy(set: &str) -> [(&'static str, Option<NextHopAddr>, Option<u32>); 4] {
+/// UPDATE that each kind of peer gets for a route from AS 65001 with next hop
+/// 127.0.0.5 and MED 10, if its export policy has the clause `set`.
+async fn export_with_policy(set: &str) -> [(&'static str, UpdateMessage); 4] {
     // (address, ASN, setting)
     let peers = [
         ("127.0.0.6", 65000, "next-hop-self false"),
@@ -1801,9 +1804,23 @@ async fn export_with_policy(set: &str) -> [(&'static str, Option<NextHopAddr>, O
     for (addr, asn, _) in peers {
         let mut peer = connect(addr, asn).await;
         let update = peer.read_update().await;
-        received.push((addr, update.nh(), update.med()));
+        received.push((addr, update));
     }
     received.try_into().unwrap()
+}
+
+/// Next hop and MED of each UPDATE.
+fn nh_and_med(
+    received: [(&'static str, UpdateMessage); 4],
+) -> [(&'static str, Option<NextHopAddr>, Option<u32>); 4] {
+    received.map(|(addr, update)| (addr, update.nh(), update.med()))
+}
+
+/// ASNs of an AS_PATH with one segment.
+fn segment_asns(as_path: Option<Vec<AsPathSegment>>) -> Vec<u32> {
+    let as_path = as_path.expect("the path attribute is missing");
+    assert_eq!(as_path.len(), 1, "{as_path:?}");
+    as_path[0].asn_list.iter().map(|asn| asn.get()).collect()
 }
 
 #[tokio::test]
@@ -1824,7 +1841,7 @@ async fn test_export_policy_set_med() {
             ("127.0.0.8", ours, ebgp),
             ("127.0.0.9", source, rs_client),
         ];
-        assert_eq!(export_with_policy(set).await, expected, "{set}");
+        assert_eq!(nh_and_med(export_with_policy(set).await), expected, "{set}");
     }
 }
 
@@ -1837,5 +1854,118 @@ async fn test_export_policy_set_next_hop() {
         ("127.0.0.8", set, None),
         ("127.0.0.9", set, Some(10)),
     ];
-    assert_eq!(export_with_policy("set next-hop 10.9.9.9").await, expected);
+    let received = export_with_policy("set next-hop 10.9.9.9").await;
+    assert_eq!(nh_and_med(received), expected);
+}
+
+/// The server is AS 65000, and the route is from AS 65001.
+#[tokio::test]
+async fn test_export_policy_as_path_prepend() {
+    let received = export_with_policy("set as-path prepend 65000 2").await;
+    let as_paths = received.map(|(addr, update)| (addr, segment_asns(update.as_path())));
+    let expected = [
+        ("127.0.0.6", vec![65000, 65000, 65001]),
+        ("127.0.0.7", vec![65000, 65000, 65001]),
+        // eBGP: also our own ASN
+        ("127.0.0.8", vec![65000, 65000, 65000, 65001]),
+        ("127.0.0.9", vec![65000, 65000, 65001]),
+    ];
+    assert_eq!(as_paths, expected);
+
+    // A 4-byte ASN to a peer with 2-byte ASNs (RFC 6793 Section 4.2.2)
+    let [_, _, (_, ebgp), _] = export_with_policy("set as-path prepend 4200000001").await;
+    assert_eq!(
+        segment_asns(ebgp.as_path()),
+        [65000, u32::from(AS_TRANS), 65001]
+    );
+    assert_eq!(segment_asns(ebgp.as4_path()), [65000, 4200000001, 65001]);
+}
+
+/// Two peers send 10.0.0.0/24:
+///
+/// peer        AS_PATH        import policy
+/// 127.0.0.5   65001          set as-path prepend 65001 2
+/// 127.0.0.6   65002 65003    accept
+///
+/// The path of 127.0.0.6 must be the best one.
+#[tokio::test]
+async fn test_import_policy_as_path_prepend() {
+    let text = "service bgp {
+  asn 65000
+  router-id 1.1.1.1
+  listen-addr 127.0.0.1:0
+  policy longer {
+    default {
+      set as-path prepend 65001 2
+      accept
+    }
+  }
+  policy accept-all {
+    default accept
+  }
+  peer primary {
+    addr 127.0.0.5
+    remote-as 65001
+    passive true
+    family ipv4 unicast {
+      import policy longer
+    }
+  }
+  peer backup {
+    addr 127.0.0.6
+    remote-as 65002
+    passive true
+    family ipv4 unicast {
+      import policy accept-all
+    }
+  }
+}
+";
+    let server = start_test_server(BgpConfig::from_conf_str(text).unwrap()).await;
+    let mut peers = Vec::new();
+    for (addr, as_path) in [
+        ("127.0.0.5", vec![65001]),
+        ("127.0.0.6", vec![65002, 65003]),
+    ] {
+        let asn = as_path[0].into();
+        let router_id = addr.parse().unwrap();
+        let mut peer =
+            FakePeer::connect_and_handshake(Some(addr), &server, asn, router_id, None).await;
+        peer.send_raw(&build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_2byte(as_path),
+                &attr_nh(router_id),
+            ],
+            &nlri("10.0.0.0/24", None),
+            None,
+        ))
+        .await;
+        peers.push(peer);
+    }
+
+    // The best path is first.
+    let expected = [
+        vec![as_sequence(vec![65002, 65003])],
+        vec![as_sequence(vec![65001, 65001, 65001])],
+    ];
+    poll_until(
+        || async {
+            let routes = server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await;
+            routes.is_ok_and(|routes| {
+                routes.len() == 1
+                    && routes[0]
+                        .paths
+                        .iter()
+                        .map(|path| &path.as_path)
+                        .eq(&expected)
+            })
+        },
+        "the path from 127.0.0.6 should be the best one",
+    )
+    .await;
 }

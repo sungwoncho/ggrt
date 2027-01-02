@@ -14,7 +14,7 @@
 
 //! Route propagation logic for BGP UPDATE messages
 
-use super::outgoing_attrs::{build_export_attrs, set_export_defaults};
+use super::outgoing_attrs::{build_export_attrs, own_asn_to_prepend, set_export_defaults};
 use crate::bgp::log::{error, info};
 use crate::bgp::peer::{PeerCapabilities, PeerOp, SessionNum, SessionType};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
@@ -277,6 +277,7 @@ fn compute_export_path(
         return None;
     }
 
+    let own_asn = own_asn_to_prepend(path, ctx);
     let mut exported = Path::clone(path);
     set_export_defaults(&mut exported, ctx, route_key);
     let policies = ctx
@@ -289,7 +290,7 @@ fn compute_export_path(
     }
 
     Some(
-        Path::new(build_export_attrs(&exported, ctx, route_key)?)
+        Path::new(build_export_attrs(&exported, ctx, route_key, own_asn)?)
             .with_local_path_id(exported.local_path_id)
             .with_remote_path_id(exported.remote_path_id),
     )
@@ -1082,6 +1083,50 @@ pub(crate) mod tests {
                 let expected: Vec<NextHopAddr> = expected.map(Into::into).into_iter().collect();
                 assert_eq!(next_hops, expected, "{name}, peer AS {peer_asn}");
             }
+        }
+    }
+
+    #[test]
+    fn test_export_policy_as_path_prepend() {
+        // Our own route, with AS 65009 prepended twice by the export policy.
+        // (peer ASN, rs-client, expected AS_PATH)
+        let cases = [
+            (65000, false, vec![65009, 65009]),
+            (65001, false, vec![65000, 65009, 65009]),
+            (65001, true, vec![65000, 65009, 65009]),
+        ];
+        let prepend = Action::AsPathPrepend {
+            asn: Asn::new(65009).unwrap(),
+            count: 2,
+        };
+        let policy = Policy::new("test".to_string()).with(Statement::new().then(prepend).accept());
+        let export_policies = test_export_policies(vec![Arc::new(policy)]);
+        let route = RoutePath::new(
+            RouteKey::Prefix("10.0.0.0/24".parse().unwrap()),
+            make_path(
+                RouteSource::Local,
+                vec![],
+                NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
+            ),
+        );
+        for (peer_asn, rs_client, expected) in cases {
+            let ctx = PeerExportContext {
+                export_policies: &export_policies,
+                ..make_peer_export_ctx(
+                    Asn::new(65000).unwrap(),
+                    Asn::new(peer_asn).unwrap(),
+                    rs_client,
+                    false,
+                    false,
+                )
+            };
+            let sent = compute_routes_for_peer(slice::from_ref(&route), &ctx);
+            let asns: Vec<u32> = sent[0].path.as_path()[0]
+                .asn_list
+                .iter()
+                .map(|asn| asn.get())
+                .collect();
+            assert_eq!(asns, expected, "peer AS {peer_asn}, rs-client {rs_client}");
         }
     }
 

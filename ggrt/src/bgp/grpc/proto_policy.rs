@@ -18,16 +18,16 @@
 //! types and the protobuf Policy/DefinedSet message formats.
 
 use super::proto::{
-    ActionsConfig as ProtoActionsConfig, AsPathSetData, CommunitySetData,
+    ActionsConfig as ProtoActionsConfig, AsPathPrepend, AsPathSetData, CommunitySetData,
     ConditionsConfig as ProtoConditionsConfig, DefinedSetConfig as ProtoDefinedSetConfig,
     DefinedSetInfo, MatchSetRef, NeighborSetData, PolicyInfo, PrefixMatch, PrefixSetData,
     RpkiValidation as ProtoRpkiValidation, StatementInfo,
 };
 use crate::bgp::server::ops_mgmt::PolicyInfoResponse;
 use crate::conf::bgp::{
-    ActionsConfig, AsPathSetConfig, CommunityActionConfig, CommunitySetConfig, ConditionsConfig,
-    DefinedSetConfig, MatchOptionConfig, MatchSetRefConfig, MedActionConfig, NeighborSetConfig,
-    PrefixMatchConfig, PrefixSetConfig, RpkiValidationConfig, StatementConfig,
+    ActionsConfig, AsPathActionConfig, AsPathSetConfig, CommunityActionConfig, CommunitySetConfig,
+    ConditionsConfig, DefinedSetConfig, MatchOptionConfig, MatchSetRefConfig, MedActionConfig,
+    NeighborSetConfig, PrefixMatchConfig, PrefixSetConfig, RpkiValidationConfig, StatementConfig,
 };
 
 pub(super) fn proto_to_defined_set_config(
@@ -83,11 +83,27 @@ pub(super) fn proto_to_defined_set_config(
     Ok(config)
 }
 
-pub(super) fn proto_to_actions_config(actions: ProtoActionsConfig) -> ActionsConfig {
-    ActionsConfig {
+fn proto_to_as_path_action(prepend: AsPathPrepend) -> Result<AsPathActionConfig, String> {
+    let count = prepend.count.unwrap_or(1);
+    Ok(AsPathActionConfig::Prepend {
+        asn: prepend.asn.try_into()?,
+        count: count
+            .try_into()
+            .map_err(|_| format!("invalid as-path prepend count {count}"))?,
+    })
+}
+
+pub(super) fn proto_to_actions_config(
+    actions: ProtoActionsConfig,
+) -> Result<ActionsConfig, String> {
+    Ok(ActionsConfig {
         local_pref: actions.local_pref,
         med: actions.med.map(MedActionConfig::Set),
         next_hop: None,
+        as_path: actions
+            .as_path_prepend
+            .map(proto_to_as_path_action)
+            .transpose()?,
         community: [
             ("remove", actions.remove_communities),
             ("add", actions.add_communities),
@@ -112,7 +128,7 @@ pub(super) fn proto_to_actions_config(actions: ProtoActionsConfig) -> ActionsCon
         }),
         accept: actions.accept,
         reject: actions.reject,
-    }
+    })
 }
 
 pub(super) fn proto_to_statement_config(
@@ -184,6 +200,7 @@ pub(super) fn proto_to_statement_config(
         actions: proto
             .actions
             .map(proto_to_actions_config)
+            .transpose()?
             .unwrap_or_default(),
     })
 }
@@ -278,6 +295,12 @@ fn actions_config_to_proto(actions: ActionsConfig) -> ProtoActionsConfig {
             MedActionConfig::Set(v) => Some(v),
             MedActionConfig::Remove { .. } => None,
         }),
+        as_path_prepend: actions
+            .as_path
+            .map(|AsPathActionConfig::Prepend { asn, count }| AsPathPrepend {
+                asn: asn.get(),
+                count: Some(count.into()),
+            }),
         add_communities: add_comms,
         remove_communities: remove_comms,
         set_rpki_state: actions.set_rpki_state.map(|r| {

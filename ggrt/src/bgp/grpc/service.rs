@@ -671,7 +671,11 @@ impl BgpService for BgpGrpcService {
             .map(proto_to_statement_config)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| Status::invalid_argument(format!("invalid statement config: {}", e)))?;
-        let default_action = inner.default_action.map(proto_to_actions_config);
+        let default_action = inner
+            .default_action
+            .map(proto_to_actions_config)
+            .transpose()
+            .map_err(|e| Status::invalid_argument(format!("invalid default action: {}", e)))?;
         let result = self
             .server
             .add_policy(inner.name, statements, default_action)

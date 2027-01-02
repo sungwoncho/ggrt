@@ -453,6 +453,7 @@ All `conditions` of a statement must match. Without conditions it matches every 
 | `accept`, `reject` | bool | Accept or reject the route |
 | `local_pref` | uint32 | Set LOCAL_PREF |
 | `med` | uint32 | Set MED |
+| `as_path_prepend` | AsPathPrepend | Prepend `asn` to the AS_PATH `count` times: 1 to 10, default 1 |
 | `add_communities`, `remove_communities` | list of strings | e.g. `65000:100` |
 | `set_rpki_state` | RpkiValidation | Set the RPKI state |
 
