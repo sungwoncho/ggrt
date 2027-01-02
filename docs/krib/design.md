@@ -120,7 +120,7 @@ flowchart TD
 
   | Message | Says |
   |---|---|
-  | `GroupEvent` | A group is new, resolves to other gateways, or is gone. Or the first route in the kernel started to use group 210000001, or the last one stopped. |
+  | `GroupEvent` | A group is new, resolves to other gateways, or is gone. Or the first route in the kernel that was written for it started to use group 210000001, or the last one stopped. |
   | `GroupStateChange` | The group's id in the kernel, e.g. 210000001. Or that it has none, or that the kernel refused it. |
 
 - Protocols reach krib only through `KribClient`: plain data on a
@@ -203,6 +203,7 @@ struct RouteTable {
 struct Destination {                  // one per prefix
     routes: Vec<Route>,               // lowest metric first, ours first when equal
     observed: ObservedInstall,        // our route as the kernel has it
+    observed_group: Option<Arc<NhGroup>>, // the group it was written for
     install_err: Option<KernelError>, // why the kernel refused our last write
 }
 
@@ -572,8 +573,10 @@ Each round of the [loop](#the-main-idea-a-reconcile-loop) has these steps:
 4. Write one batch to the kernel, the first of these that has any. What the kernel
    refused recently is left out until its backoff is over:
    1. Next hop groups that changed, up to 1000. Routes point to them, so they
-      go first.
-   2. Routes, up to 1000.
+      go first. A group that [waits for routes](#what-we-write-to-the-kernel) is left
+      out.
+   2. Routes, up to 1000. Those that get another group because their gateways changed
+      go before the others.
    3. Deletes of next hop groups that no route uses anymore.
 
 The route manager picks the batch, and the task only writes it and reports the results.
@@ -759,7 +762,7 @@ flowchart LR
   `10.255.0.2`, it is a different group.
 - A group's next hops never change. A route whose next hops change
   moves to another group.
-- When the last route leaves a group, krib removes the group from the
+- When the last route leaves a group, also in the kernel, krib removes the group from the
   [lookups](#when-a-route-changes), and any next hop that no other group
   has. Otherwise it would keep resolving next hops that no route uses.
 - Each next hop is resolved once, for all groups that have it: see
@@ -841,6 +844,9 @@ route table each time a group with such routes is replaced.
 
 - If only some of those 1000 move, they get another group, and we rewrite their
   routes. The others keep theirs.
+- If all of them move, but to different gateways, the group moves with those that have
+  the most routes. The others get another group. We rewrite their routes first, and
+  change the shared group after the last one left it, see below.
 - Two groups can end up the same. Say `10.255.0.1` is reached through
   `192.0.2.1`, and `10.255.0.2` through `192.0.2.9`, so each has its own group.
   Then `192.0.2.1` fails, and OSPF moves `10.255.0.1` to `192.0.2.9` too. We
@@ -852,6 +858,23 @@ route table each time a group with such routes is replaced.
   replace it. Its routes move to a group that has the new gateways already, or to
   a new one. This also merges small groups that end up the same.
 
+**Waiting for routes.** Say `10.255.0.1` and `10.255.0.2` are both reached through
+`192.0.2.1`, so their routes share group 210000001. Then OSPF moves `10.255.0.1` to
+`192.0.2.2`, and `10.255.0.2` to `192.0.2.3`. If we changed the group to `192.0.2.2`
+right away, the routes of `10.255.0.2` would go through `192.0.2.2` until we rewrite
+them. That router may send the packets back to us. So we write in this order:
+
+1. A new group with `192.0.2.3`.
+2. The routes of `10.255.0.2`, which now point to the new group.
+3. Group 210000001, which now has `192.0.2.2`. Until then, the routes of `10.255.0.1`
+   go through `192.0.2.1`.
+
+- The group waits for every route in the kernel that was written for `10.255.0.2`, also
+  if BGP has given it another next hop or withdrawn it since.
+- It doesn't wait for routes that BGP moves away from `10.255.0.1`: `192.0.2.2` is right
+  for them until we rewrite them.
+- While the group waits, no other next hops start to share it.
+
 **Writing only what differs.** Like for routes, krib compares the group it intends
 with the one the kernel has, by the group's id:
 
@@ -859,7 +882,7 @@ with the one the kernel has, by the group's id:
 |---|---|---|
 | `192.0.2.1` | nothing | create |
 | `192.0.2.1` | `192.0.2.1` | nothing |
-| `192.0.2.9` | `192.0.2.1` | replace |
+| `192.0.2.9` | `192.0.2.1` | replace, maybe after [other routes left it](#what-we-write-to-the-kernel) |
 | no group | `192.0.2.1` | delete, once no route uses it |
 
 What the kernel has changes only when it accepts a write, or when we read our groups
@@ -891,7 +914,7 @@ struct NhGroupManager {
 
 struct ObservedGroup {
     resolved: ResolvedGroup,          // gateways and weights
-    used: bool,                       // whether routes in the kernel use it
+    used_for: HashSet<Option<Arc<NhGroup>>>, // whose routes in the kernel use it, None if unknown
 }
 
 struct NhEntry {

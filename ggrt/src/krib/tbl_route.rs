@@ -299,6 +299,9 @@ pub struct Destination {
     routes: Vec<Route>,
     /// Our route in the kernel.
     pub observed: ObservedInstall,
+    /// The next hop group that route was written for. None if it points to none in the
+    /// kernel, or if we don't know.
+    pub observed_group: Option<Arc<NhGroup>>,
     /// Why the kernel refused our route when we last wrote it.
     pub install_err: Option<KernelError>,
 }

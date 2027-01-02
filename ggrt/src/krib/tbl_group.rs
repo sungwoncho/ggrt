@@ -20,7 +20,7 @@ use std::mem;
 use std::sync::Arc;
 
 use super::kernel::{KernelError, NhGroupId};
-use super::nh::{GroupEvent, GroupState};
+use super::nh::{GroupEvent, GroupState, GroupUse};
 use super::tbl_route::{NhGroup, RouteCount};
 use crate::net::IpNetwork;
 
@@ -28,6 +28,9 @@ use crate::net::IpNetwork;
 struct GroupEntry {
     /// Prefixes of its routes.
     routes: HashSet<IpNetwork>,
+    /// Prefixes that have no route with it anymore, but the kernel's route was still
+    /// written for it.
+    leaving: HashSet<IpNetwork>,
     state: GroupState,
 }
 
@@ -39,8 +42,8 @@ pub struct GroupTable {
     changed: HashSet<Arc<NhGroup>>,
     /// Other changes: groups that were removed, used or unused.
     events: Vec<GroupEvent>,
-    /// How many of our routes in the kernel use each group there.
-    route_count_by_id: HashMap<NhGroupId, usize>,
+    /// How many of our routes in the kernel have each use.
+    route_count_by_use: HashMap<GroupUse, usize>,
 }
 
 impl GroupTable {
@@ -55,17 +58,29 @@ impl GroupTable {
 
     pub fn add_route(&mut self, group: &Arc<NhGroup>, prefix: IpNetwork) {
         if let Some(entry) = self.groups.get_mut(group) {
+            entry.leaving.remove(&prefix);
             entry.routes.insert(prefix);
         }
     }
 
-    /// Returns true if that was the last route, and the group is gone.
-    pub fn remove_route(&mut self, group: &Arc<NhGroup>, prefix: &IpNetwork) -> bool {
+    /// `in_kernel` is whether the kernel's route was written for the group. Returns
+    /// true if that was the last route, and the group is gone.
+    pub fn remove_route(
+        &mut self,
+        group: &Arc<NhGroup>,
+        prefix: &IpNetwork,
+        in_kernel: bool,
+    ) -> bool {
         let Some(entry) = self.groups.get_mut(group) else {
             return false;
         };
         entry.routes.remove(prefix);
-        if !entry.routes.is_empty() {
+        if in_kernel {
+            entry.leaving.insert(*prefix);
+        } else {
+            entry.leaving.remove(prefix);
+        }
+        if !entry.routes.is_empty() || !entry.leaving.is_empty() {
             return false;
         }
         self.groups.remove(group);
@@ -85,6 +100,12 @@ impl GroupTable {
             route_count.inc(prefix);
         }
         route_count
+    }
+
+    /// Like `routes`, with those that are leaving the group.
+    pub fn routes_and_leaving(&self, group: &NhGroup) -> impl Iterator<Item = &IpNetwork> {
+        let entry = self.groups.get(group).into_iter();
+        entry.flat_map(|entry| entry.routes.iter().chain(&entry.leaving))
     }
 
     pub fn set_state(&mut self, group: &NhGroup, state: GroupState) {
@@ -120,24 +141,25 @@ impl GroupTable {
         self.events.push(GroupEvent::Removed(group));
     }
 
-    /// One more route in the kernel uses the group with this id.
-    pub fn mark_used(&mut self, id: NhGroupId) {
-        let route_count = self.route_count_by_id.entry(id).or_default();
-        *route_count += 1;
-        if *route_count == 1 {
-            self.events.push(GroupEvent::Used(id));
+    /// One more route in the kernel has this use.
+    pub fn mark_used(&mut self, group_use: GroupUse) {
+        if let Some(route_count) = self.route_count_by_use.get_mut(&group_use) {
+            *route_count += 1;
+            return;
         }
+        self.route_count_by_use.insert(group_use.clone(), 1);
+        self.events.push(GroupEvent::Used(group_use));
     }
 
-    /// One less route in the kernel uses the group with this id.
-    pub fn mark_unused(&mut self, id: NhGroupId) {
-        let Some(route_count) = self.route_count_by_id.get_mut(&id) else {
+    /// One less route in the kernel has this use.
+    pub fn mark_unused(&mut self, group_use: GroupUse) {
+        let Some(route_count) = self.route_count_by_use.get_mut(&group_use) else {
             return;
         };
         *route_count -= 1;
         if *route_count == 0 {
-            self.route_count_by_id.remove(&id);
-            self.events.push(GroupEvent::Unused(id));
+            self.route_count_by_use.remove(&group_use);
+            self.events.push(GroupEvent::Unused(group_use));
         }
     }
 
@@ -211,12 +233,15 @@ mod tests {
 
         assert_eq!(groups.route_count(&group), RouteCount { ipv4: 1, ipv6: 1 });
 
-        // Gone with its last route.
-        assert!(!groups.remove_route(&group, &prefixes[0]));
+        // Gone with its last route, also in the kernel.
+        assert!(!groups.remove_route(&group, &prefixes[0], false));
         assert!(groups.routes(&group).eq([&prefixes[1]]));
-        assert!(groups.remove_route(&group, &prefixes[1]));
+        assert!(!groups.remove_route(&group, &prefixes[1], true));
+        assert_eq!(groups.routes(&group).count(), 0);
+        assert!(groups.routes_and_leaving(&group).eq([&prefixes[1]]));
+        assert!(groups.remove_route(&group, &prefixes[1], false));
         assert!(groups.get(&group).is_none());
-        assert!(!groups.remove_route(&group, &prefixes[1]));
+        assert!(!groups.remove_route(&group, &prefixes[1], false));
     }
 
     #[test]
@@ -241,22 +266,25 @@ mod tests {
         assert!(!groups.has_changes());
 
         // Only the first and last route in the kernel make an event.
-        let id = NhGroupId::new(10).unwrap();
-        groups.mark_used(id);
-        groups.mark_used(id);
+        let group_use = GroupUse {
+            id: NhGroupId::new(10).unwrap(),
+            group: None,
+        };
+        groups.mark_used(group_use.clone());
+        groups.mark_used(group_use.clone());
         let events = groups.take_events();
         assert!(
-            matches!(events[..], [GroupEvent::Used(used)] if used == id),
+            matches!(&events[..], [GroupEvent::Used(used)] if *used == group_use),
             "{:?}",
             events
         );
-        groups.mark_unused(id);
+        groups.mark_unused(group_use.clone());
         assert!(!groups.has_changes());
-        groups.mark_unused(id);
-        groups.mark_unused(id);
+        groups.mark_unused(group_use.clone());
+        groups.mark_unused(group_use.clone());
         let events = groups.take_events();
         assert!(
-            matches!(events[..], [GroupEvent::Unused(unused)] if unused == id),
+            matches!(&events[..], [GroupEvent::Unused(unused)] if *unused == group_use),
             "{:?}",
             events
         );

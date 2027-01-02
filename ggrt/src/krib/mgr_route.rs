@@ -29,7 +29,9 @@ use super::kernel::{
     FibSnapshot, IfaceChange, Kernel, KernelError, ObservedNh, ObservedRoute, ObservedRouteKind,
     RouteOutcome,
 };
-use super::nh::{GroupEvent, GroupState, GroupStateChange, LostGroup, NhMode, ResolvedGroup};
+use super::nh::{
+    GroupEvent, GroupState, GroupStateChange, GroupUse, LostGroup, NhMode, ResolvedGroup,
+};
 use super::resolve::{split_weights, Gateways, ResolvedNh, Resolver};
 use super::tbl_group::GroupTable;
 use super::tbl_nh::NhTable;
@@ -252,17 +254,19 @@ impl RouteManager {
         group
     }
 
-    /// A route for `prefix` no longer has `group`. Removes the group if it
-    /// has no route left.
+    /// A route for `prefix`, ours or the one in the kernel, no longer has `group`.
+    /// Removes the group if it has no route left.
     fn unlink_group(&mut self, group: Arc<NhGroup>, prefix: &IpNetwork) {
-        let still_used = self.routes.get(prefix).is_some_and(|dest| {
+        let dest = self.routes.get(prefix);
+        let still_used = dest.is_some_and(|dest| {
             dest.protocol_routes()
                 .any(|(_, existing)| Arc::ptr_eq(existing, &group))
         });
         if still_used {
             return;
         }
-        if !self.groups.remove_route(&group, prefix) {
+        let in_kernel = dest.is_some_and(|dest| dest.observed_group.as_ref() == Some(&group));
+        if !self.groups.remove_route(&group, prefix, in_kernel) {
             return;
         }
         for nh in group.nhs.keys() {
@@ -721,15 +725,24 @@ impl RouteManager {
             Some(RouteWrite::Add(_) | RouteWrite::Refused(..)) => {}
             Some(RouteWrite::Delete(_)) => self.set_install_err(&prefix, None),
             None => {
-                let is_stale = self.observed(&prefix).stale().is_some();
-                if is_stale && self.is_as_intended(&prefix) {
-                    self.release_stale_route(&prefix);
+                if self.is_as_intended(&prefix) {
+                    self.adopt_observed(&prefix);
                 }
                 self.set_install_err(&prefix, None);
                 self.to_reconcile.done(&prefix);
             }
         }
         write
+    }
+
+    /// The kernel's route for `prefix` is already the one we intend, but maybe stale or
+    /// written for another group.
+    fn adopt_observed(&mut self, prefix: &IpNetwork) {
+        if self.observed(prefix).stale().is_some() {
+            self.release_stale_route(prefix);
+        } else if self.group_use(prefix) != self.next_group_use(prefix, self.observed(prefix)) {
+            self.set_observed(prefix, self.observed(prefix).clone());
+        }
     }
 
     /// The write that makes the kernel's route for `prefix` the one we intend. None if
@@ -754,18 +767,25 @@ impl RouteManager {
 
     /// Applies the new states of groups. Their selected routes have to be written,
     /// unless they use the group in the kernel already. If it has none, they have to
-    /// be deleted, or fail.
+    /// be deleted, or fail. Those that the kernel has with their old group go first, as
+    /// that one may wait for them.
     pub fn update_groups(&mut self, changes: Vec<GroupStateChange>) {
         for GroupStateChange { group, state } in changes {
             self.groups.set_state(&group, state);
             let assigned = self.groups.assigned_id(&group);
-            let routes = self.groups.routes(&group).filter(|prefix| {
-                self.routes.get(prefix).is_some_and(|dest| {
-                    dest.selected().map(|(_, selected)| selected) == Some(&group)
-                        && (assigned.is_none() || dest.observed.nh_group() != assigned)
-                })
-            });
-            self.to_reconcile.extend(routes.copied());
+            for prefix in self.groups.routes_and_leaving(&group) {
+                let Some(dest) = self.routes.get(prefix) else {
+                    continue;
+                };
+                if assigned.is_some() && dest.observed.nh_group() == assigned {
+                    continue;
+                }
+                if dest.observed_group.as_ref() == Some(&group) {
+                    self.to_reconcile.insert_first(*prefix);
+                } else if dest.selected().map(|(_, selected)| selected) == Some(&group) {
+                    self.to_reconcile.insert(*prefix);
+                }
+            }
         }
     }
 
@@ -792,7 +812,7 @@ impl RouteManager {
             debug!(id = id.get(), "our next hop group is gone from the kernel");
             let lost: Vec<IpNetwork> = groups
                 .iter()
-                .flat_map(|group| self.groups.routes(group))
+                .flat_map(|group| self.groups.routes_and_leaving(group))
                 .chain(&stale)
                 .filter(|prefix| {
                     let dest = self.routes.get(prefix);
@@ -830,23 +850,52 @@ impl RouteManager {
     }
 
     fn update_observed(&mut self, prefix: IpNetwork, observed: ObservedInstall) {
-        let before = self.observed(&prefix);
-        let old_group = before.nh_group();
-        let nh_group = observed.nh_group();
-        if old_group != nh_group {
-            if let Some(id) = nh_group {
-                self.groups.mark_used(id);
-            }
-            if let Some(id) = old_group {
-                self.groups.mark_unused(id);
-            }
-        }
+        let old_use = self.group_use(&prefix);
+        let new_use = self.next_group_use(&prefix, &observed);
+        let observed_group = new_use.as_ref().and_then(|new| new.group.clone());
         self.update_dest(prefix, |dest| {
             // Next hops resolve through a stale route.
             let changed = dest.observed.stale() != observed.stale();
             dest.observed = observed;
+            dest.observed_group = observed_group;
             changed
         });
+        if old_use == new_use {
+            return;
+        }
+        if let Some(new_use) = new_use {
+            self.groups.mark_used(new_use);
+        }
+        if let Some(old_use) = old_use {
+            self.groups.mark_unused(old_use.clone());
+            if let Some(group) = old_use.group {
+                self.unlink_group(group, &prefix);
+            }
+        }
+    }
+
+    /// How our route for `prefix` in the kernel uses a group there, if it does.
+    fn group_use(&self, prefix: &IpNetwork) -> Option<GroupUse> {
+        let dest = self.routes.get(prefix)?;
+        Some(GroupUse {
+            id: dest.observed.nh_group()?,
+            group: dest.observed_group.clone(),
+        })
+    }
+
+    /// What `group_use` will be once the kernel has `observed`.
+    fn next_group_use(&self, prefix: &IpNetwork, observed: &ObservedInstall) -> Option<GroupUse> {
+        let id = observed.nh_group()?;
+        let dest = self.routes.get(prefix);
+        let selected = dest.and_then(Destination::selected).map(|(_, group)| group);
+        if let Some(group) = selected.filter(|group| self.groups.assigned_id(group) == Some(id)) {
+            return Some(GroupUse {
+                id,
+                group: Some(Arc::clone(group)),
+            });
+        }
+        let unchanged = self.group_use(prefix).filter(|before| before.id == id);
+        Some(unchanged.unwrap_or(GroupUse { id, group: None }))
     }
 
     /// Why the kernel refused our route for `prefix`, if it did.
