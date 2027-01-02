@@ -80,11 +80,9 @@ impl Peer {
                 );
 
                 // Send connection info to server for BMP
-                if let (Some(sent_open), Some(received_open), Some(conn)) =
-                    (&self.sent_open, &self.received_open, &self.conn)
-                {
-                    if let (Some(local_addr), Some(remote_addr)) =
-                        (conn.local_addr, conn.remote_addr)
+                if let (Some(sent_open), Some(conn)) = (&self.sent_open, &self.conn) {
+                    if let (Some(received_open), Some(local_addr), Some(remote_addr)) =
+                        (&conn.received_open, conn.local_addr, conn.remote_addr)
                     {
                         self.peer_event_tx.send(PeerEventBody::ConnectionInfo {
                             conn_info: ConnectionInfo {

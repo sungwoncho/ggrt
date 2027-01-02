@@ -48,6 +48,8 @@ pub(super) struct PeerConn {
     pub(super) remote_addr: Option<SocketAddr>,
     /// OPEN we sent on this connection.
     pub(super) sent_open: Option<OpenMessage>,
+    /// OPEN the peer sent on this connection.
+    pub(super) received_open: Option<OpenMessage>,
     read_task: JoinHandle<()>,
     /// Ends once the last message is written.
     pub(super) write_task: Option<JoinHandle<()>>,
@@ -102,6 +104,7 @@ impl PeerConn {
             local_addr,
             remote_addr,
             sent_open: None,
+            received_open: None,
             read_task,
             write_task: Some(write_task),
         }

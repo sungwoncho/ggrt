@@ -320,7 +320,8 @@ pub struct Peer {
     /// Consecutive disconnect count for DampPeerOscillations backoff (RFC 4271 8.1.1)
     consecutive_down_count: u32,
     /// RFC 5492: peer rejected capabilities (NOTIFICATION code 2 subcode 4).
-    /// When true, OPEN messages are sent without capabilities.
+    /// When true, OPEN messages are sent without capabilities. Cleared when a
+    /// connection on which the peer answered such an OPEN ends.
     capabilities_suppressed: bool,
     /// Stopped by the operator or over the max prefix limit. Stays down until
     /// a manual start.
@@ -338,8 +339,6 @@ pub struct Peer {
     mrai_interval: Duration,
     /// OPEN message sent to peer (for BMP PeerUp)
     sent_open: Option<OpenMessage>,
-    /// OPEN message received from peer (for BMP PeerUp)
-    received_open: Option<OpenMessage>,
     /// Peer capabilities
     capabilities: PeerCapabilities,
     /// Graceful Restart runtime state (RFC 4724)
@@ -401,7 +400,6 @@ impl Peer {
             established_at: None,
             session_num: SessionNum::NONE,
             sent_open: None,
-            received_open: None,
             capabilities: PeerCapabilities::default(),
             gr_state: None,
             pending_routes: Vec::new(),
@@ -514,6 +512,12 @@ impl Peer {
         } else {
             vec![]
         };
+
+        // The peer answered our OPEN without capabilities: offer them again on
+        // the next connection. A close or a Cease is no answer.
+        if self.sent_open_has_capabilities() == Some(false) && self.open_answered(&reason) {
+            self.capabilities_suppressed = false;
+        }
 
         self.conn = None;
         self.conn_pending = None;
@@ -717,8 +721,9 @@ impl Peer {
             peer_capabilities,
             peer_bgp_id: open.bgp_identifier,
         });
-        // Store received OPEN for BMP PeerUp.
-        self.received_open = Some(open);
+        if let Some(conn) = self.conn.as_mut() {
+            conn.received_open = Some(open);
+        }
         if let Err(e) = self.process_event(&event).await {
             error!(peer_ip = %self.addr, error = %e, "failed to send response to OPEN");
             self.disconnect(true, PeerDownReason::LocalNoNotification(Some(event)));
@@ -791,7 +796,6 @@ pub mod test_helpers {
             last_update_sent: None,
             send_queue: Vec::new(),
             sent_open: None,
-            received_open: None,
             capabilities: PeerCapabilities::default(),
             gr_state: None,
             pending_routes: Vec::new(),

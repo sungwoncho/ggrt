@@ -29,6 +29,13 @@ stateDiagram-v2
   don't count. A peer that refuses us with Cease/Connection Rejected does
   (RFC 4486 Section 4).
 - A passive peer never dials. It waits for the peer to connect.
+- An old router may not know capabilities and refuse our OPEN with
+  NOTIFICATION 2/4 (Unsupported Optional Parameter). We then retry without
+  them (RFC 5492 Section 3) until the router answers, with its own OPEN or by
+  refusing ours. When that connection ends, we offer capabilities again. So if
+  the old router is replaced by one that knows them, IPv6 and 4-byte AS
+  numbers work again without a restart. A router that still doesn't know them
+  refuses one OPEN each time its session drops.
 
 ## Collisions
 

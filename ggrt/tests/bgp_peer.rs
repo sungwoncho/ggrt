@@ -2814,7 +2814,9 @@ async fn test_split_capabilities_in_open() {
 }
 
 /// RFC 5492: after receiving NOTIFICATION "Unsupported Optional Parameter"
-/// (code 2, subcode 4), retry OPEN without capabilities.
+/// (code 2, subcode 4) in response to an OPEN, retry it without capabilities.
+/// Once the peer has answered that OPEN and the connection ends, send them
+/// again.
 #[tokio::test]
 async fn test_retry_open_without_capabilities() {
     let server = start_test_server(bgp_config(
@@ -2840,26 +2842,34 @@ async fn test_retry_open_without_capabilities() {
         .await
         .unwrap();
 
-    // Accept first connection, read OPEN (should have capabilities)
-    peer.accept().await;
-    let first_open = peer.read_open().await;
-    assert!(
-        first_open.optional_params_len > 0,
-        "first OPEN should have capabilities"
-    );
+    // (name, OPEN has capabilities, reach Established, NOTIFICATION before the close)
+    let connections = [
+        ("first OPEN", true, false, Some((2, 4))),
+        ("retry, closed", false, false, None),
+        ("retry, Connection Rejected", false, false, Some((6, 5))),
+        ("retry, Bad Peer AS", false, false, Some((2, 2))),
+        ("after a refused bare OPEN", true, false, Some((2, 4))),
+        ("retry, accepted", false, true, Some((6, 4))),
+        ("after a bare session", true, true, Some((2, 4))),
+        ("after 2/4 on an Established session", true, false, None),
+    ];
+    for (name, has_capabilities, establish, notif) in connections {
+        peer.accept().await;
+        let open = peer.read_open().await;
+        assert_eq!(!open.optional_params.is_empty(), has_capabilities, "{name}");
 
-    // Send NOTIFICATION: Unsupported Optional Parameter (code 2, subcode 4)
-    let notif = build_raw_notification(2, 4, &[], None);
-    peer.send_raw(&notif).await;
-    drop(peer.stream.take());
-
-    // Accept reconnection, read OPEN (should have no capabilities)
-    peer.accept().await;
-    let second_open = peer.read_open().await;
-    assert_eq!(
-        second_open.optional_params_len, 0,
-        "second OPEN should have no capabilities after Unsupported Optional Parameter"
-    );
+        if establish {
+            peer.send_open(65002, Ipv4Addr::new(2, 2, 2, 2), 90).await;
+            peer.read_keepalive().await;
+            peer.send_keepalive().await;
+            poll_peer_state(&server, BgpState::Established).await;
+        }
+        if let Some((code, subcode)) = notif {
+            peer.send_raw(&build_raw_notification(code, subcode, &[], None))
+                .await;
+        }
+        drop(peer.stream.take());
+    }
 }
 
 /// RFC 5492 Section 5: send NOTIFICATION Unsupported Capability (code 2,
