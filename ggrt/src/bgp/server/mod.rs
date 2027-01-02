@@ -849,4 +849,29 @@ mod tests {
             .unwrap();
         thread.wait().await;
     }
+
+    #[tokio::test]
+    async fn test_request_lost_when_server_stops() {
+        for stream in [false, true] {
+            let (mgmt_op_tx, mut mgmt_op_rx) = mpsc::channel(1);
+            let (config_op_tx, _) = mpsc::channel(1);
+            let bgp = Server::new(mgmt_op_tx, config_op_tx);
+            let request = async {
+                match stream {
+                    false => bgp.peers().await.err(),
+                    true => bgp.peers_stream().await.err(),
+                }
+            };
+            // The op is neither answered nor dropped.
+            let mut lost_op = None;
+            let stop = async {
+                lost_op = mgmt_op_rx.recv().await;
+                drop(mgmt_op_rx);
+            };
+            let both = async { tokio::join!(request, stop) };
+            let (err, ()) = timeout(Duration::from_secs(10), both).await.unwrap();
+            assert_eq!(err, Some(Error::Stopped), "stream={stream}");
+            assert!(lost_op.is_some(), "stream={stream}");
+        }
+    }
 }

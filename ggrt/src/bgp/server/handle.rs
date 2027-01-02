@@ -23,6 +23,7 @@ use crate::bgp::rpki::manager::RpkiCacheState;
 use crate::bgp::rpki::vrp::{RpkiValidation, Vrp};
 use crate::bgp::table::{PathAttrs, Route, RouteKey};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
+use crate::channel::wait_reply;
 use crate::conf::bgp::{
     ActionsConfig, BgpConfig, DefinedSetConfig, PeerConfig, RpkiCacheConfig, StatementConfig,
 };
@@ -135,11 +136,7 @@ impl Server {
     ) -> Result<T, Error> {
         let (tx, rx) = oneshot::channel();
         op_tx.send(op(tx)).await.map_err(|_| Error::Stopped)?;
-        rx.await.map_err(|_| Error::Stopped)?
-    }
-
-    async fn send(&self, op: MgmtOp) -> Result<(), Error> {
-        self.mgmt_op_tx.send(op).await.map_err(|_| Error::Stopped)
+        wait_reply(rx, op_tx.closed()).await.ok_or(Error::Stopped)?
     }
 
     /// Add a peer and start its session.
@@ -218,9 +215,12 @@ impl Server {
     }
 
     pub async fn peers_stream(&self) -> Result<UnboundedReceiverStream<GetPeersResponse>, Error> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.send(MgmtOp::GetPeersStream { tx }).await?;
-        Ok(UnboundedReceiverStream::new(rx))
+        let peers = self
+            .request(&self.mgmt_op_tx, |response| MgmtOp::GetPeersStream {
+                response,
+            })
+            .await?;
+        Ok(UnboundedReceiverStream::new(peers))
     }
 
     pub async fn peer(&self, addr: IpAddr) -> Result<GetPeerResponse, Error> {
@@ -280,14 +280,14 @@ impl Server {
         table: Table,
         afi_safi: Option<AfiSafi>,
     ) -> Result<UnboundedReceiverStream<Route>, Error> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.send(MgmtOp::GetRoutesStream {
-            table,
-            afi_safi,
-            tx,
-        })
-        .await?;
-        Ok(UnboundedReceiverStream::new(rx))
+        let routes = self
+            .request(&self.mgmt_op_tx, |response| MgmtOp::GetRoutesStream {
+                table,
+                afi_safi,
+                response,
+            })
+            .await?;
+        Ok(UnboundedReceiverStream::new(routes))
     }
 
     pub async fn server_info(&self) -> Result<ServerInfo, Error> {

@@ -29,6 +29,7 @@ use crate::bgp::policy::{DefinedSetType, Policy};
 use crate::bgp::table::{PathAttrs, RouteKey};
 use crate::bgp::wire::ls_nlri::LsNlri;
 use crate::bgp::wire::mp::AfiSafi;
+use crate::channel::request;
 use crate::conf::bgp::{
     bmp_block_from_config, peer_block_from_config, policy_definition_to_block,
     rpki_block_from_config, ActionsConfig, BmpConfig, DefinedSetConfig, PeerConfig,
@@ -755,9 +756,9 @@ impl ConfigTask {
         &self,
         op: impl FnOnce(oneshot::Sender<Result<T, Error>>) -> ServerOp,
     ) -> Result<T, Error> {
-        let (tx, rx) = oneshot::channel();
-        self.server_op_tx.send(op(tx)).map_err(|_| Error::Stopped)?;
-        rx.await.map_err(|_| Error::Stopped)?
+        request(&self.server_op_tx, op)
+            .await
+            .ok_or(Error::Stopped)?
     }
 }
 

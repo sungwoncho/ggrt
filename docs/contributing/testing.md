@@ -21,6 +21,7 @@ How to write tests for ggrt. For the commands that run them, see
 - Don't use `sleep()` to wait for something. Use the polling helpers.
 - Timeouts must be generous. CI also runs the tests on a FreeBSD VM that is
   much slower than a dev machine.
+- `make test` kills a Rust test that runs for 5 minutes, and fails it.
 - Use `FakePeer` when you need exact control over the FSM or want to send
   malformed bytes.
 

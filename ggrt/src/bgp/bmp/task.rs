@@ -25,12 +25,13 @@ use crate::bgp::log::info;
 use crate::bgp::metrics;
 use crate::bgp::server::ops::ServerOp;
 use crate::bgp::server::BmpOp;
+use crate::channel::request;
 use crate::conf::bgp::Asn;
 use crate::telemetry::{MetricRecord, Unit};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 // Batching constants
@@ -233,16 +234,11 @@ impl BmpTask {
     }
 
     async fn send_statistics(&mut self) {
-        let (tx, rx) = oneshot::channel();
-        if self
-            .server_op_tx
-            .send(ServerOp::GetBmpStatistics { response: tx })
-            .is_err()
-        {
-            return;
-        }
-
-        let Ok(stats) = rx.await else { return };
+        let stats = request(&self.server_op_tx, |response| ServerOp::GetBmpStatistics {
+            response,
+        })
+        .await;
+        let Some(stats) = stats else { return };
 
         for peer_stat in stats {
             let tlvs = vec![StatisticsTlv::new_counter64(

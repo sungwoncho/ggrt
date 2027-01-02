@@ -24,6 +24,7 @@ use tokio::task::spawn_blocking;
 use tracing::{error, info};
 
 use super::KribClient;
+use crate::channel::request;
 use crate::conf::fs::{write_service_block, ConfigChange, ConfigSnapshot, WRITE_LOCK_TIMEOUT};
 use crate::conf::lang::parse;
 use crate::conf::lang_krib::KribServiceBody;
@@ -74,21 +75,17 @@ impl ConfigClient {
 
     /// The running `service krib` block. Its text is empty if there is none.
     pub async fn get_config(&self) -> Result<ConfigSnapshot, ConfigError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ConfigOp::GetConfig(reply_tx))
-            .map_err(|_| ConfigError::Stopped)?;
-        reply_rx.await.map_err(|_| ConfigError::Stopped)
+        request(&self.tx, ConfigOp::GetConfig)
+            .await
+            .ok_or(ConfigError::Stopped)
     }
 
     /// Checks, saves and applies a new block. Returns the running config's
     /// hash.
     pub async fn apply_config(&self, change: ConfigChange) -> Result<String, ConfigError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ConfigOp::ApplyConfig(change, reply_tx))
-            .map_err(|_| ConfigError::Stopped)?;
-        reply_rx.await.map_err(|_| ConfigError::Stopped)?
+        request(&self.tx, |reply_tx| ConfigOp::ApplyConfig(change, reply_tx))
+            .await
+            .ok_or(ConfigError::Stopped)?
     }
 }
 

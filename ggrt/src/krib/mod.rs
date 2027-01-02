@@ -71,6 +71,7 @@ pub use task::start;
 use backoff::Backoff;
 use tbl_route::ObservedNhs;
 
+use crate::channel::request;
 use crate::conf::lang_krib::DEFAULT_FIB_SYNC_INTERVAL;
 use crate::net::IpNetwork;
 
@@ -479,17 +480,13 @@ impl KribClient {
     /// Families of our routes left in the kernel from the last run. krib keeps
     /// the routes until `converged`. None if krib has stopped.
     pub async fn stale_families(&self) -> Option<RouteFamilies> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::StaleFamilies(reply_tx)).ok()?;
-        reply_rx.await.ok()
+        request(&self.tx, KribOp::StaleFamilies).await
     }
 
     /// Whether our routes stay in the kernel when krib stops. None if krib has
     /// stopped.
     pub async fn retains_fib(&self) -> Option<bool> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::GetRetainFib(reply_tx)).ok()?;
-        reply_rx.await.ok()
+        request(&self.tx, KribOp::GetRetainFib).await
     }
 
     /// Sets whether our routes stay in the kernel when krib stops. Does nothing
@@ -511,10 +508,8 @@ impl KribClient {
     /// The interface with this name. None if there is none or krib has
     /// stopped.
     pub async fn iface(&self, name: &str) -> Option<IfaceInfo> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let op = KribOp::IfaceByName(name.to_string(), reply_tx);
-        self.tx.send(op).ok()?;
-        reply_rx.await.ok()?
+        let name = name.to_string();
+        request(&self.tx, |reply_tx| KribOp::IfaceByName(name, reply_tx)).await?
     }
 
     /// Returns the interface that a session runs on, from our address and the
@@ -527,11 +522,10 @@ impl KribClient {
     /// None if we can't tell: no interface has our address, the kernel's route to
     /// the peer uses none that has it, or several have it and there is no route.
     pub async fn get_session_iface(&self, addrs: SessionAddrs) -> Option<IfaceInfo> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(KribOp::GetSessionIface(addrs, reply_tx))
-            .ok()?;
-        reply_rx.await.ok()?
+        request(&self.tx, |reply_tx| {
+            KribOp::GetSessionIface(addrs, reply_tx)
+        })
+        .await?
     }
 
     /// Returns the interface whose addresses we send the peer as next hops: the
@@ -544,18 +538,14 @@ impl KribClient {
     /// None if no interface has our address, or several have it and the kernel
     /// has no route to the peer. A default route or a blackhole doesn't count.
     pub async fn get_nh_iface(&self, addrs: SessionAddrs) -> Option<IfaceInfo> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::GetNhIface(addrs, reply_tx)).ok()?;
-        reply_rx.await.ok()?
+        request(&self.tx, |reply_tx| KribOp::GetNhIface(addrs, reply_tx)).await?
     }
 
     /// The route in the kernel's main table that `addr` goes through,
     /// skipping ours: longest match, then lowest metric. None if there is
     /// none or krib has stopped.
     pub async fn fib_lookup(&self, addr: IpAddr) -> Option<ObservedRoute> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::FibLookup(addr, reply_tx)).ok()?;
-        reply_rx.await.ok()?
+        request(&self.tx, |reply_tx| KribOp::FibLookup(addr, reply_tx)).await?
     }
 
     /// Whether krib installs routes. If not, it doesn't resolve next hops.
@@ -587,47 +577,34 @@ impl KribClient {
 
     /// Every interface. None if krib has stopped.
     pub async fn ifaces(&self) -> Option<Vec<IfaceInfo>> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::ListIfaces(reply_tx)).ok()?;
-        reply_rx.await.ok()
+        request(&self.tx, KribOp::ListIfaces).await
     }
 
     /// Every prefix with a route, ours or the kernel's, in no order. None if
     /// krib has stopped.
     pub async fn prefixes(&self) -> Option<Vec<IpNetwork>> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::ListPrefixes(reply_tx)).ok()?;
-        reply_rx.await.ok()
+        request(&self.tx, KribOp::ListPrefixes).await
     }
 
     /// The routes for these prefixes, in the same order. Per prefix: ours, our
     /// stale one, then the kernel's by metric. None if krib has stopped.
     pub async fn routes(&self, prefixes: Vec<IpNetwork>) -> Option<Vec<RouteInfo>> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::ListRoutes(prefixes, reply_tx)).ok()?;
-        reply_rx.await.ok()
+        request(&self.tx, |reply_tx| KribOp::ListRoutes(prefixes, reply_tx)).await
     }
 
     /// Every next hop in use, in no order. None if krib has stopped.
     pub async fn nhs(&self) -> Option<Vec<NhInfo>> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::ListNextHops(reply_tx)).ok()?;
-        reply_rx.await.ok()
+        request(&self.tx, KribOp::ListNextHops).await
     }
 
     /// Counts for metrics. None without installs or if krib has stopped.
     pub async fn stats(&self) -> Option<KribStats> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::Stats(reply_tx)).ok()?;
-        reply_rx.await.ok()?
+        request(&self.tx, KribOp::Stats).await?
     }
 
     /// Stops krib. Deletes every installed route, unless it retains the FIB.
     pub async fn shutdown(&self) {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self.tx.send(KribOp::Shutdown(reply_tx)).is_ok() {
-            let _ = reply_rx.await;
-        }
+        let _ = request(&self.tx, KribOp::Shutdown).await;
     }
 }
 
