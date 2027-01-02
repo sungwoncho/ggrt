@@ -66,7 +66,7 @@ use crate::net::{bind_listener_socket, IpNetwork, LISTEN_BACKLOG};
 use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
 use crate::thread::TaskThread;
-use krib::{wait_until, Krib};
+use krib::{wait_for_sync, wait_until, Krib};
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
 use ops_peer::PeerEvent;
@@ -466,8 +466,10 @@ impl BgpServer {
                 }
 
                 Some(event) = self.krib.krib_event_rx.recv() => {
-                    self.handle_krib_event(event).await;
+                    self.handle_krib_events(Some(event)).await;
                 }
+
+                _ = wait_for_sync(&mut self.krib.sync_rx) => self.handle_krib_synced().await,
 
                 now = wait_until(pending_nh_deadline) => self.expire_pending_nhs(now).await,
 

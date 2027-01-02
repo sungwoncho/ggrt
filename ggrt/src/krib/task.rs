@@ -325,6 +325,11 @@ impl<B: Kernel> KribTask<B> {
                 self.send_nh_updates(updates);
             }
             KribOp::UntrackNhs(nhs) => self.route_mgr.untrack_nhs(&nhs),
+            KribOp::Sync(reply) => {
+                let updates = self.route_mgr.resolve_nhs();
+                self.send_nh_updates(updates);
+                let _ = reply.send(());
+            }
             KribOp::Watch(events_tx) => self.krib_event_txs.push(events_tx),
             KribOp::ListIfaces(reply) => {
                 let _ = reply.send(self.route_mgr.ifaces().to_vec());

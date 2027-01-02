@@ -1312,3 +1312,73 @@ async fn test_routes_behind_a_loop_are_not_withdrawn() {
     assert!(announced.is_empty(), "{:?}", announced);
     assert!(!has_route(&server, "10.2.0.0/16").await);
 }
+
+/// Four routes need each other in a ring. One of them, 10.8.0.0/16, has another
+/// path that isn't in the ring. Its AS_PATH is longer.
+///
+/// | Route | From | Next hop |
+/// |---|---|---|
+/// | 10.8.0.0/16 | 127.0.0.3 | 127.0.0.8 |
+/// | 10.8.0.0/16 | 127.0.0.2 | 10.3.0.9 |
+/// | 10.4.0.0/16 | 127.0.0.2 | 10.8.0.9 |
+/// | 10.1.0.0/16 | 127.0.0.2 | 10.4.0.9 |
+/// | 10.3.0.0/16 | 127.0.0.2 | 10.1.0.9 |
+/// | 10.3.0.0/16, 10.4.0.0/16 | kernel, metric 300 | 127.0.0.9 |
+///
+/// The last BGP route would close the ring, so it isn't used. Then the kernel's
+/// 10.3.0.0/16 goes away. All four routes must be used, with 10.8.0.0/16 from
+/// 127.0.0.3.
+#[tokio::test]
+async fn test_ring_of_routes_settles() {
+    let kernel = kernel_with_lo();
+    for prefix in ["10.3.0.0/16", "10.4.0.0/16"] {
+        let route = ObservedRoute {
+            metric: 300,
+            ..other_route(prefix, Some("127.0.0.9"))
+        };
+        kernel.add_other_route(route, false);
+    }
+    let peers = [("127.0.0.2", 65001), ("127.0.0.3", 65003)];
+    let (server, mut sessions) = setup_peers(&kernel, &peers).await;
+
+    let longer = vec![65003, 65010];
+    announce(&mut sessions[1], &[16, 10, 8], "127.0.0.8", longer, None).await;
+    poll_kernel(&kernel, installed(&["10.8.0.0/16"], "127.0.0.8")).await;
+    let mut used = Vec::new();
+    for (nlri, prefix, nh) in [
+        ([16, 10, 8], "10.8.0.0/16", "10.3.0.9"),
+        ([16, 10, 4], "10.4.0.0/16", "10.8.0.9"),
+        ([16, 10, 1], "10.1.0.0/16", "10.4.0.9"),
+    ] {
+        announce(&mut sessions[0], &nlri, nh, vec![65010], Some(100)).await;
+        used.push(prefix);
+        poll_kernel(&kernel, installed(&used, "127.0.0.9")).await;
+    }
+    let closes_ring = [16, 10, 3];
+    announce(
+        &mut sessions[0],
+        &closes_ring,
+        "10.1.0.9",
+        vec![65010],
+        Some(100),
+    )
+    .await;
+    poll_until_stable(
+        || async {
+            routes_of(&server, RibType::AdjIn, "127.0.0.2").await.len() == 4
+                && kernel.routes() == installed(&used, "127.0.0.9")
+        },
+        Duration::from_millis(500),
+        "10.3.0.0/16 is not used",
+    )
+    .await;
+
+    kernel.delete_other_route("10.3.0.0/16".parse().unwrap(), 300, true);
+    used.push("10.3.0.0/16");
+    poll_until_stable(
+        || async { kernel.routes() == installed(&used, "127.0.0.8") },
+        Duration::from_secs(1),
+        "all four routes are used",
+    )
+    .await;
+}

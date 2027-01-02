@@ -353,6 +353,8 @@ pub enum KribOp {
     /// Tracks next hops, and sends their states as an event.
     TrackNhs(Vec<Nh>),
     UntrackNhs(Vec<Nh>),
+    /// See `KribClient::sync`.
+    Sync(oneshot::Sender<()>),
     /// Send events to this channel.
     Watch(mpsc::UnboundedSender<KribEvent>),
     /// Every interface.
@@ -576,6 +578,14 @@ impl KribClient {
 
     pub fn untrack_nhs(&self, nhs: Vec<Nh>) {
         let _ = self.tx.send(KribOp::UntrackNhs(nhs));
+    }
+
+    /// Answers once krib has handled everything sent before, and has sent the next
+    /// hop states that follow from it as events. Fails if krib has stopped.
+    pub fn sync(&self) -> oneshot::Receiver<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = self.tx.send(KribOp::Sync(reply_tx));
+        reply_rx
     }
 
     /// Receives what changes in krib from now on.

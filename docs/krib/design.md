@@ -1404,6 +1404,8 @@ pub enum KribEvent {
 impl KribClient {
     pub fn track_nhs(&self, nhs: Vec<Nh>);
     pub fn untrack_nhs(&self, nhs: Vec<Nh>);
+    /// Answers once krib has handled everything sent before.
+    pub fn sync(&self) -> oneshot::Receiver<()>;
     pub fn watch(&self) -> mpsc::UnboundedReceiver<KribEvent>;
 }
 ```
@@ -1519,9 +1521,12 @@ its next hop `10.2.0.1` is reached through OSPF's `10.0.0.0/8`.
 So BGP keeps one of the two:
 
 - If one is already in use when the other arrives, the first one stays.
-- If both become usable at the same time, BGP drops the route with the lowest
-  next hop. Here that is `10.2.0.0/16`, because `10.1.0.1` is lower than
-  `10.2.0.1`. Then krib sends the new state of `10.2.0.1`. It isn't in a loop
+- If both become usable at the same time, BGP adds the route with the highest
+  next hop first. Here that is `10.1.0.0/16`, because `10.2.0.1` is higher than
+  `10.1.0.1`. It adds `10.2.0.0/16` only if that doesn't make a loop.
+- If both are in use and come to need each other, for example because another
+  route went away, BGP drops the route with the lowest next hop. Here that is
+  `10.2.0.0/16`. Then krib sends the new state of `10.2.0.1`. It isn't in a loop
   anymore, so `10.1.0.0/16` stays.
 
 A route that is only reached through the loop isn't dropped. Say
@@ -1538,6 +1543,35 @@ but there are two reasons to keep one:
   both, we would lose a route that was fine.
 - Without the two routes there is no loop, so both would look usable again. BGP
   would add both back, and this would repeat forever.
+
+More than two routes can need each other in a ring. Say OSPF still gives us
+`10.0.0.0/8`, and we have these BGP routes:
+
+| Route | Next hop | In use |
+|---|---|---|
+| `10.1.0.0/16` | `10.2.0.1` | yes |
+| `10.2.0.0/16` | `10.3.0.1` | not yet |
+| `10.3.0.0/16` | `10.4.0.1` | yes |
+| `10.4.0.0/16` | `10.1.0.1` | not yet |
+
+Each of the other two is fine on its own, but adding both closes the ring. BGP
+would drop one of the four, find routes usable again, add them back, and this
+could repeat forever. So when krib sends new states, BGP doesn't add both in one
+pass:
+
+- If routes for a prefix change, next hops reached through that prefix wait. BGP
+  uses their new states in a later pass.
+- If these changes cover a tracked next hop, BGP asks krib to answer once it has
+  them. Until then, BGP doesn't use new states: they can be from before the
+  change.
+
+If next hops are only reached through OSPF or connected routes, and no BGP route
+covers them, nothing waits.
+
+BGP doesn't ask krib after other changes, like an UPDATE or a session that goes
+down. Routes in an UPDATE are checked against the states BGP already has, so two
+that arrive together can still close the ring. Then BGP drops the route with the
+lowest next hop, as above, and the rest settles.
 
 We log a warning when we don't use a route for this reason.
 
