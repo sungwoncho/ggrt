@@ -48,9 +48,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
 use std::mem::take;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
@@ -451,13 +452,20 @@ pub struct KribClient {
     tx: mpsc::UnboundedSender<KribOp>,
     /// Kernel metric of our routes. None if krib installs none.
     metric: Option<u32>,
+    /// The latest addresses of our interfaces.
+    own_addrs_rx: watch::Receiver<Arc<HashSet<IpAddr>>>,
 }
 
 impl KribClient {
     /// A client with no krib behind it: it finds no interfaces.
     pub fn disconnected() -> Self {
         let (tx, _) = mpsc::unbounded_channel();
-        KribClient { tx, metric: None }
+        let (_, own_addrs_rx) = watch::channel(Arc::default());
+        KribClient {
+            tx,
+            metric: None,
+            own_addrs_rx,
+        }
     }
 
     /// Applies changes to protocols' best routes. Does nothing if krib has stopped.
@@ -547,6 +555,12 @@ impl KribClient {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx.send(KribOp::GetNhIface(addrs, reply_tx)).ok()?;
         reply_rx.await.ok()?
+    }
+
+    /// Our addresses on every interface, as krib last read them. Doesn't wait
+    /// for krib.
+    pub fn own_addrs(&self) -> Arc<HashSet<IpAddr>> {
+        Arc::clone(&self.own_addrs_rx.borrow())
     }
 
     /// The route in the kernel's main table that `addr` goes through,

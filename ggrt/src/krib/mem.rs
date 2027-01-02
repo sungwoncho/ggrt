@@ -21,7 +21,7 @@ use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex as AsyncMutex, OwnedMutexGuard};
 
 use super::iface::{IfaceIndex, IfaceInfo};
 use super::kernel::{
@@ -68,18 +68,20 @@ struct MemoryNhs {
 pub struct MemoryKernel {
     state: Arc<Mutex<MemoryState>>,
     kernel_events: Inbox<KernelEvent>,
+    /// Locked while the kernel is stalled.
+    stall_lock: Arc<AsyncMutex<()>>,
     install_lock: Option<Arc<()>>,
 }
 
 impl Default for MemoryKernel {
     fn default() -> Self {
-        Self::with_state(Arc::default())
+        Self::with_state(Arc::default(), Arc::default())
     }
 }
 
 impl Clone for MemoryKernel {
     fn clone(&self) -> Self {
-        Self::with_state(Arc::clone(&self.state))
+        Self::with_state(Arc::clone(&self.state), Arc::clone(&self.stall_lock))
     }
 }
 
@@ -88,11 +90,12 @@ impl MemoryKernel {
         Self::default()
     }
 
-    fn with_state(state: Arc<Mutex<MemoryState>>) -> Self {
+    fn with_state(state: Arc<Mutex<MemoryState>>, stall_lock: Arc<AsyncMutex<()>>) -> Self {
         let kernel_events = UnboundedChannel::new();
         let kernel = MemoryKernel {
             state,
             kernel_events: Inbox::new(kernel_events.rx),
+            stall_lock,
             install_lock: None,
         };
         kernel.lock().subscribers.push(kernel_events.tx);
@@ -231,6 +234,12 @@ impl MemoryKernel {
     /// again with `None`.
     pub fn skip_in_reads(&self, prefixes: Option<Vec<IpNetwork>>) {
         self.lock().skipped = prefixes;
+    }
+
+    /// Makes krib wait for the kernel until the guard is dropped, as during a read
+    /// of a big table.
+    pub async fn stall(&self) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.stall_lock).lock_owned().await
     }
 
     /// Tells subscribers that another program changed our next hop groups.
@@ -585,6 +594,7 @@ impl Kernel for MemoryKernel {
     }
 
     async fn take_events(&mut self) -> Vec<KernelEvent> {
+        let _running = self.stall_lock.lock().await;
         self.kernel_events.take()
     }
 }

@@ -187,7 +187,7 @@ If the `md5-key-file` is missing, unreadable or empty, we log an error and the p
 | `add-path-send all` | Advertise all available paths (RFC 7911), for IPv4 and IPv6. |
 | `add-path-send disabled` | Send only the best path (default). |
 
-`max-prefix` counts the prefixes kept in the peer's Adj-RIB-In. With `add-path-receive`, each path the peer sends counts, so a prefix with three paths counts three times. Routes treated as withdraw (an AS_PATH with our AS, a CLUSTER_LIST with our cluster ID, a failed `enforce-first-as` check, our own address as NEXT_HOP) don't count.
+`max-prefix` counts the prefixes kept in the peer's Adj-RIB-In. With `add-path-receive`, each path the peer sends counts, so a prefix with three paths counts three times. Routes treated as withdraw (an AS_PATH with our AS, a CLUSTER_LIST with our cluster ID, a failed `enforce-first-as` check, an address of ours as NEXT_HOP) don't count.
 
 `family l2vpn evpn` carries EVPN routes of types 1 to 5 (RFC 7432, RFC 9136), for example to reflect them between the VTEPs of a VXLAN fabric. We pass them on but don't install them, and discard routes of other types. [ggsh](../ggrt/ggsh.md#operational-commands) shows them, and [policies](policy.md#evpn-routes) can match their type, Route Distinguisher and VNI. `add-path-send` doesn't apply to EVPN.
 

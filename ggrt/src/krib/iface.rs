@@ -80,6 +80,12 @@ impl IfaceTable {
         self.iter().cloned().collect()
     }
 
+    /// The addresses of every interface.
+    pub fn addrs(&self) -> HashSet<IpAddr> {
+        let addrs = self.iter().flat_map(|iface| &iface.addrs);
+        addrs.copied().collect()
+    }
+
     /// Returns false if there was no such interface.
     pub fn remove(&mut self, ifindex: IfaceIndex) -> bool {
         self.0.remove(&ifindex).is_some()
