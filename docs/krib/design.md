@@ -1360,6 +1360,24 @@ either.
 On FreeBSD this is always so, since we
 [don't read its routes yet](future-work.md#freebsd-route-writes).
 
+#### In a VRF
+
+If we run in a VRF, we first leave out the interfaces that aren't in it. For
+example, `ip vrf exec red ggbgpd` has a session from 10.9.1.1:
+
+| Interface | VRF | Our address |
+|---|---|---|
+| mgmt1 | default | 10.9.1.1 |
+| red1 | red | 10.9.1.1 |
+
+The session is on red1. The main table's route to the peer uses mgmt1, so it doesn't
+count as a route to the peer. We don't read red's own table. If two tunnels in red
+have the session's address, we can tell them apart only if the main table has a route
+to the peer through one of them. Without it, we do the same as with
+[no route to the peer](#no-route-to-the-peer).
+
+If red is deleted, no interface is in it anymore, so we reset the sessions on red1.
+
 #### When the interface goes away
 
 Before you delete an interface or remove the address a session uses, you need to
@@ -1370,7 +1388,7 @@ the only one left with 172.20.0.1 is Alice's, and she would get Bob's traffic.
 | What happens to wg1 | Bob's session is up | Bob's session is down, and graceful restart keeps his routes |
 |---|---|---|
 | it is deleted, or moved to another network namespace | we reset the session | we stop using his routes with a link-local next hop |
-| 172.20.0.1 is removed from it | we reset the session | nothing changes |
+| 172.20.0.1 is removed from it, or we run in a VRF and it leaves that VRF | we reset the session | nothing changes |
 | its link goes down | the session stays up until the hold timer expires. We don't use his routes with a link-local next hop while the link is down. | we don't use those routes while the link is down |
 
 A reset drops all of Bob's routes, even with graceful restart. His tunnel is gone,

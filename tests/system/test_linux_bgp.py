@@ -52,6 +52,14 @@ def test_link_local_other_link(topo: Topo) -> None:
     assert not r1.has_bgp_route("10.99.3.0/24"), "r1 has a route from r3"
 
 
+def received_via(router: Router, prefix: str, nh: str) -> bool:
+    lines = router.ggsh("show bgp routes").splitlines()
+    return any(
+        prefix in line and f"via {nh} " in " ".join(lines[idx : idx + 2]) + " "
+        for idx, line in enumerate(lines)
+    )
+
+
 @pytest.mark.parametrize(
     "listen, session_addr, family, prefix, originate_nh",
     [
@@ -96,14 +104,7 @@ def test_local_next_hop(
     ))
     poll_until(r1.is_established, "session did not establish")
 
-    def received() -> bool:
-        lines = r2.ggsh("show bgp routes").splitlines()
-        return any(
-            prefix in line and f"via {nh} " in " ".join(lines[idx : idx + 2]) + " "
-            for idx, line in enumerate(lines)
-        )
-
-    poll_until(received, f"{prefix} not received via {nh}")
+    poll_until(lambda: received_via(r2, prefix, nh), f"{prefix} not received via {nh}")
 
 
 def test_tunnels_with_same_address(topo: Topo) -> None:
@@ -237,6 +238,46 @@ def test_export_policy_sets_next_hop(topo: Topo) -> None:
         lambda: r2.has_our_route(prefix, r1.addr_v6, r2.iface),
         f"r2 did not install {prefix} with the next hop of r1's policy",
     )
+
+
+def test_vrfs_with_same_address(topo: Topo) -> None:
+    """r1 runs in VRF red. Its address is also on mgmt, in the default VRF:
+
+    interface   VRF       r1's addresses
+    mgmt        default   10.200.0.1, 2001:db8:300::1
+    to-r2       red       10.200.0.1, 2001:db8:200::1
+
+    r2 must get r1's IPv6 route via 2001:db8:200::1. When red is deleted, r1 must
+    reset the session.
+    """
+    r1, r2 = topo.router("r1"), topo.router("r2")
+    topo.add_link(r1, r2)
+    r1.ip("link add red type vrf table 10")
+    r1.ip("link set red up")
+    r1.ip(f"link set {r1.iface} master red")
+    # The kernel deletes it when the interface changes its VRF.
+    r1.ip(f"addr replace {r1.addr_v6}/64 dev {r1.iface} nodad")
+    r1.ip("link add mgmt type dummy")
+    r1.ip(f"addr add {r1.addr}/24 dev mgmt")
+    r1.ip("addr add 2001:db8:300::1/64 dev mgmt nodad")
+    r1.ip("link set mgmt up")
+    r1.vrf = "red"
+
+    prefix = "2001:db8:99::/48"
+    family_conf = block("family ipv6 unicast")
+    r1.start("ggbgpd", "service krib {}\n" + bgp_conf(
+        "1.1.1.1",
+        f"originate {prefix} nexthop 2001:db8:ffff::1",
+        peer_conf("r2", r2.addr, "next-hop-self true", family_conf),
+    ))
+    r2.start("ggbgpd", bgp_conf("2.2.2.2", peer_conf("r1", r1.addr, family_conf)))
+    poll_until(
+        lambda: received_via(r2, prefix, r1.addr_v6),
+        f"{prefix} not received via {r1.addr_v6}",
+    )
+
+    r1.ip("link del red")
+    poll_until(lambda: not r1.is_established(), "session stayed up without red")
 
 
 @pytest.mark.parametrize("multihop", [None, "true"])

@@ -434,17 +434,20 @@ impl<B: Kernel> KribTask<B> {
         self.route_mgr
             .ifaces()
             .iter()
-            .filter(|iface| iface.addrs.contains(&addr))
+            .filter(|iface| iface.has_session_addr(addr))
             .collect()
     }
 
-    /// The kernel's route to a peer. None for a default route or a blackhole:
-    /// they don't say where the peer is.
+    /// The kernel's route to a peer. None for a default route, a blackhole or a
+    /// route into another VRF: they don't say where the peer is.
     fn peer_route(&self, peer_addr: IpAddr) -> Option<ObservedRoute> {
         let route = self.route_mgr.kernel_lookup(peer_addr)?;
         let is_default = route.prefix.prefix_len() == 0;
         let is_blackhole = route.nhs.is_empty();
-        if is_default || is_blackhole {
+        let ifaces = self.route_mgr.ifaces();
+        let mut nhs = route.nhs.iter();
+        let leaves_vrf = nhs.all(|nh| ifaces.in_other_vrf(nh.via.ifindex()));
+        if is_default || is_blackhole || leaves_vrf {
             return None;
         }
         Some(route)
@@ -1159,6 +1162,7 @@ mod tests {
             name: name.to_string(),
             addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
             up: true,
+            other_vrf: false,
         }
     }
 
@@ -3817,18 +3821,25 @@ mod tests {
     #[tokio::test]
     async fn test_iface_lookup() {
         let kernel = connected_kernel();
+        let other_vrf = |index: u32, name: &str, addrs: &[&str]| IfaceInfo {
+            other_vrf: true,
+            ..iface(index, name, addrs)
+        };
         kernel.set_ifaces(vec![
             iface(1, "lo", &["127.0.0.1"]),
             iface(2, "eth0", &["10.0.0.1", "fe80::1"]),
             iface(3, "wg0", &["172.20.0.1", "fd00::1"]),
             iface(4, "wg1", &["172.20.0.1", "fd00::1"]),
             iface(5, "wg2", &["172.20.0.1", "fd00::1"]),
+            other_vrf(6, "blue1", &["10.9.1.1"]),
+            iface(7, "red1", &["10.9.1.1"]),
         ]);
         for (prefix, ifindex) in [
             ("10.0.0.0/24", 2),
             ("172.20.0.20/32", 3),
             ("172.20.0.30/32", 4),
             ("fd00::40/128", 5),
+            ("10.9.1.0/24", 6),
         ] {
             kernel.add_other_route(connected_route(prefix, ifindex), false);
         }
@@ -3870,6 +3881,8 @@ mod tests {
             ("10.0.0.1", "10.0.0.2", [Some(2), Some(2)]),
             // The route uses wg0, which doesn't have the address.
             ("10.0.0.1", "172.20.0.20", [None, Some(2)]),
+            // Also in another VRF, where the main table's route goes.
+            ("10.9.1.1", "10.9.1.2", [Some(7), Some(7)]),
             // On three tunnels: the one the peer is on.
             ("172.20.0.1", "172.20.0.20", [Some(3), Some(3)]),
             ("172.20.0.1", "172.20.0.30", [Some(4), Some(4)]),

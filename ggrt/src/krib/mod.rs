@@ -524,6 +524,8 @@ impl KribClient {
     /// 172.20.0.30, and the kernel's route to 172.20.0.30 uses wg1. So this
     /// returns wg1.
     ///
+    /// If we run in a VRF, only interfaces in it count.
+    ///
     /// None if we can't tell: no interface has our address, the kernel's route to
     /// the peer uses none that has it, or several have it and there is no route.
     pub async fn get_session_iface(&self, addrs: SessionAddrs) -> Option<IfaceInfo> {

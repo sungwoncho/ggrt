@@ -585,6 +585,7 @@ mod tests {
             name: "eth0".to_string(),
             addrs: vec![],
             up: true,
+            other_vrf: false,
         }]);
         let krib = start_krib(kernel, RouteInstall::Off, Telemetry::default())
             .await

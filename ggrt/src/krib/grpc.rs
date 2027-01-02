@@ -343,6 +343,7 @@ mod tests {
             name: "eth0".to_string(),
             addrs: vec![addr("192.0.2.10")],
             up: true,
+            other_vrf: false,
         }]);
         for route in [
             other_route("192.0.2.0/24", 0, ObservedRouteKind::Unicast),

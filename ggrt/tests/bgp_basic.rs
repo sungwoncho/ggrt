@@ -1160,6 +1160,7 @@ async fn test_ipv4_link_local_nh() {
         name: "lo".to_string(),
         addrs: vec!["::1".parse().unwrap(), "169.254.0.1".parse().unwrap()],
         up: true,
+        other_vrf: false,
     }]);
     let mut config = bgp_config(65001, "[::1]:0", Ipv4Addr::new(1, 1, 1, 1), 300);
     add_passive_peer(&mut config, "::1");
