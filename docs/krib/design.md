@@ -159,6 +159,9 @@ How our routes look in the kernel.
   event. They change rarely.
 - A link is up when it is admin up and has carrier.
 - If the event socket drops messages (`ENOBUFS`), krib reads them again too.
+- If a read of the interfaces or of our next hop groups fails, e.g. because we are
+  out of file descriptors, krib keeps what it knew and reads both again every second
+  until that works.
 
 ## Rib
 
