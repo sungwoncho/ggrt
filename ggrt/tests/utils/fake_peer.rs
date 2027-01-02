@@ -115,6 +115,18 @@ fn fake_peer_addrs(local_ip: Option<&str>, peer: &TestServer) -> (SocketAddr, So
     (peer_addr, SocketAddr::new(local_ip, 0))
 }
 
+/// Socket bound to `local_addr`, to connect from. Without SO_REUSEADDR: with it,
+/// FreeBSD can pick the port the server listens on, and the socket connects to itself.
+fn client_socket(local_addr: SocketAddr) -> TcpSocket {
+    let socket = if local_addr.is_ipv6() {
+        TcpSocket::new_v6().unwrap()
+    } else {
+        TcpSocket::new_v4().unwrap()
+    };
+    socket.bind(local_addr).unwrap();
+    socket
+}
+
 /// Fake BGP peer for testing error handling
 ///
 /// This allows sending raw/malformed BGP messages to test error handling.
@@ -146,16 +158,8 @@ impl FakePeer {
 
     /// Connect TCP only. Use local_ip to bind to specific address.
     pub async fn connect(local_ip: Option<&str>, peer: &TestServer) -> Self {
-        use tokio::net::TcpSocket;
-
         let (peer_addr, local_addr) = fake_peer_addrs(local_ip, peer);
-        let socket = if local_addr.is_ipv6() {
-            TcpSocket::new_v6().unwrap()
-        } else {
-            TcpSocket::new_v4().unwrap()
-        };
-        socket.set_reuseaddr(true).unwrap();
-        socket.bind(local_addr).unwrap();
+        let socket = client_socket(local_addr);
         let stream = socket.connect(peer_addr).await.unwrap();
 
         let addr = stream.local_addr().unwrap().ip().to_string();
@@ -179,16 +183,8 @@ impl FakePeer {
         peer: &TestServer,
         min_ttl: u8,
     ) -> Self {
-        use tokio::net::TcpSocket;
-
         let (peer_addr, local_addr) = fake_peer_addrs(local_ip, peer);
-        let socket = if local_addr.is_ipv6() {
-            TcpSocket::new_v6().unwrap()
-        } else {
-            TcpSocket::new_v4().unwrap()
-        };
-        socket.set_reuseaddr(true).unwrap();
-        socket.bind(local_addr).unwrap();
+        let socket = client_socket(local_addr);
 
         // Set IP_MINTTL before connect() — connect() fails if the listener
         // does not send SYN-ACK with TTL >= min_ttl.
@@ -804,17 +800,12 @@ impl FakePeer {
     /// Initiate new connection to server from same IP as this peer.
     /// Returns raw TcpStream (no OPEN sent).
     pub async fn connect_to(&self, server: &TestServer) -> TcpStream {
-        use std::net::SocketAddr;
-        use tokio::net::TcpSocket;
-
         let local_addr: SocketAddr = format!("{}:0", self.addr).parse().unwrap();
         let server_addr: SocketAddr = format!("{}:{}", server.addr, server.bgp_port)
             .parse()
             .unwrap();
 
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.set_reuseaddr(true).unwrap();
-        socket.bind(local_addr).unwrap();
+        let socket = client_socket(local_addr);
         socket.connect(server_addr).await.unwrap()
     }
 
