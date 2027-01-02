@@ -20,21 +20,33 @@ use crate::conf::bgp::{Asn, HoldTime};
 // Re-export public types
 pub use super::msg_open_types::OptionalParam;
 
-use super::msg_open_types::{BgpCapabiltyCode, Capability, OptParamType, OptParamVal, BGP_VERSION};
+use super::msg_open_types::{
+    BgpCapabiltyCode, Capability, OptParamType, OptParamVal, BGP_VERSION,
+    EXTENDED_LENGTH_PARAM_TYPE,
+};
 use super::msg_update_types::AS_TRANS;
 
 /// Parse the Optional Parameters area of a BGP OPEN message (RFC 5492).
-fn read_optional_parameters(bytes: Vec<u8>) -> Result<Vec<OptionalParam>, ParserError> {
+/// With `extended`, parameter lengths are two octets (RFC 9072).
+fn read_optional_parameters(
+    bytes: Vec<u8>,
+    extended: bool,
+) -> Result<Vec<OptionalParam>, ParserError> {
     let mut cursor = 0;
     let mut params: Vec<OptionalParam> = Vec::new();
 
     while cursor < bytes.len() {
-        if cursor + 2 > bytes.len() {
+        let len_octets = if extended { 2 } else { 1 };
+        if cursor + 1 + len_octets > bytes.len() {
             return Err(open_msg_error());
         }
         let param_type_val = bytes[cursor];
-        let param_len = bytes[cursor + 1] as usize;
-        cursor += 2;
+        let param_len = if extended {
+            u16::from_be_bytes([bytes[cursor + 1], bytes[cursor + 2]]) as usize
+        } else {
+            bytes[cursor + 1] as usize
+        };
+        cursor += 1 + len_octets;
 
         if cursor + param_len > bytes.len() {
             return Err(open_msg_error());
@@ -61,7 +73,7 @@ fn read_optional_parameters(bytes: Vec<u8>) -> Result<Vec<OptionalParam>, Parser
 
         params.push(OptionalParam {
             param_type,
-            param_len: param_len as u8,
+            param_len: param_len as u16,
             param_value,
         });
     }
@@ -143,7 +155,6 @@ pub struct OpenMessage {
     pub asn: Asn,
     pub hold_time: HoldTime,
     pub bgp_identifier: u32,
-    pub optional_params_len: u8,
     pub optional_params: Vec<OptionalParam>,
 }
 
@@ -163,7 +174,6 @@ impl OpenMessage {
             asn,
             hold_time,
             bgp_identifier,
-            optional_params_len: 0,
             optional_params: vec![],
         }
     }
@@ -185,17 +195,12 @@ impl OpenMessage {
         let optional_params = vec![OptionalParam::from_capabilities(vec![
             Capability::new_four_octet_asn(asn),
         ])];
-        let optional_params_len: usize = optional_params
-            .iter()
-            .map(|param| 2 + param.param_len as usize)
-            .sum();
 
         OpenMessage {
             version: BGP_VERSION,
             asn,
             hold_time,
             bgp_identifier,
-            optional_params_len: optional_params_len as u8,
             optional_params,
         }
     }
@@ -214,14 +219,20 @@ impl OpenMessage {
         let hold_time_secs = u16::from_be_bytes([bytes[3], bytes[4]]);
         let bgp_identifier = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
 
-        let optional_params_len = bytes[9];
-        let remaining_bytes_len = (bytes.len() - 10) as u8;
-        if optional_params_len != remaining_bytes_len {
+        // RFC 9072 Section 2: the first parameter type marks the extended format,
+        // whatever the non-zero length before it.
+        let extended = bytes[9] != 0 && bytes.get(10) == Some(&EXTENDED_LENGTH_PARAM_TYPE);
+        let (optional_params_len, params_start) = if extended {
+            if bytes.len() < 13 {
+                return Err(open_msg_error());
+            }
+            (u16::from_be_bytes([bytes[11], bytes[12]]), 13)
+        } else {
+            (bytes[9] as u16, 10)
+        };
+        if optional_params_len as usize != bytes.len() - params_start {
             // Malformed optional parameters - use Unspecific subcode (0)
-            return Err(ParserError::BgpError {
-                error: BgpError::OpenMessageError(OpenMessageError::Unknown(0)),
-                data: Vec::new(),
-            });
+            return Err(open_msg_error());
         }
 
         // RFC 4271 Section 6.2: Validate OPEN message fields
@@ -231,7 +242,7 @@ impl OpenMessage {
 
         let optional_params = match optional_params_len {
             0 => vec![],
-            _ => read_optional_parameters(bytes[10..10 + optional_params_len as usize].to_vec())?,
+            _ => read_optional_parameters(bytes[params_start..].to_vec(), extended)?,
         };
 
         let bad_peer_as = |data| ParserError::BgpError {
@@ -255,7 +266,6 @@ impl OpenMessage {
             asn,
             hold_time,
             bgp_identifier,
-            optional_params_len,
             optional_params,
         })
     }
@@ -283,11 +293,24 @@ impl Message for OpenMessage {
         bytes.extend_from_slice(&self.bgp_identifier.to_be_bytes());
 
         // Optional parameters length
-        bytes.push(self.optional_params_len);
+        let standard_len: usize = self
+            .optional_params
+            .iter()
+            .map(|param| 2 + param.param_len as usize)
+            .sum();
+        // Above 255 octets, RFC 9072 Section 2 requires the extended format.
+        let extended = standard_len > u8::MAX as usize;
+        if extended {
+            let extended_len = standard_len + self.optional_params.len();
+            bytes.extend_from_slice(&[u8::MAX, EXTENDED_LENGTH_PARAM_TYPE]);
+            bytes.extend_from_slice(&(extended_len as u16).to_be_bytes());
+        } else {
+            bytes.push(standard_len as u8);
+        }
 
         // Optional parameters (if any)
         for param in &self.optional_params {
-            bytes.extend_from_slice(&param.to_bytes());
+            bytes.extend_from_slice(&param.to_bytes(extended));
         }
 
         bytes
@@ -340,7 +363,7 @@ mod tests {
         assert_eq!(open_message.asn, Asn::new(1234).unwrap());
         assert_eq!(open_message.hold_time.get(), 10);
         assert_eq!(open_message.bgp_identifier, 168430090);
-        assert_eq!(open_message.optional_params_len, 0);
+        assert_eq!(open_message.optional_params, vec![]);
     }
 
     #[test]
@@ -362,7 +385,6 @@ mod tests {
         assert_eq!(open_message.asn, Asn::new(1234).unwrap());
         assert_eq!(open_message.hold_time.get(), 10);
         assert_eq!(open_message.bgp_identifier, 168430090);
-        assert_eq!(open_message.optional_params_len, 8);
         assert_eq!(
             open_message.optional_params,
             vec![OptionalParam {
@@ -420,7 +442,6 @@ mod tests {
         assert_eq!(open_message.asn, Asn::new(9999).unwrap());
         assert_eq!(open_message.hold_time.get(), 16);
         assert_eq!(open_message.bgp_identifier, 168430090);
-        assert_eq!(open_message.optional_params_len, 17);
         assert_eq!(
             open_message.optional_params,
             vec![
@@ -493,6 +514,23 @@ mod tests {
                 // Optional parameter
                 100, 0x02, 0x01, 0x02,
             ],
+            vec![
+                0x04, // Version
+                0x04, 0xd2, // ASN
+                0x00, 0x0a, // Hold time
+                0x0a, 0x0a, 0x0a, 0x0a, // BGP identififer
+                6, 255, // Extended format
+                0x00, 0x04, // Optional parameters length, one more than follows
+                100, 0x00, 0x00, // Optional parameter
+            ],
+            vec![
+                0x04, // Version
+                0x04, 0xd2, // ASN
+                0x00, 0x0a, // Hold time
+                0x0a, 0x0a, 0x0a, 0x0a, // BGP identififer
+                2, 255,  // Extended format
+                0x00, // Truncated optional parameters length
+            ],
         ];
 
         for test_case in test_cases.iter() {
@@ -513,7 +551,7 @@ mod tests {
     fn test_read_optional_parameters_single() {
         let data: Vec<u8> = CAPABILITY_MP_EXTENSION_PARAM.to_vec();
 
-        let result = read_optional_parameters(data).unwrap();
+        let result = read_optional_parameters(data, false).unwrap();
         let expected = vec![OptionalParam {
             param_type: OptParamType::Capabilities,
             param_len: 6,
@@ -531,7 +569,7 @@ mod tests {
     fn test_read_optional_parameters_multiple() {
         let data: Vec<u8> = [CAPABILITY_MP_EXTENSION_PARAM, CAPABILITY_UNASSIGNED_PARAM].concat();
 
-        let result = read_optional_parameters(data).unwrap();
+        let result = read_optional_parameters(data, false).unwrap();
         let expected = vec![
             OptionalParam {
                 param_type: OptParamType::Capabilities,
@@ -572,7 +610,7 @@ mod tests {
             0x41, 0x04, 0xfc, 0xde, 0x40, 0x6a,
         ];
 
-        let result = read_optional_parameters(data).unwrap();
+        let result = read_optional_parameters(data, false).unwrap();
         assert_eq!(result.len(), 1, "expected exactly one Optional Parameter");
         let OptParamVal::Capabilities(caps) = &result[0].param_value;
         assert_eq!(caps.len(), 2, "expected both TLVs to be parsed");
@@ -590,7 +628,66 @@ mod tests {
         // Capabilities param claims 6 bytes but holds a TLV whose inner length
         // (8) overruns the param.
         let data: Vec<u8> = vec![0x02, 6, 0x01, 0x08, 0x00, 0x01, 0x00, 0x01];
-        assert!(read_optional_parameters(data).is_err());
+        assert!(read_optional_parameters(data, false).is_err());
+    }
+
+    #[test]
+    fn test_extended_optional_params_roundtrip() {
+        // RFC 9072: enough capabilities that the total exceeds 255 octets.
+        let caps: Vec<Capability> = (0..100)
+            .map(|i| Capability {
+                code: BgpCapabiltyCode::from(128 + (i % 100) as u8),
+                len: 1,
+                val: vec![i as u8],
+            })
+            .collect();
+        let params = vec![OptionalParam::from_capabilities(caps)];
+        assert!(params[0].param_len > 255);
+        let open_msg = OpenMessage {
+            version: BGP_VERSION,
+            asn: Asn::new(65001).unwrap(),
+            hold_time: HoldTime::new(180).unwrap(),
+            bgp_identifier: 0x01010101,
+            optional_params: params.clone(),
+        };
+
+        let bytes = open_msg.to_bytes();
+        assert_eq!(&bytes[9..11], &[255, 255]);
+        assert_eq!(&bytes[11..13], &(3 + params[0].param_len).to_be_bytes());
+        assert_eq!(&bytes[13..16], &[0x02, 0x01, 0x2c]);
+
+        let parsed = OpenMessage::from_bytes(bytes).unwrap();
+        assert_eq!(parsed.optional_params, params);
+    }
+
+    /// RFC 9072 Section 2: the length octet before type 255 is ignored.
+    #[test]
+    fn test_from_bytes_extended_optional_params() {
+        let mp_ipv4_param: &[u8] = &[
+            0x02, 0x00, 0x06, // Capabilities, 2-octet length
+            0x01, 0x04, 0x00, 0x01, 0x00, 0x01, // MP IPv4 unicast
+        ];
+        let mp_ipv4 = OptionalParam::from_capabilities(vec![Capability {
+            code: BgpCapabiltyCode::Multiprotocol,
+            len: 4,
+            val: vec![0x00, 0x01, 0x00, 0x01],
+        }]);
+
+        // (length octet, parameters, expected)
+        let test_cases: Vec<(u8, &[u8], Vec<OptionalParam>)> = vec![
+            (255, mp_ipv4_param, vec![mp_ipv4.clone()]),
+            (1, mp_ipv4_param, vec![mp_ipv4.clone()]),
+            (12, mp_ipv4_param, vec![mp_ipv4]),
+            (255, &[], vec![]),
+        ];
+
+        for (len_octet, params, expected) in test_cases {
+            let mut message = TEST_OPEN_MESSAGE_BODY[..9].to_vec();
+            message.extend([len_octet, 255, 0x00, params.len() as u8]);
+            message.extend(params);
+            let parsed = OpenMessage::from_bytes(message).unwrap();
+            assert_eq!(parsed.optional_params, expected, "length octet {len_octet}");
+        }
     }
 
     const TEST_OPEN_MESSAGE_BODY: &[u8] = &[
@@ -617,7 +714,7 @@ mod tests {
         assert_eq!(parsed.asn, Asn::new(65001).unwrap());
         assert_eq!(parsed.hold_time, open_msg.hold_time);
         assert_eq!(parsed.bgp_identifier, 0x01010101);
-        assert_eq!(parsed.optional_params_len, 0);
+        assert_eq!(parsed.optional_params, vec![]);
     }
 
     #[test]

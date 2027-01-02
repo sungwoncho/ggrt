@@ -2783,34 +2783,38 @@ async fn test_gr_restart_time_zero_sweeps_immediately() {
 }
 
 /// RFC 5492: a BGP speaker MUST be prepared to receive an OPEN message that contains
-/// multiple Capabilities Optional Parameters.
+/// multiple Capabilities Optional Parameters. They can also come in the extended
+/// format of RFC 9072.
 #[tokio::test]
 async fn test_split_capabilities_in_open() {
-    let server = setup_server_with_passive_peer().await;
-    let mut peer = FakePeer::connect(None, &server).await;
+    for extended_params in [false, true] {
+        let server = setup_server_with_passive_peer().await;
+        let mut peer = FakePeer::connect(None, &server).await;
 
-    let _server_open = peer.read_open().await;
+        let _server_open = peer.read_open().await;
 
-    // Each capability is a separate entry -> build_raw_open wraps each in its
-    // own type-2 Optional Parameter (the legacy split form).
-    let mp_ipv4 = vec![1, 4, 0, 1, 0, 1]; // Multiprotocol IPv4 Unicast
-    let four_byte_asn = build_capability_4byte_asn(65002);
-    let open = build_raw_open(
-        65002,
-        300,
-        u32::from(Ipv4Addr::new(2, 2, 2, 2)),
-        RawOpenOptions {
-            capabilities: Some(vec![mp_ipv4, four_byte_asn]),
-            ..Default::default()
-        },
-    );
-    peer.send_raw(&open).await;
-    peer.asn = 65002;
+        // Each capability is a separate entry -> build_raw_open wraps each in its
+        // own type-2 Optional Parameter (the legacy split form).
+        let mp_ipv4 = vec![1, 4, 0, 1, 0, 1]; // Multiprotocol IPv4 Unicast
+        let four_byte_asn = build_capability_4byte_asn(65002);
+        let open = build_raw_open(
+            65002,
+            300,
+            u32::from(Ipv4Addr::new(2, 2, 2, 2)),
+            RawOpenOptions {
+                capabilities: Some(vec![mp_ipv4, four_byte_asn]),
+                extended_params,
+                ..Default::default()
+            },
+        );
+        peer.send_raw(&open).await;
+        peer.asn = 65002;
 
-    let _keepalive = peer.read_keepalive().await;
-    peer.send_keepalive().await;
+        let _keepalive = peer.read_keepalive().await;
+        peer.send_keepalive().await;
 
-    poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+        poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+    }
 }
 
 /// RFC 5492: after receiving NOTIFICATION "Unsupported Optional Parameter"
@@ -2844,7 +2848,7 @@ async fn test_retry_open_without_capabilities() {
     peer.accept().await;
     let first_open = peer.read_open().await;
     assert!(
-        first_open.optional_params_len > 0,
+        !first_open.optional_params.is_empty(),
         "first OPEN should have capabilities"
     );
 
@@ -2856,8 +2860,8 @@ async fn test_retry_open_without_capabilities() {
     // Accept reconnection, read OPEN (should have no capabilities)
     peer.accept().await;
     let second_open = peer.read_open().await;
-    assert_eq!(
-        second_open.optional_params_len, 0,
+    assert!(
+        second_open.optional_params.is_empty(),
         "second OPEN should have no capabilities after Unsupported Optional Parameter"
     );
 }

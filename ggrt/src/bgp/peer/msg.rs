@@ -232,18 +232,11 @@ fn create_open_message(
 ) -> OpenMessage {
     let optional_params = build_optional_params(asn, config, llgr, restart_flags);
 
-    // Calculate total optional params length
-    let optional_params_len = optional_params
-        .iter()
-        .map(|p| 2 + p.param_len as usize) // type(1) + len(1) + value
-        .sum::<usize>() as u8;
-
     OpenMessage {
         version: 4,
         asn,
         hold_time,
         bgp_identifier: u32::from(router_id),
-        optional_params_len,
         optional_params,
     }
 }
@@ -1269,7 +1262,6 @@ mod tests {
             asn: Asn::new(65001).unwrap(),
             hold_time: HoldTime::default(),
             bgp_identifier: u32::from(Ipv4Addr::new(1, 1, 1, 1)),
-            optional_params_len: 0,
             optional_params: vec![
                 OptionalParam::from_capabilities(vec![Capability::new_multiprotocol(
                     &AfiSafi::new(Afi::Ipv4, Safi::Unicast),
@@ -1319,7 +1311,6 @@ mod tests {
             asn: Asn::new(65002).unwrap(),
             hold_time: HoldTime::default(),
             bgp_identifier: u32::from(Ipv4Addr::new(2, 2, 2, 2)),
-            optional_params_len: 0,
             optional_params: vec![OptionalParam::from_capabilities(vec![llgr_cap])],
         };
 
