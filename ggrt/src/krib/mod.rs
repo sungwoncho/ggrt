@@ -445,6 +445,12 @@ pub struct RouteFamilies {
     pub ipv6: bool,
 }
 
+impl RouteFamilies {
+    fn is_empty(&self) -> bool {
+        !self.ipv4 && !self.ipv6
+    }
+}
+
 /// Handle to krib. Cheap to clone.
 #[derive(Clone, Debug)]
 pub struct KribClient {

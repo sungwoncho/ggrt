@@ -835,10 +835,10 @@ impl RouteManager {
         let nh_group = observed.nh_group();
         if old_group != nh_group {
             if let Some(id) = nh_group {
-                self.groups.mark_used(id);
+                self.groups.mark_used(id, &prefix);
             }
             if let Some(id) = old_group {
-                self.groups.mark_unused(id);
+                self.groups.mark_unused(id, &prefix);
             }
         }
         self.update_dest(prefix, |dest| {

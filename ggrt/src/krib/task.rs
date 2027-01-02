@@ -1060,6 +1060,14 @@ mod tests {
         KribChange::Set(route(prefix, gateway))
     }
 
+    fn set_recursive(prefix: &str, nh: &str) -> KribChange {
+        KribChange::Set(ProtocolRoute {
+            protocol: RouteProtocol::Bgp,
+            prefix: net(prefix),
+            nhs: BTreeMap::from([(Nh::Recursive(nh.parse().unwrap()), Weight::ONE)]),
+        })
+    }
+
     /// A link-local next hop on the interface with index `ifindex`.
     fn link_local(ifindex: u32) -> Nh {
         Nh::LinkLocal("fe80::2".parse().unwrap(), iface_index(ifindex))
@@ -2591,6 +2599,83 @@ mod tests {
         }
     }
 
+    /// IPv4 and IPv6 routes through the same IPv6 gateway share a group. The
+    /// kernel refuses an IPv4 gateway for it while it has IPv6 routes.
+    #[tokio::test]
+    async fn test_group_of_both_families_moves() {
+        let ipv4 = ["20.0.0.0/24", "20.0.1.0/24"];
+        let ipv6 = "2001:db8:20::/48";
+        let before = "fe80::1";
+        // (name, gateways of the IPv4 and the IPv6 next hop after the change,
+        // whether the IPv6 next hop leaves the group first, route writes)
+        let cases = [
+            ("both to one gateway", "fe80::2", Some("fe80::2"), false, 0),
+            (
+                "IPv6 next hop moves too",
+                "192.0.2.2",
+                Some("fe80::2"),
+                false,
+                2,
+            ),
+            ("IPv6 next hop is gone", "192.0.2.2", None, false, 2),
+            ("IPv6 next hop stays", "192.0.2.2", Some(before), false, 2),
+            (
+                "IPv6 next hop left, its route didn't yet",
+                "192.0.2.2",
+                Some("fe80::2"),
+                true,
+                3,
+            ),
+        ];
+        for (name, ipv4_after, ipv6_after, ipv6_first, route_writes) in cases {
+            let kernel = connect(MemoryKernel::with_nh_groups());
+            let (mut task, _client) = new_task_with_client(&kernel).await;
+            let igp = |prefix: &str, gateway: &str| {
+                kernel.add_other_route(other_route(prefix, 0, gateway), true)
+            };
+            igp("10.255.0.1/32", before);
+            igp("fd0a::1/128", before);
+            let changes = vec![
+                set_recursive(ipv4[0], "10.255.0.1"),
+                set_recursive(ipv4[1], "10.255.0.1"),
+                set_recursive(ipv6, "fd0a::1"),
+            ];
+            task.handle_op(KribOp::BestRouteChange(changes)).await;
+            handle_waiting(&mut task).await;
+            write_all(&mut task).await;
+            assert_eq!(kernel.nh_groups().len(), 1, "{}", name);
+
+            let writes_before = kernel.route_writes();
+            match ipv6_after {
+                Some(gateway) => igp("fd0a::1/128", gateway),
+                None => kernel.delete_other_route(net("fd0a::1/128"), 0, true),
+            }
+            if ipv6_first {
+                handle_waiting(&mut task).await;
+                // Only the new group.
+                task.reconcile().await;
+                assert_eq!(kernel.nh_groups().len(), 2, "{}", name);
+                assert_eq!(kernel_gateways(&kernel)[ipv6], [before], "{}", name);
+            }
+            igp("10.255.0.1/32", ipv4_after);
+            handle_waiting(&mut task).await;
+            write_all(&mut task).await;
+            let expected: BTreeMap<String, Vec<String>> = [
+                (ipv4[0], Some(ipv4_after)),
+                (ipv4[1], Some(ipv4_after)),
+                (ipv6, ipv6_after),
+            ]
+            .into_iter()
+            .filter_map(|(prefix, gateway)| Some((prefix.to_string(), vec![gateway?.to_string()])))
+            .collect();
+            assert_eq!(kernel_gateways(&kernel), expected, "{}", name);
+            let writes = kernel.route_writes() - writes_before;
+            assert_eq!(writes, route_writes, "{}", name);
+            let gateways: HashSet<_> = expected.values().collect();
+            assert_eq!(kernel.nh_groups().len(), gateways.len(), "{}", name);
+        }
+    }
+
     /// Random changes, with and without next hop groups in the kernel: the
     /// routes must come out the same.
     #[tokio::test]
@@ -3596,6 +3681,38 @@ mod tests {
         task.delete_stale();
         write_all(&mut task).await;
         assert_eq!(kernel.routes().len(), 1);
+        assert_eq!(kernel.nh_groups().len(), 1);
+    }
+
+    /// Before a restart, an IPv4 and an IPv6 route shared a group. The IPv4 one
+    /// can move to an IPv4 gateway before the stale IPv6 one is deleted.
+    #[tokio::test]
+    async fn test_stale_group_of_both_families() {
+        let (ipv4, ipv6) = ("20.0.0.0/24", "2001:db8:20::/48");
+        let kernel = connect(MemoryKernel::with_nh_groups());
+        for nh in ["10.255.0.1/32", "fd0a::1/128"] {
+            kernel.add_other_route(other_route(nh, 0, "fe80::1"), false);
+        }
+        let mut task = new_task(&kernel).await;
+        let changes = vec![
+            set_recursive(ipv4, "10.255.0.1"),
+            set_recursive(ipv6, "fd0a::1"),
+        ];
+        task.handle_op(KribOp::BestRouteChange(changes)).await;
+        write_all(&mut task).await;
+        assert_eq!(kernel.nh_groups().len(), 1);
+        drop(task);
+
+        let (mut task, _client) = new_task_with_client(&kernel).await;
+        let changes = vec![set_recursive(ipv4, "10.255.0.1")];
+        task.handle_op(KribOp::BestRouteChange(changes)).await;
+        write_all(&mut task).await;
+        task.delete_stale();
+        kernel.add_other_route(other_route("10.255.0.1/32", 0, "192.0.2.2"), true);
+        handle_waiting(&mut task).await;
+        write_all(&mut task).await;
+        let expected = BTreeMap::from([(ipv4.to_string(), vec!["192.0.2.2".to_string()])]);
+        assert_eq!(kernel_gateways(&kernel), expected);
         assert_eq!(kernel.nh_groups().len(), 1);
     }
 

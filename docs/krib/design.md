@@ -120,7 +120,7 @@ flowchart TD
 
   | Message | Says |
   |---|---|
-  | `GroupEvent` | A group is new, resolves to other gateways, or is gone. Or the first route in the kernel started to use group 210000001, or the last one stopped. |
+  | `GroupEvent` | A group is new, resolves to other gateways, or is gone. Or the first IPv4 or IPv6 route in the kernel started to use group 210000001, or the last one stopped. |
   | `GroupStateChange` | The group's id in the kernel, e.g. 210000001. Or that it has none, or that the kernel refused it. |
 
 - Protocols reach krib only through `KribClient`: plain data on a
@@ -841,6 +841,12 @@ route table each time a group with such routes is replaced.
 
 - If only some of those 1000 move, they get another group, and we rewrite their
   routes. The others keep theirs.
+- IPv4 and IPv6 routes share a group if both go through the same IPv6 gateway.
+  But Linux refuses to give a group an IPv4 gateway while IPv6 routes use it. Say
+  `10.255.0.1` and `fd0a::1` are both reached through `fe80::1`, and OSPF moves
+  `10.255.0.1` to `192.0.2.9`. If the kernel still has IPv6 routes that use the
+  group, the IPv4 routes get another group, and we rewrite them. The same goes if
+  `192.0.2.9` is only one of several new gateways.
 - Two groups can end up the same. Say `10.255.0.1` is reached through
   `192.0.2.1`, and `10.255.0.2` through `192.0.2.9`, so each has its own group.
   Then `192.0.2.1` fails, and OSPF moves `10.255.0.1` to `192.0.2.9` too. We
@@ -891,7 +897,7 @@ struct NhGroupManager {
 
 struct ObservedGroup {
     resolved: ResolvedGroup,          // gateways and weights
-    used: bool,                       // whether routes in the kernel use it
+    used_by: RouteFamilies,           // families of the routes in the kernel that use it
 }
 
 struct NhEntry {

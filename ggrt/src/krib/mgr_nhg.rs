@@ -27,7 +27,7 @@ use tokio::time::Instant;
 use super::kernel::{Gateway, KernelError, NhGroupId, NhId, NhObject, ObservedNh, Via};
 use super::nh::{GroupEvent, GroupState, GroupStateChange, LostGroup, ResolvedGroup};
 use super::tbl_route::{NhGroup, RouteCount};
-use super::WorkQueue;
+use super::{RouteFamilies, WorkQueue};
 
 /// Ids of our next hops and groups. All programs on the host share the ids, so
 /// ours are far from the low ones others use.
@@ -85,11 +85,54 @@ struct IntendedGroup {
 /// A group of ours in the kernel, as far as we know.
 struct ObservedGroup {
     resolved: ResolvedGroup,
-    /// Whether routes in the kernel use it.
-    used: bool,
+    /// Families of the routes in the kernel that use it.
+    used_by: RouteFamilies,
+}
+
+/// A group, with what it resolves to now.
+type GroupResolution = (Option<ResolvedGroup>, Arc<NhGroup>);
+
+/// Who shares an intended group, and what they need.
+struct GroupUsage<'a> {
+    /// What the intended group has now.
+    current: &'a ResolvedGroup,
+    /// Whether stale routes may use it.
+    stale: bool,
+    /// Whether IPv6 routes in the kernel use it.
+    has_ipv6_routes: bool,
+    /// For each group that shares it, what that resolves to now, if anything, and
+    /// how many routes it has.
+    wanted: Vec<(Option<&'a ResolvedGroup>, RouteCount)>,
+    /// How many routes the whole table has.
+    table_route_count: RouteCount,
+}
+
+impl GroupUsage<'_> {
+    /// Whether writing the routes of these groups again is faster than replacing the
+    /// one they share.
+    fn is_rewrite_faster(&self) -> bool {
+        let mut route_count = RouteCount::default();
+        for (_, wanted_count) in &self.wanted {
+            route_count.ipv4 += wanted_count.ipv4;
+            route_count.ipv6 += wanted_count.ipv6;
+        }
+        // Linux walks only the tables of the families that use the group.
+        let mut walked_count = 0;
+        if route_count.ipv4 > 0 {
+            walked_count += self.table_route_count.ipv4;
+        }
+        if route_count.ipv6 > 0 {
+            walked_count += self.table_route_count.ipv6;
+        }
+        route_count
+            .total()
+            .saturating_mul(GROUP_REPLACE_MIN_ROUTES_DIVISOR)
+            < walked_count
+    }
 }
 
 /// How to move routes to their new gateways.
+#[derive(Debug, PartialEq)]
 enum RouteMoveStrategy {
     /// Replace the group they use with this.
     ReplaceGroup(ResolvedGroup),
@@ -97,8 +140,30 @@ enum RouteMoveStrategy {
     RewriteRoutes,
 }
 
-/// A group, with what it resolves to now.
-type GroupResolution = (Option<ResolvedGroup>, Arc<NhGroup>);
+/// If all groups that share it move, the intended one gets the gateways that most
+/// routes need, of those the kernel accepts for it. A small one stays as it is.
+fn choose_route_move_strategy(usage: &GroupUsage) -> RouteMoveStrategy {
+    let mut wanted = usage.wanted.iter();
+    let some_stay = wanted.any(|(resolved, _)| *resolved == Some(usage.current));
+    if some_stay || usage.stale || usage.is_rewrite_faster() {
+        return RouteMoveStrategy::RewriteRoutes;
+    }
+    let mut route_counts: HashMap<&ResolvedGroup, usize> = HashMap::new();
+    for (resolved, route_count) in &usage.wanted {
+        let Some(resolved) = resolved else {
+            continue;
+        };
+        // Linux refuses an IPv4 gateway for a group that IPv6 routes use.
+        if usage.has_ipv6_routes && resolved.has_ipv4_gateway() {
+            continue;
+        }
+        *route_counts.entry(resolved).or_default() += route_count.total();
+    }
+    match route_counts.into_iter().max_by_key(|(_, count)| *count) {
+        Some((resolved, _)) => RouteMoveStrategy::ReplaceGroup(resolved.clone()),
+        None => RouteMoveStrategy::RewriteRoutes,
+    }
+}
 
 /// Decides which next hops and groups to write to the kernel and which to delete, by
 /// comparing the groups we intend with those the kernel has. The krib task writes them.
@@ -176,11 +241,11 @@ impl NhGroupManager {
                     self.groups.remove(&group);
                     self.changed.remove(&group);
                 }
-                GroupEvent::Used(id) => {
-                    self.set_used(id, true);
+                GroupEvent::Used(id, families) => {
+                    self.set_used_by(id, families);
                 }
                 GroupEvent::Unused(id) => {
-                    self.set_used(id, false);
+                    self.set_used_by(id, RouteFamilies::default());
                     self.delete_if_unused(id);
                 }
             }
@@ -229,6 +294,9 @@ impl NhGroupManager {
 
     /// Updates the intended groups that up to `max` groups in `changed` share.
     /// Returns their ids, and the groups that share none, with what they resolve to.
+    ///
+    /// `choose_route_move_strategy` decides whether an intended group changes. Groups
+    /// that need other gateways than it then has leave it.
     fn update_intended(
         &mut self,
         max: usize,
@@ -253,17 +321,27 @@ impl NhGroupManager {
                 .iter()
                 .map(|member| (self.resolved(member), Arc::clone(member)))
                 .collect();
+            let wanted = members
+                .iter()
+                .map(|(resolved, member)| (resolved.as_ref(), self.route_count(member)));
+            let strategy = choose_route_move_strategy(&GroupUsage {
+                current: &shared.resolved,
+                stale: shared.stale,
+                has_ipv6_routes: self.used_by(id).ipv6,
+                wanted: wanted.collect(),
+                table_route_count,
+            });
+            let kept = match strategy {
+                RouteMoveStrategy::ReplaceGroup(resolved) => {
+                    self.set_intended(id, resolved.clone());
+                    resolved
+                }
+                RouteMoveStrategy::RewriteRoutes => shared.resolved.clone(),
+            };
             for (_, member) in &members {
                 self.changed.skip(member);
                 handled.insert(Arc::clone(member));
             }
-            let kept = match self.choose_route_move_strategy(shared, &members, table_route_count) {
-                RouteMoveStrategy::ReplaceGroup(new) => {
-                    self.set_intended(id, new.clone());
-                    new
-                }
-                RouteMoveStrategy::RewriteRoutes => shared.resolved.clone(),
-            };
             for (resolved, group) in members {
                 if resolved.as_ref() != Some(&kept) {
                     self.unassign(&group);
@@ -272,55 +350,6 @@ impl NhGroupManager {
             }
         }
         (ids, unassigned)
-    }
-
-    /// How to move the routes of the groups in `members`, which share this one.
-    fn choose_route_move_strategy(
-        &self,
-        shared: &IntendedGroup,
-        members: &[GroupResolution],
-        table_route_count: RouteCount,
-    ) -> RouteMoveStrategy {
-        let some_stay = members
-            .iter()
-            .any(|(resolved, _)| resolved.as_ref() == Some(&shared.resolved));
-        // Stale routes may still use a stale group.
-        if some_stay || shared.stale || self.is_rewrite_faster(members, table_route_count) {
-            return RouteMoveStrategy::RewriteRoutes;
-        }
-        match self.most_routes(members) {
-            Some(new) => RouteMoveStrategy::ReplaceGroup(new),
-            None => RouteMoveStrategy::RewriteRoutes,
-        }
-    }
-
-    /// Whether writing the routes of these groups again is faster than replacing the
-    /// one they share.
-    fn is_rewrite_faster(
-        &self,
-        members: &[GroupResolution],
-        table_route_count: RouteCount,
-    ) -> bool {
-        let entries = members
-            .iter()
-            .filter_map(|(_, group)| self.groups.get(group));
-        let mut route_count = RouteCount::default();
-        for entry in entries {
-            route_count.ipv4 += entry.route_count.ipv4;
-            route_count.ipv6 += entry.route_count.ipv6;
-        }
-        // Linux walks only the tables of the families that use the group.
-        let mut walked_count = 0;
-        if route_count.ipv4 > 0 {
-            walked_count += table_route_count.ipv4;
-        }
-        if route_count.ipv6 > 0 {
-            walked_count += table_route_count.ipv6;
-        }
-        route_count
-            .total()
-            .saturating_mul(GROUP_REPLACE_MIN_ROUTES_DIVISOR)
-            < walked_count
     }
 
     /// Assigns each of these to an intended group with the same gateways. Returns the
@@ -477,6 +506,12 @@ impl NhGroupManager {
         self.groups.get(group)?.resolved.clone()
     }
 
+    /// How many routes a group in use had when it last changed.
+    fn route_count(&self, group: &NhGroup) -> RouteCount {
+        let entry = self.groups.get(group);
+        entry.map(|entry| entry.route_count).unwrap_or_default()
+    }
+
     fn state(&self, group: &NhGroup) -> Option<&GroupState> {
         self.groups.get(group).map(|entry| &entry.state)
     }
@@ -569,14 +604,20 @@ impl NhGroupManager {
             }
         }
         let before = self.remove_observed(id);
-        let used = before.is_some_and(|group| group.used);
-        self.observed.insert(id, ObservedGroup { resolved, used });
+        let used_by = before.map(|group| group.used_by).unwrap_or_default();
+        self.observed
+            .insert(id, ObservedGroup { resolved, used_by });
     }
 
-    /// Whether routes in the kernel use the group with this id.
-    fn set_used(&mut self, id: NhGroupId, used: bool) {
+    /// Families of the routes in the kernel that use the group with this id.
+    fn used_by(&self, id: NhGroupId) -> RouteFamilies {
+        let group = self.observed.get(&id);
+        group.map(|group| group.used_by).unwrap_or_default()
+    }
+
+    fn set_used_by(&mut self, id: NhGroupId, families: RouteFamilies) {
         if let Some(group) = self.observed.get_mut(&id) {
-            group.used = used;
+            group.used_by = families;
         }
     }
 
@@ -593,8 +634,8 @@ impl NhGroupManager {
 
     /// Whether the kernel has a group that we don't intend and no route uses.
     fn is_unused(&self, id: NhGroupId) -> bool {
-        let observed_unused = self.observed.get(&id).is_some_and(|group| !group.used);
-        observed_unused && !self.intended.contains_key(&id)
+        let observed = self.observed.contains_key(&id);
+        observed && self.used_by(id).is_empty() && !self.intended.contains_key(&id)
     }
 
     fn delete_if_unused(&mut self, id: NhGroupId) {
@@ -664,18 +705,6 @@ impl NhGroupManager {
     pub fn take_unused_nhs(&mut self) -> Vec<NhId> {
         let unused = self.nhs.extract_if(|_, nh| nh.group_num == 0);
         unused.map(|(_, nh)| nh.id).collect()
-    }
-
-    /// Of what these groups resolve to, the one with the most routes.
-    fn most_routes(&self, members: &[GroupResolution]) -> Option<ResolvedGroup> {
-        let mut routes: HashMap<&ResolvedGroup, usize> = HashMap::new();
-        for (resolved, group) in members {
-            if let (Some(resolved), Some(entry)) = (resolved, self.groups.get(group)) {
-                *routes.entry(resolved).or_default() += entry.route_count.total();
-            }
-        }
-        let (resolved, _) = routes.into_iter().max_by_key(|(_, count)| *count)?;
-        Some(resolved.clone())
     }
 }
 
@@ -796,7 +825,11 @@ mod tests {
         assert_eq!(nhg_mgr.next_id().get(), id.get() + 1);
 
         // A stale route uses it until it is replaced.
-        nhg_mgr.apply_group_events(vec![GroupEvent::Used(id)]);
+        let ipv6 = RouteFamilies {
+            ipv4: false,
+            ipv6: true,
+        };
+        nhg_mgr.apply_group_events(vec![GroupEvent::Used(id, ipv6)]);
         nhg_mgr.release_stale();
         assert!(nhg_mgr.take_to_delete().is_empty());
         nhg_mgr.apply_group_events(vec![GroupEvent::Unused(id)]);
@@ -857,6 +890,113 @@ mod tests {
         };
         assert_eq!(lost, vec![expected]);
         assert!(nhg_mgr.nhs.is_empty());
+    }
+
+    #[test]
+    fn test_choose_route_move_strategy() {
+        const STALE: bool = true;
+        const IPV6: bool = true;
+        // What a next hop group resolves to, and how many IPv4 routes it has.
+        type Wanted = (&'static [&'static str], usize);
+        // The intended group has fe80::1, and the table 256 IPv4 routes.
+        // (name, stale, IPv6 routes, wanted, the new gateways if replaced)
+        type Case = (
+            &'static str,
+            bool,
+            bool,
+            &'static [Wanted],
+            Option<&'static [&'static str]>,
+        );
+        let cases: [Case; 11] = [
+            (
+                "one stays",
+                !STALE,
+                !IPV6,
+                &[(&["fe80::1"], 1), (&["fe80::2"], 9)],
+                None,
+            ),
+            ("stale", STALE, !IPV6, &[(&["fe80::2"], 2)], None),
+            ("nothing resolves", !STALE, !IPV6, &[(&[], 2)], None),
+            ("no groups left", !STALE, IPV6, &[], None),
+            (
+                "all move, but have less than 1/128 of the table",
+                !STALE,
+                !IPV6,
+                &[(&["192.0.2.2"], 1)],
+                None,
+            ),
+            (
+                "all move: most routes win, added up",
+                !STALE,
+                !IPV6,
+                &[(&["fe80::2"], 3), (&["192.0.2.2"], 2), (&["192.0.2.2"], 2)],
+                Some(&["192.0.2.2"]),
+            ),
+            (
+                "one moves, one is unreachable",
+                !STALE,
+                !IPV6,
+                &[(&[], 9), (&["192.0.2.2"], 1)],
+                Some(&["192.0.2.2"]),
+            ),
+            (
+                "IPv6 routes, to an IPv6 gateway",
+                !STALE,
+                IPV6,
+                &[(&["fe80::2"], 2)],
+                Some(&["fe80::2"]),
+            ),
+            (
+                "IPv6 routes: IPv4 gateways don't count",
+                !STALE,
+                IPV6,
+                &[(&["fe80::2"], 1), (&["192.0.2.2"], 9)],
+                Some(&["fe80::2"]),
+            ),
+            (
+                "IPv6 routes, only an IPv4 gateway",
+                !STALE,
+                IPV6,
+                &[(&["192.0.2.2"], 2)],
+                None,
+            ),
+            (
+                "IPv6 routes, ECMP with one IPv4 gateway",
+                !STALE,
+                IPV6,
+                &[(&["fe80::2", "192.0.2.2"], 2)],
+                None,
+            ),
+        ];
+        let current = resolved(&["fe80::1"]);
+        for (name, stale, has_ipv6_routes, wanted, replaced) in cases {
+            let wanted: Vec<_> = wanted
+                .iter()
+                .map(|(gateways, ipv4)| {
+                    let reachable = !gateways.is_empty();
+                    let route_count = RouteCount {
+                        ipv4: *ipv4,
+                        ipv6: 0,
+                    };
+                    (reachable.then(|| resolved(gateways)), route_count)
+                })
+                .collect();
+            let strategy = choose_route_move_strategy(&GroupUsage {
+                current: &current,
+                stale,
+                has_ipv6_routes,
+                wanted: wanted
+                    .iter()
+                    .map(|(resolved, route_count)| (resolved.as_ref(), *route_count))
+                    .collect(),
+                table_route_count: RouteCount { ipv4: 256, ipv6: 0 },
+            });
+            let expected = match replaced {
+                Some(gateways) => RouteMoveStrategy::ReplaceGroup(resolved(gateways)),
+                None => RouteMoveStrategy::RewriteRoutes,
+            };
+            assert_eq!(strategy, expected, "{}", name);
+        }
     }
 
     #[test]

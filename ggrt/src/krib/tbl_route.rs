@@ -26,7 +26,7 @@ use super::kernel::{
     ObservedRouteKind, RouteOutcome,
 };
 use super::mgr_route::unlink;
-use super::{IfaceIndex, IntendedNhs, IntendedRoute, Nh, RouteProtocol, Weight};
+use super::{IfaceIndex, IntendedNhs, IntendedRoute, Nh, RouteFamilies, RouteProtocol, Weight};
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net, PrefixMap};
 
 /// Next hops shared by every route with the same ones.
@@ -610,6 +610,22 @@ impl RouteCount {
         match prefix {
             IpNetwork::V4(_) => self.ipv4 += 1,
             IpNetwork::V6(_) => self.ipv6 += 1,
+        }
+    }
+
+    pub fn dec(&mut self, prefix: &IpNetwork) {
+        let count = match prefix {
+            IpNetwork::V4(_) => &mut self.ipv4,
+            IpNetwork::V6(_) => &mut self.ipv6,
+        };
+        *count = count.saturating_sub(1);
+    }
+
+    /// The families with routes.
+    pub fn families(&self) -> RouteFamilies {
+        RouteFamilies {
+            ipv4: self.ipv4 > 0,
+            ipv6: self.ipv6 > 0,
         }
     }
 }

@@ -40,7 +40,7 @@ pub struct GroupTable {
     /// Other changes: groups that were removed, used or unused.
     events: Vec<GroupEvent>,
     /// How many of our routes in the kernel use each group there.
-    route_count_by_id: HashMap<NhGroupId, usize>,
+    route_count_by_id: HashMap<NhGroupId, RouteCount>,
 }
 
 impl GroupTable {
@@ -120,24 +120,33 @@ impl GroupTable {
         self.events.push(GroupEvent::Removed(group));
     }
 
-    /// One more route in the kernel uses the group with this id.
-    pub fn mark_used(&mut self, id: NhGroupId) {
+    /// Our route for `prefix` in the kernel uses the group with this id now.
+    pub fn mark_used(&mut self, id: NhGroupId, prefix: &IpNetwork) {
         let route_count = self.route_count_by_id.entry(id).or_default();
-        *route_count += 1;
-        if *route_count == 1 {
-            self.events.push(GroupEvent::Used(id));
+        let before = route_count.families();
+        route_count.inc(prefix);
+        let families = route_count.families();
+        if families != before {
+            self.events.push(GroupEvent::Used(id, families));
         }
     }
 
-    /// One less route in the kernel uses the group with this id.
-    pub fn mark_unused(&mut self, id: NhGroupId) {
+    /// Our route for `prefix` in the kernel no longer uses the group with this id.
+    pub fn mark_unused(&mut self, id: NhGroupId, prefix: &IpNetwork) {
         let Some(route_count) = self.route_count_by_id.get_mut(&id) else {
             return;
         };
-        *route_count -= 1;
-        if *route_count == 0 {
+        let before = route_count.families();
+        route_count.dec(prefix);
+        let families = route_count.families();
+        if families == before {
+            return;
+        }
+        if families.is_empty() {
             self.route_count_by_id.remove(&id);
             self.events.push(GroupEvent::Unused(id));
+        } else {
+            self.events.push(GroupEvent::Used(id, families));
         }
     }
 
@@ -172,7 +181,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::krib::{Nh, Weight};
+    use crate::krib::{Nh, RouteFamilies, Weight};
 
     fn nh_group(gateway: &str) -> Arc<NhGroup> {
         Arc::new(NhGroup {
@@ -240,25 +249,29 @@ mod tests {
         );
         assert!(!groups.has_changes());
 
-        // Only the first and last route in the kernel make an event.
+        // Only the first and last route of a family in the kernel make an event.
         let id = NhGroupId::new(10).unwrap();
-        groups.mark_used(id);
-        groups.mark_used(id);
-        let events = groups.take_events();
-        assert!(
-            matches!(events[..], [GroupEvent::Used(used)] if used == id),
-            "{:?}",
-            events
-        );
-        groups.mark_unused(id);
-        assert!(!groups.has_changes());
-        groups.mark_unused(id);
-        groups.mark_unused(id);
-        let events = groups.take_events();
-        assert!(
-            matches!(events[..], [GroupEvent::Unused(unused)] if unused == id),
-            "{:?}",
-            events
-        );
+        let ipv4: IpNetwork = "10.0.0.0/24".parse().unwrap();
+        let ipv6: IpNetwork = "2001:db8::/48".parse().unwrap();
+        let used = |ipv4, ipv6| Some(GroupEvent::Used(id, RouteFamilies { ipv4, ipv6 }));
+        // (whether a route starts to use the group, its prefix, event)
+        let steps = [
+            (true, ipv4, used(true, false)),
+            (true, ipv4, None),
+            (true, ipv6, used(true, true)),
+            (false, ipv4, None),
+            (false, ipv4, used(false, true)),
+            (false, ipv6, Some(GroupEvent::Unused(id))),
+            (false, ipv6, None),
+        ];
+        for (step, (starts, prefix, expected)) in steps.into_iter().enumerate() {
+            if starts {
+                groups.mark_used(id, &prefix);
+            } else {
+                groups.mark_unused(id, &prefix);
+            }
+            let events = groups.take_events();
+            assert_eq!(events, Vec::from_iter(expected), "step {}", step);
+        }
     }
 }
